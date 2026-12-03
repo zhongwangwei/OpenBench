@@ -6,9 +6,15 @@ import numpy as np
 import pandas as pd
 import pytest
 import xarray as xr
+import yaml
 
+from openbench.config.adapter import build_legacy_namelists
+from openbench.config.loader import load_config
+from openbench.config.runtime_info import GeneralInfoReader
 from openbench.core.evaluation import Evaluation_stn
+from openbench.data.compute import MissingComputeVariable
 from openbench.data.processing import StationDatasetProcessing
+from openbench.data.station_missing import StationDataUnavailable
 from openbench.data.vertical_datum import VerticalDatumError
 
 
@@ -114,6 +120,115 @@ def _processor():
     proc.compare_tim_res = "D"
     proc.ref_vertical_datum = {"source_geoid": "08.pgm", "target_geoid": "96.pgm"}
     return proc
+
+
+@pytest.mark.parametrize("compute_missing", [False, True])
+def test_corrected_reference_cannot_fall_back_to_the_raw_standard_field(monkeypatch, compute_missing):
+    proc = _processor()
+    proc.ref_source = "Ref_Corrected"
+    proc.ref_corrected_wse_from = "Ref"
+    proc.ref_varname = ["wse_corrected"]
+    proc.ref_vertical_datum = None
+    monkeypatch.setattr("openbench.data.custom.load_filter", lambda _source: None)
+    if compute_missing:
+        proc.ref_compute = "ds['wse_corrected']"
+
+        def compute(*args, **kwargs):
+            raise MissingComputeVariable("wse_corrected is missing")
+
+        proc._try_compute_from_profile = compute
+    raw = xr.Dataset({proc.item: ("time", [1.0, 2.0])}, coords={"time": pd.date_range("2000-01-01", periods=2)})
+
+    with pytest.raises(StationDataUnavailable, match="wse_corrected"):
+        proc.process_single_station_data(raw, 2000, 2000, "ref")
+
+
+def test_corrected_reference_keeps_station_selection_but_rejects_an_implicit_data_hook(monkeypatch):
+    proc = _processor()
+    proc.ref_source = "Ref_Corrected"
+    proc.ref_corrected_wse_from = "Ref"
+    proc.ref_varname = ["wse_corrected"]
+    proc.ref_vertical_datum = None
+    sources = []
+
+    def filter_ref(reader, data=None):
+        assert reader.ref_source == "Ref_Corrected"
+        if data is not None:
+            return reader, data[proc.item]
+
+    def load_filter(source):
+        sources.append(source)
+        return SimpleNamespace(filter_Ref=filter_ref) if source == "Ref" else None
+
+    monkeypatch.setattr("openbench.data.custom.load_filter", load_filter)
+    registry = SimpleNamespace(get_reference=lambda _: None, get_model=lambda _: None)
+    monkeypatch.setattr("openbench.data.registry.manager.get_registry", lambda: registry)
+    reader = GeneralInfoReader.__new__(GeneralInfoReader)
+    reader.ref_source = proc.ref_source
+    reader.ref_corrected_wse_from = proc.ref_corrected_wse_from
+    reader._custom_filter_warnings_shown = set()
+
+    assert reader._get_custom_filter() is filter_ref
+    raw = xr.Dataset({proc.item: ("time", [6.0, 7.0])}, coords={"time": pd.date_range("2000-01-01", periods=2)})
+    with pytest.raises(StationDataUnavailable, match="wse_corrected"):
+        proc.process_single_station_data(raw, 2000, 2000, "ref")
+    assert sources == ["Ref"]
+
+
+def test_corrected_reference_uses_per_station_field_selection(tmp_path, monkeypatch):
+    from openbench.data.registry.manager import RegistryManager
+
+    item = "Water_Surface_Elevation"
+    raw_name, corrected_name = "Stations", "Stations_Corrected"
+    stations = tmp_path / "stations"
+    stations.mkdir()
+    xr.Dataset({"alternate_height": ("time", [1.0, 2.0])}).to_netcdf(stations / "a.nc")
+    catalog_dir = tmp_path / "references"
+    catalog_dir.mkdir()
+    (catalog_dir / "stations.yaml").write_text(
+        yaml.safe_dump(
+            {
+                raw_name: {
+                    "data_type": "stn",
+                    "tim_res": "Day",
+                    "data_groupby": "single",
+                    "root_dir": str(stations),
+                    "fulllist": str(tmp_path / "stations.csv"),
+                    "variables": {
+                        item: {"varname": "wse", "varunit": "m"},
+                        f"{item}_Corrected": {
+                            "varname": "wse_corrected",
+                            "varunit": "m",
+                            "fallbacks": [{"varname": "alternate_height"}],
+                        },
+                    },
+                }
+            }
+        )
+    )
+    registry = RegistryManager(user_dir=tmp_path)
+    monkeypatch.setattr("openbench.data.registry.manager.get_registry", lambda: registry)
+    path = tmp_path / "project.yaml"
+    path.write_text(
+        yaml.safe_dump(
+            {
+                "project": {"name": "wse", "output_dir": str(tmp_path), "years": [2000, 2000], "tim_res": "Day"},
+                "evaluation": {"variables": [item]},
+                "reference": {item: [raw_name, corrected_name]},
+                "simulation": {"Sim": {"model": "TE", "root_dir": str(tmp_path)}},
+            }
+        )
+    )
+
+    _, ref_nml, sim_nml = build_legacy_namelists(load_config(path))
+    assert ref_nml["general"][f"{item}_ref_source"] == [raw_name, corrected_name]
+    assert ref_nml[item][f"{corrected_name}_varname"] == "wse_corrected"
+    assert ref_nml[item][f"{corrected_name}_fallbacks"] == [{"varname": "alternate_height"}]
+    reader = GeneralInfoReader.__new__(GeneralInfoReader)
+    reader._set_source_attributes(sim_nml, ref_nml, item, "Sim", corrected_name)
+    assert reader.ref_corrected_wse_from == raw_name
+    reader._set_source_attributes(sim_nml, ref_nml, item, "Sim", raw_name)
+    assert reader.ref_corrected_wse_from is None
 
 
 @pytest.mark.parametrize(

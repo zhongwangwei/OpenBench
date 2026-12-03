@@ -3,8 +3,9 @@
 from copy import deepcopy
 
 import pytest
+import yaml
 
-from openbench.config.loader import ConfigError, _build_config
+from openbench.config.loader import ConfigError, _build_config, load_config
 
 
 @pytest.mark.parametrize(
@@ -45,6 +46,50 @@ def test_loader_migrates_aliases_and_preserves_native_fields(old, canonical):
     assert cfg.simulation["Case"].model == old
     assert cfg.simulation["Case"].root_dir == old
     assert raw == original
+
+
+@pytest.mark.parametrize(
+    ("old_sources", "canonical_sources", "expected"),
+    [
+        ("RefA", ["refa", "RefB"], ["RefA", "RefB"]),
+        (["RefB", "RefA"], "refa", ["RefB", "RefA"]),
+        ("RefA", "refa", "RefA"),
+        ("RefA,RefB", "RefC", ["RefA", "RefB", "RefC"]),
+    ],
+)
+def test_load_config_combines_sources_and_equal_overrides_for_legacy_aliases(
+    tmp_path, old_sources, canonical_sources, expected
+):
+    old, canonical = "Bare_Soil_Evaporation", "Soil_Evaporation"
+    config = tmp_path / "openbench.yaml"
+    config.write_text(
+        yaml.safe_dump(
+            {
+                "project": {"name": "aliases", "output_dir": ".", "years": [2000, 2001]},
+                "evaluation": {"variables": [old, canonical]},
+                "reference": {
+                    old: old_sources,
+                    canonical: canonical_sources,
+                    "overrides": {"RefA": {"variables": {old: {"varname": "Eb"}, canonical: {"varname": "Eb"}}}},
+                },
+                "simulation": {
+                    "Case": {
+                        "model": "CoLM2024",
+                        "root_dir": "/sim",
+                        "variables": {old: {"varname": "evap"}, canonical: {"varname": "evap"}},
+                    }
+                },
+            },
+            sort_keys=False,
+        )
+    )
+
+    cfg = load_config(config)
+
+    assert cfg.evaluation.variables == [canonical]
+    assert cfg.reference.sources == {canonical: expected}
+    assert cfg.reference.overrides["RefA"]["variables"] == {canonical: {"varname": "Eb"}}
+    assert cfg.simulation["Case"].variables == {canonical: {"varname": "evap"}}
 
 
 @pytest.mark.parametrize(
@@ -122,8 +167,6 @@ def test_alias_config_binds_real_reference_and_model(
     ],
 )
 def test_gui_migration_round_trip_preserves_explicit_reference_fields(old, canonical):
-    import yaml
-
     from openbench.gui.config_manager import ConfigManager
 
     manager = ConfigManager()

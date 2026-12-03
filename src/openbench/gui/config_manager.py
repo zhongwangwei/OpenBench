@@ -9,7 +9,14 @@ from pathlib import Path
 
 import yaml
 
+from openbench.config.loader import _merge_reference_sources
 from openbench.config.schema import DEFAULT_NUM_CORES
+from openbench.core.evaluation_items import (
+    LEGACY_CORRECTED_WSE,
+    WATER_SURFACE_ELEVATION,
+    corrected_wse_source_name,
+    selection_variable_name,
+)
 from openbench.gui.path_utils import (
     convert_paths_in_dict,
     get_openbench_root,
@@ -17,9 +24,73 @@ from openbench.gui.path_utils import (
     remote_join,
     to_absolute_path,
 )
-from openbench.util.names import canonical_variable_name
+from openbench.util.names import get_mapping_key_case_insensitive, get_mapping_value_case_insensitive, normalize_name
 
 _BUILTIN_MODEL_KEYS: Optional[Set[str]] = None
+_LEGACY_WSE_SOURCES = "_legacy_corrected_wse_sources"
+
+
+def _merge_corrected_wse_overrides(previous: dict, current: dict, path: str) -> dict:
+    merged = dict(previous)
+    for key, value in current.items():
+        if key in merged and merged[key] != value:
+            if not isinstance(merged[key], dict) or not isinstance(value, dict):
+                raise ValueError(f"Conflicting corrected water surface elevation overrides at {path}.{key}")
+            value = _merge_corrected_wse_overrides(merged[key], value, f"{path}.{key}")
+        merged[key] = value
+    return merged
+
+
+def _restore_legacy_wse_execution(output: dict, original_sources: dict) -> None:
+    reference = output["reference"]
+    source_selection = reference.get(WATER_SURFACE_ELEVATION)
+    selected = [source_selection] if isinstance(source_selection, str) else source_selection or []
+    legacy_sources = {
+        source: original
+        for source in selected
+        if (original := get_mapping_value_case_insensitive(original_sources, source)) is not None
+    }
+    if not legacy_sources:
+        return
+
+    retained = [source for source in selected if source not in legacy_sources]
+    legacy = list(legacy_sources.values())
+    legacy_selection = legacy[0] if len(legacy) == 1 else legacy
+    variables = output["evaluation"]["variables"]
+    position = variables.index(WATER_SURFACE_ELEVATION)
+    if retained:
+        retained_selection = retained[0] if len(retained) == 1 else retained
+        if selected[0] in legacy_sources:
+            reference.pop(WATER_SURFACE_ELEVATION)
+            reference[LEGACY_CORRECTED_WSE] = legacy_selection
+            variables.insert(position, LEGACY_CORRECTED_WSE)
+        else:
+            variables.insert(position + 1, LEGACY_CORRECTED_WSE)
+        reference[WATER_SURFACE_ELEVATION] = retained_selection
+    else:
+        reference.pop(WATER_SURFACE_ELEVATION)
+        variables[position] = LEGACY_CORRECTED_WSE
+    reference[LEGACY_CORRECTED_WSE] = legacy_selection
+
+    overrides = reference.get("overrides", {})
+    for source, original in legacy_sources.items():
+        override = overrides.pop(source, None)
+        if override is None:
+            continue
+        mapping = override.get("variables", {})
+        if WATER_SURFACE_ELEVATION in mapping:
+            mapping[LEGACY_CORRECTED_WSE] = mapping.pop(WATER_SURFACE_ELEVATION)
+        original_key = get_mapping_key_case_insensitive(overrides, original) or original
+        overrides[original_key] = _merge_corrected_wse_overrides(
+            overrides.get(original_key, {}), override, f"reference.overrides.{original_key}"
+        )
+
+    for entry in output["simulation"].values():
+        mapping = entry.get("variables", {})
+        if WATER_SURFACE_ELEVATION in mapping:
+            mapping[LEGACY_CORRECTED_WSE] = mapping[WATER_SURFACE_ELEVATION]
+            if not retained:
+                mapping.pop(WATER_SURFACE_ELEVATION)
 
 
 def _transform_vertical_datum(value, transform, root_dir=None):
@@ -81,10 +152,11 @@ def _source_binding_time_range(source_config: dict, source_bindings: list[dict])
 
 
 def migrate_gui_variable_config(config: Dict[str, Any]) -> Dict[str, Any]:
-    """Copy *config* and migrate only legacy GUI logical variable keys."""
+    """Copy *config* and migrate legacy logical variable keys."""
     import copy
 
     migrated = copy.deepcopy(config or {})
+    legacy_wse_sources = migrated.get(_LEGACY_WSE_SOURCES, {})
 
     def unique_list(items: List[Any]) -> List[Any]:
         result: List[Any] = []
@@ -103,7 +175,7 @@ def migrate_gui_variable_config(config: Dict[str, Any]) -> Dict[str, Any]:
         if old == new:
             return new
         if merge_lists and (isinstance(old, list) or isinstance(new, list)):
-            items = old if isinstance(old, list) else [old]
+            items = list(old) if isinstance(old, list) else [old]
             items += new if isinstance(new, list) else [new]
             return unique_list(items)
         if merge_lists and not isinstance(old, dict) and not isinstance(new, dict):
@@ -125,26 +197,56 @@ def migrate_gui_variable_config(config: Dict[str, Any]) -> Dict[str, Any]:
             return merged
         raise ValueError(f"Conflicting values while migrating legacy GUI variable config at {path}")
 
-    def rename_mapping_keys(mapping: Any, path: str, *, merge_bool: bool = False) -> None:
+    def is_legacy_corrected(name: str) -> bool:
+        return normalize_name(name) == normalize_name(LEGACY_CORRECTED_WSE)
+
+    def source_names(value: Any) -> list[str]:
+        if isinstance(value, str):
+            return [source.strip() for source in value.split(",") if source.strip()]
+        return value if isinstance(value, list) else []
+
+    def corrected_selection(value: Any) -> str | list[str]:
+        corrected = []
+        for source in source_names(value):
+            corrected_name = corrected_wse_source_name(source)
+            legacy_wse_sources.setdefault(corrected_name, source)
+            corrected.append(corrected_name)
+        return corrected[0] if len(corrected) == 1 and isinstance(value, str) else corrected
+
+    def rename_mapping_keys(
+        mapping: Any,
+        path: str,
+        *,
+        merge_sources: bool = False,
+        merge_bool: bool = False,
+        reference_override: bool = False,
+    ) -> None:
         if not isinstance(mapping, dict):
             return
-        for key in list(mapping):
-            new_key = canonical_variable_name(key)
-            if new_key == key:
-                continue
-            value = mapping.pop(key)
-            mapping[new_key] = (
-                merge_values(value, mapping[new_key], f"{path}.{new_key}", merge_bool=merge_bool)
-                if new_key in mapping
-                else value
-            )
+        renamed = {}
+        for key, value in mapping.items():
+            new_key = key if reference_override and is_legacy_corrected(key) else selection_variable_name(key)
+            if merge_sources:
+                if is_legacy_corrected(key):
+                    value = corrected_selection(value)
+                elif isinstance(value, str) and "," in value:
+                    value = source_names(value)
+            if new_key in renamed:
+                value = (
+                    _merge_reference_sources(renamed[new_key] or [], value or [])
+                    if merge_sources
+                    else merge_values(renamed[new_key], value, f"{path}.{new_key}", merge_bool=merge_bool)
+                )
+            renamed[new_key] = value
+        mapping.clear()
+        mapping.update(renamed)
 
     def rename_variable_list(container: Any, key: str, path: str) -> None:
         if not isinstance(container, dict) or key not in container:
             return
         value = container[key]
         if isinstance(value, list):
-            container[key] = unique_list([canonical_variable_name(item) for item in value])
+            container[key] = unique_list([selection_variable_name(item) for item in value])
         elif isinstance(value, dict):
             rename_mapping_keys(value, f"{path}.{key}")
 
@@ -155,10 +257,12 @@ def migrate_gui_variable_config(config: Dict[str, Any]) -> Dict[str, Any]:
             if not key.endswith(suffix):
                 continue
             var_name = key[: -len(suffix)]
-            new_key = f"{canonical_variable_name(var_name)}{suffix}"
+            new_key = f"{selection_variable_name(var_name)}{suffix}"
             if new_key == key:
                 continue
             value = general.pop(key)
+            if suffix == "_ref_source" and is_legacy_corrected(var_name):
+                value = corrected_selection(value)
             general[new_key] = (
                 merge_values(value, general[new_key], f"{path}.{new_key}", merge_lists=True)
                 if new_key in general
@@ -170,7 +274,7 @@ def migrate_gui_variable_config(config: Dict[str, Any]) -> Dict[str, Any]:
             return
         for source_cfg in source_configs.values():
             if isinstance(source_cfg, dict) and isinstance(source_cfg.get("_var_name"), str):
-                source_cfg["_var_name"] = canonical_variable_name(source_cfg["_var_name"])
+                source_cfg["_var_name"] = selection_variable_name(source_cfg["_var_name"])
         for key in list(source_configs):
             if "::" not in key:
                 source_cfg = source_configs[key]
@@ -178,12 +282,14 @@ def migrate_gui_variable_config(config: Dict[str, Any]) -> Dict[str, Any]:
                     rename_mapping_keys(source_cfg, f"{path}.{key}")
                 continue
             var_name, source_name = key.split("::", 1)
-            new_var = canonical_variable_name(var_name)
+            new_var = selection_variable_name(var_name)
             if new_var == var_name:
                 continue
             value = source_configs.pop(key)
             if isinstance(value, dict):
                 value["_var_name"] = new_var
+            if is_legacy_corrected(var_name):
+                source_name = corrected_wse_source_name(source_name)
             new_key = f"{new_var}::{source_name}"
             source_configs[new_key] = (
                 merge_values(value, source_configs[new_key], f"{path}.{new_key}")
@@ -191,10 +297,68 @@ def migrate_gui_variable_config(config: Dict[str, Any]) -> Dict[str, Any]:
                 else value
             )
 
+    def rename_variable_overrides(sections: Any, path: str, *, reference: bool = False) -> None:
+        if isinstance(sections, dict):
+            for name, section in sections.items():
+                if isinstance(section, dict):
+                    rename_mapping_keys(
+                        section.get("variables"), f"{path}.{name}.variables", reference_override=reference
+                    )
+
+    rename_variable_list(migrated.get("evaluation"), "variables", "evaluation")
+    reference = migrated.get("reference")
+    if isinstance(reference, dict):
+        sources = reference.get("sources")
+        sources = sources if isinstance(sources, dict) else reference
+        overrides = reference.get("overrides")
+        if isinstance(overrides, dict):
+            for source in source_names(get_mapping_value_case_insensitive(sources, LEGACY_CORRECTED_WSE)):
+                original_key = get_mapping_key_case_insensitive(overrides, source)
+                override = overrides.get(original_key)
+                if not isinstance(override, dict):
+                    continue
+                corrected = {key: value for key, value in override.items() if key != "variables"}
+                variables = override.get("variables")
+                if isinstance(variables, dict):
+                    legacy_key = get_mapping_key_case_insensitive(variables, LEGACY_CORRECTED_WSE)
+                    if legacy_key is not None:
+                        corrected["variables"] = {WATER_SURFACE_ELEVATION: variables[legacy_key]}
+                        overrides[original_key] = {
+                            **override,
+                            "variables": {key: value for key, value in variables.items() if key != legacy_key},
+                        }
+                corrected_name = corrected_wse_source_name(source)
+                if corrected:
+                    override_key = get_mapping_key_case_insensitive(overrides, corrected_name) or corrected_name
+                    overrides[override_key] = _merge_corrected_wse_overrides(
+                        corrected, overrides.get(override_key) or {}, f"reference.overrides.{override_key}"
+                    )
+        rename_mapping_keys(sources, "reference", merge_sources=True)
+        rename_variable_overrides(reference.get("overrides"), "reference.overrides", reference=True)
+    rename_variable_overrides(migrated.get("simulation"), "simulation")
+
     rename_mapping_keys(migrated.get("evaluation_items"), "evaluation_items", merge_bool=True)
 
     ref_data = migrated.get("ref_data") if isinstance(migrated.get("ref_data"), dict) else {}
-    rename_source_general(ref_data.get("general"), "_ref_source", "ref_data.general")
+    ref_general = ref_data.get("general")
+    definitions = ref_data.get("def_nml")
+    if isinstance(ref_general, dict) and isinstance(definitions, dict):
+        legacy_sources = get_mapping_value_case_insensitive(ref_general, f"{LEGACY_CORRECTED_WSE}_ref_source")
+        for source in source_names(legacy_sources):
+            path = get_mapping_value_case_insensitive(definitions, source)
+            corrected = corrected_wse_source_name(source)
+            if not path:
+                continue
+            corrected_key = get_mapping_key_case_insensitive(definitions, corrected) or corrected
+            corrected_path = definitions.get(corrected_key)
+            if corrected_path and corrected_path != path:
+                raise ValueError(
+                    f"Conflicting reference definition paths for '{source}' and '{corrected_key}': "
+                    f"'{path}' and '{corrected_path}'."
+                )
+            definitions[corrected_key] = path
+            ref_data.setdefault("_legacy_corrected_wse_def_nml", {})[corrected] = path
+    rename_source_general(ref_general, "_ref_source", "ref_data.general")
     rename_compound_source_configs(ref_data.get("source_configs"), "ref_data.source_configs")
     rename_mapping_keys(ref_data, "ref_data")
 
@@ -217,6 +381,8 @@ def migrate_gui_variable_config(config: Dict[str, Any]) -> Dict[str, Any]:
                 f"sim_data._scanned_cases[{index}].metadata.variable_overrides",
             )
 
+    if legacy_wse_sources:
+        migrated[_LEGACY_WSE_SOURCES] = legacy_wse_sources
     return migrated
 
 
@@ -361,6 +527,7 @@ class ConfigManager:
         ``openbench.yaml`` must therefore reverse the export mapping enough
         for pages to show the user's existing values instead of defaults.
         """
+        config = migrate_gui_variable_config(config)
         project = config.get("project", {}) or {}
         evaluation = config.get("evaluation", {}) or {}
         reference = config.get("reference", {}) or {}
@@ -432,7 +599,7 @@ class ConfigManager:
             raw_sources = ref_general.get(f"{var}_ref_source", [])
             source_names = raw_sources if isinstance(raw_sources, list) else [raw_sources]
             for source_name in [name for name in source_names if name]:
-                override = ref_overrides.get(source_name)
+                override = get_mapping_value_case_insensitive(ref_overrides, source_name)
                 if not isinstance(override, dict):
                     continue
                 general_override: Dict[str, Any] = {}
@@ -491,29 +658,28 @@ class ConfigManager:
             [cfg.get("general", {}).get("root_dir", "") for cfg in sim_source_configs.values()]
         )
 
-        return migrate_gui_variable_config(
-            {
-                "general": general,
-                "evaluation_items": evaluation_items,
-                "metrics": metrics,
-                "scores": scores,
-                "comparisons": comparisons,
-                "statistics": statistics,
-                "ref_data": {
-                    "general": ref_general,
-                    "def_nml": {},
-                    "source_configs": ref_source_configs,
-                    **ref_metadata,
-                },
-                "sim_data": {
-                    "general": sim_general,
-                    "def_nml": {},
-                    "source_configs": sim_source_configs,
-                    **({"_scan_root": sim_scan_root} if sim_scan_root else {}),
-                },
-                **({"uncertainty": config["uncertainty"]} if isinstance(config.get("uncertainty"), dict) else {}),
-            }
-        )
+        return {
+            "general": general,
+            "evaluation_items": evaluation_items,
+            "metrics": metrics,
+            "scores": scores,
+            "comparisons": comparisons,
+            "statistics": statistics,
+            "ref_data": {
+                "general": ref_general,
+                "def_nml": {},
+                "source_configs": ref_source_configs,
+                **ref_metadata,
+            },
+            "sim_data": {
+                "general": sim_general,
+                "def_nml": {},
+                "source_configs": sim_source_configs,
+                **({"_scan_root": sim_scan_root} if sim_scan_root else {}),
+            },
+            **({_LEGACY_WSE_SOURCES: config[_LEGACY_WSE_SOURCES]} if _LEGACY_WSE_SOURCES in config else {}),
+            **({"uncertainty": config["uncertainty"]} if isinstance(config.get("uncertainty"), dict) else {}),
+        }
 
     def generate_main_nml(
         self,
@@ -946,6 +1112,8 @@ class ConfigManager:
             project["generate_report"] = False
         if not general.get("station_plots", True):
             project["station_plots"] = False
+        if general.get("only_drawing"):
+            project["only_drawing"] = True
         if general.get("strict_reference"):
             project["strict_reference"] = True
         dask_config = general.get("dask")
@@ -1203,6 +1371,9 @@ class ConfigManager:
         uncertainty = config.get("uncertainty")
         if isinstance(uncertainty, dict) and uncertainty:
             output["uncertainty"] = {k: v for k, v in uncertainty.items() if v is not None}
+        output_only = project.get("only_drawing") or (general.get("evaluation") is False and general.get("comparison"))
+        if output_only and config.get(_LEGACY_WSE_SOURCES):
+            _restore_legacy_wse_execution(output, config[_LEGACY_WSE_SOURCES])
 
         return yaml.dump(output, default_flow_style=False, allow_unicode=True, sort_keys=False, indent=2)
 

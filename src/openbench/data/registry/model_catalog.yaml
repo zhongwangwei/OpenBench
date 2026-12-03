@@ -157,7 +157,7 @@ BCC_AVIM:
       varunit: m2 m-2
     Lake_Water_Level:
       varname: ''
-      varunit: m2
+      varunit: m
     Lake_Water_Area:
       varname: ''
       varunit: m2
@@ -209,10 +209,10 @@ BCC_AVIM:
     Dam_Outflow:
       varname: ''
       varunit: m3 s-1
-    Dam_Elevation:
+    Dam_Water_Elevation:
       varname: ''
       varunit: m
-    Dam_Storage:
+    Dam_Water_Storage:
       varname: ''
       varunit: m3
     Surface_Downward_SW_Radiation:
@@ -276,9 +276,6 @@ CABLE:
     Leaf_Area_Index:
       varname: LAI
       varunit: unitless
-    Net_Ecosystem Exchange:
-      varname: NEE
-      varunit: mumolco2 m-2 s-1
     Net_Ecosystem_Exchange:
       varname: NEE
       varunit: mumolco2 m-2 s-1
@@ -288,14 +285,13 @@ CABLE:
     Precipitation:
       varname: Rainf
       varunit: kg m-2 s-1
-    Root-Zone_Soil_Moisture:
-      compute: "(ds['SoilMoist'] * ds['zse']).sum('soil') / ds['zse'].sum('soil') if 'SoilMoist' in ds and 'soil' in ds['SoilMoist'].dims and 'zse' in ds else ds['SoilMoist'].mean('soil') if 'SoilMoist' in ds and 'soil' in ds['SoilMoist'].dims else ds['SoilMoist']"
-      varname: Root-Zone_Soil_Moisture
-      varunit: m3 m-3
     Root_Zone_Soil_Moisture:
       compute: "(ds['SoilMoist'] * ds['zse']).sum('soil') / ds['zse'].sum('soil') if 'SoilMoist' in ds and 'soil' in ds['SoilMoist'].dims and 'zse' in ds else ds['SoilMoist'].mean('soil') if 'SoilMoist' in ds and 'soil' in ds['SoilMoist'].dims else ds['SoilMoist']"
       varname: Root_Zone_Soil_Moisture
       varunit: m3 m-3
+      fallbacks:
+        - varname: Root-Zone_Soil_Moisture
+          varunit: m3 m-3
     Sensible_Heat:
       varname: Qh
       varunit: W m-2
@@ -428,9 +424,6 @@ CLM5:
     Albedo:
       varname: ''
       varunit: unitless
-    Net_Ecosystem Exchange:
-      varname: NEE
-      varunit: g m-2 s-1
     Veg_Cover_In_Fraction:
       varname: ''
       varunit: ''
@@ -569,9 +562,6 @@ CLM5:
     Surface_Air_Temperature:
       varname: TSA
       varunit: K
-    FCH4:
-      varname: FCH4
-      varunit: kgC m-2 s-1
     Methane:
       varname: FCH4
       varunit: kgC m-2 s-1
@@ -591,9 +581,6 @@ CLM5:
     Surface_Wind_Speed_U10:
       varname: U10
       varunit: m s-1
-    Longwave_Incoming_Radiation:
-      varname: FLDS
-      varunit: W m-2
     Snowfall:
       varname: SNOW
       varunit: mm s-1
@@ -716,9 +703,6 @@ ECLand:
       compute: -ds['CO2flux']
       varname: Net_Ecosystem_Exchange
       varunit: kg co2 m-2 s-1
-    Net_Ecosystem Exchange:
-      varname: CO2flux
-      varunit: kg m-2 s-1
     Net_Radiation:
       compute: ds['SWnet'] + ds['LWnet']
       varname: Net_Radiation
@@ -1007,10 +991,6 @@ ORCHIDEE:
       compute: "((ds['nee'] * ds['maxvegetfrac']).sum('nvm') if 'nvm' in ds['nee'].dims else ds['nee'] * 1000.0 if 'kg' in ds['nee'].attrs.get('units', '').lower() else ds['nee'])"
       varname: nee
       varunit: gC m-2 s-1
-    Net_Ecosystem Exchange:
-      compute: "((ds['nee'] * ds['maxvegetfrac']).sum('nvm') if 'nvm' in ds['nee'].dims else ds['nee'] * 1000.0 if 'kg' in ds['nee'].attrs.get('units', '').lower() else ds['nee'])"
-      varname: nee
-      varunit: gC m-2 s-1
     Net_Radiation:
       varname: netrad
       varunit: W m-2
@@ -1196,10 +1176,9 @@ CoLM2024:
       compute: total_area = ds['maiarea'].fillna(0); irrigated_area = ds['mai_irarea'].fillna(0).where(ds['mai_irarea'].fillna(0) <= total_area, total_area); rainfed_area = total_area - irrigated_area; rainfed_production = ds['f_cropprodc_rainfed_temp_corn'].fillna(0) + ds['f_cropprodc_rainfed_trop_corn'].fillna(0); irrigated_production = ds['f_cropprodc_irrigated_temp_corn'].fillna(0) + ds['f_cropprodc_irrigated_trop_corn'].fillna(0); ((rainfed_production * rainfed_area + irrigated_production * irrigated_area) * 1e6 * 2.5e-6 / total_area.where(total_area > 0) * 3600 * 24 * 365) / 100
       varname: Crop_Yield_Corn
       varunit: t ha-1
-    Crop_Yield_Maize:
-      compute: total_area = ds['maiarea'].fillna(0); irrigated_area = ds['mai_irarea'].fillna(0).where(ds['mai_irarea'].fillna(0) <= total_area, total_area); rainfed_area = total_area - irrigated_area; rainfed_production = ds['f_cropprodc_rainfed_temp_corn'].fillna(0) + ds['f_cropprodc_rainfed_trop_corn'].fillna(0); irrigated_production = ds['f_cropprodc_irrigated_temp_corn'].fillna(0) + ds['f_cropprodc_irrigated_trop_corn'].fillna(0); ((rainfed_production * rainfed_area + irrigated_production * irrigated_area) * 1e6 * 2.5e-6 / total_area.where(total_area > 0) * 3600 * 24 * 365) / 100
-      varname: Crop_Yield_Maize
-      varunit: t ha-1
+      fallbacks:
+        - varname: Crop_Yield_Maize
+          varunit: t ha-1
     Crop_Yield_Rice:
       compute: total_area = ds['ricarea'].fillna(0); irrigated_area = ds['ric_irarea'].fillna(0).where(ds['ric_irarea'].fillna(0) <= total_area, total_area); rainfed_area = total_area - irrigated_area; ((ds['f_cropprodc_rainfed_rice'].fillna(0) * rainfed_area + ds['f_cropprodc_irrigated_rice'].fillna(0) * irrigated_area) * 1e6 * 2.5e-6 / total_area.where(total_area > 0) * 3600 * 24 * 365) / 100
       varname: Crop_Yield_Rice
@@ -1228,20 +1207,6 @@ CoLM2024:
       prefix_fallback: *id013
       varname: damouf
       varunit: m3 s-1
-    Dam_Elevation:
-      fallbacks:
-        - varname: f_sfcelv
-          varunit: m
-      prefix_fallback: *id013
-      varname: sfcelv
-      varunit: m
-    Dam_Storage:
-      fallbacks:
-        - varname: volresv
-          varunit: m3
-      prefix_fallback: *id013
-      varname: damsto
-      varunit: m3
     Dam_Water_Elevation:
       fallbacks:
         - varname: f_sfcelv
@@ -1475,12 +1440,6 @@ CoLM2024:
     Snowfall:
       varname: f_xy_snow
       varunit: mm s-1
-    Latent_Heat_Flux:
-      varname: f_lfevpa
-      varunit: W m-2
-    Sensible_Heat_Flux:
-      varname: f_fsena
-      varunit: W m-2
     Soil_Moisture_Lev2:
       compute: ds['f_h2osoi'].isel(soil=1)
       varname: Soil_Moisture_Lev2
@@ -1693,12 +1652,6 @@ GLDAS:
     Surface_Specific_Humidity:
       varname: Qair_f_inst
       varunit: kg kg-1
-    Latent_Heat_Flux:
-      varname: Qle_tavg
-      varunit: W m-2
-    Sensible_Heat_Flux:
-      varname: Qh_tavg
-      varunit: W m-2
     Snowfall:
       varname: Snowf_tavg
       varunit: kg m-2 s-1
@@ -1840,7 +1793,7 @@ JULES7:
     Surface_Upward_SW_Radiation:
       varname: ''
       varunit: ''
-    Net_Ecosystem Exchange:
+    Net_Ecosystem_Exchange:
       varname: ''
       varunit: ''
     Veg_Cover_In_Fraction:
@@ -1888,7 +1841,7 @@ JULES7:
     Surface_Soil_Moisture:
       varname: ''
       varunit: ''
-    Root-Zone_Soil_Moisture:
+    Root_Zone_Soil_Moisture:
       varname: ''
       varunit: ''
     Surface_Soil_Temperature:
@@ -2044,7 +1997,7 @@ LEM2:
     Gross_Primary_Productivity:
       varname: ''
       varunit: ''
-    Net_Ecosystem Exchange:
+    Net_Ecosystem_Exchange:
       varname: ''
       varunit: ''
     Ecosystem_Respiration:
@@ -2101,7 +2054,7 @@ LEM2:
     Surface_Soil_Moisture:
       varname: ''
       varunit: ''
-    Root-Zone_Soil_Moisture:
+    Root_Zone_Soil_Moisture:
       varname: ''
       varunit: ''
     Surface_Soil_Temperature:
@@ -2236,7 +2189,7 @@ MATSIRO:
     Gross_Primary_Productivity:
       varname: ''
       varunit: ''
-    Net_Ecosystem Exchange:
+    Net_Ecosystem_Exchange:
       varname: ''
       varunit: ''
     Ecosystem_Respiration:
@@ -2320,7 +2273,7 @@ MATSIRO:
     Surface_Soil_Moisture:
       varname: ''
       varunit: ''
-    Root-Zone_Soil_Moisture:
+    Root_Zone_Soil_Moisture:
       varname: ''
       varunit: ''
     Surface_Soil_Temperature:
@@ -2528,9 +2481,6 @@ NoahMP5:
     Surface_Net_SW_Radiation:
       varname: ''
       varunit: ''
-    Net_Ecosystem Exchange:
-      varname: NetEcoExchange
-      varunit: g co2 m-2 s-1
     Leaf_Greenness:
       varname: ''
       varunit: ''
@@ -2555,9 +2505,6 @@ NoahMP5:
     Water_Storage_In_Aquifer:
       varname: ''
       varunit: ''
-    Root-Zone_Soil_Moisture:
-      varname: SoilMoisture
-      varunit: unitless
     Surface_Soil_Temperature:
       varname: ''
       varunit: ''
@@ -2671,12 +2618,6 @@ TE:
     Sensible_Heat:
       varname: SENS
       varunit: W m-2
-    Latent_Heat_Flux:
-      varname: LTNT
-      varunit: W m-2
-    Sensible_Heat_Flux:
-      varname: SENS
-      varunit: W m-2
     Snow_Water_Equivalent:
       varname: GLSNW
       varunit: kg m-2
@@ -2733,7 +2674,7 @@ TE:
     Gross_Primary_Productivity:
       varname: ''
       varunit: ''
-    Net_Ecosystem Exchange:
+    Net_Ecosystem_Exchange:
       varname: ''
       varunit: ''
     Ecosystem_Respiration:
@@ -2805,7 +2746,7 @@ TE:
     Surface_Soil_Moisture:
       varname: '' #GLWtot
       varunit: ''
-    Root-Zone_Soil_Moisture:
+    Root_Zone_Soil_Moisture:
       varname: ''
       varunit: ''
     Surface_Soil_Temperature:
@@ -2996,7 +2937,7 @@ VIC5:
     Gross_Primary_Productivity:
       varname: ''
       varunit: ''
-    Net_Ecosystem Exchange:
+    Net_Ecosystem_Exchange:
       varname: ''
       varunit: ''
     Ecosystem_Respiration:
@@ -3035,9 +2976,6 @@ VIC5:
     Water_Storage_In_Aquifer:
       varname: ''
       varunit: ''
-    Root-Zone_Soil_Moisture:
-      varname: OUT_SOIL_MOIST_FRAC
-      varunit: mm
     Surface_Soil_Temperature:
       varname: ''
       varunit: ''
@@ -3202,10 +3140,10 @@ CaMaFlood:
     Dam_Outflow:
       varname: damouf
       varunit: m3 s-1
-    Dam_Elevation:
+    Dam_Water_Elevation:
       varname: sfcelv
       varunit: m
-    Dam_Storage:
+    Dam_Water_Storage:
       varname: damsto
       varunit: m3
     River_Water_Level:
@@ -3354,7 +3292,7 @@ CoLM:
       varunit: m2 m-2
     Lake_Water_Level:
       varname: ''
-      varunit: m2
+      varunit: m
     Lake_Water_Area:
       varname: ''
       varunit: m2
@@ -3408,10 +3346,10 @@ CoLM:
     Dam_Outflow:
       varname: damouf
       varunit: m3 s-1
-    Dam_Elevation:
+    Dam_Water_Elevation:
       varname: sfcelv
       varunit: m
-    Dam_Storage:
+    Dam_Water_Storage:
       varname: damsto
       varunit: m3
     Surface_Downward_SW_Radiation:
@@ -3468,7 +3406,7 @@ GLDAS2:
     Gross_Primary_Productivity:
       varname: ''
       varunit: ''
-    Net_Ecosystem Exchange:
+    Net_Ecosystem_Exchange:
       varname: ''
       varunit: ''
     Ecosystem_Respiration:
@@ -3552,7 +3490,7 @@ GLDAS2:
     Surface_Soil_Moisture:
       varname: ''
       varunit: ''
-    Root-Zone_Soil_Moisture:
+    Root_Zone_Soil_Moisture:
       varname: RootMoist
       varunit: kg m-2
     Surface_Soil_Temperature:

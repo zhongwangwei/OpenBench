@@ -1,6 +1,5 @@
 """References with distinct point-depth, monthly-count and area-basis meanings."""
 
-import ast
 from pathlib import Path
 
 import numpy as np
@@ -9,6 +8,7 @@ import pytest
 import xarray as xr
 import yaml
 
+from openbench.core.evaluation_items import EVALUATION_ITEMS
 from openbench.data.file_lookup import select_data_files
 from openbench.data.registry import manager, scanner
 from openbench.data.registry.schema import reference_years
@@ -108,18 +108,11 @@ def test_explicit_scans_and_runtime_selection(tmp_path, monkeypatch):
 
 
 def test_gui_selection_and_no_unverified_default_model_aliases():
-    source = Path(scanner.__file__).parents[2] / "gui/pages/page_evaluation.py"
-    tree = ast.parse(source.read_text())
-    items = next(
-        ast.literal_eval(n.value)
-        for n in tree.body
-        if isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "EVALUATION_ITEMS" for t in n.targets)
-    )
-    assert set(WITHDRAWALS) <= set(items["Human Water Withdrawal"])
-    assert POINTS <= set(items["Energy Cycle"])
-    assert "Ground_Frost_Frequency" in items["Atmospheric"]
-    assert "Wetland_Methane_Emission" in items["Carbon Cycle"]
-    assert "Methane" in items["Carbon Cycle"]
+    assert set(WITHDRAWALS) <= set(EVALUATION_ITEMS["Human Activities"])
+    assert POINTS <= set(EVALUATION_ITEMS["Energy Cycle"])
+    assert "Ground_Frost_Frequency" in EVALUATION_ITEMS["Meteorological Fields"]
+    assert "Wetland_Methane_Emission" in EVALUATION_ITEMS["Biogeochemical Cycles"]
+    assert "Methane" in EVALUATION_ITEMS["Biogeochemical Cycles"]
     models = yaml.safe_load(Path(scanner.__file__).with_name("model_catalog.yaml").read_text())
     for name, model in models.items():
         variables = model.get("variables", {})

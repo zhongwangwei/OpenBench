@@ -709,7 +709,7 @@ def test_formal_reference_scan_entries_are_bundled_and_profiled():
             "mixed",
             "${OPENBENCH_REF_ROOT}/Station/Lake/Lake_Level/G_REALM",
             "Station/Lake/Lake_Level/G_REALM",
-            ["Lake_Level"],
+            ["Lake_Water_Level"],
         ),
         "GLAST_LakeSurfaceWaterTemperature": (
             "stn",
@@ -723,7 +723,7 @@ def test_formal_reference_scan_entries_are_bundled_and_profiled():
             "Month",
             "${OPENBENCH_REF_ROOT}/Station/Lake/Lake_Area/ReaLSAT",
             "Station/Lake/Lake_Area/ReaLSAT",
-            ["Lake_Area"],
+            ["Lake_Water_Area"],
         ),
         "Rn-Xu2022_0p25_MidRes": (
             "grid",
@@ -752,16 +752,16 @@ def test_formal_reference_scan_entries_are_bundled_and_profiled():
             assert profile["variables"]["Net_Primary_Production"]["varname"] == "NPP_total_best"
         if name == "G_REALM_LakeLevel":
             assert profile["scan"]["file_glob"] == "OpenBench_LAKE_mixed_G-REALM_LakeLevel.nc"
-            assert entry["variables"]["Lake_Level"]["varname"] == "LakeLevel"
-            assert profile["variables"]["Lake_Level"]["varname"] == "LakeLevel"
+            assert entry["variables"]["Lake_Water_Level"]["varname"] == "LakeLevel"
+            assert profile["variables"]["Lake_Water_Level"]["varname"] == "LakeLevel"
         if name == "GLAST_LakeSurfaceWaterTemperature":
             assert profile["scan"]["file_glob"] == "OpenBench_LAKE_daily_GLAST_LakeSurfaceWaterTemperature.nc"
             assert entry["variables"]["Lake_Surface_Water_Temperature"]["varname"] == "LakeSurfaceWaterTemperature"
             assert profile["variables"]["Lake_Surface_Water_Temperature"]["varname"] == "LakeSurfaceWaterTemperature"
         if name == "ReaLSAT_LakeArea":
             assert profile["scan"]["file_glob"] == "OpenBench_LAKE_monthly_ReaLSAT_LakeArea.nc"
-            assert entry["variables"]["Lake_Area"]["varname"] == "LakeArea"
-            assert profile["variables"]["Lake_Area"]["varname"] == "LakeArea"
+            assert entry["variables"]["Lake_Water_Area"]["varname"] == "LakeArea"
+            assert profile["variables"]["Lake_Water_Area"]["varname"] == "LakeArea"
 
 
 @pytest.mark.parametrize("resolution", ["LowRes", "MidRes"])
@@ -1232,9 +1232,8 @@ def test_colm2024_routing_prefix_fallback_variables_include_unitcat_varnames():
     model = RegistryManager().get_model("CoLM2024")
 
     expected = {
-        "Dam_Elevation": ["f_sfcelv"],
-        "Dam_Storage": ["volresv"],
         "Dam_Water_Elevation": ["f_sfcelv"],
+        "Dam_Water_Storage": ["volresv"],
         "Depth_Of_Surface_Water": ["f_flddph"],
         "Inundation_Area": ["f_floodarea"],
         "Inundation_Fraction": ["f_floodfrc"],

@@ -333,14 +333,8 @@ GEBA:
       varname: H
       varunit: W m-2
 
-    Longwave_Incoming_Radiation:
+    Surface_Downward_LW_Radiation:
       varname: LWin
-      varunit: W m-2
-    Latent_Heat_Flux:
-      varname: LE
-      varunit: W m-2
-    Sensible_Heat_Flux:
-      varname: H
       varunit: W m-2
 CH4_FluxnetANN:
   description: FluxNet annual methane flux station data
@@ -349,10 +343,6 @@ CH4_FluxnetANN:
   data_groupby: single
   variables:
     Methane:
-      varname: FCH4
-      varunit: g C m-2 d-1
-
-    FCH4:
       varname: FCH4
       varunit: g C m-2 d-1
 
@@ -381,7 +371,7 @@ G_REALM_LakeLevel:
   tim_res: mixed
   data_groupby: single
   variables:
-    Lake_Level:
+    Lake_Water_Level:
       sub_dir: ''
       varname: LakeLevel
       varunit: m
@@ -411,7 +401,7 @@ ReaLSAT_LakeArea:
   tim_res: Month
   data_groupby: single
   variables:
-    Lake_Area:
+    Lake_Water_Area:
       sub_dir: ''
       varname: LakeArea
       varunit: m2
@@ -1301,12 +1291,6 @@ GDHY2019ver:
       prefix: yield_
       suffix: ''
     Crop_Yield_Corn:
-      child: maize
-      varname: var
-      varunit: t ha-1
-      prefix: yield_
-      suffix: ''
-    Crop_Yield_Maize:
       child: maize
       varname: var
       varunit: t ha-1

@@ -1239,7 +1239,11 @@ def build_legacy_namelists(cfg: OpenBenchConfig) -> tuple[dict, dict, dict]:
                     var_name,
                 )
 
-            inspect_dir = None if cfg.project.only_drawing else ref_dir
+            corrected_wse_from = getattr(ref_ds, "_corrected_wse_from", None)
+            # A station file's available fallback can differ from its neighbors.
+            inspect_dir = (
+                None if cfg.project.only_drawing or (corrected_wse_from and ref_ds.data_type == "stn") else ref_dir
+            )
             ref_varname, ref_varunit, ref_convert = _resolve_varname(
                 var_map,
                 inspect_dir,
@@ -1273,6 +1277,8 @@ def build_legacy_namelists(cfg: OpenBenchConfig) -> tuple[dict, dict, dict]:
             section[f"{prefix}_suffix"] = var_map.suffix
             section[f"{prefix}_timezone"] = ref_ds.timezone
 
+            if corrected_wse_from:
+                section[f"{prefix}_corrected_wse_from"] = corrected_wse_from
             if getattr(var_map, "vertical_datum", None) is not None:
                 section[f"{prefix}_vertical_datum"] = json.dumps(
                     _resolved_vertical_datum(var_map.vertical_datum, ref_ds.root_dir or data_root)

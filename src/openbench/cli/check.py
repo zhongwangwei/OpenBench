@@ -306,6 +306,43 @@ def _resolve_effective_reference(cfg, resolved_ref):
     return ref_ds, var_map, root, directory
 
 
+def _corrected_wse_field_errors(ref_ds, var_map, root: Path, directory: Path, dataset_path: Path | None) -> list[str]:
+    from openbench.data.file_lookup import variable_names
+
+    candidates = _file_candidate_names(getattr(var_map, "varname", None), getattr(var_map, "fallbacks", None))
+    if not candidates:
+        return ["Corrected water-surface elevation requires an explicit NetCDF field."]
+    if dataset_path is not None:
+        files = (str(dataset_path),)
+    else:
+        fulllist = getattr(var_map, "fulllist", None) or getattr(ref_ds, "fulllist", None)
+        if not fulllist:
+            return []  # A custom filter may supply the station list at runtime.
+        from openbench.config.adapter import _resolve_root_relative_path
+        from openbench.config.runtime_info import GeneralInfoReader
+        from openbench.data.processing import StationDatasetProcessing
+        from openbench.util.station_ids import read_station_csv
+
+        list_path = _resolve_root_relative_path(fulllist, str(root))
+        try:
+            stations = StationDatasetProcessing._normalize_station_fulllist(read_station_csv(list_path), "ref")
+        except (OSError, ValueError) as exc:
+            return [f"Could not read corrected water-surface elevation station list {list_path}: {exc}"]
+        if "ref_dir" not in stations or stations.empty or stations["ref_dir"].isna().any():
+            return [f"Corrected water-surface elevation station list {list_path} has missing station file paths."]
+        GeneralInfoReader._resolve_relative_paths(stations, "ref_dir", list_path, str(directory))
+        files = stations["ref_dir"].unique()
+
+    expected = {name.lower() for name in candidates}
+    for file in files:
+        fields = variable_names(str(file))
+        if fields is None:
+            return [f"Could not read corrected water-surface elevation NetCDF file {file}."]
+        if expected.isdisjoint(fields):
+            return [f"Corrected water-surface elevation file {file} must contain one of: {', '.join(candidates)}."]
+    return []
+
+
 def reference_data_findings(ref_ds, var_map, root: str, directory: str, *, max_hii: float | None = None):
     """Common init/check directory and station-dataset validation."""
     if not root or not str(root).strip():
@@ -332,6 +369,7 @@ def reference_data_findings(ref_ds, var_map, root: str, directory: str, *, max_h
     direct_path = root_path / (getattr(var_map, "sub_dir", None) or "")
     if not dataset_file and path != direct_path:
         warnings.append(f"Reference data path uses fallback: {path}")
+    dataset_path = None
     if dataset_file:
         from openbench.data.station_matcher import resolve_station_dataset, station_dataset_candidates
 
@@ -356,6 +394,8 @@ def reference_data_findings(ref_ds, var_map, root: str, directory: str, *, max_h
             return [f"Reference data path has no NetCDF files: {path}"], warnings, info
         # Station files may be listed by a station list rather than found here.
         warnings.append(f"Reference root has no NetCDF files found near: {path}")
+    if getattr(ref_ds, "data_type", None) == "stn" and getattr(ref_ds, "_corrected_wse_from", None):
+        return _corrected_wse_field_errors(ref_ds, var_map, root_path, path, dataset_path), warnings, info
     return [], warnings, info
 
 

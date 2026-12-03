@@ -1,4 +1,5 @@
 import copy
+from types import SimpleNamespace
 
 import pytest
 import yaml
@@ -154,6 +155,47 @@ def test_generate_config_yaml_exports_legacy_loaded_variable_names_as_canonical(
     }
 
 
+@pytest.mark.parametrize(
+    ("sources", "expected_sources", "geba_name"),
+    [
+        ({"Sensible_Heat": ["ALT", "GEBA"], "Sensible_Heat_Flux": "geba"}, ["ALT", "GEBA"], "GEBA"),
+        ({"Sensible_Heat_Flux": "geba", "Sensible_Heat": ["ALT", "GEBA"]}, ["geba", "ALT"], "geba"),
+        ({"Sensible_Heat_Flux": "GEBA, ALT", "Sensible_Heat": "geba"}, ["GEBA", "ALT"], "GEBA"),
+    ],
+)
+def test_unified_gui_import_preserves_alias_sources_and_case_override_precedence(sources, expected_sources, geba_name):
+    config = {
+        "project": {"name": "aliases", "output_dir": "/out"},
+        "evaluation": {"variables": ["Sensible_Heat"]},
+        "reference": {
+            "sources": sources,
+            "overrides": {
+                "GEBA": {"variables": {"Sensible_Heat": {"varname": "H"}}},
+                "ALT": {"variables": {"Sensible_Heat_Flux": {"varname": "hfss"}}},
+            },
+        },
+        "simulation": {
+            "_defaults": {"variables": {"Sensible_Heat_Flux": {"varname": "default_heat", "varunit": "W m-2"}}},
+            "Case": {"model": "CoLM2024", "root_dir": "/sim", "variables": {"Sensible_Heat": {"varname": "H"}}},
+        },
+    }
+    before = copy.deepcopy(config)
+    manager = ConfigManager()
+
+    exported = yaml.safe_load(manager.generate_config_yaml(manager.unified_to_gui_config(config)))
+
+    assert exported["evaluation"]["variables"] == ["Sensible_Heat"]
+    assert exported["reference"] == {
+        "Sensible_Heat": expected_sources,
+        "overrides": {
+            geba_name: {"variables": {"Sensible_Heat": {"varname": "H"}}},
+            "ALT": {"variables": {"Sensible_Heat": {"varname": "hfss"}}},
+        },
+    }
+    assert exported["simulation"]["Case"]["variables"] == {"Sensible_Heat": {"varname": "H", "varunit": "W m-2"}}
+    assert config == before
+
+
 def test_migrate_gui_variable_config_rejects_conflicting_explicit_variable_configs():
     config = _legacy_config()
     config["sim_data"]["source_configs"]["CaseA"]["variables"]["Soil_Evaporation"] = {"varname": "different"}
@@ -163,6 +205,286 @@ def test_migrate_gui_variable_config_rejects_conflicting_explicit_variable_confi
         migrate_gui_variable_config(config)
 
     assert config == before
+
+
+def test_unified_gui_import_keeps_raw_and_corrected_water_elevation_sources():
+    variable = "Water_Surface_Elevation"
+    legacy = "Water_Surface_Elevation_Corrected"
+    source = "OpenBench_WSE_Daily"
+    corrected = f"{source}_Corrected"
+    config = {
+        "project": {"name": "wse", "output_dir": "/out"},
+        "evaluation": {"variables": [variable, legacy]},
+        "reference": {
+            variable: source,
+            legacy: source,
+            "overrides": {
+                source: {
+                    "root_dir": "/shared",
+                    "years": [2000, 2020],
+                    "variables": {
+                        variable: {"varname": "wse_raw"},
+                        legacy: {"varname": "wse_corrected", "sub_dir": "corrected"},
+                    },
+                },
+            },
+        },
+        "simulation": {
+            "Case": {"model": "CaMa", "root_dir": "/sim", "variables": {legacy: {"varname": "sfcelv"}}},
+        },
+    }
+    before = copy.deepcopy(config)
+    manager = ConfigManager()
+
+    exported = yaml.safe_load(manager.generate_config_yaml(manager.unified_to_gui_config(config)))
+
+    assert exported["evaluation"]["variables"] == [variable]
+    assert exported["reference"] == {
+        variable: [source, corrected],
+        "overrides": {
+            source: {
+                "root_dir": "/shared",
+                "years": [2000, 2020],
+                "variables": {variable: {"varname": "wse_raw"}},
+            },
+            corrected: {
+                "root_dir": "/shared",
+                "years": [2000, 2020],
+                "variables": {variable: {"varname": "wse_corrected", "sub_dir": "corrected"}},
+            },
+        },
+    }
+    assert exported["simulation"]["Case"]["variables"] == {variable: {"varname": "sfcelv"}}
+    assert config == before
+
+
+def test_legacy_gui_migration_rekeys_the_corrected_water_elevation_binding():
+    variable = "Water_Surface_Elevation"
+    legacy = "Water_Surface_Elevation_Corrected"
+    source = "OpenBench_WSE_Daily"
+    config = {
+        "evaluation_items": {variable: False, legacy: True},
+        "ref_data": {
+            "general": {f"{legacy}_ref_source": source},
+            "source_configs": {
+                f"{legacy}::{source}": {"_var_name": legacy, "varname": "wse_corrected", "_explicit_override": True},
+            },
+        },
+    }
+
+    migrated = migrate_gui_variable_config(config)
+
+    assert migrated["evaluation_items"] == {variable: True}
+    assert migrated["ref_data"] == {
+        "general": {f"{variable}_ref_source": f"{source}_Corrected"},
+        "source_configs": {
+            f"{variable}::{source}_Corrected": {
+                "_var_name": variable,
+                "varname": "wse_corrected",
+                "_explicit_override": True,
+            },
+        },
+    }
+    assert migrate_gui_variable_config(migrated) == migrated
+
+
+def test_unified_gui_import_merges_corrected_source_years_with_old_fields():
+    config = {
+        "evaluation": {"variables": ["Water_Surface_Elevation_Corrected"]},
+        "reference": {
+            "Water_Surface_Elevation_Corrected": "WSE",
+            "overrides": {
+                "WSE": {
+                    "root_dir": "/legacy/ref",
+                    "variables": {"Water_Surface_Elevation_Corrected": {"varname": "wse_corrected", "prefix": "obs_"}},
+                },
+                "WSE_Corrected": {"years": [2005, 2010]},
+            },
+        },
+    }
+    manager = ConfigManager()
+    converted = manager.unified_to_gui_config(config)
+
+    exported = yaml.safe_load(manager.generate_config_yaml(converted))
+
+    assert exported["reference"]["overrides"] == {
+        "WSE_Corrected": {
+            "root_dir": "/legacy/ref",
+            "years": [2005, 2010],
+            "variables": {"Water_Surface_Elevation": {"varname": "wse_corrected", "prefix": "obs_"}},
+        },
+    }
+    config["reference"]["overrides"]["WSE_Corrected"]["root_dir"] = "/different/ref"
+    with pytest.raises(ValueError, match=r"Conflicting corrected water surface elevation overrides at .*root_dir"):
+        manager.unified_to_gui_config(config)
+
+
+def test_gui_raw_water_elevation_does_not_take_an_unselected_corrected_override():
+    variable = "Water_Surface_Elevation"
+    legacy = "Water_Surface_Elevation_Corrected"
+    config = {
+        "evaluation": {"variables": [variable]},
+        "reference": {
+            variable: "WSE",
+            "overrides": {"WSE": {"variables": {legacy: {"varname": "wse_corrected"}}}},
+        },
+    }
+    manager = ConfigManager()
+
+    exported = yaml.safe_load(manager.generate_config_yaml(manager.unified_to_gui_config(config)))
+
+    assert exported["reference"] == {variable: "WSE"}
+
+
+@pytest.mark.parametrize("original_source", ["WSE", ["WSE", "ALT"]])
+def test_gui_only_drawing_export_keeps_known_legacy_execution_identity(original_source):
+    variable = "Water_Surface_Elevation"
+    legacy = "Water_Surface_Elevation_Corrected"
+    config = {
+        "project": {"name": "wse", "only_drawing": True},
+        "evaluation": {"variables": [legacy, variable]},
+        "reference": {
+            legacy: original_source,
+            variable: ["WSE", "Native_Corrected"],
+            "overrides": {"WSE": {"variables": {legacy: {"varname": "wse_corrected"}}}},
+        },
+        "simulation": {"Case": {"model": "CaMa", "root_dir": "/sim", "variables": {legacy: {"varname": "sfcelv"}}}},
+    }
+    manager = ConfigManager()
+    converted = manager.unified_to_gui_config(config)
+
+    exported = yaml.safe_load(manager.generate_config_yaml(converted))
+
+    assert converted["evaluation_items"] == {variable: True}
+    assert exported["project"]["only_drawing"] is True
+    assert set(exported["evaluation"]["variables"]) == {variable, legacy}
+    assert exported["reference"] == config["reference"]
+    assert exported["simulation"]["Case"]["variables"][legacy] == {"varname": "sfcelv"}
+    assert converted == manager.unified_to_gui_config(exported)
+
+
+def test_legacy_gui_comparison_only_export_keeps_original_corrected_source():
+    variable = "Water_Surface_Elevation"
+    legacy = "Water_Surface_Elevation_Corrected"
+    config = {
+        "general": {"evaluation": False, "comparison": True},
+        "comparisons": {"HeatMap": True},
+        "evaluation_items": {legacy: True},
+        "ref_data": {"general": {f"{legacy}_ref_source": "WSE"}},
+    }
+    migrated = migrate_gui_variable_config(config)
+
+    exported = yaml.safe_load(ConfigManager().generate_config_yaml(migrated))
+
+    assert migrated["evaluation_items"] == {variable: True}
+    assert exported["evaluation"]["variables"] == [legacy]
+    assert exported["reference"] == {legacy: "WSE"}
+    assert exported["comparison"] == {"enabled": True, "items": ["HeatMap"]}
+    assert "only_drawing" not in exported["project"]
+
+
+@pytest.mark.parametrize("already_linked", [False, True])
+def test_split_gui_load_reads_corrected_override_from_original_definition(tmp_path, already_linked):
+    from openbench.gui.pages.page_ref_data import PageRefData
+    from tests.gui_fakes import FakeLineEdit
+
+    variable = "Water_Surface_Elevation"
+    legacy = "Water_Surface_Elevation_Corrected"
+    source = "WSE"
+    definition = tmp_path / "wse.yaml"
+    definition.write_text(
+        yaml.safe_dump(
+            {
+                "general": {"root_dir": "/legacy/ref"},
+                variable: {"varname": "wse_raw"},
+                legacy: {"varname": "wse_corrected", "prefix": "legacy_"},
+            }
+        )
+    )
+    definitions = {source: str(definition)}
+    if already_linked:
+        definitions[f"{source}_Corrected"] = str(definition)
+    config = migrate_gui_variable_config(
+        {
+            "evaluation_items": {legacy: True},
+            "ref_data": {"general": {f"{legacy}_ref_source": source}, "def_nml": definitions},
+        }
+    )
+    page = PageRefData.__new__(PageRefData)
+    page.controller = SimpleNamespace(
+        config=config,
+        storage=None,
+        update_section=lambda name, section: config.update({name: section}),
+        sync_namelists=lambda: None,
+    )
+    page._registry = lambda: None
+    page._rebuild_variable_groups = lambda: None
+    page._resolve_def_nml_path = lambda path: path
+    page._fill_advanced_fields = lambda *args: None
+    page.data_root_input = FakeLineEdit("")
+    page._source_configs = {}
+    page._var_combos = {}
+
+    page.load_from_config()
+
+    exported = yaml.safe_load(ConfigManager().generate_config_yaml(config))
+    assert exported["reference"] == {
+        variable: "WSE_Corrected",
+        "overrides": {
+            "WSE_Corrected": {
+                "root_dir": "/legacy/ref",
+                "variables": {variable: {"varname": "wse_corrected", "prefix": "legacy_"}},
+            },
+        },
+    }
+
+
+def test_split_gui_rejects_conflicting_corrected_definition_paths():
+    config = {
+        "evaluation_items": {"Water_Surface_Elevation_Corrected": True},
+        "ref_data": {
+            "general": {"Water_Surface_Elevation_Corrected_ref_source": "WSE"},
+            "def_nml": {"WSE": "/legacy.yaml", "WSE_Corrected": "/different.yaml"},
+        },
+    }
+    before = copy.deepcopy(config)
+
+    with pytest.raises(ValueError, match=r"Conflicting reference definition paths for 'WSE' and 'WSE_Corrected'"):
+        migrate_gui_variable_config(config)
+
+    assert config == before
+
+
+def test_gui_reference_binding_collision_reports_error_without_saving(monkeypatch):
+    from openbench.gui.pages import page_ref_data
+    from tests.gui_fakes import FakeLineEdit
+
+    variable = "Water_Surface_Elevation"
+    config = {
+        "evaluation_items": {variable: True},
+        "ref_data": {"general": {f"{variable}_ref_source": "WSE_Corrected"}, "_scan_root": "/ref"},
+    }
+    message = "Rename the conflicting corrected source and reload the config."
+    labels = []
+    page = page_ref_data.PageRefData.__new__(page_ref_data.PageRefData)
+    page.controller = SimpleNamespace(config=config, storage=None)
+    page._registry = object
+    page._rebuild_variable_groups = lambda: None
+    page._source_configs = {}
+    page.data_root_input = FakeLineEdit("")
+    page.registry_label = SimpleNamespace(setText=labels.append)
+    page.save_to_config = lambda: pytest.fail("The ambiguous selection cannot be saved")
+
+    def conflicting_source(*args):
+        raise ValueError(message)
+
+    monkeypatch.setattr(page_ref_data, "_registry_source_data", conflicting_source)
+
+    with pytest.raises(ValueError, match="conflicting corrected source"):
+        page.load_from_config()
+
+    assert labels == [f"Registry: {message}"]
+    assert config["ref_data"]["general"] == {f"{variable}_ref_source": "WSE_Corrected"}
 
 
 def test_migrated_config_stays_idempotent_after_yaml_save_load(tmp_path):

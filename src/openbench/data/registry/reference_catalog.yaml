@@ -219,14 +219,6 @@ CH4_FluxnetANN:
     Methane:
       varname: FCH4
       varunit: g C m-2 d-1
-    FCH4:
-      sub_dir: ''
-      varname: FCH4
-      varunit: g C m-2 d-1
-      suffix: ''
-      prefix: ''
-      fulllist: ''
-      data_groupby: single
   _provenance:
     data_groupby: profile
     tim_res: nc
@@ -1260,12 +1252,6 @@ GDHY2019ver_LowRes:
       varunit: t ha-1
       prefix: yield_
       suffix: ''
-    Crop_Yield_Maize:
-      sub_dir: Anth/Crop/GDHY2019ver/maize
-      varname: var
-      varunit: t ha-1
-      prefix: yield_
-      suffix: ''
     Crop_Yield_Soybean:
       sub_dir: Anth/Crop/GDHY2019ver/soybean
       varname: var
@@ -1304,25 +1290,9 @@ GEBA:
     Sensible_Heat:
       varname: H
       varunit: W m-2
-    Longwave_Incoming_Radiation:
+    Surface_Downward_LW_Radiation:
       sub_dir: ''
       varname: LWin
-      varunit: W m-2
-      suffix: ''
-      prefix: ''
-      fulllist: ''
-      data_groupby: single
-    Latent_Heat_Flux:
-      sub_dir: ''
-      varname: LE
-      varunit: W m-2
-      suffix: ''
-      prefix: ''
-      fulllist: ''
-      data_groupby: single
-    Sensible_Heat_Flux:
-      sub_dir: ''
-      varname: H
       varunit: W m-2
       suffix: ''
       prefix: ''
@@ -3556,7 +3526,7 @@ LGS_Reco_MidRes:
 SMAP_L4_0p25_MidRes:
   name: SMAP_L4_0p25_MidRes
   description: SMAP_L4_0p25 reference dataset (MidRes)
-  category: Other
+  category: Water
   data_type: grid
   tim_res: Day
   data_groupby: Month
@@ -3567,7 +3537,7 @@ SMAP_L4_0p25_MidRes:
   - 2024
   grid_res: 0.25
   variables:
-    SMAP_L4_0p25:
+    Baseflow:
       varname: baseflow_flux
       varunit: kg m-2 s-1
       prefix: SMAP_L4_SM_gph_
@@ -3921,7 +3891,7 @@ G_REALM_LakeLevel:
   timezone: 0
   root_dir: ${OPENBENCH_REF_ROOT}/Station/Lake/Lake_Level/G_REALM
   variables:
-    Lake_Level:
+    Lake_Water_Level:
       sub_dir: ''
       varname: LakeLevel
       varunit: m
@@ -3955,7 +3925,7 @@ ReaLSAT_LakeArea:
   timezone: 0
   root_dir: ${OPENBENCH_REF_ROOT}/Station/Lake/Lake_Area/ReaLSAT
   variables:
-    Lake_Area:
+    Lake_Water_Area:
       sub_dir: ''
       varname: LakeArea
       varunit: m2

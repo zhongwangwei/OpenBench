@@ -1,5 +1,7 @@
 """Test that all CLI commands are registered and show help."""
 
+import re
+from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -12,6 +14,14 @@ from openbench.cli.main import cli
 from openbench.data.registry.manager import RegistryManager
 
 runner = CliRunner()
+
+
+class _TerminalInput(BytesIO):
+    def __init__(self, text: str):
+        super().__init__(text.encode())
+
+    def isatty(self) -> bool:
+        return True
 
 
 def _write_fake_cli_netcdf(path: Path):
@@ -3313,7 +3323,7 @@ def test_init_can_return_through_every_wizard_step(tmp_path, monkeypatch):
     result = runner.invoke(
         cli,
         ["init", "--no-ref-check", "-o", str(output)],
-        input="\n".join(answers) + "\n" + _init_options_input(),
+        input=_TerminalInput("\n".join(answers) + "\n" + _init_options_input()),
     )
 
     assert result.exit_code == 0, result.output
@@ -3665,8 +3675,8 @@ def test_init_back_moves_to_previous_reference_choice(tmp_path, monkeypatch, fir
     refs = [
         _InitFakeReference(name="LatentA"),
         _InitFakeReference(name="LatentB"),
-        _InitFakeReference(name="RunoffA", variable="Runoff", category="Water"),
-        _InitFakeReference(name="RunoffB", variable="Runoff", category="Water"),
+        _InitFakeReference(name="RunoffA", variable="Total_Runoff", category="Water"),
+        _InitFakeReference(name="RunoffB", variable="Total_Runoff", category="Water"),
     ]
     monkeypatch.setattr(
         "openbench.cli.init_cmd.ensure_user_registry_overlays",
@@ -3674,7 +3684,8 @@ def test_init_back_moves_to_previous_reference_choice(tmp_path, monkeypatch, fir
     )
     _install_single_reference_registry(monkeypatch, refs=refs)
     output = tmp_path / "openbench.yaml"
-    answers = ["", "", "2004", "2004", "", first_choice, "back", revised_choice, "2", "", ""]
+    selection = "Latent_Heat, Total_Runoff"
+    answers = ["", "", "2004", "2004", selection, first_choice, "back", revised_choice, "2", "", ""]
 
     result = runner.invoke(
         cli,
@@ -3685,7 +3696,7 @@ def test_init_back_moves_to_previous_reference_choice(tmp_path, monkeypatch, fir
     assert result.exit_code == 0, result.output
     assert yaml.safe_load(output.read_text())["reference"] == {
         "Latent_Heat": expected,
-        "Runoff": "RunoffB",
+        "Total_Runoff": "RunoffB",
     }
     assert "Returning to: Select for Latent_Heat" in result.output
 
@@ -4118,7 +4129,7 @@ def test_init_writes_loadable_yaml_with_commented_template_options(tmp_path, mon
     result = runner.invoke(
         cli,
         ["init", "--no-ref-check", "--sim-root", str(sim_root), "-o", str(output)],
-        input="\n\n2004\n2005\n1\n1\n" + _init_options_input("", "n", scanned=True),
+        input="\n\n2004\n2005\nLatent_Heat\n1\n" + _init_options_input("", "n", scanned=True),
     )
 
     assert result.exit_code == 0, result.output
@@ -4161,9 +4172,10 @@ def test_init_deduplicates_variables_that_appear_in_multiple_categories(tmp_path
             self.variables = {variable: {}}
 
     refs = [
-        FakeReference("EnergyLE", "Latent_Heat", "Energy"),
-        FakeReference("HeatLE", "Latent_Heat", "Heat"),
-        FakeReference("RunoffRef", "Runoff", "Water"),
+        FakeReference("EnergyLE", "Latent_Heat", "Composite"),
+        FakeReference("HeatLE", "Latent_Heat_Flux", "Heat"),
+        FakeReference("LowercaseLE", "latent_heat", "Heat"),
+        FakeReference("RunoffRef", "Runoff", "Urban"),
     ]
 
     class FakeRegistryManager:
@@ -4173,8 +4185,8 @@ def test_init_deduplicates_variables_that_appear_in_multiple_categories(tmp_path
         def references_for_variable(self, variable):
             if variable == "Latent_Heat":
                 return [refs[0]]
-            if variable == "Runoff":
-                return [refs[2]]
+            if variable == "Total_Runoff":
+                return [refs[-1]]
             return []
 
         def list_models(self):
@@ -4215,8 +4227,57 @@ def test_init_deduplicates_variables_that_appear_in_multiple_categories(tmp_path
 
     assert result.exit_code == 0, result.output
     config = yaml.safe_load(output.read_text(encoding="utf-8"))
-    assert config["evaluation"]["variables"] == ["Latent_Heat", "Runoff"]
+    assert config["evaluation"]["variables"] == ["Total_Runoff", "Latent_Heat"]
     assert result.output.count("Latent_Heat") == 2  # variable list + reference line
+    assert "Latent_Heat_Flux" not in result.output
+    assert "Water Cycle:\n    [1] Total_Runoff" in result.output
+    assert "Energy Cycle:\n    [2] Latent_Heat" in result.output
+    assert "# Latent_Heat: HeatLE" in output.read_text(encoding="utf-8")
+    assert "# Latent_Heat: LowercaseLE" in output.read_text(encoding="utf-8")
+
+
+def test_init_classifies_bundled_variables_and_keeps_custom_variables_selectable(tmp_path, monkeypatch):
+    refs = RegistryManager(user_dir=tmp_path).list_references()
+    refs.append(_InitFakeReference(name="Custom", variable="My_Custom_Variable", category="Carbon"))
+    _install_single_reference_registry(monkeypatch, refs=refs)
+    monkeypatch.setattr("openbench.cli.init_cmd.ensure_user_registry_overlays", lambda: tmp_path / "user")
+
+    result = runner.invoke(cli, ["init", "--no-ref-check", "-o", str(tmp_path / "config.yaml")], input="\n\n\n\n")
+
+    groups = {
+        category: re.findall(r"^    \[\d+\] (.+)$", rows, re.MULTILINE)
+        for category, rows in re.findall(r"^  ([^:\n]+):\n((?:    \[\d+\] [^\n]+\n)+)", result.output, re.MULTILINE)
+    }
+    assert list(groups) == [
+        "Biogeochemical Cycles",
+        "Water Cycle",
+        "Energy Cycle",
+        "Meteorological Fields",
+        "Human Activities",
+        "Other",
+    ]
+    assert set().union(*groups.values()) == {variable for ref in refs for variable in ref.variables}
+    assert {"Methane", "Burned_Area"} <= set(groups["Biogeochemical Cycles"])
+    assert {
+        "Evapotranspiration",
+        "Surface_Soil_Moisture",
+        "Suspended_Sediment_Load",
+    } <= set(groups["Water Cycle"])
+    assert "Surface_Downward_LW_Radiation" in groups["Energy Cycle"]
+    assert "Snowfall" in groups["Meteorological Fields"]
+    assert {"Crop_Yield_Corn", "Dam_Water_Storage", "Urban_Albedo"} <= set(groups["Human Activities"])
+    assert groups["Other"] == [
+        "Lake_Surface_Water_Temperature",
+        "Lake_Water_Level",
+        "Lake_Water_Area",
+        "Lake_Fraction",
+        "Wetland_Fraction",
+        "Water_Surface_Elevation",
+        "My_Custom_Variable",
+    ]
+    variables = groups["Energy Cycle"]
+    depth_start = variables.index("Soil_Temperature_5cm")
+    assert variables[depth_start : depth_start + 5] == [f"Soil_Temperature_{depth}cm" for depth in (5, 10, 15, 20, 40)]
 
 
 def test_init_rejects_out_of_range_reference_choice(tmp_path, monkeypatch):
@@ -4245,11 +4306,24 @@ def test_init_rejects_out_of_range_reference_choice(tmp_path, monkeypatch):
     result = runner.invoke(
         cli,
         ["init", "--no-ref-check", "-o", str(output)],
-        input="\n\n2004\n2004\n1\n99\n",
+        input=_TerminalInput("\n\n2004\n2004\n1\n99\n"),
     )
 
     assert result.exit_code != 0
     assert "out of range" in result.output.lower()
+    assert not output.exists()
+
+
+@pytest.mark.parametrize("selection", ["1", "Latent_Heat, 1"])
+def test_init_requires_variable_names_when_input_is_piped(tmp_path, monkeypatch, selection):
+    monkeypatch.setattr("openbench.cli.init_cmd.ensure_user_registry_overlays", lambda: tmp_path / "user")
+    _install_single_reference_registry(monkeypatch)
+    output = tmp_path / "openbench.yaml"
+
+    result = runner.invoke(cli, ["init", "--no-ref-check", "-o", str(output)], input=f"\n\n2004\n2004\n{selection}\n")
+
+    assert result.exit_code != 0
+    assert "Use variable names when piping input to init" in result.output
     assert not output.exists()
 
 
@@ -4280,11 +4354,12 @@ def test_init_accepts_variable_and_reference_names(tmp_path, monkeypatch):
     result = runner.invoke(
         cli,
         ["init", "--no-ref-check", "-o", str(output)],
-        input="\n\n2004\n2004\nlatent_heat\nera5land_lowres\n\n\n" + _init_options_input(),
+        input="2026\n\n2004\n2004\nlatent_heat_flux\nera5land_lowres\n\n\n" + _init_options_input(),
     )
 
     assert result.exit_code == 0, result.output
     config = yaml.safe_load(output.read_text(encoding="utf-8"))
+    assert config["project"]["name"] == "2026"
     assert config["evaluation"]["variables"] == ["Latent_Heat"]
     assert config["reference"]["Latent_Heat"] == "ERA5LAND_LowRes"
     assert "/refs/era5land" in result.output
@@ -4445,7 +4520,7 @@ def test_init_reference_choice_zero_skips_variable(tmp_path, monkeypatch):
 
     refs = [
         _InitFakeReference(name="EnergyRef", variable="Latent_Heat"),
-        _InitFakeReference(name="RunoffRef", variable="Runoff", category="Water"),
+        _InitFakeReference(name="RunoffRef", variable="Total_Runoff", category="Water"),
         _InitFakeReference(name="AltEnergyRef", variable="Latent_Heat"),
     ]
     output = tmp_path / "openbench.yaml"
@@ -4461,8 +4536,8 @@ def test_init_reference_choice_zero_skips_variable(tmp_path, monkeypatch):
 
     assert result.exit_code == 0, result.output
     config = yaml.safe_load(output.read_text(encoding="utf-8"))
-    assert config["evaluation"]["variables"] == ["Runoff"]
-    assert config["reference"] == {"Runoff": "RunoffRef"}
+    assert config["evaluation"]["variables"] == ["Total_Runoff"]
+    assert config["reference"] == {"Total_Runoff": "RunoffRef"}
 
 
 def test_init_aborts_when_all_selected_variables_have_no_reference(tmp_path, monkeypatch):
@@ -4673,12 +4748,12 @@ def test_init_no_ref_check_allows_template_when_reference_registry_has_no_variab
     result = runner.invoke(
         cli,
         ["init", "--no-ref-check", "-o", str(output)],
-        input="\n\n2004\n2004\nLatent_Heat, Runoff\n\n\n" + _init_options_input(),
+        input="\n\n2004\n2004\nLatent_Heat_Flux, latent_heat, Runoff\n\n\n" + _init_options_input(),
     )
 
     assert result.exit_code == 0, result.output
     config = yaml.safe_load(output.read_text(encoding="utf-8"))
-    assert config["evaluation"]["variables"] == ["Latent_Heat", "Runoff"]
+    assert config["evaluation"]["variables"] == ["Latent_Heat", "Total_Runoff"]
     assert config["reference"] == {}
     assert "# Latent_Heat: <reference_dataset>" in output.read_text(encoding="utf-8")
     assert "Fill in reference placeholders" in result.output
@@ -4720,14 +4795,14 @@ def test_init_prompts_for_missing_grid_resolution_when_simulation_scan_is_mixed(
         data_type = "stn"
         tim_res = "Month"
         grid_res = None
-        variables = {"Runoff": {}}
+        variables = {"Total_Runoff": {}}
 
     class FakeRegistryManager:
         def list_references(self):
             return [FakeReference()]
 
         def references_for_variable(self, variable):
-            return [FakeReference()] if variable == "Runoff" else []
+            return [FakeReference()] if variable == "Total_Runoff" else []
 
         def list_models(self):
             return []
@@ -4904,7 +4979,7 @@ def test_init_keeps_all_variables_in_template_when_some_are_skipped(tmp_path, mo
 
     assert result.exit_code == 0, result.output
     assert yaml.safe_load(output.read_text(encoding="utf-8"))["evaluation"]["variables"] == ["Latent_Heat"]
-    assert "# - Runoff" in output.read_text(encoding="utf-8")
+    assert "# - Total_Runoff" in output.read_text(encoding="utf-8")
 
 
 def test_init_reference_preflight_empty_overlay_configures_root_without_scanning(tmp_path, monkeypatch):
@@ -5266,9 +5341,18 @@ def test_parse_variable_selection_accepts_names_case_insensitively():
     selected = init_module._parse_variable_selection(
         "latent_heat, 1",
         ["Runoff", "Latent_Heat"],
+        allow_numbers=True,
     )
 
     assert selected == ["Latent_Heat", "Runoff"]
+
+
+def test_parse_variable_selection_accepts_legacy_corrected_wse():
+    from openbench.cli.init_cmd import _parse_variable_selection
+
+    assert _parse_variable_selection(
+        "Water_Surface_Elevation_Corrected, Water_Surface_Elevation", ["Water_Surface_Elevation"], allow_numbers=False
+    ) == ["Water_Surface_Elevation"]
 
 
 def test_prompt_manual_simulations_accepts_numeric_model_name_without_known_models(monkeypatch):

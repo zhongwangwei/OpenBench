@@ -184,6 +184,12 @@ class StationProcessingCoreMixin:
                 source_name = getattr(self, f"{source_key}_model")
             except AttributeError:
                 source_name = source_key
+            corrected_reference = datasource == "ref" and bool(getattr(self, "ref_corrected_wse_from", None))
+            should_compute = (
+                not corrected_reference
+                or getattr(self, "ref_compute", None)
+                or getattr(self, f"{source_key}_compute", None)
+            )
             actual_station_var = get_xarray_key_case_insensitive(stn_data, current_var_list[0])
             if actual_station_var is None:
                 # Same priority: runtime fallback → compute → filter → direct
@@ -201,19 +207,22 @@ class StationProcessingCoreMixin:
 
                 # Priority 1: compute
                 item_var = None
+                computed = None
                 try:
-                    computed = (
-                        self._try_compute_from_profile(
-                            source_name, stn_data, datasource, fallback_var=current_var_list[0]
+                    if should_compute:
+                        computed = (
+                            self._try_compute_from_profile(
+                                source_name, stn_data, datasource, fallback_var=current_var_list[0]
+                            )
+                            if runtime_fallback_used
+                            else self._try_compute_from_profile(source_name, stn_data, datasource)
                         )
-                        if runtime_fallback_used
-                        else self._try_compute_from_profile(source_name, stn_data, datasource)
-                    )
                 except MissingComputeVariable as exc:
                     # Aggregate integrity errors remain fatal, not station gaps. As on
                     # the grid path, a file that already carries the standard item
                     # name may stand in, unless that name is an input of the compute.
-                    item_var = None if runtime_fallback_used else self._station_item_variable(stn_data, exc)
+                    if not (runtime_fallback_used or corrected_reference):
+                        item_var = self._station_item_variable(stn_data, exc)
                     if item_var is None:
                         raise StationDataUnavailable(str(exc)) from exc
                     computed = None
@@ -229,6 +238,8 @@ class StationProcessingCoreMixin:
                         setattr(self, f"_fb_convert_{datasource}", fb_convert)
                     elif fb_unit:
                         setattr(self, f"{datasource}_varunit", fb_unit)
+                elif corrected_reference:
+                    raise StationDataUnavailable(f"Corrected field '{current_var_list[0]}' not found in station data.")
                 else:
                     # Priority 2: filter (station filters handle CaMA allocation etc.)
                     from openbench.data.custom import load_filter
@@ -268,7 +279,9 @@ class StationProcessingCoreMixin:
                 # does not apply or an optional dependency is absent. Aggregate
                 # integrity errors propagate rather than using a partial raw value.
                 try:
-                    computed = self._try_compute_from_profile(source_name, stn_data, datasource)
+                    computed = (
+                        self._try_compute_from_profile(source_name, stn_data, datasource) if should_compute else None
+                    )
                 except MissingComputeVariable as exc:
                     if exc.may_read(actual_station_var):
                         raise StationDataUnavailable(str(exc)) from exc

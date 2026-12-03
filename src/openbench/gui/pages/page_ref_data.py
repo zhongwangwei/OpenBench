@@ -35,10 +35,12 @@ from PySide6.QtWidgets import (
 )
 from PySide6.QtCore import Qt
 
+from openbench.core.evaluation_items import LEGACY_CORRECTED_WSE, WATER_SURFACE_ELEVATION
 from openbench.gui.remote_python import quote_remote_path
 from openbench.gui.widgets._ssh_worker import execute_responsive
 from openbench.gui.pages.base_page import BasePage
 from openbench.gui.path_utils import browse_directory, to_absolute_path
+from openbench.util.names import get_mapping_value_case_insensitive
 
 logger = logging.getLogger(__name__)
 
@@ -832,6 +834,7 @@ class PageRefData(BasePage):
         ref_data = self.controller.config.get("ref_data", {})
         general_section = ref_data.get("general", {})
         def_nml = ref_data.get("def_nml", {})
+        corrected_def_nml = ref_data.get("_legacy_corrected_wse_def_nml", {})
         saved_source_configs = ref_data.get("source_configs", {})
 
         # The scan root is GUI-only state. Runtime ``reference.data_root`` is
@@ -907,18 +910,28 @@ class PageRefData(BasePage):
                             explicit_override = True
                             if "general" in nml_content:
                                 source_data["general"] = nml_content["general"].copy()
-                            if var_name in nml_content:
-                                for field, value in nml_content[var_name].items():
-                                    source_data[field] = value
+                            section_name = (
+                                LEGACY_CORRECTED_WSE
+                                if var_name == WATER_SURFACE_ELEVATION
+                                and corrected_def_nml.get(source_name) == def_nml_path
+                                else var_name
+                            )
+                            section = get_mapping_value_case_insensitive(nml_content, section_name)
+                            if isinstance(section, dict):
+                                source_data.update(section)
                             source_data["_explicit_override"] = True
 
                 registry_data = None
                 if registry is not None:
-                    registry_data = (
-                        _registry_source_data(var_name, source_name, registry)
-                        if is_remote
-                        else _registry_source_data(var_name, source_name)
-                    )
+                    try:
+                        registry_data = (
+                            _registry_source_data(var_name, source_name, registry)
+                            if is_remote
+                            else _registry_source_data(var_name, source_name)
+                        )
+                    except ValueError as exc:
+                        self.registry_label.setText(f"Registry: {exc}")
+                        raise
                 if registry_data:
                     if explicit_override:
                         saved_general = source_data.get("general", {})

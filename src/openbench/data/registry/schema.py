@@ -146,6 +146,7 @@ class ReferenceDataset:
     root_dir: Optional[str] = None  # Set when data is downloaded/located
     station_matching: Optional[StationMatchingConfig] = None
     _provenance: Optional[dict] = None  # field → source ("profile"/"scan"/"default"/"nc"/"existing")
+    _corrected_wse_from: Optional[str] = None  # Generated reference, never a persisted catalog setting.
 
     def to_dict(self) -> dict:
         d: dict = {

@@ -327,20 +327,45 @@ def _canonical_evaluation_variable(name: str, lookup: dict[str, str]) -> str | N
     return lookup.get(normalize_name(canonical_variable_name(name)))
 
 
+def _merge_reference_sources(previous: str | list[str], current: str | list[str]) -> str | list[str]:
+    ordered: dict[str, str] = {}
+    for value in (previous, current):
+        for source in [value] if isinstance(value, str) else value:
+            ordered.setdefault(normalize_name(source), source)
+    sources = list(ordered.values())
+    return sources[0] if len(sources) == 1 else sources
+
+
 def _canonicalize_variable_mapping_keys(
     raw: dict[str, Any] | None,
     lookup: dict[str, str],
     *,
     path: str,
+    merge_sources: bool = False,
 ) -> dict[str, Any] | None:
     if raw is None:
         return None
     result: dict[str, Any] = {}
+    original_keys: dict[str, str] = {}
+    first_spellings: dict[str, tuple[str, str]] = {}
     for key, value in raw.items():
+        normalized = normalize_name(key)
+        if normalized in original_keys:
+            raise ConfigError(
+                f"{path} contains duplicate variable keys ignoring case: {original_keys[normalized]}, {key}"
+            )
+        original_keys[normalized] = key
+
         canonical = _canonical_evaluation_variable(str(key), lookup) or canonical_variable_name(key)
-        existing_key = get_mapping_key_case_insensitive(result, canonical)
-        if existing_key is not None:
-            raise ConfigError(f"{path} contains duplicate variable keys ignoring case: {existing_key}, {key}")
+        first_key, canonical = first_spellings.setdefault(normalize_name(canonical), (key, canonical))
+        if first_key != key:
+            if merge_sources:
+                value = _merge_reference_sources(result[canonical], value)
+            elif result[canonical] != value:
+                raise ConfigError(
+                    f"{path} contains conflicting duplicate variable aliases: {first_key}, {key}. "
+                    f"Keep one override for '{canonical}'."
+                )
         result[canonical] = value
     return result
 
@@ -828,20 +853,7 @@ def _build_config(raw: dict[str, Any]) -> OpenBenchConfig:
                 "Please move it to 'reference.data_root' directly or run 'openbench migrate'.",
             )
             raw_reference["data_root"] = old_data_root
-    canonical_reference = (
-        _canonicalize_variable_mapping_keys(
-            {k: v for k, v in raw_reference.items() if k not in {"data_root", "overrides"}},
-            evaluation_lookup,
-            path="reference",
-        )
-        or {}
-    )
-    raw_reference = {"data_root": raw_reference.get("data_root"), **canonical_reference}
-    if "overrides" in raw.get("reference", {}):
-        raw_reference["overrides"] = raw["reference"]["overrides"]
-    if raw_reference.get("data_root") is None:
-        raw_reference.pop("data_root", None)
-    reference = _build_reference(raw_reference)
+    reference = _build_reference(raw_reference, evaluation_lookup)
 
     for var in evaluation.variables:
         if var not in reference.sources:
@@ -1049,7 +1061,7 @@ def _validate_reference_overrides(raw: Any) -> dict[str, dict[str, Any]]:
     return result
 
 
-def _build_reference(raw: Any) -> ReferenceConfig:
+def _build_reference(raw: Any, evaluation_lookup: dict[str, str]) -> ReferenceConfig:
     """Build ReferenceConfig: extract data_root, treat rest as variable→source mappings.
 
     Each variable's value may be a single source string OR a list of source
@@ -1100,7 +1112,10 @@ def _build_reference(raw: Any) -> ReferenceConfig:
                 f"reference.{key} must be a string or list of strings (source name), got {type(value).__name__}"
             )
 
-    return ReferenceConfig(data_root=data_root, sources=sources, overrides=overrides)
+    merged_sources = _canonicalize_variable_mapping_keys(
+        sources, evaluation_lookup, path="reference", merge_sources=True
+    )
+    return ReferenceConfig(data_root=data_root, sources=merged_sources or {}, overrides=overrides)
 
 
 def _build_simulation(raw: dict[str, Any]) -> dict[str, SimulationEntry]:

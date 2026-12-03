@@ -137,6 +137,7 @@ def test_evaluation_menu_uses_supported_water_variable_names():
 
     water = EVALUATION_ITEMS["Water Cycle"]
 
+    assert "Baseflow" in water
     assert "Open_Water_Evaporation" in water
     assert "Canopy_Transpiration" in water
     assert "Total_Runoff" in water
@@ -148,11 +149,12 @@ def test_evaluation_menu_uses_supported_water_variable_names():
 def test_evaluation_menu_hides_unsupported_crop_doy_items():
     from openbench.gui.pages.page_evaluation import EVALUATION_ITEMS
 
-    agriculture = EVALUATION_ITEMS["Agriculture"]
+    human_activities = EVALUATION_ITEMS["Human Activities"]
 
-    assert "Crop_Yield_Corn" in agriculture
-    assert "Total_Irrigation_Amount" in agriculture
-    assert not any(item.endswith("_DOY_Wheat") or item.endswith("_DOY_Corn") for item in agriculture)
+    assert "Crop_Yield_Corn" in human_activities
+    assert "Crop_Yield_Maize" not in human_activities
+    assert "Total_Irrigation_Amount" in human_activities
+    assert not any(item.endswith("_DOY_Wheat") or item.endswith("_DOY_Corn") for item in human_activities)
 
 
 def test_evaluation_load_migrates_legacy_water_evaporation_selection(qapp):

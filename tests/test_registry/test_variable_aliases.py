@@ -28,6 +28,41 @@ def test_water_aliases_normalize_only_equivalent_logical_names(name, canonical):
     assert canonical_variable_name(name) == canonical
 
 
+@pytest.mark.parametrize(
+    ("old", "canonical", "sources"),
+    [
+        ("Sensible_Heat_Flux", "Sensible_Heat", {"GEBA"}),
+        ("Latent_Heat_Flux", "Latent_Heat", {"GEBA"}),
+        ("FCH4", "Methane", {"CH4_FluxnetANN", "FLUXNET-CH4_Monthly"}),
+        ("Crop_Yield_Maize", "Crop_Yield_Corn", {"GDHY2019ver_LowRes"}),
+        ("Lake_Level", "Lake_Water_Level", {"G_REALM_LakeLevel", "OBRefGen_G_REALM_daily"}),
+        ("Lake_Area", "Lake_Water_Area", {"ReaLSAT_LakeArea", "OBRefGen_ReaLSAT_monthly"}),
+        ("Longwave_Incoming_Radiation", "Surface_Downward_LW_Radiation", {"GEBA", "ERA5LAND_LowRes"}),
+        ("SMAP_L4_0p25", "Baseflow", {"SMAP_L4_0p25_MidRes"}),
+    ],
+)
+def test_init_aliases_preserve_builtin_reference_candidates(tmp_path, old, canonical, sources):
+    registry = RegistryManager(user_dir=tmp_path)
+
+    references = registry.references_for_variable(canonical)
+    assert sources <= {ref.name for ref in references}
+    assert references == registry.references_for_variable(old.lower())
+    assert all(canonical in ref.variables and old not in ref.variables for ref in references)
+
+
+def test_distinct_evaluation_variables_keep_separate_names():
+    for name in (
+        "Urban_Latent_Heat_Flux",
+        "Surface_Soil_Moisture",
+        "Root_Zone_Soil_Moisture",
+        "Discharge_For_Sediment",
+        "Streamflow",
+        "Water_Surface_Elevation",
+        "Water_Surface_Elevation_Corrected",
+    ):
+        assert canonical_variable_name(name) == name
+
+
 def _ref(name: str, variables: dict[str, VariableMapping]) -> ReferenceDataset:
     return ReferenceDataset(
         name=name,

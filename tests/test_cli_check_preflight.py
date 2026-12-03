@@ -1646,6 +1646,65 @@ def test_check_and_init_share_station_dataset_validation(tmp_path):
     _validate_selected_reference_data({"Runoff": ref})
 
 
+@pytest.mark.parametrize("consolidated", [False, True])
+def test_check_and_init_require_explicit_corrected_wse_fields(tmp_path, consolidated):
+    import click
+    import xarray as xr
+
+    from openbench.cli.check import _reference_data_findings
+    from openbench.cli.init_cmd import _validate_selected_reference_data
+    from openbench.config import load_config
+    from openbench.config.resolver import resolve_reference
+    from openbench.data.registry.manager import RegistryManager
+
+    variable = "Water_Surface_Elevation"
+    source = "Stations_Corrected"
+    data_dir = tmp_path / "stations"
+    data_dir.mkdir()
+    first, second = data_dir / "first.nc", data_dir / "second.nc"
+    xr.Dataset({"wse_corrected": ("time", [1.0])}).to_netcdf(first)
+    xr.Dataset({variable: ("time", [2.0])}).to_netcdf(second)
+    (tmp_path / "stations.csv").write_text("ID,DIR\n01,stations/first.nc\n02,old_location/second.nc\n")
+    catalog = tmp_path / "references" / "local.yaml"
+    catalog.parent.mkdir()
+    catalog.write_text(
+        yaml.safe_dump(
+            {
+                "Stations": {
+                    "data_type": "stn",
+                    "tim_res": "Day",
+                    "root_dir": str(tmp_path),
+                    "station_matching": {"dataset_file": "stations/second.nc"} if consolidated else None,
+                    "variables": {
+                        variable: {"varname": variable, "varunit": "m"},
+                        f"{variable}_Corrected": {
+                            "varname": "wse_corrected",
+                            "varunit": "m",
+                            "sub_dir": "stations",
+                            "fulllist": "stations.csv",
+                            "fallbacks": [{"varname": "wse_corrected_v2"}],
+                        },
+                    },
+                },
+            }
+        )
+    )
+    project = _base_config(tmp_path, variables=[variable], reference={variable: source})
+    cfg = load_config(str(_write_config(tmp_path, project)))
+    resolved = resolve_reference(variable, source, RegistryManager(user_dir=tmp_path))
+    assert resolved.status == "ok"
+
+    errors, _, _ = _reference_data_findings(cfg, resolved)
+    assert len(errors) == 1
+    assert "second.nc must contain one of: wse_corrected, wse_corrected_v2" in errors[0]
+    with pytest.raises(click.ClickException, match="second.nc must contain"):
+        _validate_selected_reference_data({variable: resolved.ref_ds})
+
+    xr.Dataset({variable: ("time", [2.0]), "WSE_CORRECTED_V2": ("time", [3.0])}).to_netcdf(second)
+    assert _reference_data_findings(cfg, resolved)[0:2] == ([], [])
+    _validate_selected_reference_data({variable: resolved.ref_ds})
+
+
 def test_reference_directory_keeps_years_at_the_root(tmp_path):
     from openbench.config.adapter import _find_nc_dir
 

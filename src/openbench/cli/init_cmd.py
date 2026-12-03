@@ -3,6 +3,7 @@
 import math
 import os
 import re
+import sys
 from dataclasses import dataclass
 from datetime import datetime
 from hashlib import sha256
@@ -17,9 +18,15 @@ import yaml
 from openbench.cli._wizard import BackRequested, navigation_hint, prompt_fields, prompt_steps
 from openbench.cli._wizard import confirm as _wizard_confirm
 from openbench.cli._wizard import prompt as _base_wizard_prompt
+from openbench.core.evaluation_items import (
+    EVALUATION_CATEGORIES,
+    EVALUATION_ITEMS,
+    LEGACY_CORRECTED_WSE,
+    selection_variable_name,
+)
 from openbench.core.registry import IMPLEMENTED_METRIC_NAMES, IMPLEMENTED_SCORE_NAMES
 from openbench.data.registry.schema import reference_years
-from openbench.util.names import get_mapping_value_case_insensitive
+from openbench.util.names import canonical_variable_name, get_mapping_value_case_insensitive, normalize_name
 
 
 def _wizard_prompt(text: str, **kwargs):
@@ -1381,37 +1388,38 @@ def _prompt_analysis_options(state: dict) -> dict:
     }
 
 
-def _parse_variable_selection(selection: str, var_list: list[str]) -> list[str]:
+def _parse_variable_selection(selection: str, var_list: list[str], *, allow_numbers: bool) -> list[str]:
     if selection.strip().lower() == "all":
         return list(var_list)
 
     selected = []
     invalid = []
-    by_lower = {var.lower(): var for var in var_list}
+    by_name = {normalize_name(selection_variable_name(var)): var for var in var_list}
     for token in selection.split(","):
         item = token.strip()
         if not item:
             continue
         if item.isdigit():
+            if not allow_numbers:
+                raise click.ClickException(
+                    "Variable selection numbers depend on the current menu. "
+                    "Use variable names when piping input to init."
+                )
             index = int(item)
             if index < 1 or index > len(var_list):
                 raise click.ClickException(f"Variable selection out of range: {item} (expected 1-{len(var_list)})")
             selected.append(var_list[index - 1])
             continue
-        if item in var_list:
-            selected.append(item)
-            continue
-        match = by_lower.get(item.lower())
+        match = by_name.get(normalize_name(selection_variable_name(item)))
         if match:
             selected.append(match)
             continue
         invalid.append(item)
 
     if invalid:
+        choices = "numbers, variable names" if allow_numbers else "variable names"
         raise click.ClickException(
-            "Invalid variable selection: "
-            + ", ".join(invalid)
-            + ". Use comma-separated numbers, variable names, or 'all'."
+            f"Invalid variable selection: {', '.join(invalid)}. Use comma-separated {choices}, or 'all'."
         )
     if not selected:
         raise click.ClickException("No variables selected.")
@@ -1419,11 +1427,14 @@ def _parse_variable_selection(selection: str, var_list: list[str]) -> list[str]:
 
 
 def _parse_freeform_variable_selection(selection: str) -> list[str]:
-    variables = [token.strip() for token in selection.split(",") if token.strip()]
-    variables = _unique_preserving_order(variables)
+    variables = {}
+    for token in selection.split(","):
+        if token.strip():
+            variable = selection_variable_name(token.strip())
+            variables.setdefault(normalize_name(variable), variable)
     if not variables:
         raise click.ClickException("No variables selected.")
-    return variables
+    return list(variables.values())
 
 
 def _format_reference_choice(ref) -> str:
@@ -1573,11 +1584,14 @@ def _reference_candidates_by_variable(all_refs: list) -> dict[str, list]:
     seen: set[tuple[str, str]] = set()
     for ref in all_refs:
         for variable in getattr(ref, "variables", {}) or {}:
-            key = (variable, ref.name)
+            variable_key = normalize_name(canonical_variable_name(variable))
+            if variable_key == normalize_name(LEGACY_CORRECTED_WSE):
+                continue
+            key = (variable_key, ref.name)
             if key in seen:
                 continue
             seen.add(key)
-            candidates.setdefault(variable, []).append(ref)
+            candidates.setdefault(variable_key, []).append(ref)
     return candidates
 
 
@@ -1663,11 +1677,12 @@ def _render_reference_section(lines: list[str], reference: dict, all_refs: list,
     for variable in variables:
         active_source = reference.get(variable)
         active_sources = active_source if isinstance(active_source, list) else [active_source]
+        available = candidates.get(normalize_name(canonical_variable_name(variable)), [])
         if active_source:
             _append_key_value(lines, variable, active_source, indent=2)
-        elif not candidates.get(variable):
+        elif not available:
             lines.append(f"  # {_yaml_key(variable)}: <reference_dataset>")
-        for ref in candidates.get(variable, []):
+        for ref in available:
             if ref.name in active_sources:
                 continue
             details = ", ".join(
@@ -1929,30 +1944,26 @@ def init_cmd(
                 click.secho("2. Evaluation Variables", bold=True)
                 click.echo("  Available variables (by category):")
                 all_refs = mgr.list_references()
-                categories = {}
+                categories = {category: {} for category in EVALUATION_ITEMS}
                 for ref in all_refs:
-                    cat = ref.category or "Other"
-                    if cat not in categories:
-                        categories[cat] = set()
-                    categories[cat].update(ref.variables.keys())
+                    for variable_name in ref.variables:
+                        var = canonical_variable_name(variable_name)
+                        key = normalize_name(var)
+                        if key != normalize_name(LEGACY_CORRECTED_WSE):
+                            category = EVALUATION_CATEGORIES.get(key, "Other")
+                            categories[category].setdefault(key, var)
 
                 var_list = []
-                seen_vars = set()
-                idx = 1
-                for cat in sorted(categories.keys()):
-                    category_vars = []
-                    for var in sorted(categories[cat]):
-                        if var in seen_vars:
-                            continue
-                        seen_vars.add(var)
-                        category_vars.append(var)
+                for cat, ordered_variables in EVALUATION_ITEMS.items():
+                    available = categories[cat]
+                    category_vars = [var for var in ordered_variables if available.pop(normalize_name(var), None)]
+                    category_vars.extend(sorted(available.values(), key=normalize_name))
                     if not category_vars:
                         continue
                     click.echo(f"  {cat}:")
                     for var in category_vars:
-                        click.echo(f"    [{idx}] {var}")
                         var_list.append(var)
-                        idx += 1
+                        click.echo(f"    [{len(var_list)}] {var}")
 
                 template_reference_mode = False
                 if not var_list:
@@ -1975,11 +1986,13 @@ def init_cmd(
                     var_list = list(selected_vars)
                 else:
                     click.echo()
+                    allow_numbers = sys.stdin.isatty()
+                    choices = "session-local numbers, names" if allow_numbers else "variable names"
                     selection = _wizard_prompt(
-                        "  Select variables (comma-separated session-local numbers, names, or 'all')",
+                        f"  Select variables (comma-separated {choices}, or 'all')",
                         default="all",
                     )
-                    selected_vars = _parse_variable_selection(selection, list(var_list))
+                    selected_vars = _parse_variable_selection(selection, var_list, allow_numbers=allow_numbers)
                 step = 3
                 continue
 

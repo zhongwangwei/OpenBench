@@ -10,6 +10,7 @@ import yaml
 
 from openbench.config.adapter import build_legacy_namelists, reference_data_dir
 from openbench.config.schema import EvaluationConfig, OpenBenchConfig, ProjectConfig, ReferenceConfig
+from openbench.core.evaluation_items import EVALUATION_ITEMS
 from openbench.data.processing import StationDatasetProcessing
 from openbench.data.registry import manager, scanner
 from openbench.util.station_ids import read_station_csv
@@ -197,23 +198,16 @@ def test_category_scan_ignores_received_record_directories(tmp_path, monkeypatch
 
 
 def test_imported_station_variables_are_available_in_gui_selectors():
-    gui = Path(manager.__file__).parents[2] / "gui"
-    choices = {}
-    for relative, name in (
-        ("pages/page_evaluation.py", "EVALUATION_ITEMS"),
-        ("widgets/model_definition_editor.py", "EVALUATION_VARIABLES"),
-    ):
-        tree = ast.parse((gui / relative).read_text())
-        choices[name] = ast.literal_eval(
-            next(
-                node.value
-                for node in tree.body
-                if isinstance(node, ast.Assign)
-                and any(isinstance(target, ast.Name) and target.id == name for target in node.targets)
-            )
+    editor = Path(manager.__file__).parents[2] / "gui/widgets/model_definition_editor.py"
+    tree = ast.parse(editor.read_text())
+    model_variables = ast.literal_eval(
+        next(
+            node.value
+            for node in tree.body
+            if isinstance(node, ast.Assign)
+            and any(isinstance(target, ast.Name) and target.id == "EVALUATION_VARIABLES" for target in node.targets)
         )
-
-    categories = choices["EVALUATION_ITEMS"]
+    )
     atmospheric = {
         "Sea_Level_Pressure",
         "Surface_Air_Temperature",
@@ -223,12 +217,11 @@ def test_imported_station_variables_are_available_in_gui_selectors():
         "Surface_Friction_Velocity",
         "Vapor_Pressure_Deficit",
     }
-    water_bodies = {"Water_Surface_Elevation", "Lake_Water_Area", "Lake_Water_Level"}
-    assert atmospheric <= set(categories["Atmospheric"])
-    assert "Water_Table_Depth" in categories["Water Cycle"]
-    assert water_bodies <= set(categories["Water Bodies"])
-    model_variables = choices["EVALUATION_VARIABLES"]
-    assert atmospheric | water_bodies | {"Water_Table_Depth"} <= set(model_variables)
+    other_water_variables = {"Water_Surface_Elevation", "Lake_Water_Area", "Lake_Water_Level"}
+    assert atmospheric <= set(EVALUATION_ITEMS["Meteorological Fields"])
+    assert "Water_Table_Depth" in EVALUATION_ITEMS["Water Cycle"]
+    assert other_water_variables <= set(EVALUATION_ITEMS["Other"])
+    assert atmospheric | other_water_variables | {"Water_Table_Depth"} <= set(model_variables)
     assert len(model_variables) == len(set(model_variables))
-    all_items = [item for items in categories.values() for item in items]
+    all_items = [item for items in EVALUATION_ITEMS.values() for item in items]
     assert len(all_items) == len(set(all_items))

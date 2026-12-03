@@ -154,6 +154,8 @@ class GeneralInfoReader:
         sim_nml = deepcopy(sim_nml)
         ref_nml = deepcopy(ref_nml)
         self._initialize_attributes(main_nl, sim_nml, ref_nml, item, sim_source, ref_source)
+        if self.ref_corrected_wse_from and not self.ref_varname:
+            raise ConfigurationError(f"Corrected water-surface elevation source '{ref_source}' requires a field name")
         self._set_evaluation_variables(metric_vars, score_vars, comparison_vars, statistic_vars)
         self._process_data_types()
         self._process_time_resolutions()
@@ -199,6 +201,7 @@ class GeneralInfoReader:
         self, sim_nml: Dict[str, Any], ref_nml: Dict[str, Any], item: str, sim_source: str, ref_source: str
     ):
         """Set attributes specific to simulation and reference sources."""
+        self.ref_corrected_wse_from = ref_nml[item].get(f"{ref_source}_corrected_wse_from")
         for source_type in ["ref", "sim"]:
             source = ref_source if source_type == "ref" else sim_source
             nml = ref_nml if source_type == "ref" else sim_nml
@@ -778,9 +781,10 @@ class GeneralInfoReader:
         try:
             from openbench.data.custom import load_filter
 
-            filter_module = load_filter(self.ref_source)
+            filter_source = getattr(self, "ref_corrected_wse_from", None) or self.ref_source
+            filter_module = load_filter(filter_source)
             if filter_module:
-                func = getattr(filter_module, f"filter_{self.ref_source}", None)
+                func = getattr(filter_module, f"filter_{filter_source}", None)
                 if func:
                     return func
         except Exception:

@@ -25,6 +25,7 @@ from typing import Any, Optional
 import yaml
 
 from openbench.config.user_settings import get_user_config_dir, resolve_reference_root
+from openbench.core.evaluation_items import LEGACY_CORRECTED_WSE, WATER_SURFACE_ELEVATION, corrected_wse_source_name
 from openbench.data.registry.schema import (
     FallbackVar,
     ModelProfile,
@@ -239,6 +240,8 @@ class RegistryManager:
 
     def __init__(self, user_dir: Optional[Path] = None):
         self._references: dict[str, ReferenceDataset] = {}
+        self._corrected_references: dict[str, ReferenceDataset] = {}
+        self._corrected_reference_conflicts: dict[str, str] = {}
         self._models: dict[str, ModelProfile] = {}
         self._model_aliases: dict[str, str] = dict(self.MODEL_ALIASES)
         self._var_index: dict[str, list[str]] = {}  # variable → [ref_keys]
@@ -281,8 +284,27 @@ class RegistryManager:
 
     def _build_var_index(self) -> None:
         """Pre-build variable → reference keys index for fast lookup."""
+        self._corrected_references.clear()
+        self._corrected_reference_conflicts.clear()
+        for ref in self._references.values():
+            corrected_key = get_mapping_key_case_insensitive(ref.variables, LEGACY_CORRECTED_WSE)
+            if corrected_key is None:
+                continue
+            name = corrected_wse_source_name(ref.name)
+            key = normalize_name(name)
+            if key in self._references:
+                self._corrected_reference_conflicts[key] = ref.name
+                continue
+            self._corrected_references[key] = replace(
+                ref,
+                name=name,
+                variables={WATER_SURFACE_ELEVATION: ref.variables[corrected_key]},
+                _corrected_wse_from=ref.name,
+            )
         self._var_index.clear()
-        for key, ref in self._references.items():
+        for key, ref in (self._references | self._corrected_references).items():
+            if key in self._corrected_reference_conflicts:
+                continue
             for var_name in ref.variables:
                 self._var_index.setdefault(normalize_name(canonical_variable_name(var_name)), []).append(key)
 
@@ -505,7 +527,11 @@ class RegistryManager:
     # --- Queries ---
 
     def list_references(self) -> list[ReferenceDataset]:
-        return sorted(self._references.values(), key=lambda r: r.name)
+        entries = self._references | self._corrected_references
+        return sorted(
+            (ref for key, ref in entries.items() if key not in self._corrected_reference_conflicts),
+            key=lambda ref: ref.name,
+        )
 
     def get_reference(
         self,
@@ -536,9 +562,16 @@ class RegistryManager:
         key = self.REFERENCE_ALIASES.get(key, key)
 
         # Exact match — always wins
-        if key in self._references:
+        if key in self._corrected_reference_conflicts:
+            original = self._corrected_reference_conflicts[key]
+            raise ValueError(
+                f"Reference '{name}' conflicts with the corrected water-surface elevation source for '{original}'. "
+                "Rename the separately registered reference to resolve the conflict."
+            )
+        reference = self._references.get(key) or self._corrected_references.get(key)
+        if reference is not None:
             self.last_resolve_reason = ""
-            return self._references[key]
+            return reference
 
         # Base name — try auto-resolve if sim resolution is provided
         variants = self.get_resolution_variants(key)
@@ -568,15 +601,18 @@ class RegistryManager:
         variants = {}
         base_key = normalize_name(base_name)
         base_key = self.REFERENCE_ALIASES.get(base_key, base_key)
+        if base_key in self._corrected_reference_conflicts:
+            return variants
 
         for suffix in self.RESOLUTION_SUFFIXES:
             full_key = f"{base_key}{normalize_name(suffix)}"
-            if full_key in self._references:
+            if full_key in self._references and full_key not in self._corrected_reference_conflicts:
                 label = suffix[1:]  # Strip leading underscore
                 variants[label] = self._references[full_key]
 
-        if base_key in self._references and not variants:
-            variants["default"] = self._references[base_key]
+        reference = self._references.get(base_key) or self._corrected_references.get(base_key)
+        if reference is not None and not variants:
+            variants["default"] = reference
 
         return variants
 
@@ -658,9 +694,8 @@ class RegistryManager:
     def references_for_variable(self, variable: str) -> list[ReferenceDataset]:
         """Get all reference datasets that support a given variable (O(1) index lookup)."""
         return [
-            self._references[k]
-            for k in self._var_index.get(normalize_name(canonical_variable_name(variable)), [])
-            if k in self._references
+            self._references.get(key) or self._corrected_references[key]
+            for key in self._var_index.get(normalize_name(canonical_variable_name(variable)), [])
         ]
 
     # --- Write methods ---
@@ -736,6 +771,10 @@ class RegistryManager:
         from openbench.data.registry.overlay_audit import check_saved_entry_against_separate_files
         from openbench.data.registry.scanner import _catalog_write_lock
 
+        if normalize_name(name) in self._corrected_references:
+            raise ValueError(
+                f"'{name}' is derived from another reference. Edit the original reference or use a new name."
+            )
         catalog_path = get_writable_reference_catalog_path()
         with _catalog_write_lock(catalog_path):
             catalog = self._read_catalog(catalog_path)
@@ -803,6 +842,8 @@ class RegistryManager:
 
         catalog_path = get_writable_reference_catalog_path()
         key = normalize_name(name)
+        if key in self._corrected_references:
+            raise ValueError(f"'{name}' is derived from another reference. Edit the original reference to remove it.")
         with _catalog_write_lock(catalog_path):
             catalog = self._read_catalog(catalog_path)
             catalog_key = get_mapping_key_case_insensitive(catalog, name)
