@@ -546,8 +546,9 @@ Set `reference.zenodo: auto` to use the bundled Concept DOIs for supported
 gridded references. OpenBench checks the configured local reference path first.
 When a file is missing, it follows the Concept DOI to the latest published
 manifest and downloads only the required file or years. A resumed run keeps
-the versions it previously selected. This option uses the standard layouts
-listed in the [bundled catalog](src/openbench/config/zenodo_catalog.yaml).
+its original record versions even when the bundled catalog adds more volumes.
+Start a fresh run to include newly published volumes. This option uses the
+standard layouts listed in the [bundled catalog](src/openbench/config/zenodo_catalog.yaml).
 Each Zenodo record retains the source license and attribution.
 
 ```yaml

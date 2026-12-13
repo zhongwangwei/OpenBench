@@ -15,6 +15,7 @@ from openbench.config.reference_coverage import required_reference_years
 from openbench.config.schema import (
     OpenBenchConfig,
     ZenodoAnnualSeries,
+    ZenodoConceptOptions,
     ZenodoConcepts,
     ZenodoFile,
     ZenodoVersion,
@@ -179,6 +180,9 @@ def prepare_zenodo(cfg: OpenBenchConfig, *, resolved=None, resume=False, output_
         ):
             raise DataProcessingError(f"Saved Zenodo manifest dataset differs for {dataset}/{variable}")
 
+        if previous is not None and entry.fallback and "concept_dois" in options:
+            options = _pinned_catalog_concepts(previous, options["concept_dois"], f"{dataset}/{variable}")
+
         if "concept_dois" in options:
             dois = options["concept_dois"]
             saved_parts = previous.get("parts") if previous is not None else [None] * len(dois)
@@ -201,6 +205,21 @@ def prepare_zenodo(cfg: OpenBenchConfig, *, resolved=None, resume=False, output_
             version = replace(version, manifest_dataset=manifest_dataset)
         versions.setdefault(dataset, {})[variable] = version
     return replace(cfg, reference=replace(cfg.reference, _zenodo_versions=versions))
+
+
+def _pinned_catalog_concepts(previous: dict, available: list[str], label: str) -> ZenodoConceptOptions:
+    """Keep the run's original annual volumes when the bundled catalog gains more."""
+    parts = previous.get("parts", [previous])
+    if (
+        not isinstance(parts, list)
+        or ("parts" in previous and len(parts) < 2)
+        or any(not isinstance(part, dict) or "years" not in part for part in parts)
+    ):
+        raise DataProcessingError(f"Saved Zenodo record parts differ for {label}")
+    dois = [part.get("concept_doi") for part in parts]
+    if any(doi not in available for doi in dois) or len(set(dois)) != len(dois):
+        raise DataProcessingError(f"Saved Zenodo Concept DOI differs for {label}")
+    return {"concept_dois": dois} if "parts" in previous else {"concept_doi": dois[0]}
 
 
 def _select_zenodo_record(dataset, variable, manifest_dataset, concept_doi, previous, fetched) -> ZenodoVersion:

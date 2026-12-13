@@ -1353,6 +1353,59 @@ def test_zenodo_concept_shards_only_download_requested_years_and_pin_resume(
     assert not lookups
 
 
+@pytest.mark.parametrize("single", [True, False], ids=["single-to-series", "series-grows"])
+def test_zenodo_auto_preserves_saved_records_when_catalog_grows(sharded_smap_config, monkeypatch, tmp_path, single):
+    from openbench.config import loader
+    from openbench.config.zenodo import prepare_zenodo, zenodo_run_metadata
+    from openbench.util.exceptions import DataProcessingError
+
+    config, _ref_dir, _published, records, _manifests, lookups = sharded_smap_config
+    project = yaml.safe_load(config.read_text(encoding="utf-8"))
+    catalog = project["reference"]["zenodo"]
+    settings = catalog["SMAPL3_LowRes"]["variables"]["Surface_Soil_Moisture"]
+    concepts = list(records)
+    if single:
+        del settings["concept_dois"]
+        settings["concept_doi"] = concepts[1]
+        project["project"]["years"] = [2026, 2026]
+    project["reference"]["zenodo"] = "auto"
+    config.write_text(yaml.safe_dump(project), encoding="utf-8")
+    monkeypatch.setattr(loader, "files", lambda _: tmp_path)
+    catalog_path = tmp_path / "zenodo_catalog.yaml"
+    catalog_path.write_text(yaml.safe_dump(catalog), encoding="utf-8")
+    original = prepare_zenodo(loader.load_config(config))
+    saved = zenodo_run_metadata(original)
+    assert lookups == (concepts[1:] if single else concepts)
+    manifest = tmp_path / "output" / "test-minimal" / "run_manifest.json"
+    manifest.parent.mkdir(parents=True)
+    manifest.write_text(json.dumps({"zenodo_references": saved}), encoding="utf-8")
+    lookups.clear()
+
+    settings.pop("concept_doi", None)
+    settings["concept_dois"] = [concepts[0], "10.5281/zenodo.300", concepts[1]]
+    catalog_path.write_text(yaml.safe_dump(catalog), encoding="utf-8")
+    expanded = loader.load_config(config)
+    assert zenodo_run_metadata(prepare_zenodo(expanded, resume=True)) == saved
+    assert zenodo_run_metadata(prepare_zenodo(expanded, output_only=True)) == saved
+    assert not lookups
+
+    if not single:
+        pinned = saved["SMAPL3_LowRes"]["Surface_Soil_Moisture"]
+        part = pinned["parts"][0]
+        for invalid in ([], [part], [part, part]):
+            bad = {"SMAPL3_LowRes": {"Surface_Soil_Moisture": {**pinned, "parts": invalid}}}
+            manifest.write_text(json.dumps({"zenodo_references": bad}), encoding="utf-8")
+            with pytest.raises(DataProcessingError, match="Saved Zenodo"):
+                prepare_zenodo(expanded, resume=True)
+        manifest.write_text(json.dumps({"zenodo_references": saved}), encoding="utf-8")
+
+    settings["concept_dois"].remove(concepts[1])
+    catalog_path.write_text(yaml.safe_dump(catalog), encoding="utf-8")
+    with pytest.raises(DataProcessingError, match="Saved Zenodo Concept DOI differs"):
+        prepare_zenodo(loader.load_config(config), resume=True)
+    assert not lookups
+
+
 def test_zenodo_catalog_uses_published_years_across_gaps(sharded_smap_config, monkeypatch, tmp_path):
     from openbench.config import loader
 
