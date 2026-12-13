@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import json
 import re
-from http.client import HTTPException
+import time
+from http.client import HTTPException, IncompleteRead
 from typing import TYPE_CHECKING
-from urllib.error import URLError
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, OpenerDirector, Request, build_opener
 
-from openbench.data.zenodo import _USER_AGENT, _open_rate_limited
+from openbench.data.zenodo import _USER_AGENT, _open_rate_limited, _rate_limit_delay
 from openbench.util.exceptions import DataProcessingError
 
 if TYPE_CHECKING:
@@ -40,11 +41,34 @@ class _ZenodoVersionRedirect(HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
+def _lookup(opener: OpenerDirector, url: str, read, *, accept_json: bool = False):
+    """Retry only the failed GET, keeping a resolved version pinned throughout lookup."""
+    headers = {"User-Agent": _USER_AGENT}
+    if accept_json:
+        headers["Accept"] = "application/json"
+    for attempt in range(3):
+        delay: float = attempt + 1
+        try:
+            request = Request(url, headers=headers)
+            with _open_rate_limited(opener, request, timeout=_TIMEOUT * 2**attempt) as response:
+                return read(response)
+        except HTTPError as exc:
+            exc.close()
+            # Rate limits already have their own retry budget in _open_rate_limited.
+            if attempt == 2 or exc.code not in (408, 500, 502, 503, 504):
+                raise
+            if exc.headers and exc.headers.get("Retry-After"):
+                delay = _rate_limit_delay(exc)
+        except (URLError, TimeoutError, ConnectionError, IncompleteRead) as exc:
+            reason = exc.reason if isinstance(exc, URLError) else exc
+            if attempt == 2 or not isinstance(reason, (TimeoutError, ConnectionError, IncompleteRead)):
+                raise
+        time.sleep(delay)
+
+
 def _resolve_record_id(opener: OpenerDirector, concept_doi: str) -> int:
-    request = Request(f"https://doi.org/{concept_doi}", headers={"User-Agent": _USER_AGENT})
     try:
-        with _open_rate_limited(opener, request, timeout=_TIMEOUT) as response:
-            destination = urlsplit(response.geturl())
+        destination = urlsplit(_lookup(opener, f"https://doi.org/{concept_doi}", lambda response: response.geturl()))
     except (OSError, HTTPException, ValueError) as exc:
         raise DataProcessingError(f"Could not resolve Zenodo Concept DOI {concept_doi}", original_error=exc) from exc
 
@@ -55,10 +79,8 @@ def _resolve_record_id(opener: OpenerDirector, concept_doi: str) -> int:
 
 
 def _read_json(opener: OpenerDirector, url: str, limit: int, label: str, *, expected_size: int | None = None) -> dict:
-    request = Request(url, headers={"User-Agent": _USER_AGENT, "Accept": "application/json"})
     try:
-        with _open_rate_limited(opener, request, timeout=_TIMEOUT) as response:
-            content = response.read(limit + 1)
+        content = _lookup(opener, url, lambda response: response.read(limit + 1), accept_json=True)
         if len(content) > limit:
             raise DataProcessingError(f"{label} exceeds the limit of {limit} bytes")
         if expected_size is not None and len(content) != expected_size:

@@ -117,6 +117,59 @@ def test_waits_when_zenodo_limits_manifest_lookup(zenodo_service, monkeypatch, l
     assert opener.open.call_count == 4
 
 
+@pytest.mark.parametrize("url", [DOI_URL, RECORD_URL, MANIFEST_URL])
+def test_retries_slow_lookups_without_reselecting_the_version(zenodo_service, monkeypatch, url):
+    _, manifest, opener = zenodo_service
+    open_url = opener.open.side_effect
+    waits, timeouts = [], []
+    monkeypatch.setattr(zenodo.time, "sleep", waits.append)
+
+    def slow(request, *, timeout):
+        if request.full_url == url:
+            timeouts.append(timeout)
+            if len(timeouts) == 1:
+                raise URLError(TimeoutError("timed out"))
+            if len(timeouts) == 2:
+                raise HTTPError(url, 504, "gateway timeout", {}, None)
+        return open_url(request, timeout=timeout)
+
+    opener.open.side_effect = slow
+    assert zenodo_latest.resolve_zenodo_manifest(CONCEPT_DOI) == (RECORD_ID, manifest)
+    assert waits == [1, 2]
+    assert timeouts == [15, 30, 60]
+    urls = [call.args[0].full_url for call in opener.open.call_args_list]
+    assert urls == [step for step in (DOI_URL, RECORD_URL, MANIFEST_URL) for _ in range(3 if step == url else 1)]
+
+
+def test_manifest_read_timeout_discards_partial_payload(zenodo_service, monkeypatch):
+    _, manifest, opener = zenodo_service
+    open_url = opener.open.side_effect
+    failed = Response(b"{", MANIFEST_URL)
+    failed.read = Mock(side_effect=TimeoutError("slow response"))
+    monkeypatch.setattr(zenodo.time, "sleep", lambda _: None)
+
+    def slow_body(request, *, timeout):
+        if request.full_url == MANIFEST_URL and not failed.closed:
+            return failed
+        return open_url(request, timeout=timeout)
+
+    opener.open.side_effect = slow_body
+    assert zenodo_latest.resolve_zenodo_manifest(CONCEPT_DOI) == (RECORD_ID, manifest)
+    assert failed.closed and opener.open.call_count == 4
+
+
+@pytest.mark.parametrize(("status", "attempts"), [(403, 1), (404, 1), (429, 3), (503, 3)])
+def test_lookup_stops_after_bounded_transient_failures(zenodo_service, monkeypatch, status, attempts):
+    _, _, opener = zenodo_service
+    waits = []
+    monkeypatch.setattr(zenodo.time, "sleep", waits.append)
+    opener.open.side_effect = HTTPError(DOI_URL, status, "unavailable", {"Retry-After": "11"}, None)
+    with pytest.raises(DataProcessingError, match="Could not resolve Zenodo Concept DOI"):
+        zenodo_latest.resolve_zenodo_manifest(CONCEPT_DOI)
+    assert opener.open.call_count == attempts
+    assert waits == [11] * (attempts - 1)
+
+
 @pytest.mark.parametrize("bad_size", [False, True])
 def test_checks_all_variables_of_a_shared_annual_manifest(zenodo_service, bad_size):
     record, manifest, _ = zenodo_service
