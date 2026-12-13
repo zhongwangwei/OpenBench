@@ -428,6 +428,40 @@ def test_care_reference_accepts_monthly_files_and_own_annual_cache(name, cache_p
     assert selected == [str(archive)] and not computed
 
 
+def test_rnxu_native_reference_reuses_daily_files_or_annual_cache(tmp_path):
+    from datetime import date, timedelta
+
+    from openbench.config.zenodo import _annual_cache_prefix, _local_annual_inputs
+    from openbench.data.file_lookup import select_data_files
+
+    reference = registry_manager.RegistryManager(user_dir=tmp_path).get_reference("Rn-Xu2022_HigRes")
+    binding = reference.variables["Net_Radiation"]
+    assert (reference.grid_res, reference.tim_res, reference.data_groupby) == (0.05, "Day", "Day")
+    cache_prefix = _annual_cache_prefix(binding, {"annual_cache": True})
+    assert cache_prefix == "AVHRR_Rn_zenodo_"
+
+    days = [date(2000, 1, 1) + timedelta(days=index) for index in range(366)]
+    native = [tmp_path / f"AVHRR_Rn_{day:%Y%m%d}.nc" for day in days]
+    for path in native:
+        path.touch()
+    assert _local_annual_inputs(str(tmp_path), binding, [2000], cache_prefix, "day") == {
+        2000: [str(path) for path in native],
+    }
+    (tmp_path / "AVHRR_Rn_20000229.nc").unlink()
+    assert _local_annual_inputs(str(tmp_path), binding, [2000], cache_prefix, "day") == {2000: []}
+
+    archive = tmp_path / f"{cache_prefix}2000.nc"
+    archive.touch()
+    assert _local_annual_inputs(str(tmp_path), binding, [2000], cache_prefix, "day") == {
+        2000: [str(archive)],
+    }
+    selected, computed = select_data_files(
+        str(tmp_path), binding.prefix, binding.suffix or "", 2000,
+        prefix_fallback=binding.prefix_fallback, candidate_varnames=[binding.varname],
+    )
+    assert selected == [str(archive)] and not computed
+
+
 def test_imerg_reference_finds_all_monthly_files(tmp_path):
     from openbench.data.file_lookup import year_file_paths
 

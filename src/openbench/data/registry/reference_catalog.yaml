@@ -4111,6 +4111,7 @@ Rn-Xu2022_HigRes:
       varunit: W m-2
       sub_dir: Heat/Net_Radiation/Rn-Xu2022/netcdf
       prefix: AVHRR_Rn_
+      prefix_fallback: [_zenodo_]
   _provenance:
     data_groupby: scan
     tim_res: nc
