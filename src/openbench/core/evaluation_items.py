@@ -49,6 +49,8 @@ EVALUATION_ITEMS = {
         "River_Water_Level",
         "Inundation_Area",
         "Inundation_Fraction",
+        "Inundated_and_Saturated_Wetland_Fraction",
+        "Permanent_Water_Fraction",
         "Discharge_For_Sediment",
         "Suspended_Sediment_Concentration",
         "Suspended_Sediment_Load",

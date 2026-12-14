@@ -4721,7 +4721,10 @@ GCP-VISIT-GSWP3_LowRes:
       suffix: ''
 GIEMS-MC_v1.1_LowRes:
   name: GIEMS-MC_v1.1_LowRes
-  description: GIEMS-MC v1.1 inundated and saturated wetlands plus peatlands (0.25-degree monthly)
+  description: >-
+    GIEMS-MC v1.1 monthly 0.25° fractions and area. Inundation totals combine inundated and
+    saturated wetlands with permanent open water, excluding rice and additional peatlands.
+    Wetland_Fraction includes peatlands. Rice is a repeated monthly climatology.
   category: Water
   data_type: grid
   tim_res: Month
@@ -4738,6 +4741,36 @@ GIEMS-MC_v1.1_LowRes:
       varname: fw
       varunit: fraction
       prefix: GIEMS-MC_v1.1_fw
+      suffix: ''
+    Inundated_and_Saturated_Wetland_Fraction:
+      sub_dir: Water/Inundated_and_Saturated_Wetland_Fraction/GIEMS-MC_v1.1
+      varname: inund_sat_wetland_frac
+      varunit: fraction
+      prefix: GIEMS-MC_v1.1_inund_sat_wetland_frac
+      suffix: ''
+    Permanent_Water_Fraction:
+      sub_dir: Water/Permanent_Water_Fraction/GIEMS-MC_v1.1
+      varname: permanent_water_fraction
+      varunit: fraction
+      prefix: GIEMS-MC_v1.1_permanent_water_fraction
+      suffix: ''
+    Rice_Area_Fraction:
+      sub_dir: Anth/Rice_Area_Fraction/GIEMS-MC_v1.1
+      varname: rice_fraction
+      varunit: fraction
+      prefix: GIEMS-MC_v1.1_rice_fraction
+      suffix: ''
+    Inundation_Fraction:
+      sub_dir: Water/Inundation_Fraction/GIEMS-MC_v1.1
+      varname: total_water_fraction
+      varunit: fraction
+      prefix: GIEMS-MC_v1.1_total_water_fraction
+      suffix: ''
+    Inundation_Area:
+      sub_dir: Water/Inundation_Area/GIEMS-MC_v1.1
+      varname: water_surface_area
+      varunit: m2
+      prefix: GIEMS-MC_v1.1_water_surface_area
       suffix: ''
 GLWD_v2.0_LowRes:
   name: GLWD_v2.0_LowRes

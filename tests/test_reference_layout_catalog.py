@@ -561,3 +561,50 @@ def test_fluxcom_x_base_lowres_water_uses_repaired_half_degree_files(variable, t
     ref = registry_manager.RegistryManager(user_dir=tmp_path / "user").get_reference("FLUXCOM-X-BASE_LowRes")
     assert ref.grid_res == 0.5
     assert ref.variables[variable].suffix == "_050_monthly"
+
+
+def test_giems_mc_components_and_non_rice_totals_have_distinct_files(tmp_path):
+    from openbench.data.registry.scanner import get_reference_profile
+
+    registry = registry_manager.RegistryManager(user_dir=tmp_path / "registry")
+    source = registry.get_reference("GIEMS-MC_v1.1_LowRes")
+    profile = get_reference_profile(source.name)
+    assert (source.tim_res, source.grid_res, source.years) == ("Month", 0.25, [1992, 2020])
+    expected = {
+        "Inundated_and_Saturated_Wetland_Fraction": "inund_sat_wetland_frac",
+        "Wetland_Fraction": "fw",
+        "Permanent_Water_Fraction": "permanent_water_fraction",
+        "Rice_Area_Fraction": "rice_fraction",
+        "Inundation_Fraction": "total_water_fraction",
+        "Inundation_Area": "water_surface_area",
+    }
+    for key, field in expected.items():
+        variable = source.variables[key]
+        folder = "Anth" if key == "Rice_Area_Fraction" else "Water"
+        assert variable.sub_dir == f"{folder}/{key}/GIEMS-MC_v1.1"
+        assert variable.prefix == f"GIEMS-MC_v1.1_{field}"
+        assert variable.varname == profile["variables"][key]["varname"] == field
+        unit = "m2" if key == "Inundation_Area" else "fraction"
+        assert variable.varunit == profile["variables"][key]["varunit"] == unit
+    legacy = registry.get_reference("GIEMS_MC_LowRes")
+    assert legacy.variables["Inundation_Fraction"].prefix == "GIEMS-MC_water_fraction_map_setrange"
+    assert "diagnostic" in legacy.description
+
+
+def test_giems_mc_zenodo_keeps_peat_inclusive_wetlands_on_the_existing_record(tmp_path):
+    from openbench.config import load_config
+
+    dataset = "GIEMS-MC_v1.1_LowRes"
+    selection = ["Wetland_Fraction", "Inundation_Fraction", "Rice_Area_Fraction"]
+    config = {
+        "project": {"name": "giems", "years": [2001, 2001], "tim_res": "Month", "output_dir": str(tmp_path)},
+        "evaluation": {"variables": selection},
+        "reference": {"zenodo": "auto", **dict.fromkeys(selection, dataset)},
+        "simulation": {"example": {"model": "CoLM2024", "root_dir": str(tmp_path)}},
+    }
+    path = tmp_path / "giems.yaml"
+    path.write_text(yaml.safe_dump(config), encoding="utf-8")
+    variables = load_config(path).reference.zenodo[dataset].variables
+    assert variables["Wetland_Fraction"]["concept_doi"] == "10.5281/zenodo.24806923"
+    for name in selection[1:]:
+        assert variables[name]["concept_doi"] == "10.5281/zenodo.25173802"

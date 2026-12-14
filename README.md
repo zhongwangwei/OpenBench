@@ -1056,7 +1056,8 @@ uses the same Concept DOI for 21 model and forcing combinations.
 | CRU_TS_4.08_LowRes | 1901–2023 | [24979804](https://doi.org/10.5281/zenodo.24979804) | [1.0.0](https://doi.org/10.5281/zenodo.24979805) |
 | ESACCI-BIOMASS-L4_LowRes | 10 epochs during 2007–2022 | [24980141](https://doi.org/10.5281/zenodo.24980141) | [1.0.0](https://doi.org/10.5281/zenodo.24980142) |
 | GCP-CLASSIC-GSWP3_LowRes | 2000–2016 | [24805678](https://doi.org/10.5281/zenodo.24805678) | [1.0.1](https://doi.org/10.5281/zenodo.24987453) |
-| GIEMS-MC_v1.1_LowRes | 1992–2020 | [24806923](https://doi.org/10.5281/zenodo.24806923) | [1.0.1](https://doi.org/10.5281/zenodo.24987445) |
+| GIEMS-MC_v1.1_LowRes (components and non-rice totals) | 1992–2020 | [25173802](https://doi.org/10.5281/zenodo.25173802) | [1.0.0](https://doi.org/10.5281/zenodo.25173803) |
+| GIEMS-MC_v1.1_LowRes (Wetland_Fraction) | 1992–2020 | [24806923](https://doi.org/10.5281/zenodo.24806923) | [1.0.1](https://doi.org/10.5281/zenodo.24987445) |
 | GGMSEUD_LowRes (Total_Irrigation_Amount) | 1971–2010 (monthly) | [24986419](https://doi.org/10.5281/zenodo.24986419) | [1.0.0](https://doi.org/10.5281/zenodo.24986420) |
 | GLDAS-2.2_LowRes (Ground_Heat) | February 2003–June 2025 | [24829585](https://doi.org/10.5281/zenodo.24829585) | [1.0.1](https://doi.org/10.5281/zenodo.24987471) |
 | HSWUD_v8_MidRes | 1965–2022 | [24826754](https://doi.org/10.5281/zenodo.24826754) | [1.0.1](https://doi.org/10.5281/zenodo.24978847) |
@@ -1083,6 +1084,34 @@ checksums for resume.
 
 The [GCP model file list](docs/manual/gcp-models-zenodo.md) includes the
 download metadata for 21 additional model and forcing combinations.
+
+### GIEMS-MC v1.1 monthly references
+
+Choose GIEMS-MC_v1.1_LowRes for the 0.25° monthly grids from January 1992
+through December 2020. Each evaluation uses a separate NetCDF file.
+
+| Evaluation | Definition |
+| --- | --- |
+| Inundated_and_Saturated_Wetland_Fraction | Inundated and saturated wetlands only |
+| Wetland_Fraction | Wetlands including additional peatlands, from the original OpenBench wetland release |
+| Permanent_Water_Fraction | Six open-water classes, repeated from a static map |
+| Rice_Area_Fraction | Irrigated and rainfed rice, repeated from a 12-month climatology |
+| Inundation_Fraction | Inundated and saturated wetlands plus permanent open water |
+| Inundation_Area | The same total multiplied by cell area in m² on a sphere of radius 6,371 km |
+
+The two totals exclude rice and additional peatlands. Ocean, snow and urban
+flags in the wetland field make the corresponding totals missing. Valid zeros
+are retained. For rice, sums above one are missing at two cells in July through
+October each year. Static water and seasonal rice maps contain no year-to-year
+variation. Use compatible model output and avoid temporal correlation scores
+for constant fields.
+
+GIEMS_MC_LowRes retains the legacy diagnostic sum including rice, which can
+exceed one. GIEMS_v2_LowRes has a different definition of surface water.
+Credit [Bernard et al. (2025)](https://doi.org/10.5194/essd-17-2985-2025)
+and the [source data](https://doi.org/10.5281/zenodo.16530038) under
+[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/), and identify the
+OpenBench processing and any further changes.
 
 ## Model Profiles
 

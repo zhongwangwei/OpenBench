@@ -444,6 +444,16 @@ GIEMS-MC_v1.1_LowRes:
   variables:
     Wetland_Fraction:
       concept_doi: 10.5281/zenodo.24806923
+    Inundated_and_Saturated_Wetland_Fraction:
+      concept_doi: 10.5281/zenodo.25173802
+    Permanent_Water_Fraction:
+      concept_doi: 10.5281/zenodo.25173802
+    Rice_Area_Fraction:
+      concept_doi: 10.5281/zenodo.25173802
+    Inundation_Fraction:
+      concept_doi: 10.5281/zenodo.25173802
+    Inundation_Area:
+      concept_doi: 10.5281/zenodo.25173802
 GIMMS_LAI4g_LowRes:
   variables:
     Leaf_Area_Index:

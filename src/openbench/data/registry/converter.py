@@ -109,6 +109,8 @@ def _guess_category(path: Path) -> str:
         "Water_Table_Depth",
         "Groundwater_Recharge_Rate",
         "Inundation_Fraction",
+        "Inundated_and_Saturated_Wetland_Fraction",
+        "Permanent_Water_Fraction",
         "Inundation_Area",
         "Depth_Of_Surface_Water",
         "Open_Water_Evaporation",

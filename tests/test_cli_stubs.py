@@ -4263,6 +4263,15 @@ def test_init_classifies_bundled_variables_and_keeps_custom_variables_selectable
         "Surface_Soil_Moisture",
         "Suspended_Sediment_Load",
     } <= set(groups["Water Cycle"])
+    water = groups["Water Cycle"]
+    start = water.index("Inundation_Area")
+    assert water[start : start + 4] == [
+        "Inundation_Area",
+        "Inundation_Fraction",
+        "Inundated_and_Saturated_Wetland_Fraction",
+        "Permanent_Water_Fraction",
+    ]
+    assert "Rice_Area_Fraction" in groups["Human Activities"]
     assert "Surface_Downward_LW_Radiation" in groups["Energy Cycle"]
     assert "Snowfall" in groups["Meteorological Fields"]
     assert {"Crop_Yield_Corn", "Dam_Water_Storage", "Urban_Albedo"} <= set(groups["Human Activities"])

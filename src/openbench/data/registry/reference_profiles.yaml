@@ -1567,6 +1567,32 @@ GIEMS_v2:
     Inundation_Fraction:
       varname: fldfrc
       varunit: fraction
+GIEMS-MC_v1.1:
+  description: >-
+    GIEMS-MC v1.1 monthly components and wetland plus permanent water totals excluding rice.
+  category: Water
+  tim_res: Month
+  data_groupby: Single
+  years: [1992, 2020]
+  variables:
+    Wetland_Fraction:
+      varname: fw
+      varunit: fraction
+    Inundated_and_Saturated_Wetland_Fraction:
+      varname: inund_sat_wetland_frac
+      varunit: fraction
+    Permanent_Water_Fraction:
+      varname: permanent_water_fraction
+      varunit: fraction
+    Rice_Area_Fraction:
+      varname: rice_fraction
+      varunit: fraction
+    Inundation_Fraction:
+      varname: total_water_fraction
+      varunit: fraction
+    Inundation_Area:
+      varname: water_surface_area
+      varunit: m2
 GIEMS_MC:
   description: Legacy sum of GIEMS-MC wetlands, permanent water and rice paddies (can exceed 100%; diagnostic only)
   category: Water
