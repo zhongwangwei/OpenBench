@@ -3,10 +3,36 @@ AH4GUC_LowRes:
   variables:
     Urban_Anthropogenic_Heat_Flux:
       concept_doi: 10.5281/zenodo.24805700
+CARE_LowRes:
+  variables:
+    Surface_Downward_LW_Radiation:
+      concept_dois:
+        - 10.5281/zenodo.25039525
+        - 10.5281/zenodo.25082292
+        - 10.5281/zenodo.25064795
+        - 10.5281/zenodo.25082298
+        - 10.5281/zenodo.25064924
+        - 10.5281/zenodo.25088378
+        - 10.5281/zenodo.25075808
+        - 10.5281/zenodo.25082403
+        - 10.5281/zenodo.25086634
+        - 10.5281/zenodo.25091586
+        - 10.5281/zenodo.25099416
+        - 10.5281/zenodo.25105896
+        - 10.5281/zenodo.25107121
+        - 10.5281/zenodo.25108128
+      annual_cache: true
 CARE_MidRes:
   variables:
     Surface_Downward_LW_Radiation:
-      concept_doi: 10.5281/zenodo.25026880
+      concept_dois:
+        - 10.5281/zenodo.25026880
+        - 10.5281/zenodo.25063585
+        - 10.5281/zenodo.25077578
+        - 10.5281/zenodo.25082580
+        - 10.5281/zenodo.25085843
+        - 10.5281/zenodo.25094317
+        - 10.5281/zenodo.25103141
       annual_cache: true
 CERES_EBAF_Ed4.2_LowRes:
   variables:
@@ -458,6 +484,18 @@ GLEAM_v4.2a_MidRes:
       concept_doi: 10.5281/zenodo.24985620
     Canopy_Evaporation:
       concept_doi: 10.5281/zenodo.25005512
+    Canopy_Transpiration:
+      concept_doi: 10.5281/zenodo.25075783
+    Soil_Evaporation:
+      concept_doi: 10.5281/zenodo.25081454
+    Open_Water_Evaporation:
+      concept_doi: 10.5281/zenodo.25081647
+    Root_Zone_Soil_Moisture:
+      concept_doi: 10.5281/zenodo.25081766
+    Surface_Soil_Moisture:
+      concept_doi: 10.5281/zenodo.25081802
+    Sensible_Heat:
+      concept_doi: 10.5281/zenodo.25081911
 GloFlux_LowRes:
   variables:
     Ecosystem_Respiration:
@@ -515,6 +553,20 @@ HOMTS_LowRes:
   variables:
     Surface_Soil_Temperature:
       concept_doi: 10.5281/zenodo.24989846
+HOMTS_MidRes:
+  variables:
+    Surface_Soil_Temperature:
+      concept_doi: 10.5281/zenodo.24991085
+    Soil_Temperature_5cm:
+      concept_doi: 10.5281/zenodo.24991085
+    Soil_Temperature_10cm:
+      concept_doi: 10.5281/zenodo.24991085
+    Soil_Temperature_15cm:
+      concept_doi: 10.5281/zenodo.24991085
+    Soil_Temperature_20cm:
+      concept_doi: 10.5281/zenodo.24991085
+    Soil_Temperature_40cm:
+      concept_doi: 10.5281/zenodo.24991085
 HSWUD_v8_MidRes:
   variables:
     Domestic_Water_Withdrawal:
@@ -582,13 +634,34 @@ MSWX_0p25_LowRes:
 MSWX_0p25_MidRes:
   variables:
     Diurnal_Max_Temperature:
-      concept_doi: 10.5281/zenodo.25026444
+      concept_dois:
+        - 10.5281/zenodo.25026444
+        - 10.5281/zenodo.25080915
     Precipitation:
       concept_doi: 10.5281/zenodo.24989268
     Surface_Specific_Humidity:
       concept_dois:
         - 10.5281/zenodo.25020089
         - 10.5281/zenodo.25026315
+    Surface_Downward_LW_Radiation:
+      concept_dois:
+        - 10.5281/zenodo.25060204
+        - 10.5281/zenodo.25082253
+    Surface_Wind_Speed:
+      concept_dois:
+        - 10.5281/zenodo.25060281
+        - 10.5281/zenodo.25082116
+        - 10.5281/zenodo.25079142
+    Surface_Air_Temperature:
+      concept_dois:
+        - 10.5281/zenodo.25082180
+        - 10.5281/zenodo.25079188
+    Diurnal_Min_Temperature:
+      concept_dois:
+        - 10.5281/zenodo.25082176
+        - 10.5281/zenodo.25079350
+    Surface_Downward_SW_Radiation:
+      concept_doi: 10.5281/zenodo.25081965
 MSWX_LowRes:
   variables:
     Surface_Downward_LW_Radiation:
@@ -618,6 +691,13 @@ Rn-Xu2022_0p25_MidRes:
   variables:
     Net_Radiation:
       concept_doi: 10.5281/zenodo.24997374
+      annual_cache: true
+Rn-Xu2022_HigRes:
+  variables:
+    Net_Radiation:
+      concept_dois:
+        - 10.5281/zenodo.25060208
+        - 10.5281/zenodo.25082043
       annual_cache: true
 Rn-Xu2022_MidRes:
   variables:

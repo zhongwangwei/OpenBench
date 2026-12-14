@@ -708,11 +708,43 @@ annual downloads by Concept DOI.
 | MSWX_0p25_MidRes (Precipitation) | 1979–2020 (daily) | [24989268](https://doi.org/10.5281/zenodo.24989268) | [1.0.0](https://doi.org/10.5281/zenodo.24989269) |
 | MSWX_0p25_MidRes (Surface_Specific_Humidity) | 1979–2019 (daily) | [25020089](https://doi.org/10.5281/zenodo.25020089) | [1.0.0](https://doi.org/10.5281/zenodo.25020090) |
 | MSWX_0p25_MidRes (Surface_Specific_Humidity) | 2020 (daily) | [25026315](https://doi.org/10.5281/zenodo.25026315) | [1.0.0](https://doi.org/10.5281/zenodo.25026316) |
+| MSWX_0p25_MidRes (Diurnal_Max_Temperature) | 1979–2018 (daily) | [25026444](https://doi.org/10.5281/zenodo.25026444) | [1.0.0](https://doi.org/10.5281/zenodo.25026445) |
+| MSWX_0p25_MidRes (Diurnal_Max_Temperature) | 2019–2020 (daily) | [25080915](https://doi.org/10.5281/zenodo.25080915) | [1.0.0](https://doi.org/10.5281/zenodo.25080916) |
+| MSWX_0p25_MidRes (Diurnal_Min_Temperature) | 1979–2018 (daily) | [25082176](https://doi.org/10.5281/zenodo.25082176) | [1.0.0](https://doi.org/10.5281/zenodo.25082177) |
+| MSWX_0p25_MidRes (Diurnal_Min_Temperature) | 2019–2020 (daily) | [25079350](https://doi.org/10.5281/zenodo.25079350) | [1.0.0](https://doi.org/10.5281/zenodo.25079351) |
+| MSWX_0p25_MidRes (Surface_Air_Temperature) | 1979–2015 (daily) | [25082180](https://doi.org/10.5281/zenodo.25082180) | [1.0.0](https://doi.org/10.5281/zenodo.25082181) |
+| MSWX_0p25_MidRes (Surface_Air_Temperature) | 2016–2020 (daily) | [25079188](https://doi.org/10.5281/zenodo.25079188) | [1.0.0](https://doi.org/10.5281/zenodo.25079189) |
+| MSWX_0p25_MidRes (Surface_Downward_LW_Radiation) | 1979–2016 (daily) | [25060204](https://doi.org/10.5281/zenodo.25060204) | [1.0.0](https://doi.org/10.5281/zenodo.25060205) |
+| MSWX_0p25_MidRes (Surface_Downward_LW_Radiation) | 2017–2020 (daily) | [25082253](https://doi.org/10.5281/zenodo.25082253) | [1.0.0](https://doi.org/10.5281/zenodo.25082254) |
+| MSWX_0p25_MidRes (Surface_Downward_SW_Radiation) | 1979–2020 (daily) | [25081965](https://doi.org/10.5281/zenodo.25081965) | [1.0.0](https://doi.org/10.5281/zenodo.25081966) |
+| MSWX_0p25_MidRes (Surface_Wind_Speed) | 1979–1998 (daily) | [25060281](https://doi.org/10.5281/zenodo.25060281) | [1.0.0](https://doi.org/10.5281/zenodo.25060282) |
+| MSWX_0p25_MidRes (Surface_Wind_Speed) | 1999–2018 (daily) | [25082116](https://doi.org/10.5281/zenodo.25082116) | [1.0.0](https://doi.org/10.5281/zenodo.25082117) |
+| MSWX_0p25_MidRes (Surface_Wind_Speed) | 2019–2020 (daily) | [25079142](https://doi.org/10.5281/zenodo.25079142) | [1.0.0](https://doi.org/10.5281/zenodo.25079143) |
 | MSWEP_0p25_MidRes (Precipitation) | 1979–2020 (daily, from January 2 in 1979) | [24990350](https://doi.org/10.5281/zenodo.24990350) | [1.0.0](https://doi.org/10.5281/zenodo.24990351) |
 | MSWEP_V280_LowRes (Precipitation) | 1979–2020 (monthly) | [24987270](https://doi.org/10.5281/zenodo.24987270) | [1.0.0](https://doi.org/10.5281/zenodo.24987271) |
 | GCOS_LowRes | June 1995–December 2023 | [24980592](https://doi.org/10.5281/zenodo.24980592) | [1.0.0](https://doi.org/10.5281/zenodo.24980593) |
 | GCOS_MidRes | June 1995–December 2023 (daily with gaps) | [24983379](https://doi.org/10.5281/zenodo.24983379) | [1.0.0](https://doi.org/10.5281/zenodo.24983380) |
 | CARE_MidRes (Surface_Downward_LW_Radiation) | 2000–2003 (hourly, native grid) | [25026880](https://doi.org/10.5281/zenodo.25026880) | [1.0.0](https://doi.org/10.5281/zenodo.25026881) |
+| CARE_MidRes (Surface_Downward_LW_Radiation) | 2004–2007 (hourly, native grid) | [25063585](https://doi.org/10.5281/zenodo.25063585) | [1.0.0](https://doi.org/10.5281/zenodo.25063586) |
+| CARE_MidRes (Surface_Downward_LW_Radiation) | 2008–2009 (hourly, native grid) | [25077578](https://doi.org/10.5281/zenodo.25077578) | [1.0.0](https://doi.org/10.5281/zenodo.25077579) |
+| CARE_MidRes (Surface_Downward_LW_Radiation) | 2010–2011 (hourly, native grid) | [25082580](https://doi.org/10.5281/zenodo.25082580) | [1.0.0](https://doi.org/10.5281/zenodo.25082581) |
+| CARE_MidRes (Surface_Downward_LW_Radiation) | 2012–2015 (hourly, native grid) | [25085843](https://doi.org/10.5281/zenodo.25085843) | [1.0.0](https://doi.org/10.5281/zenodo.25085844) |
+| CARE_MidRes (Surface_Downward_LW_Radiation) | 2016–2019 (hourly, native grid) | [25094317](https://doi.org/10.5281/zenodo.25094317) | [1.0.0](https://doi.org/10.5281/zenodo.25094318) |
+| CARE_MidRes (Surface_Downward_LW_Radiation) | 2020 (hourly, native grid) | [25103141](https://doi.org/10.5281/zenodo.25103141) | [1.0.0](https://doi.org/10.5281/zenodo.25103142) |
+| CARE_LowRes (Surface_Downward_LW_Radiation) | 2000 (hourly, cell-centered grid) | [25039525](https://doi.org/10.5281/zenodo.25039525) | [1.0.0](https://doi.org/10.5281/zenodo.25039526) |
+| CARE_LowRes (Surface_Downward_LW_Radiation) | 2001 (hourly, cell-centered grid) | [25082292](https://doi.org/10.5281/zenodo.25082292) | [1.0.0](https://doi.org/10.5281/zenodo.25082293) |
+| CARE_LowRes (Surface_Downward_LW_Radiation) | 2002 (hourly, cell-centered grid) | [25064795](https://doi.org/10.5281/zenodo.25064795) | [1.0.0](https://doi.org/10.5281/zenodo.25064796) |
+| CARE_LowRes (Surface_Downward_LW_Radiation) | 2003 (hourly, cell-centered grid) | [25082298](https://doi.org/10.5281/zenodo.25082298) | [1.0.0](https://doi.org/10.5281/zenodo.25082299) |
+| CARE_LowRes (Surface_Downward_LW_Radiation) | 2004 (hourly, cell-centered grid) | [25064924](https://doi.org/10.5281/zenodo.25064924) | [1.0.0](https://doi.org/10.5281/zenodo.25064925) |
+| CARE_LowRes (Surface_Downward_LW_Radiation) | 2005 (hourly, cell-centered grid) | [25088378](https://doi.org/10.5281/zenodo.25088378) | [1.0.0](https://doi.org/10.5281/zenodo.25088379) |
+| CARE_LowRes (Surface_Downward_LW_Radiation) | 2006–2007 (hourly, cell-centered grid) | [25075808](https://doi.org/10.5281/zenodo.25075808) | [1.0.0](https://doi.org/10.5281/zenodo.25075809) |
+| CARE_LowRes (Surface_Downward_LW_Radiation) | 2008–2009 (hourly, cell-centered grid) | [25082403](https://doi.org/10.5281/zenodo.25082403) | [1.0.0](https://doi.org/10.5281/zenodo.25082404) |
+| CARE_LowRes (Surface_Downward_LW_Radiation) | 2010–2011 (hourly, cell-centered grid) | [25086634](https://doi.org/10.5281/zenodo.25086634) | [1.0.0](https://doi.org/10.5281/zenodo.25086635) |
+| CARE_LowRes (Surface_Downward_LW_Radiation) | 2012–2013 (hourly, cell-centered grid) | [25091586](https://doi.org/10.5281/zenodo.25091586) | [1.0.0](https://doi.org/10.5281/zenodo.25091587) |
+| CARE_LowRes (Surface_Downward_LW_Radiation) | 2014–2015 (hourly, cell-centered grid) | [25099416](https://doi.org/10.5281/zenodo.25099416) | [1.0.0](https://doi.org/10.5281/zenodo.25099417) |
+| CARE_LowRes (Surface_Downward_LW_Radiation) | 2016–2017 (hourly, cell-centered grid) | [25105896](https://doi.org/10.5281/zenodo.25105896) | [1.0.0](https://doi.org/10.5281/zenodo.25105897) |
+| CARE_LowRes (Surface_Downward_LW_Radiation) | 2018–2019 (hourly, cell-centered grid) | [25107121](https://doi.org/10.5281/zenodo.25107121) | [1.0.0](https://doi.org/10.5281/zenodo.25107122) |
+| CARE_LowRes (Surface_Downward_LW_Radiation) | 2020 (hourly, cell-centered grid) | [25108128](https://doi.org/10.5281/zenodo.25108128) | [1.0.0](https://doi.org/10.5281/zenodo.25108129) |
 | CLARA_3_LowRes (Net_Radiation) | 1979–2024 (monthly) | [24989112](https://doi.org/10.5281/zenodo.24989112) | [1.0.1](https://doi.org/10.5281/zenodo.24991909) |
 | CLARA_3_LowRes (Surface_Downward_LW_Radiation) | 1979–2024 (monthly) | [24989157](https://doi.org/10.5281/zenodo.24989157) | [1.0.0](https://doi.org/10.5281/zenodo.24989158) |
 | CLARA_3_LowRes (Surface_Downward_SW_Radiation) | 1979–2024 (monthly) | [24989232](https://doi.org/10.5281/zenodo.24989232) | [1.0.0](https://doi.org/10.5281/zenodo.24989233) |
@@ -738,9 +770,17 @@ annual downloads by Concept DOI.
 | GLEAM_v4.2a_LowRes (Canopy_Transpiration) | 1980–2023 | [25015860](https://doi.org/10.5281/zenodo.25015860) | [1.0.0](https://doi.org/10.5281/zenodo.25015861) |
 | GLEAM_v4.2a_MidRes (Evapotranspiration) | 1980–2023 (daily) | [24985620](https://doi.org/10.5281/zenodo.24985620) | [1.0.0](https://doi.org/10.5281/zenodo.24985621) |
 | GLEAM_v4.2a_MidRes (Canopy_Evaporation) | 1980–2023 (daily) | [25005512](https://doi.org/10.5281/zenodo.25005512) | [1.0.0](https://doi.org/10.5281/zenodo.25005513) |
+| GLEAM_v4.2a_MidRes (Canopy_Transpiration) | 1980–2023 (daily) | [25075783](https://doi.org/10.5281/zenodo.25075783) | [1.0.0](https://doi.org/10.5281/zenodo.25075784) |
+| GLEAM_v4.2a_MidRes (Open_Water_Evaporation) | 1980–2023 (daily) | [25081647](https://doi.org/10.5281/zenodo.25081647) | [1.0.0](https://doi.org/10.5281/zenodo.25081648) |
+| GLEAM_v4.2a_MidRes (Root_Zone_Soil_Moisture) | 1980–2023 (daily) | [25081766](https://doi.org/10.5281/zenodo.25081766) | [1.0.0](https://doi.org/10.5281/zenodo.25081767) |
+| GLEAM_v4.2a_MidRes (Sensible_Heat) | 1980–2023 (daily) | [25081911](https://doi.org/10.5281/zenodo.25081911) | [1.0.0](https://doi.org/10.5281/zenodo.25081912) |
+| GLEAM_v4.2a_MidRes (Soil_Evaporation) | 1980–2023 (daily) | [25081454](https://doi.org/10.5281/zenodo.25081454) | [1.0.0](https://doi.org/10.5281/zenodo.25081455) |
+| GLEAM_v4.2a_MidRes (Surface_Soil_Moisture) | 1980–2023 (daily) | [25081802](https://doi.org/10.5281/zenodo.25081802) | [1.0.0](https://doi.org/10.5281/zenodo.25081803) |
 | GloFlux_LowRes | 2001–2023 (monthly, 0.25°) | [25004320](https://doi.org/10.5281/zenodo.25004320) | [1.0.0](https://doi.org/10.5281/zenodo.25004321) |
 | GloFlux_HigRes | 2001–2023 (monthly, native grid) | [25062161](https://doi.org/10.5281/zenodo.25062161) | [1.0.0](https://doi.org/10.5281/zenodo.25062162) |
 | Rn-Xu2022_0p25_MidRes (Net_Radiation) | 1982–2019 (daily) | [24997374](https://doi.org/10.5281/zenodo.24997374) | [1.0.0](https://doi.org/10.5281/zenodo.24997375) |
+| Rn-Xu2022_HigRes (Net_Radiation) | 1982–2002 (daily, 0.05°) | [25060208](https://doi.org/10.5281/zenodo.25060208) | [1.0.0](https://doi.org/10.5281/zenodo.25060209) |
+| Rn-Xu2022_HigRes (Net_Radiation) | 2003–2019 (daily, 0.05°) | [25082043](https://doi.org/10.5281/zenodo.25082043) | [1.0.0](https://doi.org/10.5281/zenodo.25082044) |
 | Transpiration_Li_etal2024_LowRes (Canopy_Transpiration) | 2000–2020 (daily) | [25004531](https://doi.org/10.5281/zenodo.25004531) | [1.0.0](https://doi.org/10.5281/zenodo.25004532) |
 | ET_Xu_etal_2025_0p25_MidRes (Evapotranspiration) | 1950–2024 (daily) | [24986433](https://doi.org/10.5281/zenodo.24986433) | [1.0.0](https://doi.org/10.5281/zenodo.24986434) |
 | ET_Xu_etal_2025_LowRes | 1950–2024 (monthly) | [24985563](https://doi.org/10.5281/zenodo.24985563) | [1.0.0](https://doi.org/10.5281/zenodo.24985564) |
@@ -785,6 +825,11 @@ the filenames `Precipitatation_YYYY.nc` and the mean precipitation rate in
 `mm 3h-1`. It uses conservative remapping before monthly averaging. The
 separately processed 0.25° daily grid uses nearest-neighbour remapping.
 [MSWX source and license](https://www.gloh2o.org/mswx/)
+
+For hourly CARE radiation and daily 0.05° Rn-Xu net radiation, automatic
+downloads reuse complete local years. Missing or incomplete years use a
+separate annual cache. OpenBench selects the matching volumes for each
+year and verifies the checksum after joining any split files.
 
 Both daily Xu AutoML reference names use the same annual files and work with
 `reference.zenodo: auto`. When setting its Concept DOI explicitly under
@@ -977,6 +1022,7 @@ uses the same Concept DOI for 21 model and forcing combinations.
 | CLASS_LowRes | 2003–2009 | [24985347](https://doi.org/10.5281/zenodo.24985347) | [1.0.0](https://doi.org/10.5281/zenodo.24985348) |
 | ETMonitor_LowRes (Urban_Latent_Heat_Flux) | 2001–2019 (monthly) | [24990218](https://doi.org/10.5281/zenodo.24990218) | [1.0.0](https://doi.org/10.5281/zenodo.24990219) |
 | HOMTS_LowRes (Surface_Soil_Temperature) | 1960–2017 (monthly) | [24989846](https://doi.org/10.5281/zenodo.24989846) | [1.0.0](https://doi.org/10.5281/zenodo.24989847) |
+| HOMTS_MidRes (six soil temperature depths) | 1960–2017 (daily, mainland China) | [24991085](https://doi.org/10.5281/zenodo.24991085) | [1.0.0](https://doi.org/10.5281/zenodo.24991086) |
 | MCD43A3_LowRes (Urban_Albedo) | 2001–2020 monthly climatology, timestamps in 2010 | [24990094](https://doi.org/10.5281/zenodo.24990094) | [1.0.0](https://doi.org/10.5281/zenodo.24990095) |
 | TRIMS_LowRes (Urban_Surface_Temperature) | 2000–2020 (monthly) | [24989941](https://doi.org/10.5281/zenodo.24989941) | [1.0.0](https://doi.org/10.5281/zenodo.24989942) |
 | GCP-Ensemble_LowRes | 2000–2020 | [24817453](https://doi.org/10.5281/zenodo.24817453) | [1.0.1](https://doi.org/10.5281/zenodo.24987658) |
