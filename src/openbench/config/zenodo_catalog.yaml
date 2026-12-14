@@ -746,6 +746,10 @@ SWAMPS_v3.2_LowRes:
   variables:
     Inundation_Fraction:
       concept_doi: 10.5281/zenodo.25001912
+SWAMPS_v3.2_MidRes:
+  variables:
+    Inundation_Fraction:
+      concept_doi: 10.5281/zenodo.25005749
 UpCH4_v0.4_WAD2M_LowRes:
   variables:
     Wetland_Methane_Emission:

@@ -927,6 +927,14 @@ python scripts/build_zenodo_manifest.py DATASET VARIABLE \
   --from-yaml verified-annual.yaml --split > zenodo-parts.json
 ```
 
+SWAMPS v3.2 provides monthly and daily inundation fractions. For daily
+evaluation, select SWAMPS_v3.2_MidRes and years within 2000–2020. OpenBench
+downloads the 14 parts once and verifies the assembled NetCDF. The file
+also preserves the earlier twice-monthly observations from 1992–1999.
+The [daily record](https://zenodo.org/records/25005750) lists the 19 missing
+dates. Cite the [NASA source data](https://doi.org/10.5067/SWAMPS3.2)
+and identify the OpenBench regridding when reusing this archive.
+
 The daily FLUXCOM-X-BASE MidRes archive uses one Concept DOI for gross
 primary productivity, net ecosystem exchange, evapotranspiration and
 canopy transpiration. Its files use the default annual layout and the
@@ -1023,6 +1031,7 @@ uses the same Concept DOI for 21 model and forcing combinations.
 | ETMonitor_LowRes (Urban_Latent_Heat_Flux) | 2001–2019 (monthly) | [24990218](https://doi.org/10.5281/zenodo.24990218) | [1.0.0](https://doi.org/10.5281/zenodo.24990219) |
 | HOMTS_LowRes (Surface_Soil_Temperature) | 1960–2017 (monthly) | [24989846](https://doi.org/10.5281/zenodo.24989846) | [1.0.0](https://doi.org/10.5281/zenodo.24989847) |
 | HOMTS_MidRes (six soil temperature depths) | 1960–2017 (daily, mainland China) | [24991085](https://doi.org/10.5281/zenodo.24991085) | [1.0.0](https://doi.org/10.5281/zenodo.24991086) |
+| SWAMPS_v3.2_MidRes (Inundation_Fraction) | 2000–2020 (daily, 19 missing dates) | [25005749](https://doi.org/10.5281/zenodo.25005749) | [1.0.0](https://doi.org/10.5281/zenodo.25005750) |
 | MCD43A3_LowRes (Urban_Albedo) | 2001–2020 monthly climatology, timestamps in 2010 | [24990094](https://doi.org/10.5281/zenodo.24990094) | [1.0.0](https://doi.org/10.5281/zenodo.24990095) |
 | TRIMS_LowRes (Urban_Surface_Temperature) | 2000–2020 (monthly) | [24989941](https://doi.org/10.5281/zenodo.24989941) | [1.0.0](https://doi.org/10.5281/zenodo.24989942) |
 | GCP-Ensemble_LowRes | 2000–2020 | [24817453](https://doi.org/10.5281/zenodo.24817453) | [1.0.1](https://doi.org/10.5281/zenodo.24987658) |
