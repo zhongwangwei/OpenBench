@@ -589,6 +589,10 @@ Johnson_etal_2022_LowRes:
       concept_doi: 10.5281/zenodo.24827304
     Lake_Fraction:
       concept_doi: 10.5281/zenodo.24827304
+Linetal2023_LowRes:
+  variables:
+    Leaf_Area_Index:
+      concept_doi: 10.5281/zenodo.25173127
 MCD43A3_LowRes:
   variables:
     Urban_Albedo:

@@ -785,6 +785,7 @@ annual downloads by Concept DOI.
 | ET_Xu_etal_2025_0p25_MidRes (Evapotranspiration) | 1950–2024 (daily) | [24986433](https://doi.org/10.5281/zenodo.24986433) | [1.0.0](https://doi.org/10.5281/zenodo.24986434) |
 | ET_Xu_etal_2025_LowRes | 1950–2024 (monthly) | [24985563](https://doi.org/10.5281/zenodo.24985563) | [1.0.0](https://doi.org/10.5281/zenodo.24985564) |
 | GIMMS_LAI4g_LowRes | 1982–2020 | [24827138](https://doi.org/10.5281/zenodo.24827138) | [1.0.1](https://doi.org/10.5281/zenodo.24977217) |
+| Linetal2023_LowRes (Leaf_Area_Index) | 2000–2020 (8-day, 0.25°) | [25173127](https://doi.org/10.5281/zenodo.25173127) | [1.0.0](https://doi.org/10.5281/zenodo.25173128) |
 | GDHY2019ver_LowRes (Crop_Yield_Corn) | 1981–2016 | [24986305](https://doi.org/10.5281/zenodo.24986305) | [1.0.0](https://doi.org/10.5281/zenodo.24986306) |
 | GDHY2019ver_LowRes (Crop_Yield_Rice) | 1981–2016 | [24986324](https://doi.org/10.5281/zenodo.24986324) | [1.0.0](https://doi.org/10.5281/zenodo.24986325) |
 | GDHY2019ver_LowRes (Crop_Yield_Soybean) | 1981–2016 | [24986355](https://doi.org/10.5281/zenodo.24986355) | [1.0.0](https://doi.org/10.5281/zenodo.24986356) |
@@ -926,6 +927,12 @@ builder includes the manifest in Zenodo's default 50 GB and 100-file limits.
 python scripts/build_zenodo_manifest.py DATASET VARIABLE \
   --from-yaml verified-annual.yaml --split > zenodo-parts.json
 ```
+
+Linetal2023_LowRes retains its legacy name for compatibility. It uses
+[Yuan, Dai and Li's reprocessed MODIS LAI V6](http://globalchange.bnu.edu.cn/research/laiv6)
+on a 0.25° grid. OpenBench downloads one file per requested year, with 46
+eight-day time steps per file. The [regridded archive](https://zenodo.org/records/25173128)
+is available under CC BY 4.0.
 
 SWAMPS v3.2 provides monthly and daily inundation fractions. For daily
 evaluation, select SWAMPS_v3.2_MidRes and years within 2000–2020. OpenBench
