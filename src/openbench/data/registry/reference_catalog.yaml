@@ -2037,7 +2037,7 @@ GPCPv3.2_LowRes:
     grid_res: scan
 GRADES_LowRes:
   name: GRADES_LowRes
-  description: GRADES VIC monthly mean gridded runoff (0.25°, 1979–2013, includes unfiltered model extremes)
+  description: GRADES VIC monthly mean runoff (0.25°, 1979–2013). Includes unfiltered model extremes.
   category: Water
   data_type: grid
   tim_res: Month
@@ -2054,13 +2054,14 @@ GRADES_LowRes:
       varunit: mm day-1
       sub_dir: Water/Total_Runoff/GRADES
       prefix: runoff_
+      prefix_fallback: [_zenodo_monthly_]
   _provenance:
     data_groupby: scan
     tim_res: profile
     grid_res: scan
 GRADES_MidRes:
   name: GRADES_MidRes
-  description: GRADES VIC daily gridded runoff (native 0.25°, 1979–2013, includes unfiltered model extremes)
+  description: GRADES VIC daily runoff (0.25°, 1979–2013). Includes unfiltered model extremes.
   category: Water
   data_type: grid
   tim_res: Day
@@ -2077,6 +2078,7 @@ GRADES_MidRes:
       varunit: mm day-1
       sub_dir: Water/Total_Runoff/GRADES
       prefix: runoff_
+      prefix_fallback: [_zenodo_daily_]
   _provenance:
     data_groupby: scan
     tim_res: profile
@@ -2252,7 +2254,7 @@ GRDD_Monthly:
     tim_res: nc
 GRFR_LowRes:
   name: GRFR_LowRes
-  description: GRFR reference dataset (LowRes)
+  description: GRFR VIC monthly mean runoff (0.25°, 1980–2019). Includes unfiltered model extremes.
   category: Water
   data_type: grid
   tim_res: Month
@@ -2269,6 +2271,7 @@ GRFR_LowRes:
       varname: ro
       varunit: mm day-1
       prefix: RUNOFF_
+      prefix_fallback: [_zenodo_monthly_]
       suffix: ''
   _provenance:
     data_groupby: profile
@@ -2276,7 +2279,7 @@ GRFR_LowRes:
     grid_res: scan
 GRFR_MidRes:
   name: GRFR_MidRes
-  description: GRFR reference dataset (MidRes)
+  description: GRFR VIC daily runoff (0.25°, 1979–2019). Includes unfiltered model extremes.
   category: Water
   data_type: grid
   tim_res: Day
@@ -2292,6 +2295,7 @@ GRFR_MidRes:
       varname: ro
       varunit: mm day-1
       prefix: RUNOFF_
+      prefix_fallback: [_zenodo_daily_]
       suffix: ''
   grid_res: 0.25
   _provenance:
@@ -4118,7 +4122,7 @@ Rn-Xu2022_HigRes:
     grid_res: nc
 GRFR_HigRes:
   name: GRFR_HigRes
-  description: GRFR daily runoff reference dataset (HigRes, 0.1 degree)
+  description: GRFR VIC daily runoff (0.1°, 1979–2019). Includes unfiltered model extremes.
   category: Water
   data_type: grid
   tim_res: Day

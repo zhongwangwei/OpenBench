@@ -547,10 +547,38 @@ GPCPv3.2_LowRes:
     Precipitation:
       concept_doi: 10.5281/zenodo.24824610
       annual_cache: true
+GRADES_LowRes:
+  variables:
+    Total_Runoff:
+      concept_doi: 10.5281/zenodo.25175744
+      annual_cache: true
+GRADES_MidRes:
+  variables:
+    Total_Runoff:
+      concept_doi: 10.5281/zenodo.25175749
+      annual_cache: true
 GRAiCE_LowRes:
   variables:
     Terrestrial_Water_Storage_Change:
       concept_doi: 10.5281/zenodo.24806842
+GRFR_HigRes:
+  variables:
+    Total_Runoff:
+      concept_dois:
+        - 10.5281/zenodo.25176735
+        - 10.5281/zenodo.25177563
+        - 10.5281/zenodo.25212816
+        - 10.5281/zenodo.25215043
+GRFR_LowRes:
+  variables:
+    Total_Runoff:
+      concept_doi: 10.5281/zenodo.25175742
+      annual_cache: true
+GRFR_MidRes:
+  variables:
+    Total_Runoff:
+      concept_doi: 10.5281/zenodo.25175756
+      annual_cache: true
 GRPI_v1.0_LowRes:
   variables:
     Rice_Methane_Emission:

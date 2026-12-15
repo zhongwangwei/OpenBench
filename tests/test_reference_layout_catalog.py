@@ -516,6 +516,60 @@ def test_era5land_midres_et_is_already_processed(tmp_path):
     assert reference_years(ref, mapping) == [1970, 2022]
 
 
+def test_zenodo_runoff_uses_original_values_and_chronological_volumes(tmp_path):
+    from openbench.config import load_config
+
+    single_volumes = {
+        "GRADES_LowRes": "10.5281/zenodo.25175744",
+        "GRADES_MidRes": "10.5281/zenodo.25175749",
+        "GRFR_LowRes": "10.5281/zenodo.25175742",
+        "GRFR_MidRes": "10.5281/zenodo.25175756",
+    }
+    config = {
+        "project": {"name": "runoff", "years": [2000, 2000], "tim_res": "Month", "output_dir": str(tmp_path)},
+        "evaluation": {"variables": ["Total_Runoff"]},
+        "reference": {"zenodo": "auto", "Total_Runoff": [*single_volumes, "GRFR_HigRes"]},
+        "simulation": {"example": {"model": "CoLM2024", "root_dir": str(tmp_path)}},
+    }
+    path = tmp_path / "runoff.yaml"
+    path.write_text(yaml.safe_dump(config), encoding="utf-8")
+    catalog = load_config(path).reference.zenodo
+    for dataset, doi in single_volumes.items():
+        assert catalog[dataset].variables["Total_Runoff"] == {"concept_doi": doi, "annual_cache": True}
+    assert catalog["GRFR_HigRes"].variables["Total_Runoff"]["concept_dois"] == [
+        "10.5281/zenodo.25176735",
+        "10.5281/zenodo.25177563",
+        "10.5281/zenodo.25212816",
+        "10.5281/zenodo.25215043",
+    ]
+
+
+@pytest.mark.parametrize(("family", "prefix"), [("GRADES", "runoff_"), ("GRFR", "RUNOFF_")])
+def test_zenodo_runoff_keeps_daily_and_monthly_caches_separate(tmp_path, family, prefix):
+    from openbench.config.zenodo import _annual_cache_prefix, _local_annual_inputs
+    from openbench.data.file_lookup import select_data_files
+
+    registry = registry_manager.RegistryManager(user_dir=tmp_path / "user")
+    for frequency in ("monthly", "daily"):
+        (tmp_path / f"{prefix}zenodo_{frequency}_2000.nc").touch()
+    native = tmp_path / f"{prefix}2001.nc"
+    native.touch()
+    for resolution, frequency in (("LowRes", "monthly"), ("MidRes", "daily")):
+        ref = registry.get_reference(f"{family}_{resolution}")
+        binding = ref.variables["Total_Runoff"]
+        cache = _annual_cache_prefix(binding, {"annual_cache": True})
+        assert cache == f"{prefix}zenodo_{frequency}_"
+        archive = str(tmp_path / f"{cache}2000.nc")
+        assert _local_annual_inputs(str(tmp_path), binding, [2000, 2001], cache, "year") == {
+            2000: [archive],
+            2001: [str(native)],
+        }
+        selected, _ = select_data_files(
+            str(tmp_path), binding.prefix, binding.suffix or "", 2000, prefix_fallback=binding.prefix_fallback
+        )
+        assert selected == [archive]
+
+
 def test_grfr_high_resolution_uses_existing_tenth_degree_daily_product(tmp_path):
     ref = registry_manager.RegistryManager(user_dir=tmp_path / "user").get_reference("GRFR_HigRes")
     mapping = ref.variables["Total_Runoff"]
