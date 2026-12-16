@@ -241,6 +241,7 @@ class PageRefData(BasePage):
 
         self.zenodo_auto = QCheckBox("Download missing grid data from Zenodo when running")
         self._load_zenodo_setting()
+        self.zenodo_auto.toggled.connect(self._save_zenodo_setting)
         self.content_layout.addWidget(self.zenodo_auto)
         self.availability_hint = QLabel()
         self.availability_hint.setWordWrap(True)
@@ -372,8 +373,8 @@ class PageRefData(BasePage):
 
         counts = call_responsive(lambda: reference_overview(Path(path)))
         self.data_root_input.setText(path)
-        caption = translate_text("Candidate folders", get_language_manager().language)
-        self.root_preview.setText(caption + " · " + " · ".join(f"{k} {v}" for k, v in counts.items()))
+        self.root_preview.setText("Candidate folders · " + " · ".join(f"{k} {v}" for k, v in counts.items()))
+        get_language_manager().apply(self.root_preview)
         self.root_preview.show()
 
     def _confirm_local_root(self, path):
@@ -394,7 +395,9 @@ class PageRefData(BasePage):
 
     def _scan_data_root(self):
         """Scan the data root for new reference datasets."""
-        if getattr(self, "_scan_worker", None) is not None:
+        from openbench.gui.pages._scan_worker import scan_busy
+
+        if scan_busy(self):
             return
         data_root = self.data_root_input.text().strip()
         if not data_root:
@@ -504,7 +507,14 @@ class PageRefData(BasePage):
         self._scan_worker = None
         self.btn_scan.setEnabled(True)
 
+    def hideEvent(self, event):
+        if cancel := getattr(self, "_inspection_cancel", None):
+            cancel.set()
+        super().hideEvent(event)
+
     def closeEvent(self, event):
+        if cancel := getattr(self, "_inspection_cancel", None):
+            cancel.set()
         self._finish_scan_worker(cancel=True)
         self._finish_register_worker(cancel=True)
         super().closeEvent(event)
@@ -638,10 +648,17 @@ class PageRefData(BasePage):
                 if not skipped:
                     message = "No supported reference datasets found."
                     if self.zenodo_auto is not None:
-                        message = translate_text(
-                            "No datasets found here. Enable Zenodo downloads to select supported grid datasets.",
-                            get_language_manager().language,
-                        )
+                        if not self.zenodo_auto.isEnabled():
+                            message = "No datasets found here. The project's custom Zenodo settings still apply."
+                        elif self.zenodo_auto.isChecked():
+                            message = (
+                                "No datasets found here. Zenodo downloads are enabled for supported grid datasets."
+                            )
+                        else:
+                            message = (
+                                "No datasets found here. Enable Zenodo downloads to select supported grid datasets."
+                            )
+                        message = translate_text(message, get_language_manager().language)
                     QMessageBox.information(self, "Scan Complete", message)
                 return
 
@@ -654,12 +671,9 @@ class PageRefData(BasePage):
                     return
 
                 variants = [variant for _base, _res, variant in selected]
-                from openbench.gui.pages._scan_worker import enrich_selected_variants
+                from openbench.gui.pages._scan_worker import inspect_and_register
 
-                variants = enrich_selected_variants(variants, getattr(self, "_scan_remote_context", None), self)
-                self._choose_scanned_nc_variables(variants, existing_names)
-                self._register_variants = list(variants)
-                self._start_register_worker(variants)
+                inspect_and_register(self, variants, existing_names)
             else:
                 self._refresh_registry_after_scan()
 
@@ -675,6 +689,8 @@ class PageRefData(BasePage):
         registered = {ref.name for ref in self._registry().list_references()}
         available = getattr(self, "_available_registry_names", set())
         self.registry_label.setText(f"Registered datasets found in this folder: {len(registered & available)}")
+        if isinstance(self.registry_label, QLabel):
+            get_language_manager().apply(self.registry_label)
         self.load_from_config()
 
     def _preview_reference_statuses(self, variables):
@@ -682,7 +698,9 @@ class PageRefData(BasePage):
         from openbench.data.path_guidance import reference_statuses
         from openbench.gui.config_manager import ConfigManager
 
-        hint = "Availability uses filenames for the project years. Zenodo indicates catalog support only."
+        hint = (
+            "Grid previews use filenames. Station and computed data may show Unknown because years are not verified. "
+        )
         result = {}
         try:
             config = self.controller.config
@@ -690,6 +708,11 @@ class PageRefData(BasePage):
             years = (int(general.get("syear", 2000)), int(general.get("eyear", 2020)))
             section = ConfigManager.build_reference_section(config, variables)
             kwargs = {"data_root": section.get("data_root", ""), "overrides": section.get("overrides", {})}
+            if isinstance(section.get("zenodo"), dict):
+                kwargs["zenodo"] = section["zenodo"]
+                hint += "Zenodo indicates a project mapping only."
+            else:
+                hint += "Zenodo indicates catalog support only."
             registry = self._registry()
             if self.controller.is_remote_mode():
                 # The SSH adapter keeps Qt responsive. Never probe remote paths on the desktop.
@@ -702,12 +725,12 @@ class PageRefData(BasePage):
             logger.warning("Reference preview failed: %s", exc)
             hint = "Reference preview failed. Use openbench check to verify availability."
         if getattr(self, "availability_hint", None) is not None:
-            self.availability_hint.setText(translate_text(hint, get_language_manager().language))
+            self.availability_hint.setText(hint)
+            get_language_manager().apply(self.availability_hint)
         return result or {}
 
     def _status_label(self, variable, source):
-        status = getattr(self, "_reference_statuses", {}).get(variable, {}).get(source, "Unknown")
-        return translate_text(status, get_language_manager().language)
+        return getattr(self, "_reference_statuses", {}).get(variable, {}).get(source, "Unknown")
 
     def _populate_registry_combo(self, combo, var_name):
         """Populate registry combo with available reference datasets for this variable.
@@ -716,6 +739,7 @@ class PageRefData(BasePage):
         a resolution picker dialog.
         """
         combo.clear()
+        combo.setProperty("i18n_reference_status", True)
         combo.addItem("-- Select from Registry --", None)
 
         try:
@@ -756,6 +780,7 @@ class PageRefData(BasePage):
         except Exception as exc:
             logger.warning("Registry unavailable while populating %s: %s", var_name, exc)
             combo.addItem("(Registry not available)", None)
+        get_language_manager().apply(combo)
 
     def _on_dataset_selected(self, var_name: str, combo: QComboBox):
         """Handle dataset selection from the combo box.
@@ -825,6 +850,8 @@ class PageRefData(BasePage):
             if getattr(self, "_reference_statuses", None):
                 label += f" [{self._status_label(combo.property('var_name'), source_name)}]"
             combo.addItem(label, source_name)
+            if getattr(self, "_reference_statuses", None):
+                get_language_manager().apply(combo)
             combo.setCurrentIndex(combo.count() - 1)
         finally:
             combo.blockSignals(False)
@@ -916,7 +943,10 @@ class PageRefData(BasePage):
 
         options = {}
         if getattr(self, "_reference_statuses", None):
-            options["statuses"] = {res: self._status_label(var_name, ref.name) for res, ref in variants.items()}
+            language = get_language_manager().language
+            options["statuses"] = {
+                res: translate_text(self._status_label(var_name, ref.name), language) for res, ref in variants.items()
+            }
         dlg = ResolutionPickerDialog(base_name, variants, compatible=None, parent=self, variable=var_name, **options)
         if dlg.exec():
             res = dlg.selected_resolution()
@@ -924,6 +954,14 @@ class PageRefData(BasePage):
                 # Map back to full registry name
                 return variants[res].name
         return None
+
+    def _save_zenodo_setting(self):
+        config = self.controller.config
+        if self.zenodo_auto is not None and config.get("_reference_zenodo") in (None, "auto"):
+            if self.zenodo_auto.isChecked():
+                config["_reference_zenodo"] = "auto"
+            else:
+                config.pop("_reference_zenodo", None)
 
     def _load_zenodo_setting(self):
         if self.zenodo_auto is None:
@@ -937,6 +975,7 @@ class PageRefData(BasePage):
             if custom
             else "Use local files first. Download missing files for supported references into their data directories."
         )
+        get_language_manager().apply(self.zenodo_auto)
 
     def load_from_config(self):
         """Load from config.
@@ -1260,12 +1299,7 @@ class PageRefData(BasePage):
             "_scan_root": self.data_root_input.text().strip(),
             **({"_data_root_explicit": True} if explicit_data_root else {}),
         }
-        config = self.controller.config
-        if self.zenodo_auto is not None and config.get("_reference_zenodo") in (None, "auto"):
-            if self.zenodo_auto.isChecked():
-                config["_reference_zenodo"] = "auto"
-            else:
-                config.pop("_reference_zenodo", None)
+        self._save_zenodo_setting()
         self.controller.update_section("ref_data", ref_data)
 
         # Trigger namelist sync

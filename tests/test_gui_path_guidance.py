@@ -54,7 +54,10 @@ def _reference_page(monkeypatch, registry, config):
     page.var_layout = QVBoxLayout()
     page.zenodo_auto = QCheckBox()
     page._available_registry_names = set()
-    monkeypatch.setattr(page_ref_data, "get_language_manager", lambda: SimpleNamespace(language="en"))
+    from openbench.gui.localization import LanguageManager
+
+    manager = LanguageManager(persist=False)
+    monkeypatch.setattr(page_ref_data, "get_language_manager", lambda: manager)
     return page
 
 
@@ -108,6 +111,13 @@ def test_gui_reference_preview_matches_cli_without_filtering_or_opening_files(qa
         assert f"[{status}]" in combo.itemText(index)
     assert not page.zenodo_auto.isChecked()
     assert "_reference_zenodo" not in config
+    manager = page_ref_data.get_language_manager()
+    manager.language = "zh_CN"
+    manager.apply(combo)
+    assert "[本地]" in combo.itemText(1)
+    manager.language = "en"
+    manager.apply(combo)
+    assert "[Local]" in combo.itemText(1)
     config["general"]["eyear"] = 2000
     page._rebuild_variable_groups()
     assert "[Local]" in page._var_combos[var].itemText(2)
@@ -269,3 +279,155 @@ def test_gui_remote_reference_preview_never_probes_desktop_paths(qapp, monkeypat
     page._rebuild_variable_groups()
     assert ("[Unknown]" if legacy else "[Partial + Zenodo]") in page._var_combos[var].itemText(1)
     assert ("lacks reference preview" in page.availability_hint.text()) == legacy
+
+
+@pytest.mark.parametrize("owner", ["reference", "registry"])
+@pytest.mark.parametrize("action", ["cancel", "close", "finish"])
+def test_selected_reference_inspection_guards_scan_and_registration(qapp, monkeypatch, owner, action):
+    from PySide6.QtWidgets import QProgressDialog, QPushButton, QWidget
+
+    from openbench.gui.dialogs import data_discovery
+    from openbench.gui.pages.page_registry import PageRegistry
+    from openbench.gui.widgets import _ssh_worker
+
+    is_ref = owner == "reference"
+    cls = page_ref_data.PageRefData if is_ref else PageRegistry
+    page = cls.__new__(cls)
+    QWidget.__init__(page)
+    page.btn_scan = QPushButton("Scan", page)
+    page._registry = lambda: SimpleNamespace(list_references=lambda: [])
+    page._refresh_registry_after_scan = lambda: None
+    page._scan_remote_context = None
+    selected = scanner.ScannedDataset("Found", "LowRes", "Water", "grid", "/ref", {"Runoff": "runoff"})
+    dlg = SimpleNamespace(exec=lambda: True, get_selected=lambda: [("Found", "LowRes", selected)])
+    monkeypatch.setattr(data_discovery, "DataDiscoveryDialog", lambda *_a, **_k: dlg)
+    observed = []
+    page._choose_scanned_nc_variables = lambda *_: observed.append("choose")
+    page._start_register_worker = lambda *_: observed.append("register")
+    monkeypatch.setattr(QMessageBox, "critical", lambda *_: observed.append("error"))
+
+    def inspect(_fn):
+        progress = page.findChild(QProgressDialog)
+        observed.append((page.btn_scan.isEnabled(), bool(progress and progress.isModal())))
+        if progress:
+            (page._scan_data_root if is_ref else page._scan_directory)()
+            if action == "cancel":
+                progress.canceled.emit()
+            elif action == "close":
+                page.close()
+
+    monkeypatch.setattr(_ssh_worker, "call_responsive", inspect)
+    callback = page._on_scan_data_root_finished if is_ref else page._on_scan_directory_finished
+    callback(([scanner.DatasetGroup("Found", {"LowRes": selected})], []))
+    assert observed == [(False, True)] + (["choose", "register"] if action == "finish" else [])
+    if action != "finish":
+        assert page.btn_scan.isEnabled()
+    page.close()
+
+
+def test_reference_empty_scan_preserves_toggle_and_translates_status(qapp, monkeypatch):
+    from openbench.gui.localization import LanguageManager
+    from tests.test_gui_save_preserves_fields import FakeController
+
+    manager = LanguageManager(persist=False)
+    manager.language = "zh_CN"
+    qapp._openbench_language_manager = manager
+    cls = page_ref_data.PageRefData
+    monkeypatch.setattr(cls, "_registry", lambda self: SimpleNamespace(list_references=lambda: []))
+    monkeypatch.setattr(cls, "_connect_signals", lambda *_: None)
+    monkeypatch.setattr(cls, "_clear_registry_cache", lambda *_: None)
+    controller = FakeController({})
+    controller.storage = object()
+    page = cls(controller)
+    page._scan_was_remote = True
+    notices = []
+    monkeypatch.setattr(QMessageBox, "information", lambda _p, _title, text: notices.append(text))
+    page.zenodo_auto.click()
+    assert controller.config["_reference_zenodo"] == "auto"
+    page._on_scan_data_root_finished(([], []))
+    assert page.zenodo_auto.isChecked() and "勾选" not in notices[-1] and "Zenodo" in notices[-1]
+    assert "已注册" in page.registry_label.text()
+    assert "优先" in page.zenodo_auto.toolTip()
+    page.zenodo_auto.click()
+    assert "_reference_zenodo" not in controller.config
+    page._on_scan_data_root_finished(([], []))
+    assert "勾选" in notices[-1]
+    controller.config["_reference_zenodo"] = custom = {"Example": {"record_id": 123}}
+    page._on_scan_data_root_finished(([], []))
+    assert not page.zenodo_auto.isEnabled() and "自定义" in notices[-1]
+    assert controller.config["_reference_zenodo"] == custom
+    manager.language = "en"
+    manager.apply(page)
+    assert "Registered datasets" in page.registry_label.text()
+    assert "custom Zenodo" in page.zenodo_auto.toolTip()
+    page.close()
+
+
+def test_reference_preview_uses_project_download_mapping(qapp, monkeypatch, tmp_path):
+    from openbench.data.registry.schema import ReferenceDataset, VariableMapping
+
+    var = "Precipitation"
+    refs = [
+        ReferenceDataset(
+            name,
+            "",
+            "Water",
+            "grid",
+            "Month",
+            "Year",
+            0,
+            [2000, 2001],
+            {var: VariableMapping(varname="p", varunit="mm", prefix="p_")},
+            root_dir=str(tmp_path / name),
+        )
+        for name in ("Bundled", "Custom", "Pinned", "Incomplete")
+    ]
+    registry = SimpleNamespace(references_for_variable=lambda _: refs)
+    catalog = {"Bundled": SimpleNamespace(variables={var: {"concept_doi": "10.5281/zenodo.123"}})}
+    monkeypatch.setattr("openbench.config.loader.load_zenodo_catalog", lambda: catalog)
+    files = {year: {"filename": f"p_{year}.nc", "size": 1, "sha256": "a" * 64} for year in [2000, 2001]}
+    custom = {
+        "Custom": {"variables": {var: {"concept_doi": "10.5281/zenodo.123"}}},
+        "Pinned": {"record_id": 123, "years": files},
+        "Incomplete": {"record_id": 123, "years": {2000: files[2000]}},
+    }
+    config = {"general": {"syear": 2000, "eyear": 2001}, "_reference_zenodo": custom}
+    page = _reference_page(monkeypatch, registry, config)
+    assert page._preview_reference_statuses([var])[var] == {
+        "Bundled": "Unavailable",
+        "Custom": "Zenodo",
+        "Pinned": "Zenodo",
+        "Incomplete": "Unavailable",
+    }
+    (tmp_path / "Incomplete").mkdir()
+    (tmp_path / "Incomplete" / "p_2001.nc").touch()
+    assert page._preview_reference_statuses([var])[var]["Incomplete"] == "Partial + Zenodo"
+    config["_reference_zenodo"] = "auto"
+    assert page._preview_reference_statuses([var])[var]["Bundled"] == "Zenodo"
+
+
+def test_reference_preview_rejects_incompatible_resolution_without_catalog_grid(tmp_path, monkeypatch):
+    from openbench.data.path_guidance import reference_statuses
+    from openbench.data.registry import RegistryManager
+
+    monkeypatch.setenv("OPENBENCH_REF_ROOT", str(tmp_path))
+    registry = RegistryManager(user_dir=tmp_path / "user")
+    var, name = "Net_Radiation", "CLARA_3_LowRes"
+    assert reference_statuses(registry, [var], (2000, 2000))[var][name] == "Zenodo"
+    for override in [{"grid_res": 1.0}, {"variables": {var: {"grid_res": 1.0}}}]:
+        assert reference_statuses(registry, [var], (2000, 2000), overrides={name: override})[var][name] == "Unavailable"
+
+
+@pytest.mark.parametrize("filename,expected", [("rain.nc", "Zenodo"), ("other.nc", "Unavailable")])
+def test_custom_single_file_must_match_reference_layout(tmp_path, filename, expected):
+    from openbench.data.path_guidance import reference_statuses
+    from openbench.data.registry.schema import ReferenceDataset, VariableMapping
+
+    var = "Precipitation"
+    mapping = VariableMapping(varname="p", varunit="mm", prefix="rain")
+    ref = ReferenceDataset(
+        "Rain", "", "Water", "grid", "Month", "Single", 0, [2000, 2001], {var: mapping}, root_dir=str(tmp_path / "refs")
+    )
+    registry = SimpleNamespace(references_for_variable=lambda _: [ref])
+    config = {"Rain": {"record_id": 123, "filename": filename, "size": 1, "sha256": "a" * 64}}
+    assert reference_statuses(registry, [var], (2000, 2001), zenodo=config)[var]["Rain"] == expected

@@ -1292,3 +1292,29 @@ def test_save_water_alias_sources_preserve_native_fields(monkeypatch, old, canon
     assert saved["source_configs"]["CaseA"]["general"]["root_dir"] == f"/sim/{old}"
     if availability == "override":
         assert saved["source_configs"]["CaseA"]["variables"] == {canonical: native}
+
+
+def test_remote_legacy_preview_keeps_readable_folders_on_permission_error(tmp_path, monkeypatch):
+    import os
+
+    from openbench.data import sim_scanner
+
+    monkeypatch.setattr("openbench.gui.remote_python.run_remote_python_json", _execute_remote_preview)
+    monkeypatch.delattr(sim_scanner, "scan_simulation_roots")
+    blocked = tmp_path / "A"
+    blocked.mkdir()
+    history = tmp_path / "B" / "history"
+    history.mkdir(parents=True)
+    (history / "run_2001.nc").touch()
+    original = os.scandir
+
+    def scandir(path):
+        if path == blocked:
+            raise PermissionError("denied")
+        return original(path)
+
+    monkeypatch.setattr(os, "scandir", scandir)
+    cases, meta = page_sim_data.scan_simulation_cases_remote(object(), str(tmp_path))
+    assert [case[0] for case in cases] == ["B"]
+    assert meta["__scan__"]["truncated"]
+    assert "unreadable" in page_sim_data._scan_summary({}, meta, [], None, "en").lower()

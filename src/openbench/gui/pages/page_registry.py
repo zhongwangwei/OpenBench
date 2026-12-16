@@ -673,9 +673,9 @@ class PageRegistry(BasePage):
         btn_new_ds.clicked.connect(self._new_dataset)
         btn_row.addWidget(btn_new_ds)
 
-        btn_scan = QPushButton("Scan Directory")
-        btn_scan.clicked.connect(self._scan_directory)
-        btn_row.addWidget(btn_scan)
+        self.btn_scan = QPushButton("Scan Directory")
+        self.btn_scan.clicked.connect(self._scan_directory)
+        btn_row.addWidget(self.btn_scan)
 
         btn_del_ds = QPushButton("Delete")
         btn_del_ds.clicked.connect(self._delete_dataset)
@@ -966,7 +966,9 @@ class PageRegistry(BasePage):
         _forget_current_item(self.dataset_list)
 
     def _scan_directory(self):
-        if getattr(self, "_scan_worker", None) is not None:
+        from openbench.gui.pages._scan_worker import scan_busy
+
+        if scan_busy(self):
             return
         path = browse_directory(self.controller, self, "Select Directory to Scan")
         if not path:
@@ -1018,7 +1020,14 @@ class PageRegistry(BasePage):
         self._scan_progress = None
         self._scan_worker = None
 
+    def hideEvent(self, event):
+        if cancel := getattr(self, "_inspection_cancel", None):
+            cancel.set()
+        super().hideEvent(event)
+
     def closeEvent(self, event):
+        if cancel := getattr(self, "_inspection_cancel", None):
+            cancel.set()
         self._finish_scan_worker(cancel=True)
         self._finish_register_worker(cancel=True)
         super().closeEvent(event)
@@ -1044,6 +1053,8 @@ class PageRegistry(BasePage):
                 detach_worker(worker, _DETACHED_SCAN_WORKERS)
         self._register_progress = None
         self._register_worker = None
+        if getattr(self, "btn_scan", None) is not None:
+            self.btn_scan.setEnabled(True)
 
     def _choose_scanned_nc_variables(self, variants, existing_names: set[str]) -> None:
         registry = self._registry()
@@ -1154,13 +1165,9 @@ class PageRegistry(BasePage):
             if not selected:
                 return
             variants = [variant for _base, _res, variant in selected]
-            from openbench.gui.pages._scan_worker import enrich_selected_variants
+            from openbench.gui.pages._scan_worker import inspect_and_register
 
-            variants = enrich_selected_variants(variants, getattr(self, "_scan_remote_context", None), self)
-            self._choose_scanned_nc_variables(variants, existing_names)
-
-            self._register_variants = list(variants)
-            self._start_register_worker(variants)
+            inspect_and_register(self, variants, existing_names)
         except InterruptedError:
             return
         except Exception as exc:

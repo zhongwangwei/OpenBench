@@ -557,7 +557,8 @@ def test_remote_ref_page_preserves_saved_config_when_registry_is_offline(monkeyp
 
 
 @pytest.mark.parametrize("legacy", [False, True])
-def test_remote_reference_statuses_are_batched_and_stay_on_target(monkeypatch, legacy):
+@pytest.mark.parametrize("custom", [False, True])
+def test_remote_reference_statuses_are_batched_and_stay_on_target(monkeypatch, legacy, custom):
     import io
     from contextlib import redirect_stdout
 
@@ -578,7 +579,12 @@ def test_remote_reference_statuses_are_batched_and_stay_on_target(monkeypatch, l
     target_registry = object()
     monkeypatch.setattr(manager, "get_registry", lambda: target_registry)
 
-    def preview(target, **kwargs):
+    options = (
+        {"zenodo": {"Rain": {"variables": {"Precipitation": {"concept_doi": "10.5281/zenodo.1234"}}}}} if custom else {}
+    )
+
+    def preview(target, *, zenodo=None, **kwargs):
+        assert zenodo == options.get("zenodo")
         assert target is target_registry
         assert kwargs == dict(variables=variables, years=[2000, 2002], data_root=root, overrides=overrides)
         return expected
@@ -591,12 +597,14 @@ def test_remote_reference_statuses_are_batched_and_stay_on_target(monkeypatch, l
         return json.loads(output.getvalue())
 
     monkeypatch.setattr(remote_python, "run_remote_python_json", execute)
-    if legacy:
+    if legacy and custom:
+        monkeypatch.setattr(path_guidance, "reference_statuses", lambda *a, **k: pytest.fail("incompatible server"))
+    elif legacy:
         monkeypatch.delattr(path_guidance, "reference_statuses")
     else:
         monkeypatch.setattr(path_guidance, "reference_statuses", preview)
 
-    result = registry.reference_statuses(variables, (2000, 2002), data_root=root, overrides=overrides)
+    result = registry.reference_statuses(variables, (2000, 2002), data_root=root, overrides=overrides, **options)
     assert result == (None if legacy else expected)
     assert len(requests) == 1
     ssh.identity = ("direct", "other-target", 22)

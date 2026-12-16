@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import dataclasses
 import json
+from contextlib import contextmanager
+from threading import Event
 
 from PySide6.QtCore import QThread, Signal
 
@@ -340,6 +342,72 @@ print(json.dumps({{"groups": payload, "skipped": [dataclasses.asdict(item) for i
     return groups
 
 
+def scan_busy(page) -> bool:
+    return any(
+        getattr(page, attr, None) is not None for attr in ("_scan_worker", "_inspection_cancel", "_register_worker")
+    )
+
+
+def inspect_and_register(page, variants, existing_names):
+    """Keep the scan locked across nested dialogs and metadata reads."""
+    from shiboken6 import isValid
+
+    cancel = page._inspection_cancel = Event()
+    button = getattr(page, "btn_scan", None)
+    if button is not None:
+        button.setEnabled(False)
+    try:
+        variants = enrich_selected_variants(variants, getattr(page, "_scan_remote_context", None), page)
+        if cancel.is_set():
+            return
+        page._choose_scanned_nc_variables(variants, existing_names)
+        if cancel.is_set():
+            return
+        page._register_variants = list(variants)
+        page._start_register_worker(variants)
+    except InterruptedError:
+        return
+    finally:
+        page._inspection_cancel = None
+        if button is not None and isValid(button) and not scan_busy(page):
+            button.setEnabled(True)
+
+
+@contextmanager
+def _inspection_progress(parent):
+    """Run both local and remote inspection under the same cancellation rules."""
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QProgressDialog
+    from shiboken6 import isValid
+
+    cancel = getattr(parent, "_inspection_cancel", None) or Event()
+    progress = None
+    if parent is not None:
+        progress = QProgressDialog("Inspecting selected reference datasets...", "Cancel", 0, 0, parent)
+        progress.setWindowTitle("Inspecting")
+        progress.setWindowModality(Qt.WindowModal)
+        progress.setMinimumDuration(0)
+        progress.canceled.connect(cancel.set)
+        progress.show()
+    try:
+        yield cancel.is_set
+        if progress is not None and (not isValid(progress) or progress.wasCanceled()):
+            cancel.set()
+        if cancel.is_set():
+            raise InterruptedError("Cancelled")
+    except Exception as exc:
+        if cancel.is_set() or not isValid(parent):
+            raise InterruptedError("Cancelled") from exc
+        raise
+    finally:
+        if progress is not None and isValid(progress):
+            # QProgressDialog.close() also emits canceled on a successful read.
+            if hasattr(progress.canceled, "disconnect"):
+                progress.canceled.disconnect(cancel.set)
+            progress.close()
+            progress.deleteLater()
+
+
 def enrich_selected_remote_variants(
     ssh_manager,
     data_root: str,
@@ -355,25 +423,7 @@ def enrich_selected_remote_variants(
     refresh_names = {variant.registry_name for variant in variants}
     if not refresh_names:
         return variants
-    progress = None
-    if parent is not None:
-        from PySide6.QtCore import Qt
-        from PySide6.QtWidgets import QProgressDialog
-
-        import threading
-
-        progress = QProgressDialog("Inspecting selected reference datasets...", "Cancel", 0, 0, parent)
-        progress.setWindowTitle("Inspecting")
-        progress.setWindowModality(Qt.WindowModal)
-        progress.setMinimumDuration(0)
-        cancel_event = threading.Event()
-        canceled = getattr(progress, "canceled", None)
-        if canceled is not None and hasattr(canceled, "connect"):
-            canceled.connect(cancel_event.set)
-        progress.show()
-    else:
-        cancel_event = None
-    try:
+    with _inspection_progress(parent) as should_abort:
         groups = scan_reference_datasets_remote(
             ssh_manager,
             data_root,
@@ -383,18 +433,8 @@ def enrich_selected_remote_variants(
             openbench_source_path=openbench_source_path,
             only_names=refresh_names,
             selected_variants=variants,
-            should_abort=cancel_event.is_set if cancel_event is not None else None,
+            should_abort=should_abort if parent is not None else None,
         )
-        if cancel_event is not None and cancel_event.is_set():
-            raise InterruptedError("Cancelled")
-    except Exception as exc:
-        if cancel_event is not None and cancel_event.is_set():
-            raise InterruptedError("Cancelled") from exc
-        raise
-    finally:
-        if progress is not None:
-            progress.close()
-            progress.deleteLater()
     refreshed = {variant.registry_name: variant for group in groups for variant in group.variants.values()}
     missing = refresh_names - set(refreshed)
     if missing:
@@ -410,23 +450,28 @@ def enrich_selected_variants(variants, remote_context, parent):
 
     from openbench.gui.widgets._ssh_worker import call_responsive
 
-    call_responsive(lambda: enrich_local_variant_metadata(variants))
+    with _inspection_progress(parent) as should_abort:
+        call_responsive(lambda: enrich_local_variant_metadata(variants, should_abort=should_abort))
     return variants
 
 
-def enrich_local_variant_metadata(variants) -> None:
+def enrich_local_variant_metadata(variants, *, should_abort) -> None:
     """Inspect only selected local datasets before showing the variable picker."""
     from openbench.data.registry import scanner as scanner_module
 
     for variant in variants:
         inspections = dict(getattr(variant, "nc_inspections", None) or {})
         for var_name, sub_dir in variant.variables.items():
+            if should_abort():
+                return
             if var_name in inspections:
                 continue
             dataset_path = scanner_module._expand_path(variant.root_dir) / sub_dir
             if dataset_path.is_dir():
                 file_glob = getattr(variant, "file_globs", {}).get(var_name)
                 inspections[var_name] = scanner_module._inspect_nc_file(dataset_path, file_glob=file_glob)
+        if should_abort():
+            return
         variant.nc_inspections = inspections
         if not getattr(variant, "detected_data_groupby", ""):
             variant.detected_data_groupby = scanner_module._detect_data_groupby(variant)

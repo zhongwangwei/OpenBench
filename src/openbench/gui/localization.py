@@ -10,6 +10,7 @@ from PySide6.QtCore import QEvent, QObject, Qt, Signal
 from PySide6.QtWidgets import (
     QAbstractButton,
     QApplication,
+    QComboBox,
     QGroupBox,
     QLabel,
     QLineEdit,
@@ -224,8 +225,13 @@ ZH_CN = {
     "Partial": "部分年份有数据",
     "Partial + Zenodo": "部分年份有数据 + Zenodo",
     "Unavailable": "不可用",
-    "Availability uses filenames for the project years. Zenodo indicates catalog support only.": (
-        "可用性按项目年份和文件名初步判断。Zenodo 表示清单支持下载，尚未核实在线年份。"
+    "Grid previews use filenames. Station and computed data may show Unknown because years are not verified. "
+    "Zenodo indicates catalog support only.": (
+        "格点数据按文件名预览。站点数据和计算变量未核实年份，可能显示未知。Zenodo 仅表示内置清单支持下载。"
+    ),
+    "Grid previews use filenames. Station and computed data may show Unknown because years are not verified. "
+    "Zenodo indicates a project mapping only.": (
+        "格点数据按文件名预览。站点数据和计算变量未核实年份，可能显示未知。Zenodo 仅表示项目已配置下载来源。"
     ),
     "Remote OpenBench lacks reference preview. Availability is unknown.": (
         "远端 OpenBench 不支持参考数据预览，可用性未知。"
@@ -239,7 +245,19 @@ ZH_CN = {
     "Preview limit reached. Narrow the simulation root for more results.": (
         "已达到预览上限，请选择更具体的模拟目录查看更多结果。"
     ),
-    "Variables not inspected": "未检查变量",
+    "Some directories were unreadable. Check permissions before using this preview.": (
+        "部分目录无法读取，请先检查访问权限再使用预览结果。"
+    ),
+    "No NetCDF simulation cases found under:": "以下目录未发现 NetCDF 模拟案例",
+    "No Cases Found": "未发现模拟案例",
+    "Scanned root:": "扫描根目录",
+    "The selected remote root does not exist.": "所选的远程根目录不存在。",
+    "No datasets found here. The project's custom Zenodo settings still apply.": (
+        "此目录中未发现数据集。项目的自定义 Zenodo 配置仍然有效。"
+    ),
+    "No datasets found here. Zenodo downloads are enabled for supported grid datasets.": (
+        "此目录中未发现数据集。已为支持的格点数据集启用 Zenodo 下载。"
+    ),
     "Reference Scan Root": "参考数据扫描根目录",
     "Directory to scan for reference datasets (e.g., /Volumes/work/Reference)": "用于扫描参考数据集的目录（例如 /Volumes/work/Reference）",
     "Browse": "浏览",
@@ -450,6 +468,18 @@ def translate_text(text: str, language: str = ENGLISH) -> str:
     if match:
         suffix = f" / {match.group(2)}" if match.group(2) else ""
         return f"已选择：{match.group(1)}{suffix}"
+    if text.startswith("Candidate folders · "):
+        return ZH_CN["Candidate folders"] + text[len("Candidate folders") :]
+    match = re.fullmatch(r"Found <b>(\d+)</b> cases\. Variables not inspected\.", text)
+    if match:
+        return f"发现 <b>{match.group(1)}</b> 个案例。未检查变量。"
+    match = re.fullmatch(
+        r"Found <b>(\d+)</b> cases with <b>(\d+)</b> NC variables\.(?:\n| <span style='color:orange'>(No model auto-detected\.)</span>)?",
+        text,
+    )
+    if match:
+        warning = "<span style='color:orange'>未自动识别模型。</span>" if match.group(3) else ""
+        return f"发现 <b>{match.group(1)}</b> 个案例，共 <b>{match.group(2)}</b> 个 NetCDF 变量。{warning}"
     match = re.fullmatch(r"Registered datasets found in this folder: (\d+)", text)
     if match:
         return f"此目录中已注册的数据集数量为 {match.group(1)}"
@@ -537,6 +567,22 @@ class LanguageManager(QObject):
         elif isinstance(widget, QGroupBox):
             self._translate_property(widget, "title", widget.title, widget.setTitle)
 
+        if isinstance(widget, QComboBox) and widget.property("i18n_reference_status"):
+            # Store English labels with the items so repopulating a combo cannot
+            # mix up translations or alter its selected dataset.
+            source_role = int(Qt.UserRole) + 100
+            for index in range(widget.count()):
+                source = widget.itemData(index, source_role)
+                if source is None:
+                    source = widget.itemText(index)
+                    widget.setItemData(index, source, source_role)
+                label = re.sub(
+                    r"\[(Local|Partial|Partial \+ Zenodo|Unknown|Unavailable)\]",
+                    lambda match: "[" + translate_text(match.group(1), self.language) + "]",
+                    source,
+                )
+                if widget.itemText(index) != label:
+                    widget.setItemText(index, label)
         if isinstance(widget, QLineEdit):
             self._translate_property(widget, "placeholder", widget.placeholderText, widget.setPlaceholderText)
         if isinstance(widget, QTabWidget):

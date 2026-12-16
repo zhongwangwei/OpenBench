@@ -145,3 +145,24 @@ def test_sidebar_stays_aligned_with_nav_under_theme(qapp):
             window.deleteLater()
         qapp.setStyleSheet(old_stylesheet)
         qapp.processEvents()
+
+
+def test_scan_summary_and_folder_counts_switch_languages(qapp):
+    from PySide6.QtWidgets import QLabel
+
+    from openbench.gui.dialogs.scan_confirm import ScanConfirmDialog
+
+    manager = LanguageManager(persist=False)
+    manager.language = CHINESE
+    qapp._openbench_language_manager = manager
+    dialog = ScanConfirmDialog([("Case", "/tmp", "")], ["Model"], "", "", None)
+    preview = QLabel("Candidate folders · Station 3", dialog)
+    manager.apply(dialog)
+    summary = next(label for label in dialog.findChildren(QLabel) if "<b>1</b>" in label.text())
+    assert "未检查变量" in summary.text() and "Found" not in summary.text()
+    assert preview.text() == "候选数据集目录数 · Station 3"
+    manager.language = ENGLISH
+    manager.apply(dialog)
+    assert "Variables not inspected" in summary.text()
+    assert preview.text() == "Candidate folders · Station 3"
+    dialog.close()

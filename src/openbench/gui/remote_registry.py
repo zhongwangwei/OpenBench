@@ -273,11 +273,15 @@ class RemoteRegistrySnapshot:
             if key in self._references
         ]
 
-    def reference_statuses(self, variables, years, *, data_root="", overrides=None):
+    def reference_statuses(self, variables, years, *, data_root="", overrides=None, zenodo=None):
         """Check paths on the selected server in one call, never on the desktop."""
         self._ensure_current_target()
-        request = json.dumps(dict(variables=variables, years=years, data_root=data_root, overrides=overrides))
+        params = dict(variables=variables, years=years, data_root=data_root, overrides=overrides)
+        if zenodo is not None:
+            params["zenodo"] = zenodo
+        request = json.dumps(params)
         script = f"""
+import inspect
 import json
 from importlib import import_module
 try:
@@ -287,11 +291,12 @@ except ModuleNotFoundError as exc:
         raise
     guidance = None
 reference_statuses = getattr(guidance, "reference_statuses", None)
-if reference_statuses is None:
+request = json.loads({request!r})
+if reference_statuses is None or ("zenodo" in request and "zenodo" not in inspect.signature(reference_statuses).parameters):
     print("null")
 else:
     from openbench.data.registry.manager import get_registry
-    print(json.dumps(reference_statuses(get_registry(), **json.loads({request!r}))))
+    print(json.dumps(reference_statuses(get_registry(), **request)))
 """
         result = _remote_json(self._controller, script)
         self._ensure_current_target()

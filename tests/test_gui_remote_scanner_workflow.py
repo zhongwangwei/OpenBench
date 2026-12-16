@@ -1219,6 +1219,10 @@ class FakeSignal:
 class FakeProgress:
     def __init__(self, *args, **kwargs):
         self.closed = False
+        self.canceled = FakeSignal()
+
+    def wasCanceled(self):
+        return False
 
     def setWindowTitle(self, value):
         pass
@@ -1719,6 +1723,7 @@ def test_ref_scan_registers_selected_datasets_in_worker(monkeypatch):
     monkeypatch.setattr("openbench.data.registry.manager.get_registry", lambda: registry)
     monkeypatch.setattr("openbench.gui.dialogs.data_discovery.DataDiscoveryDialog", FakeDialog)
     monkeypatch.setattr("openbench.gui.dialogs.data_discovery.choose_nc_variable", lambda *args: "runoff")
+    monkeypatch.setattr("PySide6.QtWidgets.QProgressDialog", FakeProgress)
     monkeypatch.setattr("openbench.gui.pages._scan_worker.RegisterScannedDatasetsWorker", FakeRegisterWorker)
     monkeypatch.setattr(page_ref_data, "QProgressDialog", FakeProgress)
 
@@ -1900,6 +1905,7 @@ def test_registry_scan_registers_selected_datasets_in_worker(monkeypatch):
     monkeypatch.setattr(page_registry, "_get_registry", lambda: registry)
     monkeypatch.setattr("openbench.gui.dialogs.data_discovery.DataDiscoveryDialog", FakeDialog)
     monkeypatch.setattr("openbench.gui.dialogs.data_discovery.choose_nc_variable", lambda *args: "runoff")
+    monkeypatch.setattr("PySide6.QtWidgets.QProgressDialog", FakeProgress)
     monkeypatch.setattr("openbench.gui.pages._scan_worker.RegisterScannedDatasetsWorker", FakeRegisterWorker)
     monkeypatch.setattr(page_registry, "QProgressDialog", FakeProgress)
 

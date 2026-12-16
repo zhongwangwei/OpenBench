@@ -26,7 +26,7 @@ from PySide6.QtWidgets import (
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QGuiApplication
 
-from openbench.gui.localization import get_language_manager, translate_text
+from openbench.gui.localization import get_language_manager
 
 
 class ScanConfirmDialog(QDialog):
@@ -56,8 +56,7 @@ class ScanConfirmDialog(QDialog):
 
         detected_models = {model for model in self._case_models.values() if model}
         if nc_var_count is None:
-            detail = translate_text("Variables not inspected", get_language_manager().language)
-            summary = QLabel(f"Found <b>{len(discovered)}</b> cases. {detail}.")
+            summary = QLabel(f"Found <b>{len(discovered)}</b> cases. Variables not inspected.")
         elif auto_model or detected_models:
             summary = QLabel(f"Found <b>{len(discovered)}</b> cases with <b>{nc_var_count}</b> NC variables.\n")
         else:
@@ -66,6 +65,7 @@ class ScanConfirmDialog(QDialog):
                 f"<b>{nc_var_count}</b> NC variables. "
                 f"<span style='color:orange'>No model auto-detected.</span>"
             )
+        get_language_manager().apply(summary)
         summary.setWordWrap(True)
         layout.addWidget(summary)
 

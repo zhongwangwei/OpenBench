@@ -236,6 +236,15 @@ def _remote_detect_prefix(ssh_manager, case_dir: str) -> str:
 
 _REMOTE_PREVIEW_FILES = 2048
 _REMOTE_PREVIEW_LIMIT_MESSAGE = "Preview limit reached. Narrow the simulation root for more results."
+_REMOTE_PREVIEW_UNREADABLE = "Some directories were unreadable. Check permissions before using this preview."
+
+
+def _preview_warning(diagnostics, language):
+    if diagnostics.get("unreadable"):
+        return translate_text(_REMOTE_PREVIEW_UNREADABLE, language)
+    if diagnostics.get("truncated"):
+        return translate_text(_REMOTE_PREVIEW_LIMIT_MESSAGE, language)
+    return ""
 
 
 def _filename_preview_cases(root, directories):
@@ -339,6 +348,7 @@ stations = {json.dumps(stations or [])}
 result = None
 directories = {{}}
 truncated = False
+unreadable = False
 if stations:
     from openbench.data.sim_scanner import SimulationCase, SimulationScanResult, materialize_station_cases
 
@@ -360,23 +370,26 @@ else:
             break
         folder, depth = stack.pop()
         children, files = [], []
-        with os.scandir(folder) as entries:
-            for entry in entries:
-                if remaining <= 0 or len(files) >= {_REMOTE_PREVIEW_FILES}:
-                    truncated = True
-                    break
-                remaining -= 1
-                if entry.name.startswith("."):
-                    continue
-                if entry.is_dir(follow_symlinks=False):
-                    if any(fnmatch(entry.name.lower(), pattern) for pattern in excluded):
-                        continue
-                    if depth < {DEFAULT_CASE_DEPTH}:
-                        children.append((Path(entry.path), depth + 1))
-                    else:
+        try:
+            with os.scandir(folder) as entries:
+                for entry in entries:
+                    if remaining <= 0 or len(files) >= {_REMOTE_PREVIEW_FILES}:
                         truncated = True
-                elif entry.name.endswith({NC_SUFFIXES!r}) and entry.is_file():
-                    files.append(entry.name)
+                        break
+                    remaining -= 1
+                    if entry.name.startswith("."):
+                        continue
+                    if entry.is_dir(follow_symlinks=False):
+                        if any(fnmatch(entry.name.lower(), pattern) for pattern in excluded):
+                            continue
+                        if depth < {DEFAULT_CASE_DEPTH}:
+                            children.append((Path(entry.path), depth + 1))
+                        else:
+                            truncated = True
+                    elif entry.name.endswith({NC_SUFFIXES!r}) and entry.is_file():
+                        files.append(entry.name)
+        except OSError:
+            truncated = unreadable = True
         if files:
             directories[folder.as_posix()] = sorted(files)
         stack.extend(sorted(children, reverse=True))
@@ -410,6 +423,7 @@ print(json.dumps({{
     "diagnostics": {{
         "filename_only": result is None,
         "truncated": truncated,
+        "unreadable": unreadable,
         "python": sys.executable,
         "openbench_module": str(Path(module_file).resolve()) if module_file else "",
         "root": Path(root).expanduser().as_posix(),
@@ -549,8 +563,8 @@ def _scan_summary(case_models, case_meta, variables, registry, language):
                 language,
             )
         )
-    if diagnostics.get("truncated"):
-        lines.append(translate_text(_REMOTE_PREVIEW_LIMIT_MESSAGE, language))
+    if warning := _preview_warning(diagnostics, language):
+        lines.append(warning)
     for label, model in case_models.items():
         meta = case_meta.get(label, {})
         years = meta.get("years")
@@ -968,19 +982,21 @@ class PageSimData(BasePage):
             return
 
         if not discovered:
-            message = f"No NetCDF simulation cases found under:\n{root}"
+            language = get_language_manager().language
+            message = translate_text("No NetCDF simulation cases found under:", language) + f"\n{root}"
             diagnostics = case_meta.get("__scan__", {})
-            if diagnostics.get("truncated"):
-                message += "\n" + translate_text(_REMOTE_PREVIEW_LIMIT_MESSAGE, get_language_manager().language)
+            if warning := _preview_warning(diagnostics, language):
+                message += "\n" + warning
             if diagnostics:
+                unknown = translate_text("Unknown", language)
                 message += (
-                    f"\n\nPython: {diagnostics.get('python') or 'unknown'}"
-                    f"\nOpenBench: {diagnostics.get('openbench_module') or 'unknown'}"
-                    f"\nScanned root: {diagnostics.get('root') or root}"
+                    f"\n\nPython: {diagnostics.get('python') or unknown}"
+                    f"\nOpenBench: {diagnostics.get('openbench_module') or unknown}"
+                    f"\n{translate_text('Scanned root:', language)} {diagnostics.get('root') or root}"
                 )
                 if diagnostics.get("root_exists") is False:
-                    message += "\nThe selected remote root does not exist."
-            QMessageBox.information(self, "No Cases Found", message)
+                    message += "\n" + translate_text("The selected remote root does not exist.", language)
+            QMessageBox.information(self, translate_text("No Cases Found", language), message)
             return
 
         self._model_names = PageSimData._registry_model_names(self)
