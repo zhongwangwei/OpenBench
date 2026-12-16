@@ -5,7 +5,7 @@
 [![PyPI version](https://img.shields.io/pypi/v/colm-openbench)](https://pypi.org/project/colm-openbench/)
 [![Python versions](https://img.shields.io/pypi/pyversions/colm-openbench)](https://pypi.org/project/colm-openbench/)
 [![License](https://img.shields.io/badge/license-MIT%20%2B%20third--party-green)](LICENSE)
-[![User's Guide](https://img.shields.io/badge/docs-User's%20Guide%20(PDF)-blue)](docs/manual/OpenBench_UsersGuide_EN.pdf)
+[![User's Guide](https://img.shields.io/badge/docs-User's%20Guide%20(PDF)-blue)](https://github.com/CoLM-SYSU/OpenBench/blob/main/docs/manual/OpenBench_UsersGuide_EN.pdf)
 
 OpenBench is a fully automated, cross-platform framework for benchmarking land
 surface models (LSMs) against curated reference datasets. From a single YAML
@@ -236,7 +236,8 @@ For **Simulation**, enter a parent of several cases, a single case or its
 for manual entry. Choose cases by number or name. The quick scan uses file
 names, up to three sample headers per case and up to nine latitude values
 per sampled grid to estimate spacing from a one-dimensional coordinate.
-It reads no model fields or time series. An absent variable in a partial
+It samples at most three time coordinates per file to distinguish time
+intervals, without loading model fields. An absent variable in a partial
 sample is **Unknown**. If the sample cannot confirm the file layouts of
 the selected variables, run openbench sim scan for a detailed inspection.
 For a station case, provide the existing station CSV when prompted. If you
@@ -255,8 +256,9 @@ The report flags missing years and issues found in the sample. It does
 not list every year skipped by header sampling.
 
 Use `openbench check openbench.yaml --deep` to inspect all selected grid
-headers and simulation time coordinates. This also checks the complete
-station list for corrected water surface elevation. Missing required
+headers and simulation time coordinates. Deep checks read pinned and
+OpenBench-managed Zenodo files to verify SHA-256 checksums. Large files
+can take time to verify. Deep checks also inspect the complete station list for corrected water surface elevation. Missing required
 fields and unreadable grid files fail the deep check. Recognized unit
 differences produce warnings. Both modes preview planned Zenodo files
 and download sizes without downloading the data. To limit the check
@@ -642,8 +644,20 @@ Concept DOIs. OpenBench checks the configured local reference path first.
 When a file is missing, it follows the Concept DOI to the latest published
 manifest and downloads only the required file or years. A resumed run keeps
 its original record versions even when the bundled catalog adds more volumes.
-Start a fresh run to include newly published volumes. This option uses the
-standard layouts listed in the [bundled catalog](src/openbench/config/zenodo_catalog.yaml).
+Fresh runs can discover later annual volumes. An earlier project start
+does not force a lookup when all overlapping years are local. If a newer
+year requires an online check and the service is offline, intersection
+mode can continue with a complete local overlap. Strict alignment still
+requires all requested years. Explicit year limits remain in effect.
+
+For a whole-period file, a fresh run can check for a longer publication
+when the requested period extends past the known coverage. OpenBench
+also checks the time bounds of a local file when the catalog is shorter
+than the request. To fetch
+the newer file, select a separate reference directory. Existing files
+stay in place. A resumed run uses the versions recorded for that run.
+
+Automatic downloads use the standard layouts listed in the [bundled catalog](src/openbench/config/zenodo_catalog.yaml).
 Each Zenodo record retains the source license and attribution.
 
 In auto mode, complete local years take priority, even when you supplied
@@ -654,8 +668,11 @@ Keep the hidden JSON receipts alongside automatically downloaded data so
 later runs can restore coverage and verify checksums offline. OpenBench
 records each installed file’s version and saves the project’s selected
 versions before transfer. Resuming a subset of variables keeps the others
-pinned. To use a different release of an existing file, start a new run
-with a separate reference directory.
+pinned. Variables sharing a file keep their individual year ranges.
+Downloaded files are checked for published years before installation.
+Use trusted reference and project directories. Local receipts are
+unsigned, and anyone with write access could modify them. Keep the
+hidden lock files in place so concurrent downloads coordinate safely.
 
 ```yaml
 reference:
@@ -1410,7 +1427,7 @@ If you use OpenBench in scientific work, please cite:
 
 - Source: <https://github.com/CoLM-SYSU/OpenBench>
 - PyPI: <https://pypi.org/project/colm-openbench/>
-- User's Guide (PDF): [English](docs/manual/OpenBench_UsersGuide_EN.pdf) · [中文](docs/manual/OpenBench_UsersGuide.pdf)
+- User's Guide (PDF): [English](https://github.com/CoLM-SYSU/OpenBench/blob/main/docs/manual/OpenBench_UsersGuide_EN.pdf) · [中文](https://github.com/CoLM-SYSU/OpenBench/blob/main/docs/manual/OpenBench_UsersGuide.pdf)
 - Issues: <https://github.com/CoLM-SYSU/OpenBench/issues>
 
 ## License

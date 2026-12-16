@@ -37,7 +37,9 @@ exclude = [
 only-include = [
     "src/openbench",
     "tests",
+    "scripts/benchmark_openbench.py",
     "scripts/build_zenodo_manifest.py",
+    "scripts/plot_diff_kde.py",
     "docs/manual/gpcpv32-zenodo.yaml",
     "docs/manual/gcp-models-zenodo.md",
     "docs/manual/zenodo",
@@ -144,7 +146,7 @@ plot = []
 dev = [
     "pytest>=7.0",
     "pytest-cov>=4.0",
-    "ruff>=0.4.0",
+    "ruff==0.17.5",
     # Not a runtime dependency; lets tests check that group-bys bypass it when installed.
     "flox>=0.5.0",
     "tomli>=2.0; python_version < '3.11'",

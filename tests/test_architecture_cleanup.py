@@ -17,17 +17,17 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 
 def test_runtime_dependencies_declare_direct_imports_without_unused_platformdirs():
     pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    dependencies = "\n".join(pyproject["project"]["dependencies"]).lower()
-    conda_reqs = (ROOT / "conda/meta.yaml").read_text(encoding="utf-8").lower()
+    declarations = ["\n".join(pyproject["project"]["dependencies"]).lower()]
+    # The Conda recipe references the finished sdist's checksum and stays in Git.
+    if not (ROOT / "PKG-INFO").is_file():
+        declarations.append((ROOT / "conda/meta.yaml").read_text(encoding="utf-8").lower())
 
-    for package in ("tqdm", "packaging"):
-        assert package in dependencies
-        assert package in conda_reqs
-    assert "platformdirs" not in dependencies
-    assert "platformdirs" not in conda_reqs
-    # Group-bys use xarray's own reductions; categorical regridding uses numpy.
-    assert "flox" not in dependencies
-    assert "flox" not in conda_reqs
+    for dependencies in declarations:
+        for package in ("tqdm", "packaging"):
+            assert package in dependencies
+        assert "platformdirs" not in dependencies
+        # Group-bys use xarray's own reductions; categorical regridding uses numpy.
+        assert "flox" not in dependencies
     for path in (ROOT / "src/openbench").rglob("*.py"):
         assert "import flox" not in path.read_text(encoding="utf-8"), path
 
@@ -204,6 +204,11 @@ def test_version_single_source_of_truth_and_conda_parity():
     import openbench
 
     assert openbench.__version__ == init_version
+
+    metadata = ROOT / "PKG-INFO"
+    if metadata.is_file():
+        assert f"Version: {init_version}" in metadata.read_text(encoding="utf-8").splitlines()
+        return
 
     conda_src = (ROOT / "conda/meta.yaml").read_text(encoding="utf-8")
     conda_version = re.search(r'{%\s*set\s+version\s*=\s*"([^"]+)"\s*%}', conda_src).group(1)

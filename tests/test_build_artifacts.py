@@ -20,6 +20,7 @@ import subprocess
 import tarfile
 import zipfile
 from pathlib import Path
+from urllib.parse import unquote, urlsplit
 
 import pytest
 
@@ -119,11 +120,15 @@ def _wheel_members() -> list[str]:
         return zf.namelist()
 
 
-def _sdist_members() -> list[str]:
+def _sdist_path() -> Path:
     tarball = _find_exactly_one("colm_openbench-*.tar.gz")
     if tarball is None:
         pytest.skip("no built sdist under dist/ — run `python -m build --sdist` first")
-    with tarfile.open(tarball, "r:gz") as tf:
+    return tarball
+
+
+def _sdist_members() -> list[str]:
+    with tarfile.open(_sdist_path(), "r:gz") as tf:
         return tf.getnames()
 
 
@@ -170,20 +175,34 @@ def test_sdist_has_no_forbidden_files() -> None:
     )
 
 
+def test_sdist_readme_relative_links_resolve() -> None:
+    """Local README links must be usable after unpacking the source release."""
+    with tarfile.open(_sdist_path(), "r:gz") as archive:
+        files = {member.name.split("/", 1)[1]: member for member in archive if member.isfile()}
+        with archive.extractfile(files["README.md"]) as stream:
+            readme = stream.read().decode("utf-8")
+
+    links = (urlsplit(link) for link in re.findall(r"\]\(([^)\s]+)\)", readme))
+    relative = {unquote(link.path) for link in links if link.path and not link.scheme and not link.netloc}
+    assert relative <= files.keys(), f"Broken README links in source release: {relative - files.keys()}"
+
+
 def test_sdist_contains_only_release_inputs() -> None:
     root_files = {"README.md", "LICENSE", "pyproject.toml", "CHANGELOG.md", "PKG-INFO", ".gitignore"}
     manual = _project_root() / "docs" / "manual"
-    zenodo = {
+    release_inputs = {
+        "scripts/benchmark_openbench.py",
         "scripts/build_zenodo_manifest.py",
+        "scripts/plot_diff_kde.py",
         "docs/manual/gpcpv32-zenodo.yaml",
         "docs/manual/gcp-models-zenodo.md",
         "docs/manual/zenodo/era5-land.md",
         *(path.relative_to(_project_root()).as_posix() for path in (manual / "zenodo").glob("*.yaml")),
     }
     paths = {member.split("/", 1)[1] for member in _sdist_members()}
-    assert zenodo <= paths, f"Missing Zenodo release inputs: {zenodo - paths}"
+    assert release_inputs <= paths, f"Missing release inputs: {release_inputs - paths}"
     unexpected = sorted(
-        path for path in paths - root_files - zenodo if not path.startswith(("src/openbench/", "tests/"))
+        path for path in paths - root_files - release_inputs if not path.startswith(("src/openbench/", "tests/"))
     )
     assert not unexpected, f"Sdist contains files outside the release inputs: {unexpected}"
 

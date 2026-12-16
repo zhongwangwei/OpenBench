@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -204,7 +206,10 @@ def test_no_legacy_resources_abstraction_module():
 
 def test_ci_runs_zipimport_smoke_against_built_wheel():
     """CI should exercise the built wheel as a zip on PYTHONPATH."""
-    ci = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    workflow = ROOT / ".github/workflows/ci.yml"
+    if not workflow.exists() and (ROOT / "PKG-INFO").is_file():
+        pytest.skip("CI workflow wiring is checked in the repository, not the sdist")
+    ci = workflow.read_text(encoding="utf-8")
 
     # The default build checks the sdist-to-wheel path before ZIP import.
     assert "- run: python -m build\n" in ci

@@ -18,7 +18,17 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-      - run: pip install ruff
+      - name: Install the same Ruff version as the dev extra
+        run: |
+          python - <<'PYTHON'
+          import subprocess, sys, tomllib
+
+          with open("pyproject.toml", "rb") as project:
+              dev = tomllib.load(project)["project"]["optional-dependencies"]["dev"]
+          (ruff,) = [requirement for requirement in dev if requirement.startswith("ruff==")]
+          subprocess.check_call([sys.executable, "-m", "pip", "install", ruff])
+          PYTHON
+          ruff --version
       - run: ruff check src/ tests/
       - run: ruff format --check src/ tests/
 

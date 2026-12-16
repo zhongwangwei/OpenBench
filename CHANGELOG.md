@@ -14,6 +14,8 @@
 - Check alternate simulation streams before reporting duplicate files or writing a shared resolution. Keep the quick scan limited to three sampled headers per case.
 - Verify pinned local files on run and deep check. Detect inconsistent Zenodo coverage, conflicting download paths and excessive retry waits.
 - Preserve the Zenodo selection across GUI scans and allow users to cancel metadata inspection before registration.
+- Retain the date range of each variable sharing a Zenodo file, validate staged inputs before installation, and report newer whole-file releases without replacing local data.
+- Base simulation defaults on selected streams, check sampled time intervals and exclude unrelated masks from computed-variable coverage.
 
 ## [3.1.3] - 2026-12-03
 
