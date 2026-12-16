@@ -412,6 +412,9 @@ def test_cli_scan_rejects_out_of_range_multi_variable_choice(monkeypatch, tmp_pa
         return [group]
 
     def fake_register_batch(datasets, on_multi_var=None, on_progress=None, catalog_path=None):
+        # Use terminal EOF semantics. Older Click test runners turn EOF into
+        # an empty answer, silently selecting the default on the retry.
+        monkeypatch.setattr("click.termui.visible_prompt_func", input)
         selected.append(
             on_multi_var(
                 "Runoff",

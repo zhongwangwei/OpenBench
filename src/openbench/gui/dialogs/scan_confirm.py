@@ -26,6 +26,8 @@ from PySide6.QtWidgets import (
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QGuiApplication
 
+from openbench.gui.localization import get_language_manager, translate_text
+
 
 class ScanConfirmDialog(QDialog):
     """Confirm scan results: cases discovered, model detected, user adjusts and accepts."""
@@ -36,7 +38,7 @@ class ScanConfirmDialog(QDialog):
         model_names: List[str],  # available model names
         auto_model: str,  # auto-detected model name (or "")
         match_info: str,  # human-readable match summary
-        nc_var_count: int,  # number of NC variables found
+        nc_var_count: int | None,  # None for a filename-only preview
         parent=None,
         case_models: Dict[str, str] | None = None,
     ):
@@ -53,7 +55,10 @@ class ScanConfirmDialog(QDialog):
         layout = QVBoxLayout(self)
 
         detected_models = {model for model in self._case_models.values() if model}
-        if auto_model or detected_models:
+        if nc_var_count is None:
+            detail = translate_text("Variables not inspected", get_language_manager().language)
+            summary = QLabel(f"Found <b>{len(discovered)}</b> cases. {detail}.")
+        elif auto_model or detected_models:
             summary = QLabel(f"Found <b>{len(discovered)}</b> cases with <b>{nc_var_count}</b> NC variables.\n")
         else:
             summary = QLabel(

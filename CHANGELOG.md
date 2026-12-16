@@ -1,5 +1,17 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+- Download missing grid references from published Zenodo records on demand. Preview file sizes before running, verify checksums and retain version information for offline runs and resumes.
+- Preview reference and simulation paths in the CLI and GUI. Use fast filename and header checks by default, with openbench check --deep for a complete metadata check.
+- Evaluate inundated and saturated wetland fraction, permanent water fraction and rice area fraction separately with GIEMS-MC.
+
+### Fixed
+- Prefer complete native years over overlapping annual caches and honor project coverage overrides.
+- Keep variable-specific grid resolution when editing reference paths and report incomplete station preparation before accepting a selection.
+- Handle back navigation during reference setup and recognize variable aliases in download previews.
+
 ## [3.1.3] - 2026-12-03
 
 ### Added

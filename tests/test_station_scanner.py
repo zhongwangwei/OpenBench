@@ -701,3 +701,22 @@ def test_station_parallel_uses_non_loky_processes(tmp_path, monkeypatch):
     assert parallel_kwargs["backend"] == "concurrent"
     saved = pd.read_csv(tmp_path / "metrics" / "Runoff_stn_Ref_Sim_evaluations.csv")
     assert list(saved["ID"]) == ["A", "B"]
+
+
+def test_runtime_auto_station_list_rejects_dropped_sites(tmp_path, monkeypatch):
+    from openbench.data._processing_config import ProcessingConfigMixin
+
+    proc = ProcessingConfigMixin()
+    proc.casedir = str(tmp_path / "case")
+    proc.sim_source, proc.ref_source = "sim", "ref"
+    proc.sim_data_type, proc.ref_data_type = "stn", "grid"
+    proc.sim_dir = str(tmp_path)
+
+    def partial(*args, return_dropped=False, **kwargs):
+        valid = pd.DataFrame({"ID": ["ok"]})
+        return (valid, ["site_bad"]) if return_dropped else valid
+
+    monkeypatch.setattr("openbench.data.station_scanner.scan_station_sim_dir", partial)
+    with pytest.raises(RuntimeError, match="site_bad"):
+        proc.setup_output_directories()
+    assert not (tmp_path / "case/stn_ref_sim_list.txt").exists()

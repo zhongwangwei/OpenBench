@@ -267,6 +267,44 @@ def test_sim_data_load_restores_unchecked_scan_rows():
     assert page._cases[1]["case_pattern_edited"] is False
 
 
+def test_ref_data_zenodo_opt_in_and_custom_manifest(qapp, monkeypatch):
+    from types import SimpleNamespace
+
+    import yaml
+
+    from openbench.gui.config_manager import ConfigManager
+
+    monkeypatch.setattr(PageRefData, "_registry", lambda self: SimpleNamespace(list_references=lambda: []))
+    monkeypatch.setattr(PageRefData, "_connect_signals", lambda self: None)
+    controller = FakeController({"ref_data": {"_scan_root": "/scan/only"}})
+    controller.storage = object()
+    page = PageRefData(controller)
+    page.load_from_config()
+    assert not page.zenodo_auto.isChecked()
+    page.save_to_config()
+    assert "_reference_zenodo" not in controller.config
+
+    page.zenodo_auto.click()
+    page.save_to_config()
+    assert controller.config["_reference_zenodo"] == "auto"
+    exported = yaml.safe_load(ConfigManager().generate_config_yaml(controller.config))
+    assert exported["reference"] == {"zenodo": "auto"}
+
+    custom = {"SMAPL3_LowRes": {"record_id": 12345}}
+    controller.config["_reference_zenodo"] = custom
+    page.load_from_config()
+    assert not page.zenodo_auto.isEnabled()
+    page.save_to_config()
+    assert controller.config["_reference_zenodo"] == custom
+
+    controller.config["_reference_zenodo"] = "auto"
+    page.load_from_config()
+    assert page.zenodo_auto.isEnabled() and page.zenodo_auto.isChecked()
+    page.zenodo_auto.click()
+    page.save_to_config()
+    assert "_reference_zenodo" not in controller.config
+
+
 def test_ref_data_save_migrates_legacy_scan_root_without_export_override():
     controller = FakeController(
         {
@@ -838,3 +876,64 @@ def test_ref_advanced_edit_marks_source_config_as_explicit_override():
     saved = controller.config["ref_data"]["source_configs"]["Runoff::RefA"]
     assert saved["_explicit_override"] is True
     assert saved["varname"] == "manual_q"
+
+
+def test_reference_path_edit_does_not_export_registry_defaults(monkeypatch, tmp_path):
+    from openbench.gui.config_manager import ConfigManager
+    from openbench.gui.pages.page_ref_data import _registry_source_data
+
+    monkeypatch.setenv("OPENBENCH_REF_ROOT", str(tmp_path))
+    name = "ERA5LAND_LowRes"
+    variable = "Surface_Wind_Speed"
+    source = _registry_source_data(variable, name)
+    assert source["general"]["grid_res"] == 0.5
+    source.update(sub_dir="wind", _explicit_override=True)
+    config = {
+        "ref_data": {
+            "general": {f"{variable}_ref_source": name, "data_root": "/project"},
+            "_data_root_explicit": True,
+            "source_configs": {f"{variable}::{name}": source},
+        }
+    }
+    section = ConfigManager.build_reference_section(config, [variable])
+    assert section["data_root"] == "/project"
+    override = section["overrides"][name]
+    assert set(override) == {"variables"}
+    assert "years" not in override["variables"][variable]
+    assert "_registry_general" not in override["variables"][variable]
+    assert override["variables"][variable]["sub_dir"] == "wind"
+
+    source["general"]["syear"] = 2001
+    edited = ConfigManager.build_reference_section(config, [variable])
+    assert edited["overrides"][name]["variables"][variable]["years"] == [2001, source["general"]["eyear"]]
+
+
+def test_reference_explicit_grid_survives_registry_merge_and_reload(monkeypatch, tmp_path):
+    from openbench.gui.config_manager import ConfigManager
+
+    monkeypatch.setenv("OPENBENCH_REF_ROOT", str(tmp_path))
+    name = "ERA5LAND_LowRes"
+    variable = "Surface_Wind_Speed"
+    for spacing in (None, 0.5, 0.25):
+        override = {"variables": {variable: {"sub_dir": "wind"}}}
+        if spacing is not None:
+            override["grid_res"] = spacing
+        raw = {
+            "project": {"name": "test", "output_dir": "/out", "years": [2000, 2002]},
+            "evaluation": {"variables": [variable]},
+            "reference": {variable: name, "overrides": {name: override}},
+            "simulation": {"model": {"model": "CoLM2024", "root_dir": "/sim"}},
+        }
+        page = PageRefData.__new__(PageRefData)
+        page.controller = FakeController(ConfigManager().unified_to_gui_config(raw))
+        page.controller.storage = object()
+        page.data_root_input = FakeText("")
+        page._source_configs = {}
+        page._var_combos = {}
+        page._var_advanced_fields = {}
+        page._rebuild_variable_groups = lambda: None
+        for _ in range(2):
+            page.load_from_config()
+            saved = ConfigManager.build_reference_section(page.controller.config, [variable])
+            assert saved["overrides"][name].get("grid_res") == spacing
+            assert saved["overrides"][name]["variables"][variable]["sub_dir"] == "wind"

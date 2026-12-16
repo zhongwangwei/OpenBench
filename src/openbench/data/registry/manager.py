@@ -38,6 +38,9 @@ from openbench.util.names import canonical_variable_name, get_mapping_key_case_i
 
 logger = logging.getLogger(__name__)
 
+# Parsing the two large bundled catalogs dominates short CLI commands.
+_CATALOG_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+
 # The single authoritative registry directory (inside the package). Keep this
 # as an importlib.resources Traversable; converting it to Path breaks when
 # OpenBench is imported directly from a zipped wheel.
@@ -172,7 +175,7 @@ def _same_concrete_path(left: Any, right: Any) -> bool:
         return False
 
 
-def _expand_env_path(value, context: str = "") -> Optional[str]:
+def _expand_env_path(value, context: str = "", *, ref_root: str | None = None) -> Optional[str]:
     """Expand $VAR / ${VAR} in a path string and warn (once) if unresolved.
 
     The bundled reference_catalog.yaml uses ${OPENBENCH_REF_ROOT}/... so
@@ -185,7 +188,8 @@ def _expand_env_path(value, context: str = "") -> Optional[str]:
     if not isinstance(value, str) or "$" not in value:
         return value
     if "OPENBENCH_REF_ROOT" in value and "OPENBENCH_REF_ROOT" not in os.environ:
-        ref_root = resolve_reference_root()
+        if ref_root is None:
+            ref_root = resolve_reference_root()
         if ref_root:
             value = value.replace("${OPENBENCH_REF_ROOT}", ref_root).replace("$OPENBENCH_REF_ROOT", ref_root)
     expanded = os.path.expandvars(value)
@@ -330,10 +334,12 @@ class RegistryManager:
             return
         try:
             with _open_yaml_resource(path) as f:
-                catalog = yaml.safe_load(f) or {}
+                catalog = yaml.load(f, Loader=_CATALOG_LOADER) or {}
+            # Resolve once per catalog, including when no default is saved.
+            ref_root = resolve_reference_root() or ""
             for name, data in catalog.items():
                 try:
-                    ref = _build_reference(self._reference_entry_with_name(name, data))
+                    ref = _build_reference(self._reference_entry_with_name(name, data), ref_root=ref_root)
                     self._references[normalize_name(name)] = ref
                 except Exception as e:
                     logger.warning("Failed to load reference '%s' from %s: %s", name, path.name, e)
@@ -365,7 +371,7 @@ class RegistryManager:
             return
         try:
             with _open_yaml_resource(path) as f:
-                catalog = yaml.safe_load(f) or {}
+                catalog = yaml.load(f, Loader=_CATALOG_LOADER) or {}
             for name, data in catalog.items():
                 try:
                     m = _build_model(data)
@@ -1103,7 +1109,7 @@ def _normalize_legacy_varname_list(var_data: dict) -> tuple[str, list[FallbackVa
     return primary, combined or None
 
 
-def _build_reference(data: dict) -> ReferenceDataset:
+def _build_reference(data: dict, *, ref_root: str | None = None) -> ReferenceDataset:
     """Build a ReferenceDataset from a raw dict."""
     variables = {}
     for var_name, var_data in (data.get("variables") or {}).items():
@@ -1172,8 +1178,8 @@ def _build_reference(data: dict) -> ReferenceDataset:
         years=years,
         variables=variables,
         grid_res=grid_res,
-        fulllist=_expand_env_path(data.get("fulllist"), context=f"{name}.fulllist"),
-        root_dir=_expand_env_path(data.get("root_dir"), context=f"{name}.root_dir"),
+        fulllist=_expand_env_path(data.get("fulllist"), context=f"{name}.fulllist", ref_root=ref_root),
+        root_dir=_expand_env_path(data.get("root_dir"), context=f"{name}.root_dir", ref_root=ref_root),
         station_matching=station_matching,
         _provenance=data.get("_provenance"),
     )

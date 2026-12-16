@@ -45,7 +45,8 @@ def test_reference_resolution_picker_allows_lower_frequency_variants(monkeypatch
     captured = {}
 
     class FakeResolutionPickerDialog:
-        def __init__(self, base_name, variants, compatible=None, parent=None):
+        def __init__(self, base_name, variants, compatible=None, parent=None, *, variable=None):
+            captured["variable"] = variable
             captured["base_name"] = base_name
             captured["variants"] = variants
             captured["compatible"] = compatible
@@ -71,6 +72,7 @@ def test_reference_resolution_picker_allows_lower_frequency_variants(monkeypatch
 
     assert selected == "ERA5LAND_LowRes"
     assert captured["base_name"] == "ERA5LAND"
+    assert captured["variable"] == "Surface_Air_Temperature"
     assert set(captured["variants"]) == {"LowRes", "MidRes"}
     assert captured["compatible"] is None
 

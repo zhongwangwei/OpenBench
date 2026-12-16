@@ -1647,8 +1647,7 @@ def test_check_and_init_share_station_dataset_validation(tmp_path):
 
 
 @pytest.mark.parametrize("consolidated", [False, True])
-def test_check_and_init_require_explicit_corrected_wse_fields(tmp_path, consolidated):
-    import click
+def test_check_requires_corrected_wse_fields_while_init_only_checks_paths(tmp_path, consolidated):
     import xarray as xr
 
     from openbench.cli.check import _reference_data_findings
@@ -1697,8 +1696,7 @@ def test_check_and_init_require_explicit_corrected_wse_fields(tmp_path, consolid
     errors, _, _ = _reference_data_findings(cfg, resolved)
     assert len(errors) == 1
     assert "second.nc must contain one of: wse_corrected, wse_corrected_v2" in errors[0]
-    with pytest.raises(click.ClickException, match="second.nc must contain"):
-        _validate_selected_reference_data({variable: resolved.ref_ds})
+    assert _validate_selected_reference_data({variable: resolved.ref_ds}) == []
 
     xr.Dataset({variable: ("time", [2.0]), "WSE_CORRECTED_V2": ("time", [3.0])}).to_netcdf(second)
     assert _reference_data_findings(cfg, resolved)[0:2] == ([], [])
@@ -1844,7 +1842,8 @@ def test_reference_root_with_tilde_is_expanded_for_check_and_runtime(tmp_path, m
     assert reference_data_dir(cfg, ref, SimpleNamespace(sub_dir=None), None) == ((tmp_path / "ref").as_posix(),) * 2
 
 
-def test_only_drawing_skips_raw_reference_checks(tmp_path, monkeypatch):
+@pytest.mark.parametrize("data_type", ["grid", "stn"])
+def test_only_drawing_skips_raw_reference_checks(tmp_path, monkeypatch, data_type):
     sim_root = tmp_path / "sim"
     sim_root.mkdir()
     ref_root = tmp_path / "ref"
@@ -1853,7 +1852,7 @@ def test_only_drawing_skips_raw_reference_checks(tmp_path, monkeypatch):
     _install_registry(
         monkeypatch,
         _Registry(
-            {"DemoRef": _ref("DemoRef", str(ref_root))},
+            {"DemoRef": _ref("DemoRef", str(ref_root), data_type=data_type, fulllist="absent.csv")},
             {"KnownModel": _model("KnownModel", variables={"Runoff": _var("runoff")})},
         ),
     )
@@ -1861,6 +1860,7 @@ def test_only_drawing_skips_raw_reference_checks(tmp_path, monkeypatch):
     result = runner.invoke(cli, ["check", str(path)])
 
     assert "has no NetCDF files" not in result.output
+    assert "Station fulllist does not exist" not in result.output
 
 
 @pytest.mark.parametrize(

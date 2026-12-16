@@ -393,10 +393,7 @@ def _resolve_reference_root(ref_root: str | Path | None = None) -> Path:
         if local_reference.exists() and local_reference.is_dir():
             default = str(local_reference)
 
-    if default:
-        value = click.prompt("  Reference data root", default=default)
-    else:
-        value = click.prompt("  Reference data root")
+    value = _wizard_prompt("  Reference data root", default=default)
     return _expand_existing_directory(value, "Reference data root")
 
 
@@ -556,12 +553,46 @@ def _register_reference_variants(variants: list, catalog_path: Path, ref_root: P
     return written_path
 
 
+def _choose_reference_root(ref_root: str | Path | None) -> Path:
+    from openbench.config.user_settings import resolve_reference_root
+    from openbench.data.path_guidance import suggest_reference_root
+
+    click.echo("  Choose the directory above Grid/{LowRes,MidRes,HigRes} and Station, e.g. /data/Reference.")
+    click.echo("  An existing empty directory also works for on-demand Zenodo downloads.")
+    while True:
+        try:
+            root = _resolve_reference_root(ref_root).resolve()
+        except click.ClickException as exc:
+            if ref_root or not sys.stdin.isatty():
+                raise
+            click.secho(f"  {exc.format_message()}", fg="yellow")
+            continue
+        suggested = suggest_reference_root(root)
+        if suggested:
+            click.secho(f"  This looks like a different directory level. Suggested root: {suggested}", fg="yellow")
+            if sys.stdin.isatty() and _wizard_confirm("  Use the suggested root?", default=True):
+                root = suggested
+        if os.environ.get("OPENBENCH_REF_ROOT") and str(root) != resolve_reference_root():
+            message = (
+                f"OPENBENCH_REF_ROOT points to {resolve_reference_root()} and overrides {root}. "
+                "Unset or update it to use a different directory."
+            )
+            if ref_root or not sys.stdin.isatty():
+                raise click.ClickException(message)
+            click.secho(f"  {message}", fg="yellow")
+            if not _wizard_confirm("  Use OPENBENCH_REF_ROOT instead?", default=True):
+                continue
+            return _expand_existing_directory(resolve_reference_root(), "OPENBENCH_REF_ROOT")
+        return root
+
+
 def _init_reference_registry_preflight(
     status: ReferenceCatalogStatus,
     ref_root: str | Path | None = None,
     refresh_ref: bool = False,
-) -> None:
+) -> Path:
     from openbench.config.user_settings import remember_reference_root
+    from openbench.data.path_guidance import reference_overview
 
     if status.corrupted:
         raise click.ClickException(
@@ -576,13 +607,15 @@ def _init_reference_registry_preflight(
             fg="yellow",
         )
 
-    root = _resolve_reference_root(ref_root)
+    root = _choose_reference_root(ref_root)
     settings_path = remember_reference_root(root)
     click.echo(f"Saved reference root: {root} ({settings_path})")
+    counts = reference_overview(root)
+    click.echo("  Candidate folders: " + ", ".join(f"{k} {v}" for k, v in counts.items()))
     if not refresh_ref:
         click.echo(f"Reference catalog was not rescanned; re-run with --refresh-ref to rescan {root}.")
         click.echo()
-        return
+        return root
 
     click.echo("Rescanning the reference root because --refresh-ref was set.")
     variants = _scan_reference_variants(root)
@@ -592,45 +625,75 @@ def _init_reference_registry_preflight(
             fg="yellow",
         )
         click.echo()
-        return
+        return root
     written_path = _register_reference_variants(variants, status.catalog_path, ref_root=root)
     click.secho(f"Reference catalog updated: {written_path}", fg="green")
     click.echo()
+    return root
 
 
-def _validate_selected_reference_data(selected: dict[str, object], years: tuple[int, int] | None = None) -> None:
-    """Fail init when a selected registry entry does not resolve to local data.
-
-    With ``years`` (the evaluation period), also require the grid files
-    preprocessing will read, named from the entry's prefix/suffix.
-    """
+def _validate_selected_reference_data(
+    selected: dict[str, object], years: tuple[int, int] | None = None, *, catalog=None
+) -> list[str]:
+    """Validate local inputs and report gaps that check can look up in the bundled catalog."""
     from types import SimpleNamespace
 
     from openbench.cli.check import (
         _expanded_reference_path,
-        _file_candidate_names,
+        _year_ranges,
         data_file_findings,
         reference_data_findings,
     )
     from openbench.config.adapter import reference_data_dir
     from openbench.config.reference_coverage import probe_years
-    from openbench.util.names import get_mapping_key_case_insensitive
+    from openbench.config.zenodo import missing_catalog_inputs, supports_catalog_download
+    from openbench.data.file_lookup import netcdf_inventory
+    from openbench.data.path_guidance import reference_binding
+    from openbench.util.exceptions import DataProcessingError
 
-    errors = []
+    errors, deferred = [], []
+    inventories = {}
     cfg = SimpleNamespace(reference=SimpleNamespace(data_root=None))
     for variable, ref in _selected_reference_items(selected):
         name = getattr(ref, "name", "<unknown>")
-        mappings = getattr(ref, "variables", None) or {}
-        key = get_mapping_key_case_insensitive(mappings, variable)
-        var_map = mappings.get(key) if key is not None else None
+        var_map, options = reference_binding(ref, variable, catalog)
         root, directory = reference_data_dir(cfg, ref, var_map, None)
-        ref_errors, warnings, _info = reference_data_findings(ref, var_map, root, directory)
+        local_years = probe_years(list(years), reference_years(ref, var_map)) if years else []
+        inventory = None
+        if years and directory and getattr(ref, "data_type", None) != "stn" and not getattr(var_map, "compute", None):
+            if str(getattr(ref, "data_groupby", "")).lower() == "single":
+                inventory = []  # The exact name is checked directly.
+            else:
+                if directory not in inventories:
+                    inventories[directory] = netcdf_inventory(directory)
+                inventory = inventories[directory]
+        if years and supports_catalog_download(ref, var_map, options):
+            try:
+                gaps = missing_catalog_inputs(
+                    ref, var_map, root, directory, options, range(years[0], years[1] + 1), inventory=inventory
+                )
+            except DataProcessingError as exc:
+                errors.append(f"{variable} / {name}: {exc}")
+                continue
+            if gaps == [None]:
+                deferred.append(f"{variable} / {name} (whole-period file)")
+                continue
+            if gaps:
+                missing_years = [year for year in gaps if year is not None]
+                deferred.append(f"{variable} / {name} ({_year_ranges(missing_years)})")
+                local_years = [year for year in local_years if year not in missing_years]
+                if not local_years:
+                    continue
+        # Field checks can open every station file or search all compute inputs.
+        # Leave them to openbench check even when no project years were supplied.
+        ref_errors, warnings, _info = reference_data_findings(ref, var_map, root, directory, check_station_fields=False)
         if (
             not ref_errors
             and not any("no NetCDF files" in message for message in warnings)
             and getattr(ref, "data_type", None) != "stn"
             and years is not None
             and var_map is not None
+            and not getattr(var_map, "compute", None)
         ):
             file_errors, file_warnings = data_file_findings(
                 "Reference",
@@ -638,15 +701,9 @@ def _validate_selected_reference_data(selected: dict[str, object], years: tuple[
                 prefix=getattr(var_map, "prefix", ""),
                 suffix=getattr(var_map, "suffix", ""),
                 data_groupby=getattr(ref, "data_groupby", "Year"),
-                years=probe_years(list(years), reference_years(ref, var_map)),
+                years=local_years,
+                inventory=inventory,
                 prefix_fallback=getattr(var_map, "prefix_fallback", None),
-                compute=getattr(var_map, "compute", None),
-                standard_varname=variable,
-                fallback_varnames=_file_candidate_names(getattr(var_map, "varname", None))[:1]
-                + _file_candidate_names([], getattr(var_map, "fallbacks", None)),
-                candidate_varnames=_file_candidate_names(
-                    getattr(var_map, "varname", None), getattr(var_map, "fallbacks", None)
-                ),
             )
             ref_errors.extend(file_errors)
             warnings.extend(file_warnings)
@@ -658,8 +715,10 @@ def _validate_selected_reference_data(selected: dict[str, object], years: tuple[
         details = "\n".join(f"  - {error}" for error in errors)
         raise click.ClickException(
             f"Selected reference data is not ready:\n{details}\n"
-            "Correct OPENBENCH_REF_ROOT/the registry path, or use --no-ref-check to generate a template."
+            "Check OPENBENCH_REF_ROOT and the registry path. Use --download-missing for supported Zenodo "
+            "references or --no-ref-check to generate a template."
         )
+    return deferred
 
 
 def _parse_simulation_roots(value: str) -> list[str]:
@@ -682,61 +741,158 @@ def _parse_simulation_root_values(values: tuple[str, ...] | list[str]) -> list[s
     return roots
 
 
+def _choose_simulation_cases(cases):
+    """Select a subset before resolving models or creating station lists."""
+    click.echo(f"  Found {len(cases)} simulation case(s): {', '.join(case.label for case in cases)}")
+    for index, case in enumerate(cases, 1):
+        span = _coerce_year_span(case.years)
+        years = _format_year_span(span) if span else "?"
+        grid = f"{case.grid_res}°" if case.grid_res is not None else "?"
+        click.echo(
+            f"    [{index}] {case.label}  {case.model}  {case.data_type or '?'}  {grid}  "
+            f"{case.tim_res or '?'}  {years}  {Path(case.root_dir).resolve()}"
+        )
+    click.echo("  Answer 'no' to enter different roots or add simulations manually.")
+    if len(cases) == 1:
+        return cases if _wizard_confirm("  Use these scanned simulation cases?", default=True) else []
+    while True:
+        answer = _wizard_prompt("  Select cases (comma-separated numbers or names)", default="all").strip()
+        if answer.casefold() in {"all", "y", "yes"}:
+            return cases
+        if answer.casefold() in {"n", "no"}:
+            return []
+        selected = []
+        for token in answer.split(","):
+            value = token.strip()
+            if value.isdecimal() and 1 <= int(value) <= len(cases):
+                case = cases[int(value) - 1]
+            else:
+                matches = [c for c in cases if c.label.casefold() == value.casefold()]
+                if len(matches) != 1:
+                    click.secho(f"  Unknown or ambiguous case '{value}'. Choose a listed number.", fg="yellow")
+                    break
+                case = matches[0]
+            if case not in selected:
+                selected.append(case)
+        else:
+            return selected
+
+
+def _show_simulation_availability(cases, variables):
+    from openbench.data.registry.manager import get_registry
+    from openbench.data.sim_availability import simulation_availability
+
+    registry = get_registry()
+    click.echo("  Simulation variable availability (header preview)")
+    for case in cases:
+        sampled = case.provenance.get("variables") == "sample"
+        statuses = simulation_availability(
+            variables,
+            case.variables,
+            registry.get_model(case.model),
+            case.variable_overrides,
+            sampled=sampled,
+        )
+        note = " (sample only, other variables may be present)" if sampled else ""
+        click.echo(f"    {case.label}{note}")
+        for status in ("Direct", "Computable", "Missing", "Unknown"):
+            names = [name for name, value in statuses.items() if value == status]
+            if names:
+                click.secho(f"      {status}: {', '.join(names)}", fg="yellow" if status == "Missing" else None)
+
+
+def _station_list_for_init(case, output_path) -> Path:
+    """Require an explicit station list without reading or merging station data."""
+    import shlex
+
+    from openbench.cli._options import expand_path
+    from openbench.data.sim_scanner import _safe_path_label
+
+    if case.fulllist:
+        current = Path(case.fulllist)
+        if current.is_file() and os.access(current, os.R_OK):
+            return current.resolve()
+        click.secho(f"  Station list file not found or not readable: {current}", fg="yellow")
+
+    output = Path(output_path)
+    label = _safe_path_label(case.label)
+    candidate = output.with_name(f"{output.stem}_sim_station_lists") / label / f"{label}_stations.csv"
+    if candidate.is_file():
+        click.echo(f"  Existing station list candidate: {candidate}")
+    command = shlex.join(["openbench", "sim", "scan", str(case.root_dir), "--model", case.model])
+    click.echo(f"  To generate a station CSV separately, run {command}")
+    while True:
+        value = _wizard_prompt(f"  Existing station CSV for {case.label} (required)", default="", show_default=False)
+        if not value.strip():
+            raise click.ClickException(f"Station CSV required for {case.label}. Supply a list or choose another case.")
+        path = expand_path(value.strip())
+        if path.is_file() and os.access(path, os.R_OK):
+            return path.resolve()
+        message = f"Station list file not found or not readable: {path}"
+        if not sys.stdin.isatty():
+            raise click.ClickException(message)
+        click.secho(f"  {message}", fg="yellow")
+
+
 def _scan_simulation_config(
     roots: list[str],
     *,
     model_name: str,
     output_path: str | Path,
     project_years: tuple[int, int] | None = None,
+    variables=(),
     case_depth: int,
     case_pattern: str | None,
     exclude: tuple[str, ...],
     climatology: str,
 ) -> dict | None:
-    from openbench.cli.sim import (
-        _handle_climatology_candidates,
-        _print_scan_summary,
-        _simulation_yaml,
-    )
-    from openbench.data.sim_scanner import materialize_station_cases, scan_simulation_roots
+    from openbench.cli.sim import _handle_climatology_candidates, _simulation_yaml
+    from openbench.data.sim_scanner import scan_simulation_roots
 
-    def _run_scan(current_model_name: str):
+    def _run_scan(current_model_name: str, retry_cases=()):
         result = scan_simulation_roots(
-            roots,
+            [case.root_dir for case in retry_cases] if retry_cases else roots,
             model_name=current_model_name,
-            case_depth=case_depth,
-            case_pattern=case_pattern,
+            case_depth=0 if retry_cases else case_depth,
+            case_pattern=None if retry_cases else case_pattern,
             exclude=exclude,
             climatology=climatology,
+            quick=True,
         )
         if not result.cases:
             raise click.ClickException("Simulation scan found no cases.")
 
-        _handle_climatology_candidates(
-            result,
-            climatology=climatology,
-            auto=False,
-            dry_run=False,
-        )
-        _print_scan_summary(result, dry_run=False)
         return result
 
     result = _run_scan(model_name)
+    result.cases = _choose_simulation_cases(result.cases)
+    if not result.cases:
+        return None
+    result.unresolved = [case for case in result.cases if case.unresolved]
 
     if result.unresolved:
-        labels = ", ".join(case.label for case in result.unresolved)
-        if model_name == "auto":
+        retry_cases = [case for case in result.unresolved if "model" in case.unresolved]
+        if model_name == "auto" and retry_cases:
+            click.echo(f"  Unresolved models: {', '.join(case.label for case in retry_cases)}")
             retry_model = _wizard_prompt(
                 "  Model profile for unresolved simulation case(s)",
                 default="",
                 show_default=False,
             ).strip()
             if retry_model:
-                result = _run_scan(retry_model)
-                if not result.unresolved:
-                    model_name = retry_model
-            labels = ", ".join(case.label for case in result.unresolved)
+                retried = {case.root_dir: case for case in _run_scan(retry_model, retry_cases).cases}
+                for index, case in enumerate(result.cases):
+                    if case.root_dir in retried and "model" in case.unresolved:
+                        replacement = retried[case.root_dir]
+                        replacement.label = case.label
+                        result.cases[index] = replacement
+                result.unresolved = [case for case in result.cases if case.unresolved]
         if result.unresolved:
+            labels = ", ".join(case.label for case in result.unresolved)
+            if any("model" not in case.unresolved for case in result.unresolved):
+                raise click.ClickException(
+                    f"Ambiguous simulation files for: {labels}. Use openbench sim scan to inspect these cases."
+                )
             hint = (
                 "Pass --sim-model MODEL for an existing profile, or register the model first."
                 if model_name != "auto"
@@ -744,29 +900,21 @@ def _scan_simulation_config(
             )
             raise click.ClickException(f"Simulation scan has unresolved model inference for: {labels}. {hint}")
 
-    labels = [case.label for case in result.cases]
-    click.echo(f"  Found {len(labels)} simulation case(s): {', '.join(labels)}")
-    click.echo("  Answer 'no' to enter different roots or add simulations manually.")
-    if not _wizard_confirm("  Use these scanned simulation cases?", default=True):
-        return None
+    _handle_climatology_candidates(result, climatology=climatology, auto=False, dry_run=False)
+    if variables:
+        _show_simulation_availability(result.cases, variables)
 
-    output = Path(output_path)
-    station_output = output.with_name(f"{output.stem}_sim_station_lists")
-    materialize_station_cases(result, station_output, allow_partial=False)
-    partial_station_cases = [case for case in result.cases if case.station_dropped_sites]
-    if partial_station_cases:
-        labels = ", ".join(case.label for case in partial_station_cases)
-        raise click.ClickException(
-            f"Station materialization dropped sites for: {labels}. "
-            "Run `openbench sim scan ... --allow-partial-stations` to inspect and publish "
-            "a simulation fragment explicitly."
-        )
+    for case in result.cases:
+        if case.station_layout or case.data_type == "stn":
+            case.fulllist = _station_list_for_init(case, output_path)
     if project_years is not None:
         _warn_simulation_case_year_coverage(result.cases, project_years)
     return _simulation_yaml(result)["simulation"]
 
 
 def _prompt_manual_simulations(mgr) -> dict:
+    click.echo("  Enter each case's output directory, e.g. /data/Simulation/CaseA/history.")
+    click.echo("  Model-specific variable subdirectories are relative to this path.")
     models = mgr.list_models()
     known_model_names = {m.name.lower() for m in models}
     if models:
@@ -1441,7 +1589,10 @@ def _parse_freeform_variable_selection(selection: str) -> list[str]:
     return list(variables.values())
 
 
-def _format_reference_choice(ref, variable: str) -> str:
+def _format_reference_choice(ref, variable: str, *, catalog=None, years=None, cache=None) -> str:
+    from openbench.config.zenodo import supports_catalog_download
+    from openbench.data.path_guidance import reference_availability, reference_binding
+
     details = []
     data_type = getattr(ref, "data_type", None)
     tim_res = getattr(ref, "tim_res", None)
@@ -1449,11 +1600,16 @@ def _format_reference_choice(ref, variable: str) -> str:
         details.append(str(data_type))
     if tim_res:
         details.append(str(tim_res))
-    mapping = get_mapping_value_case_insensitive(getattr(ref, "variables", {}) or {}, variable)
+    mapping, options = reference_binding(ref, variable, catalog)
+    label = ref.name
+    if years and cache is not None:
+        label += f" [{reference_availability(ref, mapping, years, options, cache)}]"
+    elif supports_catalog_download(ref, mapping, options):
+        label += " [Zenodo]"
     grid_res = reference_grid_res(ref, mapping)
     if grid_res is not None:
         details.append(f"grid_res={grid_res}")
-    years = getattr(ref, "years", None)
+    years = reference_years(ref, mapping)
     if years and len(years) == 2:
         details.append(f"years={years[0]}-{years[1]}")
     category = getattr(ref, "category", None)
@@ -1463,7 +1619,7 @@ def _format_reference_choice(ref, variable: str) -> str:
     if root_dir:
         details.append(str(root_dir))
     suffix = f" ({', '.join(details)})" if details else ""
-    return f"{ref.name}{suffix}"
+    return f"{label}{suffix}"
 
 
 def _parse_reference_selection(selection: str, available: list, variable: str):
@@ -1676,10 +1832,16 @@ def _render_reference_section(lines: list[str], reference: dict, all_refs: list,
 
     lines.append("reference:")
     lines.append("  # data_root: /path/to/reference/root")
+    if reference.get("zenodo") == "auto":
+        lines.append("  zenodo: auto")
+    else:
+        lines.append("  # zenodo: auto  # Download missing supported grid data at run time")
     lines.append("  # Variable -> reference dataset or list of datasets to evaluate separately.")
 
-    variables = _unique_preserving_order([*reference.keys(), *all_vars])
+    variables = _unique_preserving_order([*reference, *all_vars])
     for variable in variables:
+        if variable == "zenodo":
+            continue
         active_source = reference.get(variable)
         active_sources = active_source if isinstance(active_source, list) else [active_source]
         available = candidates.get(normalize_name(canonical_variable_name(variable)), [])
@@ -1815,13 +1977,17 @@ def _render_init_config_template(config: dict, *, all_refs: list, all_vars: list
     "--ref-root",
     type=str,
     default=None,
-    help="Reference data root to use and remember during init.",
+    help="Directory above Grid and Station to use and remember. An existing empty folder is fine for Zenodo.",
 )
 @click.option(
     "--refresh-ref",
     is_flag=True,
-    help="Rescan the reference root and update the reference catalog during init. "
-    "Without this flag init never rescans.",
+    help="Explicitly scan dataset metadata and update the reference catalog. This can be slow.",
+)
+@click.option(
+    "--download-missing",
+    is_flag=True,
+    help="Enable Zenodo downloads for missing supported grid references at run time. Init stays offline.",
 )
 @click.option(
     "--no-ref-check",
@@ -1833,7 +1999,7 @@ def _render_init_config_template(config: dict, *, all_refs: list, all_vars: list
     "sim_roots",
     multiple=True,
     type=str,
-    help="Simulation data root to scan during init. Repeat for multiple roots.",
+    help="Cases directory, single case or history folder. Quick scan samples headers. Repeat for multiple roots.",
 )
 @click.option("--sim-model", default="auto", show_default=True, help="Simulation model profile name, or 'auto'.")
 @click.option("--sim-case-depth", type=click.IntRange(0, 10), default=5, show_default=True)
@@ -1856,6 +2022,7 @@ def init_cmd(
     output,
     ref_root,
     refresh_ref,
+    download_missing,
     no_ref_check,
     sim_roots,
     sim_model,
@@ -1866,7 +2033,10 @@ def init_cmd(
     no_interactive,
 ):
     """Interactively generate an openbench.yaml config file."""
+    from openbench.config.loader import load_zenodo_catalog
+    from openbench.config.user_settings import resolve_reference_root
     from openbench.data.registry import RegistryManager
+    from openbench.data.registry.manager import quiet_unresolved_env
 
     if no_interactive:
         raise click.ClickException(
@@ -1882,13 +2052,22 @@ def init_cmd(
 
     ensure_user_registry_overlays()
     reference_status = _reference_catalog_status()
-    if not no_ref_check:
-        _init_reference_registry_preflight(
-            reference_status,
-            ref_root=ref_root,
-            refresh_ref=refresh_ref,
-        )
-    mgr = RegistryManager()
+    # Explicit rescans may add variables. Keep the original prompt order for piped input.
+    root_pending = not no_ref_check and not refresh_ref and not ref_root and sys.stdin.isatty()
+    chosen_root = None
+    if not no_ref_check and not root_pending:
+        try:
+            chosen_root = _init_reference_registry_preflight(
+                reference_status,
+                ref_root=ref_root,
+                refresh_ref=refresh_ref,
+            )
+        except BackRequested:
+            # Explicit refresh and piped input ask for a root before step 1.
+            raise click.ClickException("Init cancelled. No configuration was written.") from None
+    with quiet_unresolved_env():
+        mgr = RegistryManager()
+    catalog = load_zenodo_catalog()
 
     click.secho("OpenBench Configuration Wizard", bold=True)
     click.echo()
@@ -2006,7 +2185,20 @@ def init_cmd(
             if step == 3:
                 click.echo()
                 click.secho("3. Reference Data Sources", bold=True)
+                if root_pending:
+                    previous_root = resolve_reference_root()
+                    chosen_root = _init_reference_registry_preflight(reference_status)
+                    if str(chosen_root) != previous_root:
+                        mgr = RegistryManager()
+                        all_refs = mgr.list_references()
+                    root_pending = False
+                preview = None
+                if not no_ref_check:
+                    preview = {}
+                    click.echo("  Local and Partial use filenames only. Unknown needs openbench check.")
+                    click.echo("  Zenodo indicates catalog support. Online years have not been checked.")
                 reference = {}
+                use_zenodo = download_missing
                 selected_reference_objects = {}
                 candidate_vars = list(selected_vars)
                 reference_step_interactive = False
@@ -2018,6 +2210,9 @@ def init_cmd(
                 else:
                     reference_steps = []
                     available_by_var = {}
+
+                    def source_label(ref, var):
+                        return _format_reference_choice(ref, var, catalog=catalog, years=(syear, eyear), cache=preview)
 
                     def select_reference(var, available):
                         choice = _parse_reference_selection(
@@ -2037,13 +2232,14 @@ def init_cmd(
                         available = mgr.references_for_variable(var)
                         available_by_var[var] = available
                         if len(available) == 1:
-                            click.echo(f"  {var} -> {available[0].name} (only option)")
+                            label = source_label(available[0], var)
+                            click.echo(f"  {var} -> {label} (only option)")
                         elif len(available) > 1:
                             reference_step_interactive = True
                             click.echo(f"  {var} - available sources:")
                             click.echo("    [0] skip this variable")
                             for i, ref in enumerate(available, 1):
-                                click.echo(f"    [{i}] {_format_reference_choice(ref, var)}")
+                                click.echo(f"    [{i}] {source_label(ref, var)}")
                             reference_steps.append(
                                 (
                                     var,
@@ -2073,7 +2269,34 @@ def init_cmd(
                     if not candidate_vars:
                         raise click.ClickException("No reference data selected for evaluation variables.")
                     if not no_ref_check:
-                        _validate_selected_reference_data(selected_reference_objects, years=(syear, eyear))
+                        try:
+                            gaps = _validate_selected_reference_data(
+                                selected_reference_objects,
+                                years=(syear, eyear),
+                                catalog=catalog if download_missing or sys.stdin.isatty() else None,
+                            )
+                        except click.ClickException as exc:
+                            if not sys.stdin.isatty():
+                                raise
+                            click.secho(exc.format_message(), fg="yellow")
+                            root_pending = _wizard_confirm("  Change the reference root?", default=False)
+                            if not root_pending and not reference_step_interactive:
+                                step = 2
+                            continue
+                        if gaps:
+                            click.echo("  Missing local data with Zenodo catalog entries:")
+                            for gap in gaps:
+                                click.echo(f"    {gap}")
+                            if not download_missing:
+                                use_zenodo = _wizard_confirm(
+                                    "  Download missing references from Zenodo at run time?", default=False
+                                )
+                                if not use_zenodo:
+                                    click.echo("  Downloads are off. Choose local data or change variables.")
+                                    if not reference_step_interactive:
+                                        step = 2
+                                    continue
+                            click.echo("  Use openbench check to verify coverage and preview the download size.")
                     _warn_reference_year_coverage(selected_reference_objects, (syear, eyear))
                 selected_vars = candidate_vars
                 step = 4
@@ -2082,6 +2305,9 @@ def init_cmd(
             if step == 4:
                 click.echo()
                 click.secho("4. Simulation Data", bold=True)
+                click.echo("  Choose a parent of cases, one case, or its history folder with NetCDF outputs.")
+                click.echo("  Quick scan samples up to 3 headers per case and a few latitudes for grid spacing.")
+                click.echo("  Use openbench sim scan for detailed inspection.")
                 roots = _parse_simulation_root_values(list(sim_roots))
                 while True:
                     if not roots:
@@ -2090,7 +2316,13 @@ def init_cmd(
                             default="",
                             show_default=False,
                         )
-                        roots = _parse_simulation_roots(root_input)
+                        try:
+                            roots = _parse_simulation_roots(root_input)
+                        except click.ClickException as exc:
+                            if not sys.stdin.isatty():
+                                raise
+                            click.secho(f"  {exc.format_message()}", fg="yellow")
+                            continue
 
                     if roots:
                         try:
@@ -2098,6 +2330,7 @@ def init_cmd(
                                 roots,
                                 model_name=sim_model,
                                 output_path=output,
+                                variables=selected_vars,
                                 project_years=(syear, eyear),
                                 case_depth=sim_case_depth,
                                 case_pattern=sim_case_pattern,
@@ -2105,6 +2338,11 @@ def init_cmd(
                                 climatology=sim_climatology,
                             )
                         except BackRequested:
+                            simulation = None
+                        except click.ClickException as exc:
+                            if not sys.stdin.isatty():
+                                raise
+                            click.secho(f"  {exc.format_message()}", fg="yellow")
                             simulation = None
                         if simulation is not None:
                             break
@@ -2159,7 +2397,7 @@ def init_cmd(
     config = {
         "project": project,
         "evaluation": {"variables": selected_vars},
-        "reference": reference,
+        "reference": {"zenodo": "auto", **reference} if use_zenodo else reference,
         "simulation": simulation,
         **analysis_options,
     }
@@ -2169,6 +2407,16 @@ def init_cmd(
         all_refs=all_refs,
         all_vars=_unique_preserving_order(var_list),
     )
+    click.echo()
+    click.secho(f"Configuration summary · {name} · {syear}–{eyear}", bold=True)
+    click.echo(f"  Reference root: {chosen_root or 'not checked'}")
+    for variable, sources in reference.items():
+        click.echo(f"    {variable} -> {', '.join(sources) if isinstance(sources, list) else sources}")
+    click.echo(f"  Zenodo downloads: {'on demand at run time' if use_zenodo else 'off'}")
+    for label, case in simulation.items():
+        if label != "_defaults":
+            click.echo(f"  Simulation {label}: {case.get('root_dir', '')}")
+    click.echo(f"  Evaluation output: {output_dir}")
     _atomic_text_write(output, rendered)
 
     click.echo()

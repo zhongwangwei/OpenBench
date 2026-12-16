@@ -16,6 +16,7 @@ Internal data structure:
 
 import logging
 import posixpath
+from pathlib import Path
 from typing import Dict, Any
 
 from PySide6.QtWidgets import (
@@ -30,14 +31,17 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QDialog,
     QComboBox,
+    QCheckBox,
     QToolButton,
     QProgressDialog,
 )
 from PySide6.QtCore import Qt
 
 from openbench.core.evaluation_items import LEGACY_CORRECTED_WSE, WATER_SURFACE_ELEVATION
+from openbench.data.registry.schema import reference_grid_res, reference_years
 from openbench.gui.remote_python import quote_remote_path
-from openbench.gui.widgets._ssh_worker import execute_responsive
+from openbench.gui.localization import get_language_manager, translate_text
+from openbench.gui.widgets._ssh_worker import call_responsive, execute_responsive
 from openbench.gui.pages.base_page import BasePage
 from openbench.gui.path_utils import browse_directory, to_absolute_path
 from openbench.util.names import get_mapping_value_case_insensitive
@@ -62,8 +66,6 @@ def _registry_source_data(var_name: str, source_name: str, registry=None) -> dic
     if ref is None:
         return None
 
-    from openbench.data.registry.schema import reference_years
-
     var_key = get_mapping_key_case_insensitive(ref.variables or {}, var_name)
     var_mapping = ref.variables.get(var_key) if var_key is not None else None
     years = list(reference_years(ref, var_mapping) or [])
@@ -76,13 +78,15 @@ def _registry_source_data(var_name: str, source_name: str, registry=None) -> dic
         "syear": years[0] if years else "",
         "eyear": years[1] if len(years) > 1 else "",
     }
-    if ref.grid_res is not None:
-        general["grid_res"] = ref.grid_res
+    grid_res = reference_grid_res(ref, var_mapping)
+    if grid_res is not None:
+        general["grid_res"] = grid_res
     if ref.fulllist:
         general["fulllist"] = ref.fulllist
 
     source_data = {
         "general": general,
+        "_registry_general": general.copy(),
         "_explicit_override": False,
         "_years_scope": "variable",
         "_dataset_years": list(ref.years or []),
@@ -162,6 +166,7 @@ class PageRefData(BasePage):
     PAGE_TITLE = "Reference Data"
     PAGE_SUBTITLE = "Configure reference data sources for each evaluation variable"
     CONTENT_EXPAND = True  # Allow content to fill available space
+    zenodo_auto: QCheckBox | None = None
 
     def _registry(self):
         controller = getattr(self, "controller", None)
@@ -195,15 +200,15 @@ class PageRefData(BasePage):
         self.data_root_input.setPlaceholderText(
             "Directory to scan for reference datasets (e.g., /Volumes/work/Reference)"
         )
-        # Try to pre-fill from environment or common paths
+        # Use the saved local default without probing candidate directories.
         import os
 
-        default_root = os.environ.get("OPENBENCH_DATA_ROOT", "")
-        if not default_root:
-            for p in ["/Volumes/work/Reference", os.path.expanduser("~/data/Reference")]:
-                if os.path.isdir(p):
-                    default_root = p
-                    break
+        default_root = ""
+        is_remote = getattr(self.controller, "is_remote_mode", None)
+        if not (callable(is_remote) and is_remote()):
+            from openbench.config.user_settings import resolve_reference_root
+
+            default_root = resolve_reference_root() or os.environ.get("OPENBENCH_DATA_ROOT", "")
         self.data_root_input.setText(default_root)
         scan_layout.addWidget(self.data_root_input, stretch=1)
 
@@ -217,11 +222,29 @@ class PageRefData(BasePage):
         scan_layout.addWidget(self.btn_scan)
 
         self.content_layout.addWidget(scan_group)
+        hint = QLabel(
+            "Choose the parent of Grid and Station. For Zenodo downloads, scan an empty folder "
+            "and enable downloads below. An explicit project data root takes precedence."
+        )
+        hint.setWordWrap(True)
+        self.content_layout.addWidget(hint)
+        self.root_preview = QLabel()
+        self.root_preview.setWordWrap(True)
+        self.root_preview.hide()
+        self.data_root_input.textChanged.connect(self.root_preview.hide)
+        self.content_layout.addWidget(self.root_preview)
 
         mgr = self._registry()
         ref_count = len(mgr.list_references())
         self.registry_label = QLabel(f"Registry: {ref_count} datasets available")
         self.content_layout.addWidget(self.registry_label)
+
+        self.zenodo_auto = QCheckBox("Download missing grid data from Zenodo when running")
+        self._load_zenodo_setting()
+        self.content_layout.addWidget(self.zenodo_auto)
+        self.availability_hint = QLabel()
+        self.availability_hint.setWordWrap(True)
+        self.content_layout.addWidget(self.availability_hint)
 
         # Container for variable groups
         self.var_container = QWidget()
@@ -269,6 +292,7 @@ class PageRefData(BasePage):
             self.var_layout.addWidget(label)
             return
 
+        self._reference_statuses = self._preview_reference_statuses(selected)
         for var_name in selected:
             group = QGroupBox(var_name.replace("_", " "))
             group_layout = QVBoxLayout(group)
@@ -336,8 +360,37 @@ class PageRefData(BasePage):
         path = browse_directory(
             self.controller, self, "Select Reference Scan Root", self.data_root_input.text().strip()
         )
-        if path:
+        if not path:
+            return
+        if self.controller.is_remote_mode():
             self.data_root_input.setText(path)
+            return
+        path = self._confirm_local_root(path)
+        if not path:
+            return
+        from openbench.data.path_guidance import reference_overview
+
+        counts = call_responsive(lambda: reference_overview(Path(path)))
+        self.data_root_input.setText(path)
+        caption = translate_text("Candidate folders", get_language_manager().language)
+        self.root_preview.setText(caption + " · " + " · ".join(f"{k} {v}" for k, v in counts.items()))
+        self.root_preview.show()
+
+    def _confirm_local_root(self, path):
+        from openbench.data.path_guidance import suggest_reference_root
+
+        suggested = call_responsive(lambda: suggest_reference_root(Path(path)))
+        if not suggested:
+            return path
+        language = get_language_manager().language
+        answer = QMessageBox.question(
+            self,
+            translate_text("Reference Scan Root", language),
+            translate_text("Use the parent of Grid and Station instead?", language) + f"\n{suggested}",
+            QMessageBox.Yes | QMessageBox.Cancel,
+            QMessageBox.Cancel,
+        )
+        return str(suggested) if answer == QMessageBox.Yes else None
 
     def _scan_data_root(self):
         """Scan the data root for new reference datasets."""
@@ -383,11 +436,16 @@ class PageRefData(BasePage):
                 if not os.path.isdir(data_root):
                     QMessageBox.warning(self, "Invalid Path", f"Directory not found: {data_root}")
                     return
+                data_root = self._confirm_local_root(data_root)
+                if not data_root:
+                    return
                 self.data_root_input.setText(data_root)
                 os.environ["OPENBENCH_REF_ROOT"] = data_root
                 from openbench.config.user_settings import remember_reference_root
 
                 remember_reference_root(data_root)
+                # Re-expand bundled paths even if discovery finds no new datasets.
+                self._clear_registry_cache()
                 self.save_to_config()
 
             progress = QProgressDialog(
@@ -405,7 +463,7 @@ class PageRefData(BasePage):
             self._scan_was_remote = bool(worker_kwargs)
             self._scan_remote_context = (data_root, dict(worker_kwargs)) if worker_kwargs else None
 
-            worker = FindDatasetsWorker(data_root, **worker_kwargs)
+            worker = FindDatasetsWorker(data_root, remember_root=self._scan_was_remote, **worker_kwargs)
             self._scan_worker = worker
             self._scan_progress = progress
             worker.finished_with_result.connect(self._on_scan_data_root_finished)
@@ -565,6 +623,10 @@ class PageRefData(BasePage):
             from openbench.gui.pages._scan_worker import show_scan_incomplete, unpack_scan_result
 
             new_groups, skipped = unpack_scan_result(new_groups)
+            if getattr(self, "_scan_was_remote", False):
+                # Refresh the remote snapshot even when the chosen root is empty.
+                self._clear_registry_cache()
+                self.save_to_config()
             self._available_registry_names = {
                 variant.registry_name for group in new_groups for variant in group.variants.values()
             }
@@ -574,7 +636,13 @@ class PageRefData(BasePage):
             if not new_groups:
                 self._refresh_registry_after_scan()
                 if not skipped:
-                    QMessageBox.information(self, "Scan Complete", "No supported reference datasets found.")
+                    message = "No supported reference datasets found."
+                    if self.zenodo_auto is not None:
+                        message = translate_text(
+                            "No datasets found here. Enable Zenodo downloads to select supported grid datasets.",
+                            get_language_manager().language,
+                        )
+                    QMessageBox.information(self, "Scan Complete", message)
                 return
 
             existing_names = {ref.name for ref in self._registry().list_references()}
@@ -586,18 +654,9 @@ class PageRefData(BasePage):
                     return
 
                 variants = [variant for _base, _res, variant in selected]
-                remote_context = getattr(self, "_scan_remote_context", None)
-                if remote_context:
-                    from openbench.gui.pages._scan_worker import enrich_selected_remote_variants
+                from openbench.gui.pages._scan_worker import enrich_selected_variants
 
-                    data_root, remote_kwargs = remote_context
-                    variants = enrich_selected_remote_variants(
-                        data_root=data_root,
-                        variants=variants,
-                        existing_names=existing_names,
-                        parent=self,
-                        **remote_kwargs,
-                    )
+                variants = enrich_selected_variants(variants, getattr(self, "_scan_remote_context", None), self)
                 self._choose_scanned_nc_variables(variants, existing_names)
                 self._register_variants = list(variants)
                 self._start_register_worker(variants)
@@ -612,11 +671,43 @@ class PageRefData(BasePage):
             logger.exception("Data scan registration failed")
 
     def _refresh_registry_after_scan(self):
-        """Refresh selectors using only registry entries confirmed by the scan."""
+        """Report the scan count without hiding other registered choices."""
         registered = {ref.name for ref in self._registry().list_references()}
         available = getattr(self, "_available_registry_names", set())
-        self.registry_label.setText(f"Registry: {len(registered & available)} datasets available")
+        self.registry_label.setText(f"Registered datasets found in this folder: {len(registered & available)}")
         self.load_from_config()
+
+    def _preview_reference_statuses(self, variables):
+        """Batch filename checks once per page visit, independent of download consent."""
+        from openbench.data.path_guidance import reference_statuses
+        from openbench.gui.config_manager import ConfigManager
+
+        hint = "Availability uses filenames for the project years. Zenodo indicates catalog support only."
+        result = {}
+        try:
+            config = self.controller.config
+            general = config.get("general", {})
+            years = (int(general.get("syear", 2000)), int(general.get("eyear", 2020)))
+            section = ConfigManager.build_reference_section(config, variables)
+            kwargs = {"data_root": section.get("data_root", ""), "overrides": section.get("overrides", {})}
+            registry = self._registry()
+            if self.controller.is_remote_mode():
+                # The SSH adapter keeps Qt responsive. Never probe remote paths on the desktop.
+                result = registry.reference_statuses(variables, years, **kwargs)
+                if result is None:
+                    hint = "Remote OpenBench lacks reference preview. Availability is unknown."
+            else:
+                result = call_responsive(lambda: reference_statuses(registry, variables, years, **kwargs))
+        except Exception as exc:
+            logger.warning("Reference preview failed: %s", exc)
+            hint = "Reference preview failed. Use openbench check to verify availability."
+        if getattr(self, "availability_hint", None) is not None:
+            self.availability_hint.setText(translate_text(hint, get_language_manager().language))
+        return result or {}
+
+    def _status_label(self, variable, source):
+        status = getattr(self, "_reference_statuses", {}).get(variable, {}).get(source, "Unknown")
+        return translate_text(status, get_language_manager().language)
 
     def _populate_registry_combo(self, combo, var_name):
         """Populate registry combo with available reference datasets for this variable.
@@ -630,9 +721,6 @@ class PageRefData(BasePage):
         try:
             mgr = self._registry()
             refs_with_var = mgr.references_for_variable(var_name)
-            available = getattr(self, "_available_registry_names", None)
-            if available is not None:
-                refs_with_var = [ref for ref in refs_with_var if ref.name in available]
             if refs_with_var:
                 # Group by base name (strip _LowRes/_MidRes/_HigRes suffix)
                 groups = {}
@@ -650,18 +738,16 @@ class PageRefData(BasePage):
                     variants = groups[base_name]
                     if len(variants) == 1:
                         ref = variants[0]
-                        label = f"{ref.name}  ({ref.data_type}, {ref.tim_res}, {ref.grid_res or 'stn'})"
-                        combo.addItem(label, ref.name)
+                        mapping = get_mapping_value_case_insensitive(getattr(ref, "variables", {}) or {}, var_name)
+                        spacing = reference_grid_res(ref, mapping)
+                        label = f"{ref.name}  ({ref.data_type}, {ref.tim_res}, {spacing or 'stn'})"
+                        combo.addItem(f"{label} [{self._status_label(var_name, ref.name)}]", ref.name)
                     else:
                         # Multiple resolutions available — show as group
                         res_labels = []
                         for v in sorted(variants, key=lambda r: r.name):
-                            for s in ("_LowRes", "_MidRes", "_HigRes"):
-                                if v.name.endswith(s):
-                                    res_labels.append(s[1:])
-                                    break
-                            else:
-                                res_labels.append(v.data_type)
+                            resolution = v.name.removeprefix(base_name + "_") if v.name != base_name else v.data_type
+                            res_labels.append(f"{resolution} [{self._status_label(var_name, v.name)}]")
                         label = f"{base_name}  ({' / '.join(res_labels)})"
                         # Store the list of variant names for resolution picker
                         combo.addItem(label, {"group": base_name, "variants": [v.name for v in variants]})
@@ -679,20 +765,27 @@ class PageRefData(BasePage):
         advanced fields, and stores the result in ``_source_configs``.
         """
         combo_data = combo.currentData()
+        previous = self._source_configs.get(var_name, {})
+        had_overrides = any(data.get("_explicit_override") for data in previous.values())
         if not combo_data:
             # Placeholder selected — clear source config for this variable
             self._source_configs.pop(var_name, None)
             self._clear_advanced_fields(var_name)
             self.save_to_config()
+            if had_overrides:
+                self._update_variable_status(var_name)
             return
 
         if isinstance(combo_data, dict) and "group" in combo_data:
             source_name = self._pick_resolution(combo_data, var_name)
             if not source_name:
-                # User cancelled — revert combo to placeholder
-                combo.blockSignals(True)
-                combo.setCurrentIndex(0)
-                combo.blockSignals(False)
+                # Cancelling the resolution picker must preserve the saved selection.
+                if previous:
+                    self._select_combo_source(combo, next(iter(previous)))
+                else:
+                    combo.blockSignals(True)
+                    combo.setCurrentIndex(0)
+                    combo.blockSignals(False)
                 return
             self._select_combo_source(combo, source_name)
         else:
@@ -714,6 +807,8 @@ class PageRefData(BasePage):
             self._source_configs[var_name] = {source_name: source_data}
             self._fill_advanced_fields(var_name, source_data)
             self.save_to_config()
+            if had_overrides:
+                self._update_variable_status(var_name)
 
         except ImportError:
             QMessageBox.warning(self, "Error", "Registry module not available.")
@@ -726,7 +821,10 @@ class PageRefData(BasePage):
                 if combo.itemData(i) == source_name:
                     combo.setCurrentIndex(i)
                     return
-            combo.addItem(source_name, source_name)
+            label = source_name
+            if getattr(self, "_reference_statuses", None):
+                label += f" [{self._status_label(combo.property('var_name'), source_name)}]"
+            combo.addItem(label, source_name)
             combo.setCurrentIndex(combo.count() - 1)
         finally:
             combo.blockSignals(False)
@@ -751,10 +849,11 @@ class PageRefData(BasePage):
         sources = self._source_configs.get(var_name, {})
         if not sources:
             return
-        # There is exactly one source per variable now
         source_name = next(iter(sources))
         source_data = sources[source_name]
 
+        path_fields = ("sub_dir", "prefix", "suffix")
+        before = [source_data.get(key) or "" for key in path_fields]
         source_data["_explicit_override"] = True
 
         fields = self._var_advanced_fields.get(var_name, {})
@@ -766,6 +865,24 @@ class PageRefData(BasePage):
                 source_data.pop(key, None)
 
         self.save_to_config()
+        if before != [source_data.get(key) or "" for key in path_fields]:
+            self._update_variable_status(var_name)
+
+    def _update_variable_status(self, var_name):
+        """Refresh edited file patterns without changing selection or other variables."""
+        combo = self._var_combos[var_name]
+        statuses = self._preview_reference_statuses([var_name])
+        if self._var_combos.get(var_name) is not combo:
+            return
+        self._reference_statuses[var_name] = statuses.get(var_name, {})
+        selected = combo.currentData()
+        combo.blockSignals(True)
+        try:
+            self._populate_registry_combo(combo, var_name)
+            if isinstance(selected, str):
+                self._select_combo_source(combo, selected)
+        finally:
+            combo.blockSignals(False)
 
     def _pick_resolution(self, group_data, var_name):
         """Open resolution picker dialog for a multi-resolution dataset.
@@ -797,17 +914,29 @@ class PageRefData(BasePage):
         # is also present.
         from openbench.gui.dialogs.data_discovery import ResolutionPickerDialog
 
-        dlg = ResolutionPickerDialog(base_name, variants, compatible=None, parent=self)
+        options = {}
+        if getattr(self, "_reference_statuses", None):
+            options["statuses"] = {res: self._status_label(var_name, ref.name) for res, ref in variants.items()}
+        dlg = ResolutionPickerDialog(base_name, variants, compatible=None, parent=self, variable=var_name, **options)
         if dlg.exec():
             res = dlg.selected_resolution()
             if res:
                 # Map back to full registry name
-                for vname in variant_names:
-                    if vname.endswith(f"_{res}"):
-                        return vname
-                # Fallback: return first variant matching
-                return variant_names[0]
+                return variants[res].name
         return None
+
+    def _load_zenodo_setting(self):
+        if self.zenodo_auto is None:
+            return
+        setting = self.controller.config.get("_reference_zenodo")
+        custom = setting not in (None, "auto")
+        self.zenodo_auto.setEnabled(not custom)
+        self.zenodo_auto.setChecked(setting == "auto")
+        self.zenodo_auto.setToolTip(
+            "This project uses a custom Zenodo configuration. Edit it in the YAML file."
+            if custom
+            else "Use local files first. Download missing files for supported references into their data directories."
+        )
 
     def load_from_config(self):
         """Load from config.
@@ -825,6 +954,8 @@ class PageRefData(BasePage):
             registry = None
             self.registry_label.setText("Registry: remote registry unavailable")
             logger.warning("Remote registry unavailable while loading reference data: %s", exc)
+
+        self._load_zenodo_setting()
 
         # Clear existing source configs before reloading
         self._source_configs.clear()
@@ -934,14 +1065,25 @@ class PageRefData(BasePage):
                         raise
                 if registry_data:
                     if explicit_override:
-                        saved_general = source_data.get("general", {})
+                        from openbench.gui.config_manager import _reference_general_overrides
+
+                        saved_general = _reference_general_overrides(source_data)
                         if "_years_scope" not in source_data and any(
                             key in saved_general for key in ("syear", "eyear")
                         ):
                             # Older GUI/namelist general years are dataset-wide overrides.
                             registry_data["_years_scope"] = "dataset"
                         registry_data["general"].update(saved_general)
-                        registry_data.update({key: value for key, value in source_data.items() if key != "general"})
+                        # Imported overrides stay explicit even if equal to today's defaults.
+                        for key in saved_general:
+                            registry_data["_registry_general"].pop(key, None)
+                        registry_data.update(
+                            {
+                                key: value
+                                for key, value in source_data.items()
+                                if key not in {"general", "_registry_general"}
+                            }
+                        )
                     else:
                         def_nml_path = source_data.get("def_nml_path") or def_nml.get(source_name, "")
                         if def_nml_path:
@@ -1118,6 +1260,12 @@ class PageRefData(BasePage):
             "_scan_root": self.data_root_input.text().strip(),
             **({"_data_root_explicit": True} if explicit_data_root else {}),
         }
+        config = self.controller.config
+        if self.zenodo_auto is not None and config.get("_reference_zenodo") in (None, "auto"):
+            if self.zenodo_auto.isChecked():
+                config["_reference_zenodo"] = "auto"
+            else:
+                config.pop("_reference_zenodo", None)
         self.controller.update_section("ref_data", ref_data)
 
         # Trigger namelist sync

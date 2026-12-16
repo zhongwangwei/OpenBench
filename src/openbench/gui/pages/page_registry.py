@@ -1073,26 +1073,6 @@ class PageRegistry(BasePage):
                             nc_info["varunit"] = item.get("unit", "")
                             break
 
-    def _choose_first_scanned_nc_variables(self, variants, existing_names: set[str]) -> None:
-        registry = self._registry()
-        for variant in variants:
-            existing = (
-                registry.get_reference(variant.registry_name) if variant.registry_name in existing_names else None
-            )
-            existing_vars = existing.variables if existing is not None else {}
-            inspections = getattr(variant, "nc_inspections", None)
-            if inspections is None:
-                inspections = {}
-                variant.nc_inspections = inspections
-            for var_name in variant.variables:
-                if var_name in existing_vars:
-                    continue
-                nc_info = inspections.setdefault(var_name, {})
-                all_vars = nc_info.get("all_data_vars", [])
-                if all_vars:
-                    nc_info["varname"] = all_vars[0]["name"]
-                    nc_info["varunit"] = all_vars[0].get("unit", "")
-
     def _start_register_worker(self, variants):
         from openbench.gui.pages._scan_worker import RegisterScannedDatasetsWorker
 
@@ -1165,37 +1145,19 @@ class PageRegistry(BasePage):
 
             # Show discovery dialog for user to select which datasets to register
             existing_names = {ref.name for ref in self._registry().list_references()}
-            try:
-                from openbench.gui.dialogs.data_discovery import DataDiscoveryDialog
+            from openbench.gui.dialogs.data_discovery import DataDiscoveryDialog
 
-                dlg = DataDiscoveryDialog(new_groups, existing_names=existing_names, parent=self)
-                if not dlg.exec():
-                    return
-                selected = dlg.get_selected()
-                if not selected:
-                    return
-                variants = [variant for _base, _res, variant in selected]
-                remote_context = getattr(self, "_scan_remote_context", None)
-                if remote_context:
-                    from openbench.gui.pages._scan_worker import enrich_selected_remote_variants
+            dlg = DataDiscoveryDialog(new_groups, existing_names=existing_names, parent=self)
+            if not dlg.exec():
+                return
+            selected = dlg.get_selected()
+            if not selected:
+                return
+            variants = [variant for _base, _res, variant in selected]
+            from openbench.gui.pages._scan_worker import enrich_selected_variants
 
-                    data_root, remote_kwargs = remote_context
-                    variants = enrich_selected_remote_variants(
-                        data_root=data_root,
-                        variants=variants,
-                        existing_names=existing_names,
-                        parent=self,
-                        **remote_kwargs,
-                    )
-                self._choose_scanned_nc_variables(variants, existing_names)
-            except ImportError:
-                # Fallback: register all if dialog is unavailable.
-                variants = []
-                for group in new_groups:
-                    for _res, variant in group.variants.items():
-                        if variant.registry_name not in existing_names:
-                            variants.append(variant)
-                self._choose_first_scanned_nc_variables(variants, existing_names)
+            variants = enrich_selected_variants(variants, getattr(self, "_scan_remote_context", None), self)
+            self._choose_scanned_nc_variables(variants, existing_names)
 
             self._register_variants = list(variants)
             self._start_register_worker(variants)

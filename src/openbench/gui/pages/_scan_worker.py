@@ -148,10 +148,11 @@ def scan_reference_datasets_remote(
     only_names: set[str] | None = None,
     selected_variants=None,
     on_skip=None,
+    remember_root: bool = False,
 ):
     """Run reference registry discovery on the remote host and rehydrate groups.
 
-    The remote script performs expensive NetCDF inspection for new datasets.
+    Discovery skips per-variable inspection until registration is confirmed.
     When ``selected_variants`` is provided it skips discovery entirely and
     inspects only those paths. The remote catalog determines discovery status.
     """
@@ -270,7 +271,7 @@ for group in groups:
             continue
         data = dataclasses.asdict(variant) if dataclasses.is_dataclass(variant) else vars(variant).copy()
         data.pop("registry_name", None)
-        if only_names is not None or registry_name not in registered_names:
+        if only_names is not None:
             data["remote_inspection_error"] = _inspection_import_error
             inspections = {{}}
             if _inspect_nc_file is not None:
@@ -291,6 +292,12 @@ for group in groups:
         variants[resolution] = data
     if variants:
         payload.append({{"base_name": group.base_name, "variants": variants}})
+if {remember_root!r} and selected_variants is None:
+    from openbench.config.user_settings import remember_reference_root
+
+    if not os.path.isdir(_scan_root):
+        raise NotADirectoryError(_scan_root)
+    remember_reference_root(_data_root)
 print(json.dumps({{"groups": payload, "skipped": [dataclasses.asdict(item) for item in skipped], "data_root": _data_root}}, default=_json_default))
 """
     payload = run_remote_python_json(
@@ -338,15 +345,14 @@ def enrich_selected_remote_variants(
     data_root: str,
     variants,
     *,
-    existing_names: set[str],
     python_path: str = "",
     conda_env: str = "",
     openbench_path: str = "",
     openbench_source_path: str = "",
     parent=None,
 ):
-    """Inspect registered variants only when the user explicitly selects them."""
-    refresh_names = {variant.registry_name for variant in variants} & set(existing_names)
+    """Inspect only variants selected in the discovery dialog."""
+    refresh_names = {variant.registry_name for variant in variants}
     if not refresh_names:
         return variants
     progress = None
@@ -376,7 +382,7 @@ def enrich_selected_remote_variants(
             openbench_path=openbench_path,
             openbench_source_path=openbench_source_path,
             only_names=refresh_names,
-            selected_variants=[variant for variant in variants if variant.registry_name in refresh_names],
+            selected_variants=variants,
             should_abort=cancel_event.is_set if cancel_event is not None else None,
         )
         if cancel_event is not None and cancel_event.is_set():
@@ -396,26 +402,34 @@ def enrich_selected_remote_variants(
     return [refreshed.get(variant.registry_name, variant) for variant in variants]
 
 
-def enrich_local_variant_metadata(groups) -> None:
-    """Precompute registration metadata in the scan worker thread."""
+def enrich_selected_variants(variants, remote_context, parent):
+    """Read metadata after selection, on the host containing the files."""
+    if remote_context:
+        data_root, remote_kwargs = remote_context
+        return enrich_selected_remote_variants(data_root=data_root, variants=variants, parent=parent, **remote_kwargs)
+
+    from openbench.gui.widgets._ssh_worker import call_responsive
+
+    call_responsive(lambda: enrich_local_variant_metadata(variants))
+    return variants
+
+
+def enrich_local_variant_metadata(variants) -> None:
+    """Inspect only selected local datasets before showing the variable picker."""
     from openbench.data.registry import scanner as scanner_module
 
-    for group in groups:
-        variants = getattr(group, "variants", None)
-        if not variants:
-            continue
-        for variant in variants.values():
-            inspections = dict(getattr(variant, "nc_inspections", None) or {})
-            for var_name, sub_dir in variant.variables.items():
-                if var_name in inspections:
-                    continue
-                dataset_path = scanner_module._expand_path(variant.root_dir) / sub_dir
-                if dataset_path.is_dir():
-                    file_glob = getattr(variant, "file_globs", {}).get(var_name)
-                    inspections[var_name] = scanner_module._inspect_nc_file(dataset_path, file_glob=file_glob)
-            variant.nc_inspections = inspections
-            if not getattr(variant, "detected_data_groupby", ""):
-                variant.detected_data_groupby = scanner_module._detect_data_groupby(variant)
+    for variant in variants:
+        inspections = dict(getattr(variant, "nc_inspections", None) or {})
+        for var_name, sub_dir in variant.variables.items():
+            if var_name in inspections:
+                continue
+            dataset_path = scanner_module._expand_path(variant.root_dir) / sub_dir
+            if dataset_path.is_dir():
+                file_glob = getattr(variant, "file_globs", {}).get(var_name)
+                inspections[var_name] = scanner_module._inspect_nc_file(dataset_path, file_glob=file_glob)
+        variant.nc_inspections = inspections
+        if not getattr(variant, "detected_data_groupby", ""):
+            variant.detected_data_groupby = scanner_module._detect_data_groupby(variant)
 
 
 def register_scanned_datasets_remote(
@@ -537,9 +551,12 @@ class FindDatasetsWorker(QThread):
         conda_env: str = "",
         openbench_path: str = "",
         openbench_source_path: str = "",
+        *,
+        remember_root: bool = False,
     ):
         super().__init__(parent)
         self._data_root = data_root
+        self._remember_root = remember_root
         self._ssh_manager = ssh_manager
         self._python_path = python_path
         self._conda_env = conda_env
@@ -560,13 +577,13 @@ class FindDatasetsWorker(QThread):
                     should_abort=self.isInterruptionRequested,
                     rescan=True,
                     on_skip=skipped.append,
+                    remember_root=self._remember_root,
                 )
             else:
                 from openbench.data.registry.scanner import scan_reference_directory
 
                 skipped = []
                 result = scan_reference_directory(self._data_root, on_skip=skipped.append)
-                enrich_local_variant_metadata(result)
             self.finished_with_result.emit((result, skipped))
         except Exception as exc:
             self.failed.emit(f"{type(exc).__name__}: {exc}")

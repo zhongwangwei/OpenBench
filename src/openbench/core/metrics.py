@@ -5,7 +5,6 @@ from collections.abc import Mapping
 import numpy as np
 import pandas as pd
 import xarray as xr
-from scipy.stats import linregress  # used by br2 metric
 
 from openbench.util.groupby import without_flox
 
@@ -950,6 +949,7 @@ class metrics:
         Returns:
             xr.DataArray: An array containing the br2 values for each time step.
         """
+        from scipy.stats import linregress
 
         # Align and handle missing values. Do not require identical time
         # axes; compute over the overlap and let the vectorized kernel drop

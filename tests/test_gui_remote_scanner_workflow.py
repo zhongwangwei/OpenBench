@@ -743,9 +743,7 @@ def test_enrich_selected_remote_variants_cancel_uses_event(monkeypatch):
 
     variant = SimpleNamespace(registry_name="Existing")
     try:
-        _scan_worker.enrich_selected_remote_variants(
-            object(), "/remote/ref", [variant], existing_names={"Existing"}, parent="parent"
-        )
+        _scan_worker.enrich_selected_remote_variants(object(), "/remote/ref", [variant], parent="parent")
     except InterruptedError:
         pass
     else:
@@ -856,6 +854,10 @@ def test_remote_ref_scan_register_worker_receives_remote_context(monkeypatch):
 
     variant = ScannedDataset("Found", "LowRes", "Water", "grid", "/remote/ref/Grid/LowRes/Water", {"Runoff": "runoff"})
     group = DatasetGroup("Found", {"LowRes": variant})
+    monkeypatch.setattr(
+        "openbench.gui.pages._scan_worker.enrich_selected_remote_variants",
+        lambda **kwargs: kwargs["variants"],
+    )
     captured = {}
 
     class FakeDialog:
@@ -916,6 +918,10 @@ def test_remote_registry_scan_register_worker_receives_remote_context(monkeypatc
 
     variant = ScannedDataset("Found", "LowRes", "Water", "grid", "/remote/ref/Grid/LowRes/Water", {"Runoff": "runoff"})
     group = DatasetGroup("Found", {"LowRes": variant})
+    monkeypatch.setattr(
+        "openbench.gui.pages._scan_worker.enrich_selected_remote_variants",
+        lambda **kwargs: kwargs["variants"],
+    )
     captured = {}
 
     class FakeDialog:
@@ -981,7 +987,7 @@ def test_remote_scan_script_attaches_remote_inspections(monkeypatch):
     assert "_detect_data_groupby" in script
     assert "nc_inspections" in script
     assert "remote_inspection_error" in script
-    assert "registry_name not in registered_names" in script
+    assert "if only_names is not None:" in script
     assert "from openbench.data.registry.scanner import find_new_datasets, scan_reference_directory" not in script
     compile(script, "<remote-scan>", "exec")
 
@@ -1009,7 +1015,7 @@ def test_remote_scan_script_limits_registered_refresh_to_selected_names(monkeypa
     compile(script, "<selected-remote-refresh>", "exec")
 
 
-def test_remote_refresh_enriches_only_selected_registered_variants(monkeypatch):
+def test_remote_refresh_enriches_selected_new_and_registered_variants(monkeypatch):
     from openbench.data.registry.scanner import DatasetGroup, ScannedDataset
     from openbench.gui.pages import _scan_worker
 
@@ -1028,7 +1034,7 @@ def test_remote_refresh_enriches_only_selected_registered_variants(monkeypatch):
 
     def fake_scan(*_args, **kwargs):
         captured.update(kwargs)
-        return [DatasetGroup("Existing", {"LowRes": enriched})]
+        return [DatasetGroup("Existing", {"LowRes": enriched}), DatasetGroup("New", {"LowRes": new})]
 
     monkeypatch.setattr(_scan_worker, "scan_reference_datasets_remote", fake_scan)
 
@@ -1036,11 +1042,10 @@ def test_remote_refresh_enriches_only_selected_registered_variants(monkeypatch):
         object(),
         "/remote/ref",
         [existing, new],
-        existing_names={existing.registry_name},
     )
 
-    assert captured["only_names"] == {existing.registry_name}
-    assert captured["selected_variants"] == [existing]
+    assert captured["only_names"] == {existing.registry_name, new.registry_name}
+    assert captured["selected_variants"] == [existing, new]
     assert variants == [enriched, new]
 
 
@@ -1315,6 +1320,7 @@ def test_ref_scan_starts_remote_worker(monkeypatch):
 
     assert captured["args"] == ("/remote/ref",)
     assert captured["kwargs"] == {
+        "remember_root": True,
         "ssh_manager": page.controller.ssh_manager,
         "python_path": "/remote/python",
         "conda_env": "ob",
@@ -1485,7 +1491,7 @@ def test_ref_scan_filters_registry_list_to_datasets_found_on_disk(monkeypatch):
     PageRefData._on_scan_data_root_finished(page, ([DatasetGroup("Found", {"LowRes": found})], []))
 
     assert page._available_registry_names == {found.registry_name}
-    assert labels == ["Registry: 1 datasets available"]
+    assert labels == ["Registered datasets found in this folder: 1"]
     assert reloads == [True]
 
 
@@ -1906,3 +1912,48 @@ def test_registry_scan_registers_selected_datasets_in_worker(monkeypatch):
     assert captured["started"] is True
     assert variant.nc_inspections["Runoff"]["varname"] == "runoff"
     assert variant.nc_inspections["Runoff"]["varunit"] == "mm"
+
+
+def test_remote_reference_root_remembered_only_for_validated_discovery(tmp_path, monkeypatch):
+    from openbench.config import user_settings
+    from openbench.data.registry import scanner
+    from openbench.gui.pages import _scan_worker
+
+    root = tmp_path / "Reference"
+    grid = root / "Grid"
+    grid.mkdir(parents=True)
+    monkeypatch.setenv("OPENBENCH_HOME", str(tmp_path / "remote-home"))
+    monkeypatch.delenv("OPENBENCH_REF_ROOT", raising=False)
+    monkeypatch.setattr(scanner, "scan_reference_directory", lambda *a, **k: [])
+    captured = _capture_remote_json(monkeypatch, result={"groups": [], "skipped": []})
+
+    def scan(path, *, remember_root):
+        _scan_worker.scan_reference_datasets_remote(object(), str(path), rescan=True, remember_root=remember_root)
+        with monkeypatch.context() as env:
+            env.setenv("OPENBENCH_REF_ROOT", "/old")
+            exec(compile(captured["script"], "<remote-scan>", "exec"), {})
+
+    scan(grid, remember_root=False)
+    assert user_settings.resolve_reference_root() is None
+    scan(grid, remember_root=True)
+    assert user_settings.resolve_reference_root() == str(root.resolve())
+    with pytest.raises(NotADirectoryError):
+        scan(tmp_path / "missing", remember_root=True)
+    assert user_settings.resolve_reference_root() == str(root.resolve())
+
+
+def test_remote_reference_page_refreshes_snapshot_after_empty_scan(monkeypatch):
+    from openbench.gui.pages.page_ref_data import PageRefData
+
+    calls = []
+    page = SimpleNamespace(
+        _finish_scan_worker=lambda: None,
+        _scan_was_remote=True,
+        _clear_registry_cache=lambda: calls.append("clear"),
+        save_to_config=lambda: calls.append("save"),
+        _refresh_registry_after_scan=lambda: calls.append("refresh"),
+        zenodo_auto=None,
+    )
+    monkeypatch.setattr("PySide6.QtWidgets.QMessageBox.information", lambda *_: None)
+    PageRefData._on_scan_data_root_finished(page, ([], []))
+    assert calls == ["clear", "save", "refresh"]

@@ -365,13 +365,13 @@ def test_zenodo_catalog_reuses_mswep_archive_for_legacy_reference(tmp_path, monk
 
     monkeypatch.setattr(zenodo_latest, "resolve_zenodo_manifest", resolve)
     cfg = load_config(config)
-    ref, = resolve_all_references(cfg, registry, strict=True)
+    (ref,) = resolve_all_references(cfg, registry, strict=True)
     assert (ref.status, ref.resolved_name) == ("ok", legacy)
     pinned = prepare_zenodo(cfg, resolved=[ref])
     plan, errors = reference_download_plan(pinned, ref, effective_reference_layout(pinned, ref), registry)
 
     assert not errors
-    (file, target), = plan
+    ((file, target),) = plan
     assert (file.record_id, file.filename) == (24990351, filename)
     assert target == root / "Water/Precipitation/MSWEP" / filename
 
@@ -389,11 +389,11 @@ def test_zenodo_catalog_reuses_mswep_archive_for_legacy_reference(tmp_path, monk
 def test_zenodo_catalog_fills_partial_year_without_combining_overlapping_files(
     tmp_path, monkeypatch, name, variable, start, concept, record, separator, archive_prefix, grouping
 ):
-    from openbench.config.zenodo import zenodo_run_metadata
     from openbench.data import zenodo, zenodo_latest
     from openbench.data.file_lookup import select_data_files
     from openbench.data.registry.manager import get_registry
     from openbench.runner import local
+    from openbench.runner.orchestration import _write_run_manifest
 
     config = _fixture_with_existing_sim_roots(tmp_path, "minimal.yaml")
     data = yaml.safe_load(config.read_text(encoding="utf-8"))
@@ -413,6 +413,7 @@ def test_zenodo_catalog_fills_partial_year_without_combining_overlapping_files(
         (tmp_path / "sim" / "CoLM2024" / f"{year}.nc").touch()
     directory = root / mapping.sub_dir
     directory.mkdir(parents=True)
+
     def native_path(year, stamp):
         return directory / f"{prefix}{year}{separator}{stamp}{suffix}.nc"
 
@@ -443,11 +444,14 @@ def test_zenodo_catalog_fills_partial_year_without_combining_overlapping_files(
         return record, {
             "dataset": name,
             "variable": variable,
-            "years": {str(year): {
-                "filename": f"{archive_prefix}{year}{suffix}.nc",
-                "size": len(content),
-                "sha256": sha256(content).hexdigest(),
-            } for year in (start, end)},
+            "years": {
+                str(year): {
+                    "filename": f"{archive_prefix}{year}{suffix}.nc",
+                    "size": len(content),
+                    "sha256": sha256(content).hexdigest(),
+                }
+                for year in (start, end)
+            },
         }
 
     def fetch(request, *, timeout):
@@ -457,8 +461,12 @@ def test_zenodo_catalog_fills_partial_year_without_combining_overlapping_files(
     def evaluate(cfg, **kwargs):
         def selected(year):
             files, _ = select_data_files(
-                str(directory), prefix, suffix, year,
-                prefix_fallback=mapping.prefix_fallback, candidate_varnames=[mapping.varname],
+                str(directory),
+                prefix,
+                suffix,
+                year,
+                prefix_fallback=mapping.prefix_fallback,
+                candidate_varnames=[mapping.varname],
             )
             return sorted(Path(file) for file in files)
 
@@ -466,10 +474,8 @@ def test_zenodo_catalog_fills_partial_year_without_combining_overlapping_files(
         assert selected(end) == [archive]
         assert archive.read_bytes() == content
         assert all(path.read_bytes() == b"native" for path in incomplete)
-        if metadata := zenodo_run_metadata(cfg):
-            manifest = tmp_path / "output" / "test-minimal" / "run_manifest.json"
-            manifest.parent.mkdir(parents=True, exist_ok=True)
-            manifest.write_text(json.dumps({"zenodo_references": metadata}))
+        manifest = _write_run_manifest(cfg, SimpleNamespace(runner_cfg={}), tmp_path / "output/test-minimal", [])
+        assert json.loads(manifest.read_text())["zenodo_references"][name][variable]["record_id"] == record
         return {"status": "success"}
 
     monkeypatch.setattr(zenodo_latest, "resolve_zenodo_manifest", resolve)
@@ -525,7 +531,9 @@ def test_zenodo_catalog_keeps_smap_composite_variable_caches_separate(tmp_path, 
     data["project"].update(years=[year, year], tim_res="Month", output_dir=str(tmp_path / "output"))
     data["evaluation"]["variables"] = list(native_fields)
     data["reference"] = {
-        "data_root": str(reference_dir), "zenodo": "auto", **dict.fromkeys(native_fields, dataset),
+        "data_root": str(reference_dir),
+        "zenodo": "auto",
+        **dict.fromkeys(native_fields, dataset),
     }
     data["simulation"]["CoLM2024"]["variables"] = {
         "Baseflow": {"varname": "baseflow_flux", "varunit": "kg m-2 s-1"},
@@ -557,9 +565,13 @@ def test_zenodo_catalog_keeps_smap_composite_variable_caches_separate(tmp_path, 
         return record_id, {
             "dataset": dataset,
             "variable": "Snow_Depth",
-            "years": {str(year): {
-                "filename": payload.name, "size": len(content), "sha256": sha256(content).hexdigest(),
-            }},
+            "years": {
+                str(year): {
+                    "filename": payload.name,
+                    "size": len(content),
+                    "sha256": sha256(content).hexdigest(),
+                }
+            },
         }
 
     def fetch(request, *, timeout):
@@ -573,8 +585,12 @@ def test_zenodo_catalog_keeps_smap_composite_variable_caches_separate(tmp_path, 
             field = binding[f"{dataset}_varname"]
             assert field == native_fields[variable]
             selected, _ = select_data_files(
-                binding[f"{dataset}_dir"], binding[f"{dataset}_prefix"], binding[f"{dataset}_suffix"] or "", year,
-                prefix_fallback=binding[f"{dataset}_prefix_fallback"], candidate_varnames=[field],
+                binding[f"{dataset}_dir"],
+                binding[f"{dataset}_prefix"],
+                binding[f"{dataset}_suffix"] or "",
+                year,
+                prefix_fallback=binding[f"{dataset}_prefix_fallback"],
+                candidate_varnames=[field],
             )
             assert selected == [str(expected)]
         assert native.read_bytes() == original_native
@@ -690,6 +706,25 @@ def annual_smap_config(tmp_path):
     return config, ref_dir
 
 
+@pytest.mark.parametrize("flags", [[], ["--deep"]])
+def test_check_modes_preview_zenodo_without_opening_pending_files(annual_smap_config, monkeypatch, flags):
+    from openbench.data import zenodo
+
+    config, ref_dir = annual_smap_config
+    data = yaml.safe_load(config.read_text())
+    case = data["simulation"]["CoLM2024"]
+    case["variables"] = {"Surface_Soil_Moisture": {"varname": "sm_0_5", "compute": ""}}
+    for year in (2017, 2018, 2019):
+        _write_smap_year(Path(case["root_dir"]) / f"{year}.nc", year)
+    config.write_text(yaml.safe_dump(data))
+    monkeypatch.setattr(zenodo, "download_missing_file", lambda *_: pytest.fail("check must not download"))
+    result = runner.invoke(cli, ["check", str(config), *flags])
+    assert result.exit_code == 0, result.output
+    assert "Zenodo download: 2 files, 2 B" in result.output
+    assert "could not read NetCDF headers" not in result.output
+    assert not ref_dir.exists()
+
+
 @pytest.mark.parametrize("has_local_year", [True, False], ids=["existing-year", "missing-root"])
 def test_zenodo_annual_downloads_only_missing_requested_year(annual_smap_config, monkeypatch, has_local_year):
     from openbench.data import zenodo
@@ -722,6 +757,8 @@ def test_zenodo_annual_downloads_only_missing_requested_year(annual_smap_config,
         result = runner.invoke(cli, [command, str(config), *flags])
         assert result.exit_code == 0, result.output
         assert second.name in result.output
+        summary = "1 file, 1 B" if has_local_year else "2 files, 2 B"
+        assert f"Zenodo download: {summary}" in result.output
         assert (first.name in result.output) is (not has_local_year)
         for year in (2016, 2019):
             assert f"SMAPL3_05deg_monthly_{year}.nc" not in result.output
@@ -757,6 +794,55 @@ def test_zenodo_annual_reports_missing_manifest_year(annual_smap_config, monkeyp
         assert any("zenodo" in line.lower() and "2019" in line for line in result.output.splitlines()), result.output
     assert called == []
     assert {path.name for path in ref_dir.iterdir()} == {"SMAPL3_05deg_monthly_2017.nc"}
+
+
+@pytest.mark.parametrize("conflict", [False, True])
+def test_zenodo_shared_destination_preflight_matches_run(annual_smap_config, monkeypatch, conflict):
+    from openbench.data import zenodo, zenodo_latest
+    from openbench.runner import local
+
+    path, _ = annual_smap_config
+    data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    dataset = "SMAP_L4_Soil_LowRes"
+    variables = ["Surface_Soil_Moisture", "Root_Zone_Soil_Moisture"]
+    data["project"]["years"] = [2018, 2018]
+    data["evaluation"]["variables"] = variables
+    data["reference"] = {
+        "data_root": data["reference"]["data_root"],
+        **dict.fromkeys(variables, dataset),
+        "overrides": {dataset: {"variables": {v: {"prefix": "shared_", "sub_dir": "soil"} for v in variables}}},
+        "zenodo": {dataset: {"variables": {v: {"concept_doi": "10.5281/zenodo.1234"} for v in variables}}},
+    }
+    path.write_text(yaml.safe_dump(data), encoding="utf-8")
+    shared = {
+        "filename": "shared_2018.nc",
+        "size": 2048,
+        "sha256": "a" * 64,
+        "parts": [{"size": 1024, "sha256": digest * 64} for digest in "bc"],
+    }
+    other = {**shared, "sha256": "d" * 64} if conflict else shared
+    manifest = {"dataset": dataset, "variables": {variables[0]: {"2018": shared}, variables[1]: {"2018": other}}}
+    monkeypatch.setattr(zenodo_latest, "resolve_zenodo_manifest", lambda _: (1235, manifest))
+    downloads = []
+
+    def download(source, destination):
+        downloads.append(destination)
+        return True
+
+    monkeypatch.setattr(zenodo, "download_missing_file", download)
+    monkeypatch.setattr(local, "_run_evaluation_impl", lambda *args, **kwargs: {"status": "success"})
+    for args in (["check", str(path)], ["run", str(path), "--dry-run"], ["run", str(path)]):
+        result = runner.invoke(cli, args)
+        if conflict:
+            assert result.exit_code == 1, result.output
+            assert "Conflicting Zenodo files configured for" in result.output
+        else:
+            assert result.exit_code == 0, result.output
+            if args[0] == "check" or "--dry-run" in args:
+                assert result.output.count("Zenodo record 1235 will supply") == 1
+                assert "Zenodo download: 1 file, 2.0 KiB" in result.output
+                assert not downloads
+    assert len(downloads) == (0 if conflict else 1)
 
 
 def test_zenodo_shared_manifest_plans_a_file_per_variable(annual_smap_config, monkeypatch):

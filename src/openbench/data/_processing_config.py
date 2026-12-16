@@ -368,23 +368,23 @@ class ProcessingConfigMixin:
             raise RuntimeError(f"Station fulllists have no overlapping years for {int(bad.sum())} station(s)")
         return Convert_Type.convert_Frame(merged)
 
-    def _auto_generate_station_list(self, sim_dir: str) -> str | None:
-        """Auto-scan a station simulation directory and generate a station list CSV."""
-        try:
-            from openbench.data.station_scanner import scan_station_sim_dir
+    def _auto_generate_station_list(self, sim_dir: str) -> str:
+        """Publish a reusable station list only when all sites were prepared."""
+        from openbench.data.station_scanner import scan_station_sim_dir
 
-            merge_dir = os.path.join(self.casedir, "scratch", f"merged_{self.sim_source}")
-            df = scan_station_sim_dir(sim_dir, output_dir=merge_dir)
-
-            # Save as CSV for reuse
-            list_path = os.path.join(self.casedir, f"stn_{self.ref_source}_{self.sim_source}_list.txt")
-            os.makedirs(os.path.dirname(list_path), exist_ok=True)
-            write_file_atomic(list_path, lambda tmp_path: df.to_csv(tmp_path, index=False), suffix=".tmp.csv")
-            logging.info("Auto-generated station list: %s (%d stations)", list_path, len(df))
-            return list_path
-        except Exception as e:
-            logging.warning("Failed to auto-generate station list from %s: %s", sim_dir, e)
-            return None
+        merge_dir = os.path.join(self.casedir, "scratch", f"merged_{self.sim_source}")
+        df, dropped = scan_station_sim_dir(sim_dir, output_dir=merge_dir, return_dropped=True)
+        if dropped:
+            sites = ", ".join(sorted(dropped)[:5])
+            raise RuntimeError(
+                f"Station scan of {sim_dir} dropped {len(dropped)} site(s) including {sites}. "
+                "Fix the inputs or use openbench sim scan --allow-partial-stations to prepare an explicit list."
+            )
+        list_path = os.path.join(self.casedir, f"stn_{self.ref_source}_{self.sim_source}_list.txt")
+        os.makedirs(os.path.dirname(list_path), exist_ok=True)
+        write_file_atomic(list_path, lambda tmp_path: df.to_csv(tmp_path, index=False), suffix=".tmp.csv")
+        logging.info("Auto-generated station list: %s (%d stations)", list_path, len(df))
+        return list_path
 
     def get_data_params(self, datasource: str) -> Dict[str, Any]:
         # Note: prefix_fallback is read directly from instance attributes

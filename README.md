@@ -203,9 +203,9 @@ assets on a clean machine.
 ```bash
 # 1. Generate a config interactively (variables, references, simulations,
 #    domain & resolution, metrics/scores; Enter keeps each default, b goes back)
-openbench init
+openbench init -o openbench.yaml
 
-# 2. Validate the config and check reference data availability
+# 2. Check required years and sample local file headers
 openbench check openbench.yaml
 
 # 3. Run the evaluation (metrics + scores + comparison figures + report)
@@ -220,8 +220,53 @@ openbench run openbench.yaml --force
 
 In `openbench init`, select multiple reference datasets for a variable with
 comma-separated numbers or names (for example, `1,2`). Each selected reference
-is evaluated separately against each simulation. Enter keeps the default;
+is evaluated separately against each simulation. Enter keeps the default.
 `0` alone skips the variable.
+
+For **Reference**, choose the directory that contains `Grid` and/or `Station`.
+For example, if the data are under `/data/Reference/Grid/LowRes`, choose
+`/data/Reference`. The folder counts describe the directory layout. They
+do not certify dataset completeness. The wizard checks filenames for the
+selected years without opening reference NetCDF files. Large or nested
+directories and computed variables may show **Unknown** until checked.
+Use `--refresh-ref` only to explicitly rescan metadata and update the registry.
+
+For **Simulation**, enter a parent of several cases, a single case or its
+`history` directory. Separate paths with commas or leave the prompt empty
+for manual entry. Choose cases by number or name. The quick scan uses file
+names, up to three sample headers per case and at most nine latitude values
+from a one-dimensional coordinate to estimate spacing. It reads no model
+fields or time series. An absent variable in a partial sample is **Unknown**.
+For a station case, provide the existing station CSV when prompted. If you
+need to create one, run openbench sim scan on the case directory first.
+The wizard displays the command for your model and leaves station files
+untouched. If a station cannot be prepared, fix its inputs or explicitly
+choose --allow-partial-stations when generating the list.
+
+### Checking data before a run
+
+By default, `openbench check openbench.yaml` checks file names for every
+required evaluation year and samples NetCDF headers for variable names,
+units and compute inputs. It uses dates in simulation filenames when
+possible. A successful quick check can miss a problem in an unsampled file.
+The report flags missing years and issues found in the sample. It does
+not list every year skipped by header sampling.
+
+Use `openbench check openbench.yaml --deep` to inspect all selected grid
+headers and simulation time coordinates. This also checks the complete
+station list for corrected water surface elevation. A missing required
+field or unreadable selected grid file fails the deep check. Recognized unit
+differences produce warnings. Both modes preview planned Zenodo files and
+download sizes without downloading the data. To limit the check to a
+specific variable, add `--variable Net_Radiation`.
+
+The GUI shows availability for each reference and resolution, including
+sources missing from the last scan. Changing the download setting leaves
+the list intact. Remote sessions check filenames on the server. If the
+server lacks reference preview support, the GUI displays **Unknown**.
+For older simulation scanners, the GUI lists a bounded set of file names
+and flags incomplete results. Confirm the model and station layout before
+using this preview. No data variables are inspected in this mode.
 
 Results land in `output/<project_name>/`; start with `reports/report.html`.
 
@@ -364,7 +409,7 @@ Run `openbench <command> --help` for full options on any command.
 | Command | Description |
 |---|---|
 | `openbench run CONFIG` | Run evaluation, comparison, and report from a YAML config |
-| `openbench check CONFIG` | Validate config and check reference/data availability |
+| `openbench check CONFIG [--deep]` | Validate required years and sample headers, or inspect all selected grid headers |
 | `openbench smoke-test` | Validate the installed package with bundled `Initial_test` sample data |
 | `openbench init` | Interactively generate an `openbench.yaml` |
 | `openbench ref ...` | Manage the reference dataset registry (see below) |
@@ -535,21 +580,59 @@ remains available under its original names for existing configurations.
 
 ### Download missing references from Zenodo
 
-PyPI release 3.1.3 predates Zenodo reference downloads. To use this feature,
-install the Zenodo download branch in a fresh Python environment.
+PyPI release 3.1.3 predates Zenodo reference downloads. With a checkout
+that includes this feature, run the following command from the repository root.
 
 ```bash
-python -m pip install 'colm-openbench @ git+https://github.com/CoLM-SYSU/OpenBench.git@codex/zenodo-auto-download'
+python -m pip install .
 ```
 
-Set `reference.zenodo: auto` to use the bundled Concept DOIs for supported
-gridded references. OpenBench checks the configured local reference path first.
+Once these changes land on main, you can also install directly from GitHub.
+
+```bash
+python -m pip install 'colm-openbench @ git+https://github.com/CoLM-SYSU/OpenBench.git@main'
+```
+
+In the interactive wizard, **Local** and **Partial** indicate filename coverage.
+**Zenodo** and **Partial + Zenodo** indicate a matching catalog entry for
+missing files. Online availability for specific years is verified later.
+When supported files are missing, the wizard offers to enable downloads for
+this project. With downloads off, you can go back and select another source.
+The GUI has the same option on the **Reference Data** page.
+
+To enable downloads up front, give the wizard an existing reference root.
+It can be empty. The wizard saves this root in your OpenBench settings.
+
+```bash
+mkdir -p ./Reference
+openbench init --ref-root ./Reference --download-missing -o openbench.yaml
+openbench check openbench.yaml
+openbench run openbench.yaml
+```
+
+The wizard works offline. Both `openbench check` and `openbench run --dry-run`
+can query Zenodo for metadata. They list the files and total size without
+downloading the data. The evaluation fetches missing inputs before preprocessing
+and verifies their sizes and SHA-256 checksums. Existing local files stay in place.
+Station data and sources without a matching catalog entry still require local files.
+
+For an existing project, set `reference.zenodo: auto` to use the bundled
+Concept DOIs. OpenBench checks the configured local reference path first.
 When a file is missing, it follows the Concept DOI to the latest published
 manifest and downloads only the required file or years. A resumed run keeps
 its original record versions even when the bundled catalog adds more volumes.
 Start a fresh run to include newly published volumes. This option uses the
 standard layouts listed in the [bundled catalog](src/openbench/config/zenodo_catalog.yaml).
 Each Zenodo record retains the source license and attribution.
+
+OpenBench prefers a complete set of local files for each year. An annual
+Zenodo cache can fill an incomplete year without joining overlapping files.
+Keep the hidden JSON receipts alongside automatically downloaded data so
+later runs can restore coverage and verify checksums offline. OpenBench
+records each installed file’s version and saves the project’s selected
+versions before transfer. Resuming a subset of variables keeps the others
+pinned. To use a different release of an existing file, start a new run
+with a separate reference directory.
 
 ```yaml
 reference:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from concurrent.futures import ProcessPoolExecutor
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -9,13 +10,14 @@ from datetime import datetime
 from fnmatch import fnmatch
 from hashlib import blake2s
 from multiprocessing import get_context
+import os
 from pathlib import Path
 import re
 import unicodedata
 from typing import Any
 
 from openbench.data.compute import compute_dependency_names
-from openbench.data.coordinates import glob_nc
+from openbench.data.coordinates import NC_SUFFIXES, glob_nc
 from openbench.data.registry.scanner import (
     filename_split_match,
     inspect_nc_file,
@@ -24,7 +26,21 @@ from openbench.data.registry.scanner import (
 )
 
 DEFAULT_CASE_DEPTH = 5
+_QUICK_HEADER_LIMIT = 3
 _SCAN_CACHE: ContextVar[dict | None] = ContextVar("openbench_sim_scan_cache", default=None)
+
+
+def _quick_scan() -> bool:
+    cache = _SCAN_CACHE.get()
+    return bool(cache and cache.get("quick"))
+
+
+def _child_directories(directory: Path) -> list[Path]:
+    cache = _SCAN_CACHE.get()
+    if not cache or not cache.get("quick"):
+        return sorted(child for child in directory.iterdir() if child.is_dir())
+    _glob_nc(directory)
+    return cache[("children", directory)]
 
 
 def _glob_nc(directory: Path) -> list[Path]:
@@ -32,7 +48,23 @@ def _glob_nc(directory: Path) -> list[Path]:
     key = ("glob_nc", Path(directory))
     if cache is not None and key in cache:
         return cache[key]
-    result = glob_nc(directory)
+    if cache and cache.get("quick"):
+        # Reuse directory entries for both layout detection and filename inference.
+        # DirEntry avoids a separate stat for every file on most filesystems.
+        children, result = [], []
+        try:
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    if entry.is_dir():
+                        children.append(Path(entry.path))
+                    elif entry.name.endswith(NC_SUFFIXES) and entry.is_file():
+                        result.append(Path(entry.path))
+        except OSError:
+            children, result = [], []
+        cache[("children", directory)] = sorted(children)
+        result.sort()
+    else:
+        result = glob_nc(directory)
     if cache is not None:
         cache[key] = result
     return result
@@ -43,7 +75,13 @@ def _scan_nc_info(directory: Path) -> dict:
     key = ("scan_nc_info", Path(directory))
     if cache is not None and key in cache:
         return dict(cache[key])
-    result = inspect_nc_file(directory)
+    if _quick_scan():
+        files = _glob_nc(directory)
+        result = dict(_quick_header(files[0], sample_spacing=True)) if files else {}
+        if files:
+            result["prefix"], result["suffix"] = _filename_pattern_for_file(files[0])
+    else:
+        result = inspect_nc_file(directory)
     if cache is not None:
         cache[key] = dict(result)
     return result
@@ -123,25 +161,28 @@ class SimulationScanResult:
 
 
 def scan_simulation_roots(
-    roots: list[str | Path],
+    roots: Sequence[str | Path],
     *,
     model_name: str = "auto",
     case_depth: int = DEFAULT_CASE_DEPTH,
     case_pattern: str | None = None,
     exclude: tuple[str, ...] | list[str] = (),
     climatology: str = "auto",
+    quick: bool = False,
 ) -> SimulationScanResult:
     """Discover simulation cases below roots.
 
     A case is a directory containing NetCDF files directly. The traversal is
     bounded by ``case_depth`` from each input root. Directories named like
     ``history`` or ``output`` use their parent directory as the case label.
+    Quick mode samples up to three headers per case and a short 1-D latitude
+    slice for grid spacing. It never reads time series or geophysical fields.
     """
     root_paths = [Path(root).expanduser() for root in roots]
     exclude_patterns = tuple(_DEFAULT_EXCLUDES | {str(item) for item in exclude})
     cases: list[SimulationCase] = []
 
-    token = _SCAN_CACHE.set({})
+    token = _SCAN_CACHE.set({"quick": quick})
     try:
         for root in root_paths:
             for case_dir, metadata_dir, depth, station_layout in _iter_case_dirs(root, case_depth, exclude_patterns):
@@ -187,13 +228,22 @@ def _build_case(
         common_prefix, common_suffix = _common_stem_affixes(_glob_nc(metadata_dir))
         info["prefix"] = common_prefix
         info["suffix"] = common_suffix
+    quick = _quick_scan()
     if station_layout:
-        data_groupby, filename_years = "Single", _years_from_station_collection(case_dir)
+        data_groupby = "Single"
+        filename_years = (
+            _years_from_files(_glob_nc(metadata_dir)) if quick else _years_from_station_collection(case_dir)
+        )
     elif date_subdir_files:
         data_groupby, filename_years = _infer_date_subdir_grouping(date_subdir_files)
     else:
         data_groupby, filename_years = _infer_file_grouping(metadata_dir)
-    if station_layout:
+    if quick:
+        count = info.get("time_size")
+        time_coverage: dict[str, Any] = {"file_time_counts": [count] if count else []}
+        if not station_layout and not date_subdir_files and len(_glob_nc(metadata_dir)) == 1 and count is not None:
+            time_coverage.update(time_count=count, has_time=info["has_time"])
+    elif station_layout:
         time_coverage = _infer_station_time_coverage(case_dir, metadata_dir, station_layout)
     else:
         selected_files = _files_for_case_time_coverage(
@@ -247,6 +297,18 @@ def _build_case(
     ):
         unresolved.append("variable_stream_inconsistent")
 
+    variable_source = {}
+    if quick:
+        cache = _SCAN_CACHE.get() or {}
+        files = _glob_nc(metadata_dir)
+        sampled = (
+            station_layout
+            or date_subdir_files
+            or len(files) > _QUICK_HEADER_LIMIT
+            or any(not cache.get(("header", path)) for path in files)
+        )
+        variable_source["variables"] = "sample" if sampled or not variable_metadata else "header"
+
     return SimulationCase(
         label=label,
         root_dir=case_dir,
@@ -272,6 +334,7 @@ def _build_case(
         variable_overrides=variable_overrides,
         unresolved=unresolved,
         provenance={
+            **variable_source,
             "root_dir": "scan",
             "model": model_source,
             "data_type": "nc" if info.get("detected_data_type") else "unknown",
@@ -550,9 +613,11 @@ def _infer_variable_file_overrides(
     files = _glob_nc(nc_dir)
     if len(files) < 2:
         return {}
-    patterns = {_filename_pattern_for_file(file_path) for file_path in files}
-    if len(patterns) < 2:
+    representatives = _stream_representatives(nc_dir)
+    if len(representatives) < 2:
         return {}
+    if _quick_scan():
+        files = representatives
 
     try:
         from openbench.data.registry.manager import get_registry
@@ -577,11 +642,18 @@ def _infer_variable_file_overrides(
         if suffix:
             override["suffix"] = suffix
 
-        actual_var = _matching_data_var(file_path, candidate)
+        # Filename matches remain useful even outside the header sample.
+        actual_var = None
+        if not _quick_scan() or ("header", file_path) in (_SCAN_CACHE.get() or {}):
+            actual_var = _matching_data_var(file_path, candidate)
         if actual_var and not getattr(mapping, "compute", None):
             primary = _primary_mapping_varname(mapping)
             if not primary or actual_var != primary:
                 override["varname"] = actual_var
+
+        if _quick_scan():
+            overrides[variable_name] = _ordered_variable_override(override)
+            continue
 
         grid_res = _grid_res_from_file(file_path)
         if grid_res is not None and (default_grid_res is None or abs(float(grid_res) - float(default_grid_res)) > 1e-6):
@@ -769,75 +841,163 @@ def _data_vars_from_file(file_path: Path) -> list[str]:
     return [item["name"] for item in _data_var_metadata_from_file(file_path)]
 
 
+def _sample_grid_spacing(nc) -> float | None:
+    """Estimate spacing from at most nine adjoining latitudes in the open sample."""
+    import numpy as np
+
+    from openbench.data.coordinates import LAT_NAMES
+
+    for name in LAT_NAMES:
+        coord = nc.variables.get(name)
+        if coord is None or coord.dimensions != (name,):
+            continue
+        size = nc.dimensions[name].size
+        if size < 2:
+            continue
+        start = max(0, size // 2 - 4)
+        try:
+            values = np.ma.asarray(coord[start : min(size, start + 9)], dtype=float).filled(np.nan)
+        except (OSError, RuntimeError, ValueError, TypeError, IndexError):
+            return None
+        diffs = np.diff(values)
+        spacing = np.median(diffs)
+        if 0.001 < abs(spacing) < 10 and np.allclose(diffs, spacing, rtol=1e-3, atol=1e-5):
+            return round(abs(float(spacing)), 4)
+    return None
+
+
+def _quick_header(file_path: Path, *, sample_spacing: bool = False) -> dict:
+    """Reuse discovery probes in case inference, with one grid spacing sample per case."""
+    import netCDF4
+
+    from openbench.data.coordinates import LAT_NAMES, LON_NAMES, STN_DIM_NAMES
+
+    cache = _SCAN_CACHE.get()
+    if cache is None:
+        cache = {}
+    key = ("header", file_path)
+    if key in cache:
+        header = cache[key]
+        # Absent means not yet sampled. A cached None means the sample was inconclusive.
+        if not sample_spacing or header.get("detected_data_type") != "grid" or "detected_grid_res" in header:
+            return header
+    try:
+        with netCDF4.Dataset(str(file_path), "r") as nc:
+            dims = {name.lower(): dim.size for name, dim in nc.dimensions.items()}
+            spatial = any(dims.get(name.lower(), 0) > 1 for name in (*LAT_NAMES, *LON_NAMES))
+            unstructured = any(dims.get(name, 0) > 1 for name in ("grid_index", "grid_cell", "cell", "ncol"))
+            if STN_DIM_NAMES.intersection(dims):
+                data_type = "stn"
+            elif spatial or unstructured:
+                data_type = "grid"
+            elif "time" in dims or "t" in dims:
+                data_type = "stn"
+            else:
+                data_type = None
+            result = {
+                "all_data_vars": _data_var_metadata(nc),
+                "detected_data_type": data_type,
+                "time_size": dims.get("time", dims.get("t", 0)),
+                "has_time": "time" in dims or "t" in dims,
+                "station_id": getattr(nc, "station_id", None) or getattr(nc, "site_id", None),
+            }
+            if sample_spacing and data_type == "grid":
+                result["detected_grid_res"] = _sample_grid_spacing(nc)
+    except (OSError, RuntimeError, ValueError):
+        result = dict(cache[key], detected_grid_res=None) if key in cache else {}
+    cache[key] = result
+    return result
+
+
+def _stream_representatives(directory: Path) -> list[Path]:
+    cache = _SCAN_CACHE.get()
+    key = ("streams", directory)
+    if cache is not None and key in cache:
+        return cache[key]
+    buckets: dict[tuple[str, str], Path] = {}
+    for path in _glob_nc(directory):
+        buckets.setdefault(_filename_pattern_for_file(path), path)
+    result = list(buckets.values())
+    if cache is not None:
+        cache[key] = result
+    return result
+
+
+def _data_var_metadata(nc) -> list[dict[str, Any]]:
+    skip_vars = {
+        "time_bnds",
+        "time_bounds",
+        "lat_bnds",
+        "lon_bnds",
+        "lat_bounds",
+        "lon_bounds",
+        "crs",
+        "spatial_ref",
+        "geolat_t",
+        "geolon_t",
+        "geolat",
+        "geolon",
+    }
+    known_coord_var_names = {
+        "lat",
+        "latitude",
+        "lon",
+        "longitude",
+        "x",
+        "y",
+        "z",
+        "depth",
+        "level",
+        "elev",
+        "elevation",
+        "altitude",
+        "alt",
+        "height",
+        "station",
+        "station_id",
+        "station_name",
+        "site",
+        "site_id",
+        "site_name",
+        "id",
+        "time",
+        "t",
+        "geolat_t",
+        "geolon_t",
+        "geolat",
+        "geolon",
+        "grid_index",
+    }
+    coord_names = set(nc.dimensions.keys())
+    metadata: list[dict[str, Any]] = []
+    for name in nc.variables:
+        if name in skip_vars or name in coord_names or name.lower() in known_coord_var_names:
+            continue
+        var = nc.variables[name]
+        if len(var.dimensions) < 1:
+            continue
+        unit = getattr(var, "units", getattr(var, "unit", ""))
+        unit = str(unit).replace(".", " ").strip() if unit else ""
+        metadata.append(
+            {
+                "name": name,
+                "unit": unit,
+                "dims": list(var.dimensions),
+                "long_name": getattr(var, "long_name", ""),
+                "standard_name": getattr(var, "standard_name", ""),
+            }
+        )
+    return metadata
+
+
 def _data_var_metadata_from_file(file_path: Path) -> list[dict[str, Any]]:
+    if _quick_scan():
+        return _quick_header(file_path).get("all_data_vars", [])
     try:
         import netCDF4
 
         with netCDF4.Dataset(str(file_path), "r") as nc:
-            skip_vars = {
-                "time_bnds",
-                "time_bounds",
-                "lat_bnds",
-                "lon_bnds",
-                "lat_bounds",
-                "lon_bounds",
-                "crs",
-                "spatial_ref",
-                "geolat_t",
-                "geolon_t",
-                "geolat",
-                "geolon",
-            }
-            known_coord_var_names = {
-                "lat",
-                "latitude",
-                "lon",
-                "longitude",
-                "x",
-                "y",
-                "z",
-                "depth",
-                "level",
-                "elev",
-                "elevation",
-                "altitude",
-                "alt",
-                "height",
-                "station",
-                "station_id",
-                "station_name",
-                "site",
-                "site_id",
-                "site_name",
-                "id",
-                "time",
-                "t",
-                "geolat_t",
-                "geolon_t",
-                "geolat",
-                "geolon",
-                "grid_index",
-            }
-            coord_names = set(nc.dimensions.keys())
-            metadata: list[dict[str, Any]] = []
-            for name in nc.variables:
-                if name in skip_vars or name in coord_names or name.lower() in known_coord_var_names:
-                    continue
-                var = nc.variables[name]
-                if len(var.dimensions) < 1:
-                    continue
-                unit = getattr(var, "units", getattr(var, "unit", ""))
-                unit = str(unit).replace(".", " ").strip() if unit else ""
-                metadata.append(
-                    {
-                        "name": name,
-                        "unit": unit,
-                        "dims": list(var.dimensions),
-                        "long_name": getattr(var, "long_name", ""),
-                        "standard_name": getattr(var, "standard_name", ""),
-                    }
-                )
-            return metadata
+            return _data_var_metadata(nc)
     except Exception:
         return []
 
@@ -860,19 +1020,14 @@ def _per_bucket_variable_metadata(
     if station_layout:
         return base_metadata
 
-    files = _glob_nc(metadata_dir)
-    if len(files) <= 1:
+    representatives = _stream_representatives(metadata_dir)
+    if len(representatives) <= 1:
         return base_metadata
-
-    buckets: dict[tuple[str, str], Path] = {}
-    for file_path in files:
-        key = _filename_pattern_for_file(file_path)
-        buckets.setdefault(key, file_path)
-    if len(buckets) <= 1:
-        return base_metadata
+    if _quick_scan():
+        representatives = representatives[:_QUICK_HEADER_LIMIT]
 
     seen: dict[str, dict[str, Any]] = {item["name"]: dict(item) for item in base_metadata}
-    for representative in buckets.values():
+    for representative in representatives:
         for entry in _data_var_metadata_from_file(representative):
             seen.setdefault(entry["name"], entry)
     return list(seen.values())
@@ -1387,6 +1542,7 @@ def materialize_station_cases(
         return
 
     from openbench.data.station_scanner import scan_station_sim_dir
+    from openbench.util.netcdf import write_file_atomic
 
     for case in station_cases:
         case_label = _safe_path_label(case.label)
@@ -1400,15 +1556,23 @@ def materialize_station_cases(
             num_workers=num_workers,
             return_dropped=True,
         )
-        time_coverage = _infer_station_dataframe_time_coverage(df)
-
-        fulllist = case_output_dir / f"{case_label}_stations.csv"
-        df.to_csv(fulllist, index=False)
-
-        case.fulllist = fulllist
         case.station_count = int(len(df))
         case.station_dropped_sites = list(dropped)
         case.merged_dir = merged_dir if merged_dir.exists() else None
+        if dropped and not allow_partial:
+            # Keep any previously accepted list intact and return only diagnostics.
+            case.fulllist = None
+            case.provenance.pop("fulllist", None)
+            case.unresolved.append("station_partial")
+            case.provenance["station_partial"] = ",".join(sorted(dropped))
+            if case not in result.unresolved:
+                result.unresolved.append(case)
+            continue
+
+        time_coverage = _infer_station_dataframe_time_coverage(df)
+        fulllist = case_output_dir / f"{case_label}_stations.csv"
+        write_file_atomic(fulllist, lambda path: df.to_csv(path, index=False))
+        case.fulllist = fulllist
         if time_coverage:
             case.years = time_coverage.get("years") or case.years
             case.time_start = time_coverage.get("time_start") or case.time_start
@@ -1418,13 +1582,6 @@ def materialize_station_cases(
         case.provenance["fulllist"] = "station-scan"
         if time_coverage:
             case.provenance["time_coverage"] = "station-materialized"
-        if dropped and not allow_partial:
-            case.unresolved.append("station_partial")
-            case.provenance["station_partial"] = ",".join(sorted(dropped))
-    if not allow_partial:
-        partial_cases = [case for case in station_cases if case.station_dropped_sites]
-        if partial_cases:
-            result.unresolved.extend(case for case in partial_cases if case not in result.unresolved)
 
 
 def _safe_path_label(label: str) -> str:
@@ -1526,7 +1683,7 @@ def _children_are_date_subdir_layout(children: list[Path]) -> bool:
 def _date_subdir_files(case_dir: Path, metadata_dir: Path) -> list[Path]:
     if metadata_dir.parent != case_dir:
         return []
-    children = sorted(child for child in case_dir.iterdir() if child.is_dir())
+    children = _child_directories(case_dir)
     if not _children_are_date_subdir_layout(children):
         return []
     return [file_path for child in children for file_path in _glob_nc(child)]
@@ -1569,7 +1726,7 @@ def _iter_case_dirs(
             continue
 
         try:
-            children = sorted(child for child in current.iterdir() if child.is_dir())
+            children = _child_directories(current)
         except OSError:
             children = []
         children = [
@@ -1640,12 +1797,31 @@ def _station_collection_info(path: Path) -> tuple[str | None, Path | None]:
 
 def _station_child_nc_dirs(path: Path) -> list[Path]:
     try:
-        children = sorted(child for child in path.iterdir() if child.is_dir())
+        children = _child_directories(path)
     except OSError:
         return []
 
+    quick = _quick_scan()
+    if quick and len(children) >= 2 and all(_is_date_dir_name(c.name) for c in children):
+        return []
+
     nc_dirs = []
+    probes = 0
     for child in children:
+        if quick:
+            # Count static and unreadable candidates against the same budget.
+            history = child / "history"
+            candidate = history if history in _child_directories(child) and _glob_nc(history) else child
+            if _glob_nc(candidate):
+                probes += 1
+                info = _scan_nc_info(candidate)
+                if info.get("has_time"):
+                    if info.get("detected_data_type") != "stn":
+                        return []
+                    nc_dirs.append(candidate)
+                if probes == _QUICK_HEADER_LIMIT:
+                    break
+            continue
         history = child / "history"
         if history.is_dir() and _station_nc_dir_has_time(history):
             nc_dirs.append(history)
@@ -1700,6 +1876,9 @@ def _station_dir_matches_site_identity(collection_root: Path, nc_dir: Path) -> b
     if not normalized_site:
         return False
 
+    if _quick_scan():
+        station_id = _scan_nc_info(nc_dir).get("station_id")
+        return bool(station_id and _identity_token(str(station_id)) == normalized_site)
     for file_path in _glob_nc(nc_dir):
         station_id = _station_identity_from_nc(file_path)
         if station_id and _identity_token(station_id) == normalized_site:

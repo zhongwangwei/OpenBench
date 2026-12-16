@@ -456,8 +456,12 @@ def test_rnxu_native_reference_reuses_daily_files_or_annual_cache(tmp_path):
         2000: [str(archive)],
     }
     selected, computed = select_data_files(
-        str(tmp_path), binding.prefix, binding.suffix or "", 2000,
-        prefix_fallback=binding.prefix_fallback, candidate_varnames=[binding.varname],
+        str(tmp_path),
+        binding.prefix,
+        binding.suffix or "",
+        2000,
+        prefix_fallback=binding.prefix_fallback,
+        candidate_varnames=[binding.varname],
     )
     assert selected == [str(archive)] and not computed
 

@@ -16,14 +16,30 @@ The core module is organized into submodules:
 - comparison: Multi-model comparison tools
 """
 
+from importlib import import_module
+
 from .metrics import metrics
 from .scores import scores
 from openbench import __version__
 
-from .evaluation import Evaluation_grid, Evaluation_stn
-from .climatezone_groupby import CZ_groupby
-from .comparison import ComparisonProcessing
-from .landcover_groupby import LC_groupby
+# The configuration wizard only needs metric and score names. Load the
+# evaluation engines (including distributed workers) when first requested.
+_ENGINES = {
+    "Evaluation_grid": ".evaluation",
+    "Evaluation_stn": ".evaluation",
+    "CZ_groupby": ".climatezone_groupby",
+    "ComparisonProcessing": ".comparison",
+    "LC_groupby": ".landcover_groupby",
+}
+
+
+def __getattr__(name):
+    if name not in _ENGINES:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    value = getattr(import_module(_ENGINES[name], __name__), name)
+    globals()[name] = value
+    return value
+
 
 _HAS_EVALUATION = True
 _HAS_COMPARISON = True

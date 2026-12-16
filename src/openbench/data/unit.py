@@ -453,23 +453,26 @@ def _converts_alike(unit_a, unit_b, item):
     return bool(np.allclose(np.asarray(converted_a), np.asarray(converted_b)))
 
 
-def warn_if_file_unit_differs(file_unit, declared_unit, item=None, source=""):
-    """Warn once when a file's units attribute names a different unit than the declared varunit.
-
-    Only units the converter recognizes are compared, so unknown spellings stay quiet.
-    """
+def file_unit_differs(file_unit, declared_unit, item=None) -> bool:
+    """Compare recognized file and catalog units using the runtime conversion rules."""
     if not file_unit or not declared_unit:
-        return
+        return False
     file_key = _normalize_unit_attribute(file_unit)
     declared_key = str(declared_unit).lower().strip()
     if file_key == declared_key:
-        return
+        return False
     file_base = UnitProcessing.base_unit(file_key, item)
     declared_base = UnitProcessing.base_unit(declared_key, item)
     if file_base is None or declared_base is None:
+        return False
+    return file_base != declared_base or not _converts_alike(file_key, declared_key, item)
+
+
+def warn_if_file_unit_differs(file_unit, declared_unit, item=None, source=""):
+    """Warn once when a file's units differ from the declared varunit."""
+    if not file_unit_differs(file_unit, declared_unit, item):
         return
-    if file_base == declared_base and _converts_alike(file_key, declared_key, item):
-        return
+    declared_key = str(declared_unit).lower().strip()
     key = (source, str(file_unit), declared_key)
     if key in _FILE_UNIT_WARNINGS:
         return

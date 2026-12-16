@@ -17,6 +17,9 @@ from PySide6.QtWidgets import (
 )
 from PySide6.QtCore import Qt
 
+from openbench.data.registry.schema import reference_grid_res
+from openbench.util.names import get_mapping_value_case_insensitive
+
 
 def choose_nc_variable(parent, var_name, sub_dir, all_vars):
     """Prompt for the NetCDF variable to register when a file has multiple data vars."""
@@ -173,7 +176,7 @@ class DataDiscoveryDialog(QDialog):
 class ResolutionPickerDialog(QDialog):
     """Dialog for choosing a resolution variant when multiple are available."""
 
-    def __init__(self, base_name, variants, compatible=None, parent=None):
+    def __init__(self, base_name, variants, compatible=None, parent=None, *, statuses=None, variable=None):
         """
         Args:
             base_name: Dataset base name (e.g., "GLEAM_v4.3a")
@@ -198,9 +201,12 @@ class ResolutionPickerDialog(QDialog):
                 info = f"{variant.data_type}, {variant.tim_res or '?'}, {len(variant.variables)} variables, {variant.file_count} files"
             else:
                 # Registry entry
-                info = f"{variant.data_type}, {variant.tim_res}, grid_res={variant.grid_res}"
+                mapping = get_mapping_value_case_insensitive(getattr(variant, "variables", {}) or {}, variable)
+                info = f"{variant.data_type}, {variant.tim_res}, grid_res={reference_grid_res(variant, mapping)}"
 
-            btn = QPushButton(f"{res_name}\n{info}")
+            status = (statuses or {}).get(res_name)
+            title = f"{res_name} [{status}]" if status else res_name
+            btn = QPushButton(f"{title}\n{info}")
             btn.setMinimumHeight(50)
             btn.setEnabled(is_compatible)
             if not is_compatible:

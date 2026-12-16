@@ -202,6 +202,44 @@ ZH_CN = {
     "Name:": "名称：",
     "Description:": "描述：",
     "Variables:": "变量：",
+    "Choose the parent of Grid and Station. For Zenodo downloads, scan an empty folder "
+    "and enable downloads below. An explicit project data root takes precedence.": (
+        "请选择 Grid 和 Station 的上级目录。使用 Zenodo 时，可扫描空目录并勾选下方的下载选项。"
+        "项目中明确指定的数据根目录优先。"
+    ),
+    "Use the parent of Grid and Station instead?": "改用 Grid 和 Station 的上级目录吗？",
+    "Candidate folders": "候选数据集目录数",
+    "Choose a folder containing several cases, one case, or its history folder with NetCDF output.": (
+        "可选择包含多个案例的目录、单个案例目录，或存放 NetCDF 输出的 history 目录。"
+    ),
+    "Prepare station data": "准备站点数据",
+    "Preparing the selected stations reads and merges files. Continue?": "准备所选站点数据需要读取并合并文件。继续吗？",
+    "Years unknown": "年份未知",
+    "Model unresolved": "未识别模型",
+    "Sampled headers only. Other fields may be present.": "仅抽查了部分文件头，其他文件可能还包含更多变量。",
+    "Direct": "可直接读取",
+    "Computable": "可计算",
+    "Missing": "缺失",
+    "Unknown": "未知",
+    "Partial": "部分年份有数据",
+    "Partial + Zenodo": "部分年份有数据 + Zenodo",
+    "Unavailable": "不可用",
+    "Availability uses filenames for the project years. Zenodo indicates catalog support only.": (
+        "可用性按项目年份和文件名初步判断。Zenodo 表示清单支持下载，尚未核实在线年份。"
+    ),
+    "Remote OpenBench lacks reference preview. Availability is unknown.": (
+        "远端 OpenBench 不支持参考数据预览，可用性未知。"
+    ),
+    "Reference preview failed. Use openbench check to verify availability.": (
+        "参考数据预览失败，请用 openbench check 核实可用性。"
+    ),
+    "Remote OpenBench lacks quick scan. Only filenames were checked. Confirm the model and station layout.": (
+        "远端 OpenBench 不支持快速扫描，仅检查了文件名。请核对模型和站点目录结构。"
+    ),
+    "Preview limit reached. Narrow the simulation root for more results.": (
+        "已达到预览上限，请选择更具体的模拟目录查看更多结果。"
+    ),
+    "Variables not inspected": "未检查变量",
     "Reference Scan Root": "参考数据扫描根目录",
     "Directory to scan for reference datasets (e.g., /Volumes/work/Reference)": "用于扫描参考数据集的目录（例如 /Volumes/work/Reference）",
     "Browse": "浏览",
@@ -209,6 +247,13 @@ ZH_CN = {
     "Scan": "扫描",
     "Scan Directory": "扫描目录",
     "Scan for Datasets": "扫描数据集",
+    "Download missing grid data from Zenodo when running": "运行时从 Zenodo 下载缺失的格点数据",
+    "Use local files first. Download missing files for supported references into their data directories.": (
+        "优先使用本地文件。对于支持下载的参考数据，将缺失文件下载到相应的数据目录。"
+    ),
+    "This project uses a custom Zenodo configuration. Edit it in the YAML file.": (
+        "本项目使用自定义 Zenodo 配置，请在 YAML 文件中修改。"
+    ),
     "Scan for Cases": "扫描案例",
     "Validate Data": "验证数据",
     "Dataset:": "数据集：",
@@ -337,6 +382,9 @@ ZH_CN = {
     "Scan Failed": "扫描失败",
     "Scan Incomplete": "扫描未完成",
     "Scan Complete": "扫描完成",
+    "No datasets found here. Enable Zenodo downloads to select supported grid datasets.": (
+        "此目录中未发现数据集。勾选 Zenodo 下载选项后，即可选择支持下载的格点数据集。"
+    ),
     "No supported reference datasets found.": "未发现受支持的参考数据集。",
     "Save Failed": "保存失败",
     "Export Error": "导出错误",
@@ -402,6 +450,9 @@ def translate_text(text: str, language: str = ENGLISH) -> str:
     if match:
         suffix = f" / {match.group(2)}" if match.group(2) else ""
         return f"已选择：{match.group(1)}{suffix}"
+    match = re.fullmatch(r"Registered datasets found in this folder: (\d+)", text)
+    if match:
+        return f"此目录中已注册的数据集数量为 {match.group(1)}"
     match = re.fullmatch(r"Registry: (\d+) datasets available", text)
     if match:
         return f"注册表：可用数据集 {match.group(1)} 个"

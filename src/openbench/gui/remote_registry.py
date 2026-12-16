@@ -273,6 +273,30 @@ class RemoteRegistrySnapshot:
             if key in self._references
         ]
 
+    def reference_statuses(self, variables, years, *, data_root="", overrides=None):
+        """Check paths on the selected server in one call, never on the desktop."""
+        self._ensure_current_target()
+        request = json.dumps(dict(variables=variables, years=years, data_root=data_root, overrides=overrides))
+        script = f"""
+import json
+from importlib import import_module
+try:
+    guidance = import_module("openbench.data.path_guidance")
+except ModuleNotFoundError as exc:
+    if exc.name != "openbench.data.path_guidance":
+        raise
+    guidance = None
+reference_statuses = getattr(guidance, "reference_statuses", None)
+if reference_statuses is None:
+    print("null")
+else:
+    from openbench.data.registry.manager import get_registry
+    print(json.dumps(reference_statuses(get_registry(), **json.loads({request!r}))))
+"""
+        result = _remote_json(self._controller, script)
+        self._ensure_current_target()
+        return result
+
     def list_models(self) -> list[ModelProfile]:
         self._ensure_current_target()
         return sorted(self._models.values(), key=lambda model: model.name)

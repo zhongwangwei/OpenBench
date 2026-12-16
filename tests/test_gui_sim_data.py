@@ -251,12 +251,161 @@ def test_remote_sim_scan_rehydrates_scanner_metadata_and_fulllist(monkeypatch):
     assert metadata["StationCase"]["tim_res"] == "Day"
     assert metadata["StationCase"]["data_groupby"] == "Single"
     assert metadata["StationCase"]["fulllist"].endswith("StationCase_stations.csv")
+    assert "stations = []" in captured["script"]
+    assert 'model_name="auto", quick=True' in captured["script"]
     assert "materialize_station_cases" in captured["script"]
     assert "num_workers=1" in captured["script"]
     assert "expanduser" in captured["script"]
     assert captured["python_path"] == "/remote/conda/env/bin/python"
     assert captured["conda_env"] == "ob"
     assert captured["timeout"] == 900
+
+
+def _execute_remote_preview(_ssh, script, **kwargs):
+    import io
+    import json
+    from contextlib import redirect_stdout
+
+    with redirect_stdout(io.StringIO()) as output:
+        exec(compile(script, "<remote-simulation-preview>", "exec"), {})
+    return json.loads(output.getvalue())
+
+
+@pytest.mark.parametrize("missing", ["openbench.data.sim_scanner", "netCDF4"])
+def test_remote_sim_scan_falls_back_only_when_scanner_is_absent(tmp_path, monkeypatch, missing):
+    import builtins
+
+    original_import = builtins.__import__
+
+    def unavailable(name, *args, **kwargs):
+        if name == "openbench.data.sim_scanner":
+            raise ModuleNotFoundError(f"No module named {missing}", name=missing)
+        return original_import(name, *args, **kwargs)
+
+    def remote(*args, **kwargs):
+        with monkeypatch.context() as m:
+            m.setattr(builtins, "__import__", unavailable)
+            return _execute_remote_preview(*args, **kwargs)
+
+    monkeypatch.setattr("openbench.gui.remote_python.run_remote_python_json", remote)
+    if missing == "openbench.data.sim_scanner":
+        _, meta = page_sim_data.scan_simulation_cases_remote(object(), str(tmp_path))
+        assert meta["__scan__"]["filename_only"]
+    else:
+        with pytest.raises(ModuleNotFoundError, match=missing):
+            page_sim_data.scan_simulation_cases_remote(object(), str(tmp_path))
+
+
+def test_remote_preview_keeps_distinct_posix_cases_on_windows(monkeypatch):
+    from pathlib import PureWindowsPath
+
+    monkeypatch.setattr(page_sim_data, "Path", PureWindowsPath)
+    monkeypatch.setattr(
+        "openbench.gui.remote_python.run_remote_python_json",
+        lambda *_args, **_kwargs: {
+            "diagnostics": {"root": "/sim"},
+            "directories": {"/sim/CoLM": ["q_2020.nc"], "/sim/colm": ["q_2021.nc"]},
+        },
+    )
+    cases, metadata = page_sim_data.scan_simulation_cases_remote(object(), "/sim")
+    assert cases == [("CoLM", "/sim/CoLM", "q_"), ("colm", "/sim/colm", "q_")]
+    assert metadata["CoLM"]["years"] == [2020, 2020]
+    assert metadata["colm"]["years"] == [2021, 2021]
+
+
+def test_remote_legacy_preview_never_invokes_full_scanner(tmp_path, monkeypatch):
+    from openbench.data import sim_scanner
+
+    def legacy_scan(roots, model_name="auto"):
+        pytest.fail("A scanner without quick mode must never be called")
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Legacy preview must use filenames only")
+
+    root = tmp_path / "simulation's outputs"
+    history = root / "CLM5" / "history"
+    history.mkdir(parents=True)
+    (history / "hist_200101.nc").touch()
+    (history / "hist_200212.NC4").touch()
+    (root / "restart").mkdir()
+    (root / "restart" / "restart_2001.nc").touch()
+    monkeypatch.setattr("openbench.gui.remote_python.run_remote_python_json", _execute_remote_preview)
+    monkeypatch.setattr(sim_scanner, "scan_simulation_roots", legacy_scan)
+    monkeypatch.setattr(sim_scanner, "materialize_station_cases", forbidden)
+    monkeypatch.setattr("netCDF4.Dataset", forbidden)
+    monkeypatch.setattr("xarray.open_dataset", forbidden)
+    cases, meta = page_sim_data.scan_simulation_cases_remote(object(), str(root))
+    assert cases == [("CLM5", history.as_posix(), "hist_")]
+    assert meta["__scan__"]["filename_only"]
+    assert meta["CLM5"]["years"] == [2001, 2002]
+    assert meta["CLM5"]["data_groupby"] == "Month"
+    assert not meta["CLM5"]["station_layout"]
+    assert not meta["CLM5"]["variables"]
+    summary = page_sim_data._scan_summary({"CLM5": "CLM5"}, meta, ["Latent_Heat"], None, "en")
+    assert "Only filenames" in summary and "Unknown  Latent_Heat" in summary
+    assert "Missing" not in summary
+
+
+def test_remote_legacy_preview_caps_large_directories(tmp_path, monkeypatch):
+    from openbench.data import sim_scanner
+
+    monkeypatch.setattr("openbench.gui.remote_python.run_remote_python_json", _execute_remote_preview)
+    monkeypatch.delattr(sim_scanner, "scan_simulation_roots")
+    monkeypatch.setattr(page_sim_data, "_REMOTE_PREVIEW_FILES", 3)
+    for year in range(2000, 2006):
+        (tmp_path / f"data_{year}.nc").touch()
+    cases, meta = page_sim_data.scan_simulation_cases_remote(object(), str(tmp_path))
+    assert len(cases) == 1 and len(meta[cases[0][0]]["files"]) == 3
+    assert meta["__scan__"]["truncated"]
+    assert "Preview limit reached" in page_sim_data._scan_summary({}, meta, [], None, "en")
+
+
+def test_legacy_preview_groups_date_folders_and_preserves_duplicate_case_labels():
+    cases = page_sim_data._filename_preview_cases(
+        "/sim",
+        {
+            "/sim/a/CLM5/2000": ["hist.nc"],
+            "/sim/a/CLM5/2001": ["hist.nc"],
+            "/sim/b/CLM5/history": ["hist_2002.nc"],
+        },
+    )
+    assert len(cases) == 2
+    assert cases[0]["label"] == "CLM5" and cases[1]["label"] != "CLM5"
+    assert cases[0]["root_dir"] == "/sim/a/CLM5"
+    assert cases[0]["years"] == [2000, 2001]
+    assert cases[0]["data_groupby"] == "Year"
+    assert cases[0]["prefix"] == "hist"
+
+
+def test_remote_quick_scanner_is_used_when_supported(tmp_path, monkeypatch):
+    from openbench.data import sim_scanner
+
+    calls = []
+
+    def modern_scan(roots, model_name, *, quick=False):
+        calls.append((roots, model_name, quick))
+        case = sim_scanner.SimulationCase(label="Model", root_dir=tmp_path, model="CLM5", depth=0, variables=["LE"])
+        return sim_scanner.SimulationScanResult(roots=[tmp_path], cases=[case])
+
+    monkeypatch.setattr("openbench.gui.remote_python.run_remote_python_json", _execute_remote_preview)
+    monkeypatch.setattr(sim_scanner, "scan_simulation_roots", modern_scan)
+    cases, meta = page_sim_data.scan_simulation_cases_remote(object(), str(tmp_path))
+    assert calls == [([str(tmp_path)], "auto", True)]
+    assert cases == [("Model", str(tmp_path), "")]
+    assert meta["Model"]["variables"] == ["LE"]
+    assert not meta["__scan__"].get("filename_only")
+
+
+def test_filename_only_dialog_does_not_report_zero_variables(qapp):
+    from PySide6.QtWidgets import QLabel
+
+    from openbench.gui.dialogs.scan_confirm import ScanConfirmDialog
+
+    dialog = ScanConfirmDialog([("CLM5", "/sim/CLM5", "")], ["CLM5"], "", "", None)
+    text = " ".join(label.text() for label in dialog.findChildren(QLabel))
+    assert "NC variables" not in text
+    assert "None" not in text
+    dialog.close()
 
 
 def test_remote_station_materialization_uses_project_output_dir(monkeypatch):
@@ -272,6 +421,7 @@ def test_remote_station_materialization_uses_project_output_dir(monkeypatch):
         object(),
         "/remote/sim",
         output_dir="/remote/project/output/MyCase",
+        stations=[dict(label="Case", nc_dir="/remote/sim/Case", model="M", station_layout="flat")],
     )
 
     assert 'station_output_dir = Path("/remote/project/output/MyCase")' in captured["script"]
@@ -298,7 +448,8 @@ def test_local_station_scan_materializes_into_project_output(monkeypatch, tmp_pa
     )
     case.root_dir.mkdir()
 
-    def fake_scan(roots, model_name="auto"):
+    def fake_scan(roots, model_name="auto", *, quick=False):
+        assert quick is True
         assert roots == [str(tmp_path)]
         assert model_name == "auto"
         return SimpleNamespace(cases=[case])
@@ -310,14 +461,105 @@ def test_local_station_scan_materializes_into_project_output(monkeypatch, tmp_pa
     monkeypatch.setattr("openbench.data.sim_scanner.scan_simulation_roots", fake_scan)
     monkeypatch.setattr("openbench.data.sim_scanner.materialize_station_cases", fake_materialize)
 
-    _discovered, metadata = page_sim_data._scan_local_cases(str(tmp_path), str(tmp_path / "output" / "RunA"))
+    _discovered, metadata = page_sim_data._scan_local_cases(str(tmp_path))
+    assert not calls
+    assert not metadata["StationCase"]["fulllist"]
+    metadata = page_sim_data._prepare_local_stations(
+        [dict(label=case.label, nc_dir=str(case.root_dir), model=case.model, station_layout=case.station_layout)],
+        str(tmp_path / "output" / "RunA"),
+    )
 
     assert len(calls) == 1
-    assert calls[0][0].cases == [case]
+    assert [c.label for c in calls[0][0].cases] == [case.label]
     assert calls[0][1:] == (tmp_path / "output" / "RunA", 1)
     assert metadata["StationCase"]["fulllist"] == str(
         tmp_path / "output" / "RunA" / "StationCase" / "StationCase_stations.csv"
     )
+
+
+@pytest.mark.parametrize("remote", [False, True])
+@pytest.mark.parametrize("partial", [None, "with_csv", "without_csv", "previously_prepared"])
+def test_station_confirmation_rejects_partial_lists_before_replacing_rows(qapp, tmp_path, monkeypatch, remote, partial):
+    from unittest.mock import Mock
+
+    from openbench.data import sim_scanner
+    from openbench.gui.dialogs import scan_confirm
+    from openbench.remote.storage import RemoteStorage
+
+    station = tmp_path / "Case"
+    station.mkdir()
+
+    def scan(roots, model_name, *, quick):
+        assert quick
+        case = sim_scanner.SimulationCase(
+            label="Case", root_dir=station, model="CoLM", depth=1, data_type="stn", station_layout="flat"
+        )
+        if partial == "previously_prepared":
+            case.station_dropped_sites = ["missing_site"]
+            case.fulllist = tmp_path / "partial.csv"
+        return sim_scanner.SimulationScanResult(roots=[tmp_path], cases=[case])
+
+    def prepare(result, output_dir, *, num_workers):
+        (case,) = result.cases
+        if partial != "without_csv":
+            case.fulllist = Path(output_dir) / "stations.csv"
+        if partial:
+            case.station_dropped_sites = ["missing_site"]
+            case.unresolved = ["station_partial"]
+
+    ssh = SimpleNamespace(is_connected=True)
+    page = SimpleNamespace(
+        controller=SimpleNamespace(
+            storage=RemoteStorage("/remote", ssh) if remote else object(),
+            config={},
+            get_output_dir=lambda: str(tmp_path),
+        ),
+        _root_input=_Text(str(tmp_path)),
+        _clear_cases=Mock(),
+        _add_case_row=Mock(),
+        _settings_group=Mock(),
+        _on_selection_changed=Mock(),
+    )
+    dialog = Mock()
+    dialog.exec.return_value = True
+    dialog.get_results.return_value = [dict(label="Case", nc_dir=str(station), prefix="", model="CoLM", checked=True)]
+    monkeypatch.setattr(scan_confirm, "ScanConfirmDialog", lambda **kwargs: dialog)
+    monkeypatch.setattr(page_sim_data.PageSimData, "_registry_model_names", lambda _: ["CoLM"])
+    monkeypatch.setattr(page_sim_data, "QProgressDialog", Mock())
+    monkeypatch.setattr(page_sim_data, "get_remote_ssh_manager", lambda _: ssh)
+    monkeypatch.setattr(page_sim_data, "_remote_is_dir", lambda *_: True)
+    monkeypatch.setattr("openbench.gui.remote_python.run_remote_python_json", _execute_remote_preview)
+    monkeypatch.setattr(sim_scanner, "scan_simulation_roots", scan)
+    monkeypatch.setattr(sim_scanner, "materialize_station_cases", prepare)
+    monkeypatch.setattr(page_sim_data.QMessageBox, "question", lambda *_: page_sim_data.QMessageBox.Yes)
+    critical = Mock()
+    monkeypatch.setattr(page_sim_data.QMessageBox, "critical", critical)
+
+    page_sim_data.PageSimData._do_scan_flow(page)
+
+    if partial:
+        critical.assert_called_once()
+        assert "Case" in critical.call_args.args[2] and "missing_site" in critical.call_args.args[2]
+        page._clear_cases.assert_not_called()
+        page._add_case_row.assert_not_called()
+        page._on_selection_changed.assert_not_called()
+    else:
+        critical.assert_not_called()
+        page._clear_cases.assert_called_once()
+        page._add_case_row.assert_called_once()
+        assert page._add_case_row.call_args.kwargs["scan_metadata"]["fulllist"] == str(tmp_path / "stations.csv")
+
+
+@pytest.mark.parametrize("csv_path", ["", "partial.csv"])
+def test_station_selection_cannot_advance_after_loading_partial_or_unprepared_cases(monkeypatch, csv_path):
+    case = dict(label="Case", model="CoLM", data_type="stn", station_layout="flat", fulllist=csv_path)
+    if csv_path:
+        case["station_dropped_sites"] = ["missing_site"]
+    warnings = []
+    monkeypatch.setattr(page_sim_data.QMessageBox, "warning", lambda *args: warnings.append(args[2]))
+    page = SimpleNamespace(get_selected_cases=lambda: [case])
+    assert not page_sim_data.PageSimData.validate(page)
+    assert ("missing_site" if csv_path else "fulllist is missing") in warnings[0]
 
 
 def test_remote_sim_scan_does_not_import_from_workspace(monkeypatch):
@@ -471,9 +713,8 @@ def test_local_gui_sim_scan_runs_off_gui_thread(qapp, monkeypatch, tmp_path):
 
     ran_on_gui_thread = []
 
-    def fake_scan(root, output_dir):
+    def fake_scan(root):
         assert root == str(tmp_path)
-        assert output_dir == str(tmp_path / "output" / "RunA")
         ran_on_gui_thread.append(QThread.currentThread() == qapp.thread())
         return [], {}
 

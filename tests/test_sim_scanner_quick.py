@@ -1,0 +1,154 @@
+"""Bound file opens and allow only a short latitude slice during quick discovery."""
+
+from contextlib import contextmanager
+from pathlib import Path
+from types import SimpleNamespace
+
+import netCDF4
+import pytest
+import xarray as xr
+
+from openbench.data.sim_scanner import scan_simulation_roots
+from tests.test_sim_scanner import _write_grid_nc, _write_station_nc
+
+
+@pytest.fixture
+def headers_only(monkeypatch):
+    opened = []
+    original = netCDF4.Dataset
+
+    class HeaderVariable:
+        def __init__(self, variable):
+            self.variable = variable
+            self.dimensions = variable.dimensions
+            self.units = getattr(variable, "units", "")
+
+        def __getitem__(self, index):
+            assert self.variable.name == "lat" and self.dimensions == ("lat",)
+            assert isinstance(index, slice) and 0 < index.stop - index.start <= 9
+            return self.variable[index]
+
+    @contextmanager
+    def open_header(path, mode):
+        opened.append(Path(path))
+        with original(path, mode) as nc:
+            yield SimpleNamespace(
+                dimensions=nc.dimensions,
+                variables={k: HeaderVariable(v) for k, v in nc.variables.items()},
+                station_id=getattr(nc, "station_id", None),
+            )
+
+    monkeypatch.setattr(netCDF4, "Dataset", open_header)
+    monkeypatch.setattr(xr, "open_dataset", lambda *a, **k: pytest.fail("Unexpected xarray open"))
+    return opened
+
+
+def test_quick_annual_files(tmp_path, request):
+    history = tmp_path / "CaseA" / "history"
+    first = history / "QFLX_EVAP_TOT_1980.nc"
+    _write_grid_nc(first)
+    for year in range(1981, 2026):
+        (history / f"QFLX_EVAP_TOT_{year}.nc").hardlink_to(first)
+    opened = request.getfixturevalue("headers_only")
+    (case,) = scan_simulation_roots([tmp_path], quick=True, model_name="CoLM2024").cases
+    assert opened == [first]
+    assert case.label == "CaseA"
+    assert case.data_type == "grid"
+    assert case.grid_res == 0.5
+    assert case.data_groupby == "Year"
+    assert case.tim_res == "Month"
+    assert case.years == [1980, 2025]
+    assert case.prefix == "QFLX_EVAP_TOT_"
+    assert case.variables == ["QFLX_EVAP_TOT"]
+    assert case.variable_metadata[0]["unit"] == "mm day-1"
+    assert case.time_count is None
+
+
+def test_quick_multi_stream_limits_override_probes(tmp_path, request):
+    for name in ("QFLX_EVAP_TOT", "QSOIL", "TSA", "TSOI", "TV", "ZWT"):
+        _write_grid_nc(tmp_path / f"{name}_2000.nc", var_name=name)
+    opened = request.getfixturevalue("headers_only")
+    (case,) = scan_simulation_roots([tmp_path], quick=True, model_name="CLM5").cases
+    assert len(opened) == len(set(opened)) == 3
+    assert case.variables == ["QFLX_EVAP_TOT", "QSOIL", "TSA"]
+    assert case.provenance["variables"] == "sample"
+    assert case.variable_overrides["Water_Table_Depth"]["prefix"] == "ZWT_"
+
+
+def test_quick_date_folders(tmp_path, request):
+    tmp_path = tmp_path / "CaseA"
+    for year in range(2000, 2006):
+        _write_grid_nc(tmp_path / str(year) / "history.nc")
+    opened = request.getfixturevalue("headers_only")
+    (case,) = scan_simulation_roots([tmp_path], quick=True).cases
+    assert len(opened) == 1
+    assert case.years == list(range(2000, 2006))
+    assert case.data_groupby == "Year"
+    assert case.station_layout is None
+
+
+def test_quick_nested_stations(tmp_path, request):
+    for site in ("Loobos", "Hyytiala", "Tundra", "Forest", "Forest2"):
+        _write_station_nc(tmp_path / site / "history" / f"{site}_2000.nc", site_id=site)
+    opened = request.getfixturevalue("headers_only")
+    (case,) = scan_simulation_roots([tmp_path], quick=True).cases
+    assert len(opened) == len(set(opened)) <= 3
+    assert case.station_layout == "nested_single"
+    assert case.data_type == "stn"
+    assert case.variables == ["QFLX_EVAP_TOT"]
+    assert case.time_start is None
+    assert case.provenance["variables"] == "sample"
+
+
+def test_quick_separate_flat_stations(tmp_path, request):
+    for case_name, site in (("CaseA", "US-AAA"), ("CaseB", "US-BBB")):
+        _write_station_nc(tmp_path / case_name / f"{site}_2000.nc", site_id=site)
+    opened = request.getfixturevalue("headers_only")
+    cases = scan_simulation_roots([tmp_path], quick=True).cases
+    assert [case.label for case in cases] == ["CaseA", "CaseB"]
+    assert len(opened) == 2
+
+
+@pytest.mark.parametrize("sample_first", [True, False])
+def test_quick_header_cache_upgrades_spacing_on_demand(tmp_path, request, sample_first):
+    from openbench.data.sim_scanner import _SCAN_CACHE, _quick_header
+
+    path = tmp_path / "grid.nc"
+    _write_grid_nc(path)
+    opened = request.getfixturevalue("headers_only")
+    token = _SCAN_CACHE.set({"quick": True})
+    try:
+        first = _quick_header(path, sample_spacing=sample_first)
+        assert first.get("detected_grid_res") == (0.5 if sample_first else None)
+        for sample in (True, False, True):
+            assert _quick_header(path, sample_spacing=sample)["detected_grid_res"] == 0.5
+        assert opened == [path] * (1 if sample_first else 2)
+    finally:
+        _SCAN_CACHE.reset(token)
+
+
+@pytest.mark.parametrize("allow_partial", [False, True])
+def test_dropped_stations_do_not_replace_a_valid_list_without_consent(tmp_path, monkeypatch, allow_partial):
+    import pandas as pd
+
+    from openbench.data.sim_scanner import SimulationCase, SimulationScanResult, materialize_station_cases
+
+    case = SimulationCase(label="demo", root_dir=tmp_path, model="CoLM", depth=0, station_layout="flat")
+    result = SimulationScanResult(roots=[tmp_path], cases=[case])
+    csv = tmp_path / "demo" / "demo_stations.csv"
+    csv.parent.mkdir()
+    original = "ID\nsite_a\nsite_b\n"
+    csv.write_text(original)
+    monkeypatch.setattr(
+        "openbench.data.station_scanner.scan_station_sim_dir",
+        lambda *a, **kw: (pd.DataFrame({"ID": ["site_a"]}), ["site_b"]),
+    )
+    materialize_station_cases(result, tmp_path, allow_partial=allow_partial)
+    assert case.station_dropped_sites == ["site_b"] and case.station_count == 1
+    if allow_partial:
+        assert csv.read_text() == "ID\nsite_a\n"
+        assert case.fulllist == csv and not result.unresolved
+    else:
+        assert csv.read_text() == original
+        assert case.fulllist is None and "fulllist" not in case.provenance
+        assert result.unresolved == [case] and "station_partial" in case.unresolved

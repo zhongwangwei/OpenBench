@@ -142,7 +142,7 @@ def test_ref_page_data_root_inferred_from_windows_registry_tree(monkeypatch):
     assert inferred == "G:/Cases_for_openbench/Reference"
 
 
-def test_ref_registry_combo_keeps_only_datasets_found_by_last_scan(qapp, monkeypatch):
+def test_ref_registry_combo_keeps_unavailable_datasets_after_scan(qapp, monkeypatch):
     from PySide6.QtWidgets import QComboBox
 
     from openbench.gui.pages.page_ref_data import PageRefData
@@ -158,7 +158,7 @@ def test_ref_registry_combo_keeps_only_datasets_found_by_last_scan(qapp, monkeyp
 
     PageRefData._populate_registry_combo(page, combo, "Runoff")
 
-    assert [combo.itemData(index) for index in range(combo.count())] == [None, found.name]
+    assert [combo.itemData(index) for index in range(combo.count())] == [None, found.name, missing.name]
 
 
 def test_gui_reference_validation_uses_explicit_runtime_root(tmp_path):
@@ -302,7 +302,7 @@ def test_gui_local_scan_keeps_detected_case_metadata(monkeypatch, tmp_path):
         "station_layout": "flat",
         "station_dropped_sites": [],
         "unresolved": [],
-        "station_materialize_error": "station materialization failed: output directory is missing",
+        "station_materialize_error": "",
         "source_root": str(tmp_path),
     }
 

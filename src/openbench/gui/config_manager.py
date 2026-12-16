@@ -30,6 +30,19 @@ _BUILTIN_MODEL_KEYS: Optional[Set[str]] = None
 _LEGACY_WSE_SOURCES = "_legacy_corrected_wse_sources"
 
 
+def _reference_general_overrides(source: dict) -> dict:
+    """Keep explicit project values while omitting untouched registry defaults."""
+    general = source.get("general")
+    if not isinstance(general, dict):
+        return {}
+    defaults = source.get("_registry_general", {})
+    overrides = {key: value for key, value in general.items() if key not in defaults or value != defaults[key]}
+    # A coverage override is always a pair, even when only one endpoint changed.
+    if "syear" in overrides or "eyear" in overrides:
+        overrides.update({key: general[key] for key in ("syear", "eyear") if key in general})
+    return overrides
+
+
 def _merge_corrected_wse_overrides(previous: dict, current: dict, path: str) -> dict:
     merged = dict(previous)
     for key, value in current.items():
@@ -1155,117 +1168,7 @@ class ConfigManager:
         eval_items = config.get("evaluation_items", {})
         variables = [k for k, v in eval_items.items() if v]
 
-        reference: Dict[str, Any] = {}
-        ref_data = config.get("ref_data", {})
-        ref_general = ref_data.get("general", {})
-
-        # ``_scan_root`` is GUI-only. Export data_root only when it came from
-        # an explicit unified-config override, never from the scan text box.
-        data_root = ref_general.get("data_root", "")
-        if data_root and ref_data.get("_data_root_explicit"):
-            reference["data_root"] = _maybe_transform_path(data_root)
-        if "_reference_zenodo" in config:
-            reference["zenodo"] = config["_reference_zenodo"]
-
-        for var in variables:
-            source_key = f"{var}_ref_source"
-            source = ref_general.get(source_key, "")
-            if isinstance(source, list):
-                cleaned = [s for s in source if s]
-                if not cleaned:
-                    continue
-                # Single-element list → write a scalar so simple configs
-                # stay simple; otherwise emit the list verbatim.
-                reference[var] = cleaned[0] if len(cleaned) == 1 else cleaned
-            elif source:
-                reference[var] = source
-
-        selected_refs_by_var: Dict[str, set[str]] = {}
-        for var in variables:
-            raw_source = ref_general.get(f"{var}_ref_source", "")
-            selected_sources = raw_source if isinstance(raw_source, list) else [raw_source]
-            selected_refs_by_var[var] = {name for name in selected_sources if name}
-
-        def _reference_overrides() -> Dict[str, Any]:
-            overrides: Dict[str, Any] = {}
-            source_configs = ref_data.get("source_configs", {})
-            for compound_key, source_cfg in source_configs.items():
-                if not isinstance(source_cfg, dict) or "::" not in compound_key:
-                    continue
-                var_name, source_name = compound_key.split("::", 1)
-                if var_name not in variables or source_name not in selected_refs_by_var.get(var_name, set()):
-                    continue
-                if not source_cfg.get("_explicit_override"):
-                    continue
-                override = overrides.setdefault(source_name, {})
-                general_cfg = source_cfg.get("general", {}) if isinstance(source_cfg.get("general"), dict) else {}
-                datum_root = general_cfg.get("root_dir") or general_cfg.get("dir")
-                var_override = {}
-                if general_cfg:
-                    for key in (
-                        "root_dir",
-                        "dir",
-                        "data_type",
-                        "tim_res",
-                        "data_groupby",
-                        "timezone",
-                        "grid_res",
-                        "fulllist",
-                    ):
-                        value = general_cfg.get(key)
-                        if value not in (None, ""):
-                            out_key = "root_dir" if key == "dir" else key
-                            override[out_key] = (
-                                _maybe_transform_path(value) if out_key in {"root_dir", "fulllist"} else value
-                            )
-                    syear = general_cfg.get("syear")
-                    eyear = general_cfg.get("eyear")
-                    if syear not in (None, "") or eyear not in (None, ""):
-                        years = []
-                        if syear not in (None, ""):
-                            years.append(int(syear))
-                        if eyear not in (None, ""):
-                            years.append(int(eyear))
-                        if years:
-                            years_target = var_override if source_cfg.get("_years_scope") == "variable" else override
-                            years_target["years"] = years
-                for key, value in source_cfg.items():
-                    if key in {
-                        "general",
-                        "_var_name",
-                        "def_nml_path",
-                        "var_config",
-                        "_explicit_override",
-                        "_years_scope",
-                        "_dataset_years",
-                    }:
-                        continue
-                    if key in {"years", "vertical_datum"} or value not in (None, ""):
-                        var_override[key] = (
-                            _transform_vertical_datum(value, _maybe_transform_path, datum_root)
-                            if key == "vertical_datum"
-                            else value
-                        )
-                nested_var_cfg = source_cfg.get("var_config")
-                if isinstance(nested_var_cfg, dict):
-                    for key, value in nested_var_cfg.items():
-                        if key == "_explicit_override":
-                            continue
-                        if key == "vertical_datum" or value not in (None, ""):
-                            var_override.setdefault(
-                                key,
-                                _transform_vertical_datum(value, _maybe_transform_path, datum_root)
-                                if key == "vertical_datum"
-                                else value,
-                            )
-                if var_override:
-                    variables_override = override.setdefault("variables", {})
-                    variables_override[var_name] = var_override
-            return {source: override for source, override in overrides.items() if override}
-
-        ref_overrides = _reference_overrides()
-        if ref_overrides:
-            reference["overrides"] = ref_overrides
+        reference = self.build_reference_section(config, variables, _maybe_transform_path)
 
         sim_data = config.get("sim_data", {})
         sim_general = sim_data.get("general", {})
@@ -1379,6 +1282,125 @@ class ConfigManager:
             _restore_legacy_wse_execution(output, config[_LEGACY_WSE_SOURCES])
 
         return yaml.dump(output, default_flow_style=False, allow_unicode=True, sort_keys=False, indent=2)
+
+    @staticmethod
+    def build_reference_section(
+        config: Dict[str, Any], variables: List[str], transform_path: Callable[[str], str] = str
+    ) -> Dict[str, Any]:
+        """Share runtime root and override precedence between export and filename preview."""
+        reference: Dict[str, Any] = {}
+        ref_data = config.get("ref_data", {})
+        ref_general = ref_data.get("general", {})
+
+        # ``_scan_root`` is GUI-only. Export data_root only when it came from
+        # an explicit unified-config override, never from the scan text box.
+        data_root = ref_general.get("data_root", "")
+        if data_root and ref_data.get("_data_root_explicit"):
+            reference["data_root"] = transform_path(data_root)
+        if "_reference_zenodo" in config:
+            reference["zenodo"] = config["_reference_zenodo"]
+
+        for var in variables:
+            source_key = f"{var}_ref_source"
+            source = ref_general.get(source_key, "")
+            if isinstance(source, list):
+                cleaned = [s for s in source if s]
+                if not cleaned:
+                    continue
+                # Single-element list → write a scalar so simple configs
+                # stay simple; otherwise emit the list verbatim.
+                reference[var] = cleaned[0] if len(cleaned) == 1 else cleaned
+            elif source:
+                reference[var] = source
+
+        selected_refs_by_var: Dict[str, set[str]] = {}
+        for var in variables:
+            raw_source = ref_general.get(f"{var}_ref_source", "")
+            selected_sources = raw_source if isinstance(raw_source, list) else [raw_source]
+            selected_refs_by_var[var] = {name for name in selected_sources if name}
+
+        def _reference_overrides() -> Dict[str, Any]:
+            overrides: Dict[str, Any] = {}
+            source_configs = ref_data.get("source_configs", {})
+            for compound_key, source_cfg in source_configs.items():
+                if not isinstance(source_cfg, dict) or "::" not in compound_key:
+                    continue
+                var_name, source_name = compound_key.split("::", 1)
+                if var_name not in variables or source_name not in selected_refs_by_var.get(var_name, set()):
+                    continue
+                if not source_cfg.get("_explicit_override"):
+                    continue
+                override = overrides.setdefault(source_name, {})
+                general_cfg = _reference_general_overrides(source_cfg)
+                general = source_cfg.get("general", {}) if isinstance(source_cfg.get("general"), dict) else {}
+                datum_root = general.get("root_dir") or general.get("dir")
+                var_override = {}
+                if general_cfg:
+                    for key in (
+                        "root_dir",
+                        "dir",
+                        "data_type",
+                        "tim_res",
+                        "data_groupby",
+                        "timezone",
+                        "grid_res",
+                        "fulllist",
+                    ):
+                        value = general_cfg.get(key)
+                        if value not in (None, ""):
+                            out_key = "root_dir" if key == "dir" else key
+                            override[out_key] = transform_path(value) if out_key in {"root_dir", "fulllist"} else value
+                    syear = general_cfg.get("syear")
+                    eyear = general_cfg.get("eyear")
+                    if syear not in (None, "") or eyear not in (None, ""):
+                        years = []
+                        if syear not in (None, ""):
+                            years.append(int(syear))
+                        if eyear not in (None, ""):
+                            years.append(int(eyear))
+                        if years:
+                            years_target = var_override if source_cfg.get("_years_scope") == "variable" else override
+                            years_target["years"] = years
+                for key, value in source_cfg.items():
+                    if key in {
+                        "general",
+                        "_var_name",
+                        "def_nml_path",
+                        "var_config",
+                        "_explicit_override",
+                        "_years_scope",
+                        "_dataset_years",
+                        "_registry_general",
+                    }:
+                        continue
+                    if key in {"years", "vertical_datum"} or value not in (None, ""):
+                        var_override[key] = (
+                            _transform_vertical_datum(value, transform_path, datum_root)
+                            if key == "vertical_datum"
+                            else value
+                        )
+                nested_var_cfg = source_cfg.get("var_config")
+                if isinstance(nested_var_cfg, dict):
+                    for key, value in nested_var_cfg.items():
+                        if key == "_explicit_override":
+                            continue
+                        if key == "vertical_datum" or value not in (None, ""):
+                            var_override.setdefault(
+                                key,
+                                _transform_vertical_datum(value, transform_path, datum_root)
+                                if key == "vertical_datum"
+                                else value,
+                            )
+                if var_override:
+                    variables_override = override.setdefault("variables", {})
+                    variables_override[var_name] = var_override
+            return {source: override for source, override in overrides.items() if override}
+
+        ref_overrides = _reference_overrides()
+        if ref_overrides:
+            reference["overrides"] = ref_overrides
+
+        return reference
 
     def _detect_model_from_path(self, model_nml_path: str) -> str:
         """Detect model name from model_namelist path.
@@ -1622,6 +1644,7 @@ class ConfigManager:
                     "_explicit_override",
                     "_years_scope",
                     "_dataset_years",
+                    "_registry_general",
                     "years",
                 }
                 for field, value in config.items():

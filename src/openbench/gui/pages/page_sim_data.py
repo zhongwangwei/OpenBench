@@ -15,7 +15,7 @@ import logging
 import os
 import threading
 from fnmatch import fnmatch
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Dict, List, Set
 
 from PySide6.QtWidgets import (
@@ -125,34 +125,16 @@ def _case_prefix_is_safe(prefix: str, suffix: str, overrides: Dict[str, Any]) ->
     return len(seen_prefixes) <= 1 and len(seen_suffixes) <= 1
 
 
-def _local_variable_overrides(nc_dir: str, model_name: str) -> Dict[str, Any]:
-    """Per-variable file-pattern overrides via the CLI scanner (reads NC files)."""
-    try:
-        from openbench.data.registry.scanner import inspect_nc_file
-        from openbench.data.sim_scanner import _infer_file_grouping, _infer_variable_file_overrides
-
-        path = Path(nc_dir)
-        info = inspect_nc_file(path)
-        data_groupby, _years = _infer_file_grouping(path)
-        return _infer_variable_file_overrides(
-            path,
-            model=model_name,
-            default_grid_res=info.get("detected_grid_res"),
-            default_tim_res=info.get("detected_tim_res"),
-            default_data_type=info.get("detected_data_type"),
-            default_data_groupby=data_groupby,
-        )
-    except Exception as exc:
-        logger.warning("Could not infer per-variable overrides for %s: %s", nc_dir, exc)
-        return {}
-
-
 def _filename_variable_overrides(file_names: List[str], model_name: str, registry=None) -> Dict[str, Any]:
     """Per-variable overrides from filenames only (no file IO; remote-safe)."""
     names = [os.path.basename(str(name)) for name in file_names if name]
     if not model_name or len(names) < 2:
         return {}
-    from openbench.data.sim_scanner import _filename_pattern_for_file, _match_profile_variable_file
+    from openbench.data.sim_scanner import (
+        _compute_dependencies_span_file_patterns,
+        _filename_pattern_for_file,
+        _match_profile_variable_file,
+    )
 
     if len({_filename_pattern_for_file(Path(name)) for name in names}) < 2:
         return {}
@@ -169,6 +151,9 @@ def _filename_variable_overrides(file_names: List[str], model_name: str, registr
     paths = [Path(name) for name in names]
     overrides: Dict[str, Any] = {}
     for variable_name, mapping in profile.variables.items():
+        if getattr(mapping, "compute", None) and _compute_dependencies_span_file_patterns(paths, mapping):
+            overrides[variable_name] = {"prefix": "", "suffix": ""}
+            continue
         matched = _match_profile_variable_file(paths, mapping)
         if matched is None:
             continue
@@ -249,11 +234,62 @@ def _remote_detect_prefix(ssh_manager, case_dir: str) -> str:
     return _remote_detect_case_pattern(ssh_manager, case_dir)[0]
 
 
+_REMOTE_PREVIEW_FILES = 2048
+_REMOTE_PREVIEW_LIMIT_MESSAGE = "Preview limit reached. Narrow the simulation root for more results."
+
+
+def _filename_preview_cases(root, directories):
+    """Apply local filename rules to an older host's bounded directory listing."""
+    from openbench.data.sim_scanner import (
+        SimulationCase,
+        _deduplicate_case_labels,
+        _derive_case_label,
+        _infer_date_subdir_grouping,
+        _infer_file_grouping_for_files,
+        _is_date_dir_name,
+    )
+
+    # The desktop can be Windows while the remote host has case-sensitive POSIX paths.
+    root = PurePosixPath(root)
+    groups: dict[PurePosixPath, list[PurePosixPath]] = {}
+    for directory, names in sorted(directories.items()):
+        path = PurePosixPath(directory)
+        dated = path != root and _is_date_dir_name(path.name) and path.parent.as_posix() not in directories
+        groups.setdefault(path.parent if dated else path, []).extend(path / name for name in names)
+
+    cases = []
+    for path, files in groups.items():
+        prefix, suffix, _ = _case_file_patterns([file.name for file in files])
+        if files[0].parent != path:
+            grouping, years = _infer_date_subdir_grouping(files)
+        else:
+            grouping, years = _infer_file_grouping_for_files(files)
+        cases.append(
+            SimulationCase(
+                label=_derive_case_label(root, path),
+                root_dir=path,
+                source_root=root,
+                depth=len(path.relative_to(root).parts),
+                model="UNRESOLVED",
+                prefix=prefix,
+                suffix=suffix,
+                data_groupby=grouping,
+                years=years,
+            )
+        )
+    _deduplicate_case_labels(cases)
+    return [
+        dict(vars(case), root_dir=case.root_dir.as_posix(), files=[file.name for file in groups[case.root_dir]])
+        for case in cases
+    ]
+
+
 def scan_simulation_cases_remote(
     ssh_manager,
     root: str,
     *,
     output_dir: str = "",
+    stations: list[dict] | None = None,
     python_path: str = "",
     conda_env: str = "",
     openbench_path: str = "",
@@ -264,6 +300,8 @@ def scan_simulation_cases_remote(
     """Run the same simulation scanner on the remote host and rehydrate GUI rows."""
     import json
 
+    from openbench.data.coordinates import NC_SUFFIXES
+    from openbench.data.sim_scanner import DEFAULT_CASE_DEPTH, _DEFAULT_EXCLUDES
     from openbench.gui.remote_python import run_remote_python_json
 
     bootstrap = ""
@@ -280,37 +318,69 @@ def scan_simulation_cases_remote(
 
     script = f"""{bootstrap}
 import dataclasses
+import inspect
 import json
+import os
 import sys
+from fnmatch import fnmatch
 from pathlib import Path
 
 import openbench
-from openbench.data.coordinates import glob_nc
 try:
-    from openbench.data.sim_scanner import scan_simulation_roots
-except ImportError as exc:
-    raise RuntimeError("remote OpenBench checkout is missing simulation scanner: %s" % exc) from exc
-try:
-    from openbench.data.sim_scanner import materialize_station_cases
-except ImportError as exc:
-    materialize_station_cases = None
-    station_materialize_error = "remote OpenBench checkout is missing station materializer: %s" % exc
+    import openbench.data.sim_scanner as sim_scanner
+except ModuleNotFoundError as exc:
+    if exc.name != "openbench.data.sim_scanner":
+        raise
+    scan_simulation_roots = None
 else:
-    station_materialize_error = ""
-
+    scan_simulation_roots = getattr(sim_scanner, "scan_simulation_roots", None)
 root = {json.dumps(root)}
-station_output_dir = Path({json.dumps(output_dir)}).expanduser() if {json.dumps(output_dir)} else None
-result = scan_simulation_roots([root], model_name="auto")
-if any(case.station_layout for case in result.cases):
-    if materialize_station_cases is None:
-        pass
-    elif station_output_dir is None:
-        station_materialize_error = "station materialization failed: output directory is missing"
-    else:
-        try:
-            materialize_station_cases(result, station_output_dir, num_workers=1)
-        except Exception as exc:
-            station_materialize_error = "station materialization failed: %s: %s" % (type(exc).__name__, exc)
+stations = {json.dumps(stations or [])}
+result = None
+directories = {{}}
+truncated = False
+if stations:
+    from openbench.data.sim_scanner import SimulationCase, SimulationScanResult, materialize_station_cases
+
+    station_output_dir = Path({json.dumps(output_dir)}).expanduser()
+    cases = [SimulationCase(root_dir=Path(item.pop("nc_dir")), depth=0, **item) for item in stations]
+    result = SimulationScanResult(roots=[Path(root)], cases=cases)
+    materialize_station_cases(result, station_output_dir, num_workers=1)
+elif scan_simulation_roots and "quick" in inspect.signature(scan_simulation_roots).parameters:
+    from openbench.data.coordinates import glob_nc
+
+    result = scan_simulation_roots([root], model_name="auto", quick=True)
+else:
+    # Older scanners can open all time series. Only list filenames in this branch.
+    excluded = {sorted(_DEFAULT_EXCLUDES)!r}
+    stack = [(Path(root).expanduser(), 0)]
+    remaining = 16384
+    for _ in range(512):
+        if not stack or remaining <= 0:
+            break
+        folder, depth = stack.pop()
+        children, files = [], []
+        with os.scandir(folder) as entries:
+            for entry in entries:
+                if remaining <= 0 or len(files) >= {_REMOTE_PREVIEW_FILES}:
+                    truncated = True
+                    break
+                remaining -= 1
+                if entry.name.startswith("."):
+                    continue
+                if entry.is_dir(follow_symlinks=False):
+                    if any(fnmatch(entry.name.lower(), pattern) for pattern in excluded):
+                        continue
+                    if depth < {DEFAULT_CASE_DEPTH}:
+                        children.append((Path(entry.path), depth + 1))
+                    else:
+                        truncated = True
+                elif entry.name.endswith({NC_SUFFIXES!r}) and entry.is_file():
+                    files.append(entry.name)
+        if files:
+            directories[folder.as_posix()] = sorted(files)
+        stack.extend(sorted(children, reverse=True))
+    truncated = truncated or bool(stack)
 
 
 def _case_files(case):
@@ -329,19 +399,20 @@ def _json_default(value):
 
 
 payload = []
-for case in result.cases:
+for case in result.cases if result is not None else ():
     data = dataclasses.asdict(case)
-    data["files"] = _case_files(case)
-    if case.station_layout and not case.fulllist and station_materialize_error:
-        data["station_materialize_error"] = station_materialize_error
+    data["files"] = [] if stations else _case_files(case)
     payload.append(data)
 module_file = getattr(openbench, "__file__", "") or ""
 print(json.dumps({{
     "cases": payload,
+    "directories": directories,
     "diagnostics": {{
+        "filename_only": result is None,
+        "truncated": truncated,
         "python": sys.executable,
         "openbench_module": str(Path(module_file).resolve()) if module_file else "",
-        "root": str(Path(root).expanduser()),
+        "root": Path(root).expanduser().as_posix(),
         "root_exists": Path(root).expanduser().is_dir(),
     }},
 }}, default=_json_default))
@@ -354,6 +425,8 @@ print(json.dumps({{
         timeout=timeout,
         should_abort=should_abort,
     )
+    if isinstance(payload, dict) and payload.get("directories"):
+        payload["cases"] = _filename_preview_cases(payload["diagnostics"]["root"], payload["directories"])
     return _rehydrate_simulation_cases(payload)
 
 
@@ -376,6 +449,11 @@ def _station_materialize_error(item: Dict[str, Any]) -> str:
     if len(dropped) > 5:
         shown += f", ... (+{len(dropped) - 5} more)"
     return f"station materialization dropped {len(dropped)} site(s): {shown}"
+
+
+def _station_list_error(item: Dict[str, Any]) -> str:
+    # Older servers may write a list even when some sites failed.
+    return _station_materialize_error(item) or ("" if item.get("fulllist") else "station fulllist is missing")
 
 
 def _rehydrate_simulation_cases(payload) -> tuple[List[tuple], Dict[str, Dict[str, Any]]]:
@@ -405,6 +483,7 @@ def _rehydrate_simulation_cases(payload) -> tuple[List[tuple], Dict[str, Dict[st
             "multi_stream": multi_stream,
             "model": model,
             "variables": list(item.get("variables") or []),
+            **_scan_coverage(item),
             "variable_overrides": overrides,
             "data_type": item.get("data_type"),
             "grid_res": item.get("grid_res"),
@@ -447,20 +526,66 @@ def _model_from_case_label(label: str, model_names: List[str]) -> str:
     return ""
 
 
-def _scan_local_cases(root: str, output_dir: str = "") -> tuple[List[tuple], Dict[str, Dict[str, Any]]]:
-    """Use the shared CLI scanner so GUI discovery follows the same rules."""
-    from openbench.data.sim_scanner import materialize_station_cases, scan_simulation_roots
+def _scan_coverage(data):
+    coverage = {}
+    if data.get("years"):
+        coverage["years"] = data["years"]
+    if (data.get("provenance") or {}).get("variables") == "sample":
+        coverage["sampled"] = True
+    return coverage
 
-    result = scan_simulation_roots([root], model_name="auto")
-    station_materialize_error = ""
-    if any(scanned.station_layout for scanned in result.cases):
-        if output_dir:
+
+def _scan_summary(case_models, case_meta, variables, registry, language):
+    """Preview field availability from the scan without reopening output files."""
+    from openbench.data.sim_availability import simulation_availability
+
+    profiles = {}
+    lines = []
+    diagnostics = case_meta.get("__scan__", {})
+    if diagnostics.get("filename_only"):
+        lines.append(
+            translate_text(
+                "Remote OpenBench lacks quick scan. Only filenames were checked. Confirm the model and station layout.",
+                language,
+            )
+        )
+    if diagnostics.get("truncated"):
+        lines.append(translate_text(_REMOTE_PREVIEW_LIMIT_MESSAGE, language))
+    for label, model in case_models.items():
+        meta = case_meta.get(label, {})
+        years = meta.get("years")
+        span = f"{years[0]}–{years[-1]}" if years else translate_text("Years unknown", language)
+        title = model or translate_text("Model unresolved", language)
+        lines.append(f"{label} · {title} · {span}")
+        if meta.get("sampled"):
+            lines.append(translate_text("Sampled headers only. Other fields may be present.", language))
+        if not variables:
+            continue
+        if model and model not in profiles and registry is not None:
             try:
-                materialize_station_cases(result, output_dir, num_workers=1)
+                profiles[model] = registry.get_model(model)
             except Exception as exc:
-                station_materialize_error = f"station materialization failed: {type(exc).__name__}: {exc}"
-        else:
-            station_materialize_error = "station materialization failed: output directory is missing"
+                logger.warning("Cannot preview model %s: %s", model, exc)
+                profiles[model] = None
+        statuses = simulation_availability(
+            variables,
+            meta.get("variables"),
+            profiles.get(model),
+            meta.get("variable_overrides"),
+            sampled=bool(meta.get("sampled")),
+        )
+        for status in ("Direct", "Computable", "Missing", "Unknown"):
+            names = [name for name, value in statuses.items() if value == status]
+            if names:
+                lines.append(f"  {translate_text(status, language)}  {', '.join(names)}")
+    return "\n".join(lines)
+
+
+def _scan_local_cases(root: str) -> tuple[List[tuple], Dict[str, Dict[str, Any]]]:
+    """Preview only. Station merging is a separate, confirmed operation."""
+    from openbench.data.sim_scanner import scan_simulation_roots
+
+    result = scan_simulation_roots([root], model_name="auto", quick=True)
     discovered: List[tuple] = []
     case_meta: Dict[str, Dict[str, Any]] = {}
     for scanned in result.cases:
@@ -479,6 +604,7 @@ def _scan_local_cases(root: str, output_dir: str = "") -> tuple[List[tuple], Dic
             "multi_stream": multi_stream,
             "model": model,
             "variables": list(scanned.variables or []),
+            **_scan_coverage(scanned.__dict__),
             "variable_overrides": overrides,
             "data_type": scanned.data_type,
             "grid_res": scanned.grid_res,
@@ -488,10 +614,33 @@ def _scan_local_cases(root: str, output_dir: str = "") -> tuple[List[tuple], Dic
             "station_layout": scanned.station_layout,
             "station_dropped_sites": [str(name) for name in (getattr(scanned, "station_dropped_sites", []) or [])],
             "unresolved": [str(name) for name in (getattr(scanned, "unresolved", []) or [])],
-            "station_materialize_error": station_materialize_error or _station_materialize_error(scanned.__dict__),
+            "station_materialize_error": _station_materialize_error(scanned.__dict__),
             "source_root": str(scanned.source_root) if scanned.source_root else "",
         }
     return discovered, case_meta
+
+
+def _prepare_local_stations(stations, output_dir):
+    from openbench.data.sim_scanner import SimulationCase, SimulationScanResult, materialize_station_cases
+
+    cases = [
+        SimulationCase(
+            label=item["label"],
+            root_dir=Path(item["nc_dir"]),
+            model=item["model"],
+            depth=0,
+            station_layout=item["station_layout"],
+        )
+        for item in stations
+    ]
+    materialize_station_cases(SimulationScanResult(roots=[], cases=cases), output_dir, num_workers=1)
+    return {
+        case.label: {
+            "fulllist": str(case.fulllist or ""),
+            "station_materialize_error": _station_materialize_error(vars(case)),
+        }
+        for case in cases
+    }
 
 
 def _apply_variable_pattern_edit(overrides: Dict[str, Any], variable_name: str, data: Dict[str, Any]) -> Dict[str, Any]:
@@ -641,6 +790,9 @@ class PageSimData(BasePage):
         self._browse_btn.clicked.connect(self._browse_root)
         root_row.addWidget(self._browse_btn)
         scan_form.addRow("Root directory:", root_row)
+        hint = QLabel("Choose a folder containing several cases, one case, or its history folder with NetCDF output.")
+        hint.setWordWrap(True)
+        scan_form.addRow("", hint)
 
         btn_row = QHBoxLayout()
         self._scan_btn = QPushButton("Scan")
@@ -757,8 +909,6 @@ class PageSimData(BasePage):
             QMessageBox.warning(self, "Invalid Path", "Please enter a valid simulation root directory.")
             return
 
-        self._clear_cases()
-
         progress = None
         cancel_event = None
         if is_remote:
@@ -788,11 +938,9 @@ class PageSimData(BasePage):
                 if callable(settings_fn):
                     remote_settings = settings_fn() or {}
                 try:
-                    output_dir_fn = getattr(self.controller, "get_output_dir", None)
                     discovered, case_meta = scan_simulation_cases_remote(
                         ssh_manager,
                         root,
-                        output_dir=output_dir_fn() if callable(output_dir_fn) else "",
                         python_path=remote_settings.get("python_path", ""),
                         conda_env=remote_settings.get("conda_env", ""),
                         openbench_source_path=remote_settings.get("openbench_source_path", ""),
@@ -805,9 +953,7 @@ class PageSimData(BasePage):
                     return
             else:
                 try:
-                    output_dir_fn = getattr(self.controller, "get_output_dir", None)
-                    output_dir = output_dir_fn() if callable(output_dir_fn) else ""
-                    discovered, case_meta = call_responsive(lambda: _scan_local_cases(root, output_dir))
+                    discovered, case_meta = call_responsive(lambda: _scan_local_cases(root))
                 except Exception as exc:
                     QMessageBox.critical(self, "Error", f"Cannot scan directory:\n{exc}")
                     return
@@ -824,6 +970,8 @@ class PageSimData(BasePage):
         if not discovered:
             message = f"No NetCDF simulation cases found under:\n{root}"
             diagnostics = case_meta.get("__scan__", {})
+            if diagnostics.get("truncated"):
+                message += "\n" + translate_text(_REMOTE_PREVIEW_LIMIT_MESSAGE, get_language_manager().language)
             if diagnostics:
                 message += (
                     f"\n\nPython: {diagnostics.get('python') or 'unknown'}"
@@ -843,10 +991,19 @@ class PageSimData(BasePage):
             if not model and is_remote:
                 model = _model_from_case_label(label, self._model_names)
             case_models[label] = model
-        match_info = "\n".join(
-            f"{label}: {case_models.get(label) or 'model unresolved'}" for label, _nc_dir, _prefix in discovered
-        )
-        nc_var_count = len({variable for meta in case_meta.values() for variable in meta.get("variables", [])})
+        evaluation = getattr(self.controller, "config", {}).get("evaluation_items", {})
+        variables = [name for name, enabled in evaluation.items() if enabled]
+        registry = None
+        if variables:
+            try:
+                registry = PageSimData._registry(self)
+            except Exception as exc:
+                logger.warning("Cannot load registry for scan preview: %s", exc)
+        language = get_language_manager().language if QApplication.instance() else "en"
+        match_info = _scan_summary(case_models, case_meta, variables, registry, language)
+        nc_var_count = None
+        if not case_meta.get("__scan__", {}).get("filename_only"):
+            nc_var_count = len({variable for meta in case_meta.values() for variable in meta.get("variables", [])})
 
         from openbench.gui.dialogs.scan_confirm import ScanConfirmDialog
 
@@ -866,6 +1023,55 @@ class PageSimData(BasePage):
             return
 
         confirmed = dlg.get_results()
+        stations = []
+        for case in confirmed:
+            if not case.get("checked", True):
+                continue
+            label = case["label"]
+            meta = case_meta.get(label, {})
+            if detail := _station_materialize_error(meta):
+                QMessageBox.critical(self, translate_text("Prepare station data", language), f"{label}: {detail}")
+                return
+            if meta.get("station_layout") and not meta.get("fulllist"):
+                stations.append(
+                    dict(label=label, nc_dir=case["nc_dir"], model=case["model"], station_layout=meta["station_layout"])
+                )
+        if stations:
+            answer = QMessageBox.question(
+                self,
+                translate_text("Prepare station data", language),
+                translate_text("Preparing the selected stations reads and merges files. Continue?", language),
+                QMessageBox.Yes | QMessageBox.Cancel,
+                QMessageBox.Cancel,
+            )
+            if answer != QMessageBox.Yes:
+                return
+            try:
+                output_dir = self.controller.get_output_dir()
+                if not output_dir:
+                    raise ValueError("Station output directory is missing")
+                if is_remote:
+                    _, prepared = scan_simulation_cases_remote(
+                        ssh_manager,
+                        root,
+                        stations=stations,
+                        output_dir=output_dir,
+                        python_path=remote_settings.get("python_path", ""),
+                        conda_env=remote_settings.get("conda_env", ""),
+                        openbench_source_path=remote_settings.get("openbench_source_path", ""),
+                    )
+                else:
+                    prepared = call_responsive(lambda: _prepare_local_stations(stations, output_dir))
+                for station in stations:
+                    label = station["label"]
+                    item = prepared.get(label, {})
+                    if detail := _station_list_error(item):
+                        raise ValueError(f"{label}: {detail}")
+                    case_meta[label]["fulllist"] = item["fulllist"]
+            except Exception as exc:
+                QMessageBox.critical(self, translate_text("Prepare station data", language), str(exc))
+                return
+        self._clear_cases()
 
         for case in confirmed:
             meta = case_meta.get(case["label"], {})
@@ -873,10 +1079,8 @@ class PageSimData(BasePage):
                 overrides = meta.get("variable_overrides") or {}
             else:
                 overrides = self._compute_variable_overrides(
-                    case["nc_dir"],
                     meta.get("files") or [],
                     case["model"],
-                    is_remote,
                     meta.get("multi_stream", False),
                 )
             self._add_case_row(
@@ -895,20 +1099,10 @@ class PageSimData(BasePage):
         self._settings_group.setVisible(True)
         self._on_selection_changed()
 
-    def _compute_variable_overrides(
-        self, nc_dir: str, file_names: List[str], model_name: str, is_remote: bool, multi_stream: bool
-    ) -> Dict[str, Any]:
-        """Derive per-variable prefix/suffix overrides for a multi-stream case.
-
-        Local cases use the CLI scanner (reads NC files, can also override
-        varname/grid_res); remote cases fall back to filename-only matching.
-        """
+    def _compute_variable_overrides(self, file_names: List[str], model_name: str, multi_stream: bool) -> Dict[str, Any]:
+        """Match changed models against cached filenames without reopening NetCDF files."""
         if not multi_stream or not model_name:
             return {}
-        if not is_remote and nc_dir and os.path.isdir(nc_dir):
-            overrides = _local_variable_overrides(nc_dir, model_name)
-            if overrides:
-                return overrides
         try:
             registry = PageSimData._registry(self)
         except Exception as exc:
@@ -1133,14 +1327,9 @@ class PageSimData(BasePage):
         """
         self._update_case_model_summary(case)
         if case.get("files"):
-            from openbench.remote.storage import RemoteStorage
-
-            is_remote = isinstance(self.controller.storage, RemoteStorage)
             case["variable_overrides"] = self._compute_variable_overrides(
-                case["nc_dir"],
                 case["files"],
                 case["model_combo"].currentData() or "",
-                is_remote,
                 case.get("multi_stream", False),
             )
         self._on_selection_changed()
@@ -1220,7 +1409,7 @@ class PageSimData(BasePage):
                     "data_groupby": data_groupby_override or metadata.get("data_groupby") or "",
                     "fulllist": (metadata.get("fulllist") or "") if data_type == "stn" else "",
                     "station_layout": metadata.get("station_layout") or "",
-                    "station_materialize_error": metadata.get("station_materialize_error") or "",
+                    "station_materialize_error": _station_materialize_error(metadata),
                     "source_root": metadata.get("source_root") or "",
                 }
             )
@@ -1521,6 +1710,10 @@ class PageSimData(BasePage):
             if not c["model"]:
                 QMessageBox.warning(self, "No Model", f"Please select a model for case '{c['label']}'.")
                 return False
+            if c.get("data_type") == "stn" and c.get("station_layout"):
+                if detail := _station_list_error(c):
+                    QMessageBox.warning(self, "Prepare station data", f"{c['label']}: {detail}")
+                    return False
             grid_res = c.get("grid_res")
             if grid_res is not None and not isinstance(grid_res, (int, float)):
                 QMessageBox.warning(self, "Invalid Resolution", "grid_res must be a positive number.")
@@ -1554,15 +1747,10 @@ class PageSimData(BasePage):
                 issues.append(f"{c['label']}: remote server is not connected")
                 continue
             if c.get("data_type") == "stn":
-                detail = c.get("station_materialize_error")
-                if detail:
+                if detail := _station_list_error(c):
                     issues.append(f"{c['label']}: {detail}")
                     continue
-                fulllist = c.get("fulllist", "")
-                if not fulllist:
-                    issues.append(f"{c['label']}: station fulllist is missing")
-                    continue
-                check = file_checker.check_file_exists(fulllist)
+                check = file_checker.check_file_exists(c["fulllist"])
                 if not check.passed:
                     issues.append(f"{c['label']}: {check.message}")
                 continue

@@ -229,9 +229,10 @@ def _scan_nested(
 ) -> tuple[pd.DataFrame, list[str]]:
     """Scan nested site directories, optionally merging multi-file sites."""
     sites: list[tuple[str, list[Path]]] = []
+    dropped: list[str] = []
 
     for subdir in _iter_station_child_dirs(root):
-        nc_files = _station_nc_files(subdir)
+        nc_files = _station_nc_files(subdir, dropped=dropped)
 
         if nc_files:
             sites.append((subdir.name, nc_files))
@@ -241,7 +242,6 @@ def _scan_nested(
 
     logger.info("Found %d sites (%s)", len(sites), "merging" if merge else "single-file")
 
-    dropped: list[str] = []
     if not merge:
         records = []
         for site_id, nc_files in sites:
@@ -330,7 +330,7 @@ def _iter_station_child_dirs(root: Path) -> list[Path]:
     return children
 
 
-def _station_nc_files(site_dir: Path) -> list[Path]:
+def _station_nc_files(site_dir: Path, *, dropped: list[str] | None = None) -> list[Path]:
     """Return station time-series NC files for a child directory.
 
     CoLM-style case directories often contain siblings such as ``history/``,
@@ -339,25 +339,31 @@ def _station_nc_files(site_dir: Path) -> list[Path]:
     """
 
     history = site_dir / "history"
-    if history.is_dir():
-        nc_files = _glob_nc(history)
-    else:
-        nc_files = _glob_nc(site_dir)
-
+    has_history = history.is_dir()
+    nc_files = _glob_nc(history if has_history else site_dir)
     if not nc_files:
         return []
 
-    if not _has_valid_time_axis(nc_files[0]):
-        logger.debug("Skipping non-time-series station candidate: %s", site_dir)
+    try:
+        _read_year_range(nc_files[0])
+    except Exception as exc:
+        # A failed probe does not prove a directory is static. In particular,
+        # never silently skip a station whose earliest history file is corrupt.
+        auxiliary = site_dir.name.casefold() in {"landdata", "restart", "restarts", "rest"}
+        if not has_history and (auxiliary or all(_is_static_nc(path) for path in nc_files)):
+            return []
+        if dropped is not None:
+            logger.warning("Skipping station %s: invalid time series %s: %s", site_dir.name, nc_files[0], exc)
+            dropped.append(site_dir.name)
         return []
-
     return nc_files
 
 
-def _has_valid_time_axis(nc_path: Path) -> bool:
+def _is_static_nc(nc_path: Path) -> bool:
+    """Only a readable header without a time axis establishes a static file."""
     try:
-        _read_year_range(nc_path)
-        return True
+        with xr.open_dataset(str(nc_path), decode_times=False) as ds:
+            return "time" not in ds.dims and "time" not in ds.coords
     except Exception:
         return False
 

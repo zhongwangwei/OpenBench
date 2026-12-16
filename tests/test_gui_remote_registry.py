@@ -554,3 +554,75 @@ def test_remote_ref_page_preserves_saved_config_when_registry_is_offline(monkeyp
     assert saved["general"]["root_dir"] == "/remote/ref"
     assert saved["varname"] == "remote_runoff"
     assert "unavailable" in page.registry_label.text
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_remote_reference_statuses_are_batched_and_stay_on_target(monkeypatch, legacy):
+    import io
+    from contextlib import redirect_stdout
+
+    from openbench.data import path_guidance
+    from openbench.data.registry import manager
+    from openbench.gui import remote_python, remote_registry
+
+    ssh = FakeSSH(("direct", "preview", 22))
+    controller = FakeController(ssh, {"python_path": "/opt/ob/bin/python"})
+    registry = remote_registry.RemoteRegistrySnapshot(
+        controller, ssh.identity, _snapshot(), cache_key=remote_registry._cache_key(controller, ssh)
+    )
+    requests = []
+    variables = ["Latent_Heat", "Precipitation"]
+    root = "/remote/user's directory"
+    overrides = {"Rain": {"root_dir": "/remote/override"}}
+    expected = {"Latent_Heat": {"Flux": "Partial + Zenodo"}, "Precipitation": {"Rain": "Local"}}
+    target_registry = object()
+    monkeypatch.setattr(manager, "get_registry", lambda: target_registry)
+
+    def preview(target, **kwargs):
+        assert target is target_registry
+        assert kwargs == dict(variables=variables, years=[2000, 2002], data_root=root, overrides=overrides)
+        return expected
+
+    def execute(target, script, **kwargs):
+        assert target is ssh and kwargs["python_path"] == "/opt/ob/bin/python"
+        requests.append(script)
+        with redirect_stdout(io.StringIO()) as output:
+            exec(compile(script, "<reference-preview>", "exec"), {})
+        return json.loads(output.getvalue())
+
+    monkeypatch.setattr(remote_python, "run_remote_python_json", execute)
+    if legacy:
+        monkeypatch.delattr(path_guidance, "reference_statuses")
+    else:
+        monkeypatch.setattr(path_guidance, "reference_statuses", preview)
+
+    result = registry.reference_statuses(variables, (2000, 2002), data_root=root, overrides=overrides)
+    assert result == (None if legacy else expected)
+    assert len(requests) == 1
+    ssh.identity = ("direct", "other-target", 22)
+    with pytest.raises(RuntimeError, match="target or execution context changed"):
+        registry.reference_statuses(variables, (2000, 2002))
+    assert len(requests) == 1
+
+
+def test_remote_reference_preview_propagates_transitive_import_failure(monkeypatch):
+    import importlib
+
+    from openbench.gui import remote_registry
+
+    ssh = FakeSSH(("direct", "preview", 22))
+    controller = FakeController(ssh, {})
+    registry = remote_registry.RemoteRegistrySnapshot(controller, ssh.identity, _snapshot())
+
+    def execute(_controller, script):
+        def unavailable(name):
+            assert name == "openbench.data.path_guidance"
+            raise ModuleNotFoundError("missing runtime dependency", name="yaml")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(importlib, "import_module", unavailable)
+            exec(compile(script, "<remote-preview>", "exec"), {})
+
+    monkeypatch.setattr(remote_registry, "_remote_json", execute)
+    with pytest.raises(ModuleNotFoundError, match="missing runtime dependency"):
+        registry.reference_statuses(["Precipitation"], (2000, 2002))

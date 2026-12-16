@@ -3728,12 +3728,80 @@ def test_init_requires_reference_root_on_fresh_empty_overlay(tmp_path, monkeypat
     monkeypatch.setattr(Path, "home", lambda: home)
     monkeypatch.delenv("OPENBENCH_REF_ROOT", raising=False)
 
-    result = runner.invoke(cli, ["init", "-o", str(output)], input="\n" * 300)
+    # Older Click runners return a blank line forever at EOF. Follow an
+    # empty answer with a missing directory so the prompt can finish.
+    result = runner.invoke(cli, ["init", "-o", str(output)], input=f"\n{tmp_path / 'missing'}\n")
 
     assert result.exit_code != 0
     assert "bundled reference catalog is still available" in result.output
+    assert "does not exist" in result.output
     assert "Reference data root" in result.output
     assert not output.exists()
+
+
+@pytest.mark.parametrize("args,answer", [(["--refresh-ref"], "b"), (["--refresh-ref"], "back"), ([], "b")])
+def test_init_can_back_out_before_project_settings(tmp_path, monkeypatch, args, answer):
+    monkeypatch.delenv("OPENBENCH_REF_ROOT", raising=False)
+    output = tmp_path / "project.yaml"
+    result = runner.invoke(cli, ["init", *args, "-o", str(output)], input=answer + "\n")
+    assert result.exit_code == 1
+    assert isinstance(result.exception, SystemExit)
+    assert "Init cancelled" in result.output
+    assert not output.exists()
+
+
+def test_init_can_back_out_of_explicit_root_confirmation(tmp_path, monkeypatch):
+    from openbench.config.user_settings import get_persisted_reference_root
+
+    monkeypatch.delenv("OPENBENCH_REF_ROOT", raising=False)
+    nested = tmp_path / "Reference" / "Grid" / "LowRes"
+    nested.mkdir(parents=True)
+    output = tmp_path / "project.yaml"
+    result = runner.invoke(cli, ["init", "--ref-root", str(nested), "-o", str(output)], input=_TerminalInput("b\n"))
+    assert result.exit_code == 1
+    assert isinstance(result.exception, SystemExit)
+    assert "Use the suggested root?" in result.output
+    assert "Init cancelled" in result.output
+    assert get_persisted_reference_root() is None
+    assert not output.exists()
+
+
+def test_init_recovers_from_wrong_root_levels_without_reading_reference_files(tmp_path, monkeypatch):
+    from openbench.config.user_settings import get_persisted_reference_root
+
+    monkeypatch.setenv("OPENBENCH_HOME", str(tmp_path / "home"))
+    monkeypatch.delenv("OPENBENCH_REF_ROOT", raising=False)
+    root = tmp_path / "Reference"
+    nested = root / "Grid/LowRes"
+    directory = nested / "Water/Surface_Soil_Moisture/SMAPL3"
+    directory.mkdir(parents=True)
+    (directory / "SMAPL3_05deg_monthly_2016_2020.nc").touch()
+    out = tmp_path / "project.yaml"
+    answers = (
+        f"\n\n2016\n2017\nSurface_Soil_Moisture\n{tmp_path / 'missing'}\n{nested}\ny\nSMAPL3_LowRes\n"
+        f"{tmp_path / 'missing-sim'}\n\nCoLM2024\n{tmp_path}\n\n\n" + _init_options_input()
+    )
+    result = runner.invoke(cli, ["init", "-o", str(out)], input=_TerminalInput(answers))
+    assert result.exit_code == 0, result.output
+    assert result.output.index("3. Reference Data Sources") < result.output.index("Reference data root")
+    assert "Suggested root" in result.output and get_persisted_reference_root() == str(root.resolve())
+    assert "SMAPL3_LowRes [Local]" in result.output
+    assert "Simulation data root does not exist" in result.output
+    assert result.output.count("1. Project Settings") == 1
+    assert "Configuration summary" in result.output
+    assert yaml.safe_load(out.read_text())["reference"] == {"Surface_Soil_Moisture": "SMAPL3_LowRes"}
+
+
+def test_init_does_not_save_an_overridden_reference_root(tmp_path, monkeypatch):
+    from openbench.config.user_settings import get_persisted_reference_root
+
+    monkeypatch.setenv("OPENBENCH_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("OPENBENCH_REF_ROOT", str(tmp_path))
+    other = tmp_path / "elsewhere"
+    other.mkdir()
+    result = runner.invoke(cli, ["init", "--ref-root", str(other), "-o", str(tmp_path / "test.yaml")])
+    assert result.exit_code != 0 and "OPENBENCH_REF_ROOT points to" in result.output
+    assert get_persisted_reference_root() is None
 
 
 def test_init_scans_simulation_roots_into_generated_config(tmp_path, monkeypatch):
@@ -3813,6 +3881,7 @@ def test_init_scans_simulation_roots_into_generated_config(tmp_path, monkeypatch
                 "case_pattern": None,
                 "exclude": (),
                 "climatology": "auto",
+                "quick": True,
             },
         )
     ]
@@ -3935,6 +4004,7 @@ def test_init_min_year_threshold_defaults_to_one(tmp_path, monkeypatch):
     sim_root = tmp_path / "Initial_test"
     stn_root = sim_root / "stn"
     stn_root.mkdir(parents=True)
+    (tmp_path / "stations.csv").write_text("ID,sim_dir\nsite1,simulation.nc\n")
     output = tmp_path / "openbench.yaml"
 
     def fake_scan_simulation_roots(roots, **kwargs):
@@ -4228,7 +4298,8 @@ def test_init_deduplicates_variables_that_appear_in_multiple_categories(tmp_path
     assert result.exit_code == 0, result.output
     config = yaml.safe_load(output.read_text(encoding="utf-8"))
     assert config["evaluation"]["variables"] == ["Total_Runoff", "Latent_Heat"]
-    assert result.output.count("Latent_Heat") == 2  # variable list + reference line
+    menu = result.output.split("3. Reference Data Sources")[0]
+    assert menu.count("Latent_Heat") == 1
     assert "Latent_Heat_Flux" not in result.output
     assert "Water Cycle:\n    [1] Total_Runoff" in result.output
     assert "Energy Cycle:\n    [2] Latent_Heat" in result.output
@@ -4409,6 +4480,115 @@ def test_init_rejects_invalid_multi_reference_selections(selection):
 
     with pytest.raises(click.ClickException):
         _parse_reference_selection(selection, [_InitFakeReference()], "Evapotranspiration")
+
+
+@pytest.mark.parametrize("mode", ["flag", "prompt", "local", "decline", "complete"])
+def test_init_zenodo_is_opt_in_and_never_contacts_zenodo(tmp_path, monkeypatch, mode):
+    from openbench.config import load_config
+    from openbench.data import zenodo_latest
+
+    monkeypatch.setenv("OPENBENCH_HOME", str(tmp_path / "home"))
+    monkeypatch.delenv("OPENBENCH_REF_ROOT", raising=False)
+    monkeypatch.setattr(zenodo_latest, "resolve_zenodo_manifest", lambda *_: pytest.fail("init must stay offline"))
+    root = tmp_path / "Reference"
+    root.mkdir()
+    if mode == "complete":
+        target = root / "Grid/LowRes/Water/Surface_Soil_Moisture/SMAPL3/SMAPL3_05deg_monthly_2016_2020.nc"
+        target.parent.mkdir(parents=True)
+        target.write_bytes(b"local")
+    output = tmp_path / "project.yaml"
+    args = ["init", "--ref-root", str(root), "-o", str(output)]
+    if mode == "flag":
+        args.append("--download-missing")
+    answers = "\n\n2016\n2017\nSurface_Soil_Moisture\nSMAPL3_LowRes\n"
+    if mode in ("prompt", "decline"):
+        answers += "y\n" if mode == "prompt" else "n\n"
+    if mode != "decline":
+        answers += "\nCoLM2024\n" + str(tmp_path) + "\n\n\n" + _init_options_input()
+    terminal = mode in ("prompt", "decline", "complete")
+    result = runner.invoke(cli, args, input=_TerminalInput(answers) if terminal else answers)
+    if mode == "complete":
+        assert result.exit_code == 0, result.output
+        assert "Download missing references" not in result.output
+        assert "zenodo" not in yaml.safe_load(output.read_text())["reference"]
+        assert target.read_bytes() == b"local"
+        return
+    assert not list(root.iterdir())
+    if mode in ("local", "decline"):
+        assert result.exit_code != 0 and not output.exists(), result.output
+        if mode == "decline":
+            assert "Downloads are off" in result.output
+            assert result.output.count("3. Reference Data Sources") == 2
+        else:
+            assert "Selected reference data is not ready" in result.output
+        return
+    assert result.exit_code == 0, result.output
+    assert "SMAPL3_LowRes [Zenodo]" in result.output
+    assert "openbench check" in result.output
+    raw = yaml.safe_load(output.read_text())
+    assert raw["reference"] == {"Surface_Soil_Moisture": "SMAPL3_LowRes", "zenodo": "auto"}
+    cfg = load_config(output)
+    assert cfg.reference.zenodo["SMAPL3_LowRes"].fallback
+    assert cfg.evaluation.variables == ["Surface_Soil_Moisture"]
+
+
+def test_init_zenodo_only_defers_missing_supported_years(tmp_path, monkeypatch):
+    from openbench.cli.init_cmd import _validate_selected_reference_data
+    from openbench.config.loader import load_zenodo_catalog
+
+    monkeypatch.setenv("OPENBENCH_REF_ROOT", str(tmp_path))
+    ref = RegistryManager(user_dir=tmp_path / "user").get_reference("CLARA_3_LowRes")
+    selected = {"Net_Radiation": ref}
+    directory = Path(ref.root_dir) / ref.variables["Net_Radiation"].sub_dir
+    directory.mkdir(parents=True)
+    (directory / "Rnmm1996.nc").touch()
+    catalog = load_zenodo_catalog()
+    missing = _validate_selected_reference_data(selected, (1996, 1997), catalog=catalog)
+    assert len(missing) == 1 and "1997" in missing[0] and "1996" not in missing[0]
+    (directory / "Rnmm1997.nc").touch()
+    assert not _validate_selected_reference_data(selected, (1996, 1997), catalog=catalog)
+
+
+def test_init_zenodo_respects_variable_grid_and_cache_layout(tmp_path, monkeypatch):
+    from openbench.cli.init_cmd import _format_reference_choice, _validate_selected_reference_data
+    from openbench.config.loader import load_zenodo_catalog
+
+    monkeypatch.setenv("OPENBENCH_REF_ROOT", str(tmp_path))
+    registry = RegistryManager(user_dir=tmp_path / "user")
+    catalog = load_zenodo_catalog()
+    wind = registry.get_reference("ERA5LAND_LowRes")
+    variable = "Surface_Wind_Speed"
+    label = _format_reference_choice(wind, variable, catalog=catalog)
+    assert "[Zenodo]" in label and "grid_res=0.5" in label
+    assert _validate_selected_reference_data({variable: wind}, (2001, 2001), catalog=catalog)
+    wind.variables[variable].grid_res = 0.25
+    assert "[Zenodo]" not in _format_reference_choice(wind, variable, catalog=catalog)
+    runoff = registry.get_reference("GRADES_LowRes")
+    runoff.variables["Total_Runoff"].prefix_fallback = []
+    with pytest.raises(click.ClickException, match="GRADES_LowRes"):
+        _validate_selected_reference_data({"Total_Runoff": runoff}, (2001, 2001), catalog=catalog)
+
+
+@pytest.mark.parametrize("problem", ["station", "unsupported", "computed", "unresolved", "file_as_directory"])
+def test_init_zenodo_preserves_local_validation(tmp_path, monkeypatch, problem):
+    from openbench.cli.init_cmd import _validate_selected_reference_data
+    from openbench.config.loader import load_zenodo_catalog
+
+    monkeypatch.setenv("OPENBENCH_REF_ROOT", str(tmp_path))
+    ref = RegistryManager(user_dir=tmp_path / "user").get_reference("SMAPL3_LowRes")
+    variable = "Surface_Soil_Moisture"
+    if problem == "station":
+        ref.data_type = "stn"
+    elif problem == "unsupported":
+        ref.name = "LocalOnly"
+    elif problem == "computed":
+        ref.variables[variable].compute = "a + b"
+    elif problem == "unresolved":
+        ref.root_dir = "${OPENBENCH_UNDEFINED_TEST_PATH}"
+    else:
+        (tmp_path / "Grid").touch()
+    with pytest.raises(click.ClickException, match="Selected reference data is not ready"):
+        _validate_selected_reference_data({variable: ref}, (2016, 2017), catalog=load_zenodo_catalog())
 
 
 def test_init_validates_every_selected_reference(tmp_path):
@@ -5533,88 +5713,29 @@ def test_scan_simulation_config_prompts_for_model_when_auto_inference_is_unresol
     assert simulation["Case01"]["model"] == "CoLM"
 
 
-def test_scan_simulation_config_writes_absolute_station_fulllist(tmp_path, monkeypatch):
+@pytest.mark.parametrize("interactive", [True, False])
+@pytest.mark.parametrize("provide_csv", [True, False])
+def test_scan_simulation_config_requires_station_fulllist(tmp_path, monkeypatch, capsys, interactive, provide_csv):
     import openbench.cli.init_cmd as init_module
     import openbench.data.sim_scanner as sim_scanner
     from openbench.data.sim_scanner import SimulationCase, SimulationScanResult
 
     monkeypatch.setattr(init_module, "_wizard_confirm", lambda *args, **kwargs: True)
-
-    sim_root = tmp_path / "Simulation"
-    case_root = sim_root / "Case01"
-    case_root.mkdir(parents=True)
-    output = tmp_path / "configs" / "openbench.yaml"
-    case = SimulationCase(
-        label="Case01",
-        root_dir=case_root,
-        model="CoLM",
-        depth=1,
-        data_type="stn",
-        tim_res="Day",
-        data_groupby="Single",
-        station_layout="flat",
+    monkeypatch.setattr(init_module.sys.stdin, "isatty", lambda: interactive)
+    monkeypatch.chdir(tmp_path)
+    csv_path = tmp_path / "stations.csv"
+    csv_path.write_text("ID,sim_dir\nsite1,simulation.nc\n")
+    answers = iter((["missing.csv"] if interactive else []) + ["stations.csv" if provide_csv else ""])
+    monkeypatch.setattr(init_module, "_wizard_prompt", lambda *args, **kwargs: next(answers))
+    case = SimulationCase("Case01", tmp_path, "CoLM", 0, data_type="stn", station_layout="flat")
+    monkeypatch.setattr(
+        sim_scanner, "scan_simulation_roots", lambda roots, **kwargs: SimulationScanResult(roots, [case])
     )
+    monkeypatch.setattr(sim_scanner, "materialize_station_cases", lambda *args, **kwargs: pytest.fail("full scan"))
 
-    def fake_scan_simulation_roots(roots, **kwargs):
-        return SimulationScanResult(roots=[sim_root], cases=[case])
-
-    materialize_calls = []
-
-    def fake_materialize_station_cases(result, output_dir, **kwargs):
-        materialize_calls.append((Path(output_dir), kwargs))
-        result.cases[0].fulllist = Path(output_dir) / "Case01" / "Case01_stations.csv"
-
-    monkeypatch.setattr(sim_scanner, "scan_simulation_roots", fake_scan_simulation_roots)
-    monkeypatch.setattr(sim_scanner, "materialize_station_cases", fake_materialize_station_cases)
-
-    simulation = init_module._scan_simulation_config(
-        [str(sim_root)],
-        model_name="CoLM",
-        output_path=output,
-        case_depth=5,
-        case_pattern=None,
-        exclude=(),
-        climatology="auto",
-    )
-
-    assert materialize_calls == [(tmp_path / "configs" / "openbench_sim_station_lists", {"allow_partial": False})]
-    expected = tmp_path / "configs" / "openbench_sim_station_lists" / "Case01" / "Case01_stations.csv"
-    assert simulation["Case01"]["fulllist"] == str(expected)
-
-
-def test_scan_simulation_config_aborts_on_partial_station_materialization(tmp_path, monkeypatch):
-    import openbench.cli.init_cmd as init_module
-    import openbench.data.sim_scanner as sim_scanner
-    from openbench.data.sim_scanner import SimulationCase, SimulationScanResult
-
-    monkeypatch.setattr(init_module, "_wizard_confirm", lambda *args, **kwargs: True)
-
-    sim_root = tmp_path / "Simulation"
-    case_root = sim_root / "Case01"
-    case_root.mkdir(parents=True)
-    case = SimulationCase(
-        label="Case01",
-        root_dir=case_root,
-        model="CoLM",
-        depth=1,
-        data_type="stn",
-        tim_res="Day",
-        data_groupby="Single",
-        station_layout="flat",
-    )
-
-    def fake_scan_simulation_roots(roots, **kwargs):
-        return SimulationScanResult(roots=[sim_root], cases=[case])
-
-    def fake_materialize_station_cases(result, output_dir, **kwargs):
-        result.cases[0].station_dropped_sites = ["US-ABC"]
-
-    monkeypatch.setattr(sim_scanner, "scan_simulation_roots", fake_scan_simulation_roots)
-    monkeypatch.setattr(sim_scanner, "materialize_station_cases", fake_materialize_station_cases)
-
-    with pytest.raises(click.ClickException, match="Station materialization dropped sites"):
-        init_module._scan_simulation_config(
-            [str(sim_root)],
+    def scan():
+        return init_module._scan_simulation_config(
+            [str(tmp_path)],
             model_name="CoLM",
             output_path=tmp_path / "openbench.yaml",
             case_depth=5,
@@ -5622,6 +5743,41 @@ def test_scan_simulation_config_aborts_on_partial_station_materialization(tmp_pa
             exclude=(),
             climatology="auto",
         )
+
+    if provide_csv:
+        assert scan()["Case01"]["fulllist"] == str(csv_path.resolve())
+    else:
+        with pytest.raises(click.ClickException, match="Case01"):
+            scan()
+    message = capsys.readouterr().out
+    assert "openbench sim scan" in message and "--model CoLM" in message
+    assert "--allow-partial-stations" not in message
+    if interactive:
+        assert "missing.csv" in message
+
+
+def test_init_rejects_station_case_without_list_before_writing_config(tmp_path, monkeypatch):
+    from openbench.data import sim_scanner
+    from openbench.data.sim_scanner import SimulationCase, SimulationScanResult
+
+    _install_single_reference_registry(monkeypatch)
+    output = tmp_path / "project.yaml"
+    case = SimulationCase(
+        "Stations", tmp_path, "CoLM", 0, data_type="stn", station_layout="flat", fulllist=tmp_path / "missing.csv"
+    )
+    monkeypatch.setattr(
+        sim_scanner, "scan_simulation_roots", lambda roots, **kwargs: SimulationScanResult(roots, [case])
+    )
+    monkeypatch.setattr(sim_scanner, "materialize_station_cases", lambda *a, **kw: pytest.fail("full scan"))
+    result = runner.invoke(
+        cli,
+        ["init", "--no-ref-check", "--sim-root", str(tmp_path), "-o", str(output)],
+        input="\n\n2004\n2005\n\n\n\n" + _init_options_input(),
+    )
+    assert result.exit_code == 1, result.output
+    assert "openbench sim scan" in result.output
+    assert "Station CSV required for Stations" in result.output
+    assert not output.exists()
 
 
 def test_gui_help():
