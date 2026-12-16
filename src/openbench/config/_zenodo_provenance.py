@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import stat
 from pathlib import Path
 
@@ -47,6 +48,22 @@ def _read(path: Path) -> dict | None:
         raise DataProcessingError(f"Cannot restore Zenodo versions from {path}: {exc}") from exc
 
 
+def _manifest_sha256(path: Path) -> str | None:
+    """Identify the manifest predating a transfer, even on coarse timestamp filesystems."""
+    try:
+        if not stat.S_ISREG(path.lstat().st_mode):
+            raise DataProcessingError(f"Expected a regular run manifest: {path}")
+        digest = hashlib.sha256()
+        with path.open("rb") as stream:
+            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(chunk)
+        return digest.hexdigest()
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise DataProcessingError(f"Cannot read run manifest {path}: {exc}") from exc
+
+
 def saved_references(cfg, *, resume: bool) -> dict:
     # A render uses the completed evaluation, never a subsequent interrupted transfer.
     directory = _project_dir(cfg)
@@ -58,8 +75,18 @@ def saved_references(cfg, *, resume: bool) -> dict:
         # must not roll the next resume back. Rendering never clears a newer transfer.
         try:
             pending_time = pending_path.lstat().st_mtime_ns
-            if not path.exists() or pending_time >= path.stat().st_mtime_ns:
+            manifest_time = path.stat().st_mtime_ns if path.exists() else None
+            if manifest_time is None or pending_time >= manifest_time:
                 pending = _read(pending_path)
+            if pending is not None and manifest_time == pending_time:
+                # Only resume a tied transfer if the prior manifest is still in place.
+                if "previous_manifest_sha256" not in pending:
+                    logging.getLogger(__name__).warning(
+                        "Legacy Zenodo pins and run manifest have the same timestamp. Using %s.", path
+                    )
+                    pending = None
+                elif pending["previous_manifest_sha256"] != _manifest_sha256(path):
+                    pending = None
         except FileNotFoundError:
             pass
     if pending is not None:
@@ -85,7 +112,14 @@ def save_pending(cfg, versions: dict, automatic: dict[Path, list[tuple[str, str]
     for path, bindings in automatic.items():
         for dataset, variable in bindings:
             pins[dataset][variable].setdefault("_pending_files", []).append(str(path.absolute()))
-    _write(directory / _PENDING, {"project": str(directory.resolve()), "zenodo_references": pins})
+    _write(
+        directory / _PENDING,
+        {
+            "project": str(directory.resolve()),
+            "previous_manifest_sha256": _manifest_sha256(directory / "run_manifest.json"),
+            "zenodo_references": pins,
+        },
+    )
 
 
 def clear_pending(output_dir: Path) -> None:

@@ -238,6 +238,59 @@ def test_newer_completed_manifest_supersedes_stale_transfer_pins(tmp_path):
     assert saved_references(cfg, resume=True) == complete
 
 
+@pytest.mark.parametrize("previous", [False, True], ids=["first-run", "existing-run"])
+def test_tied_timestamps_distinguish_interruption_from_completed_run(tmp_path, previous):
+    import os
+
+    from openbench.config._zenodo_provenance import save_pending, saved_references
+
+    cfg = _project(tmp_path, CLARA, [NET], [2020, 2020])
+    folder = Path(cfg.project.output_dir) / cfg.project.name
+    folder.mkdir(parents=True)
+    manifest = folder / "run_manifest.json"
+    pending = folder / ".openbench-zenodo-pending.json"
+    old = {CLARA: {NET: {"record_id": 1}}}
+    interrupted = {CLARA: {NET: {"record_id": 2}}}
+    complete = {CLARA: {NET: {"record_id": 3}}}
+    if previous:
+        manifest.write_text(json.dumps({"zenodo_references": old}))
+        os.utime(manifest, (100, 100))
+    save_pending(cfg, interrupted, {})
+    os.utime(pending, (100, 100))
+    assert saved_references(cfg, resume=True) == interrupted
+    assert saved_references(cfg, resume=False) == (old if previous else {})
+
+    # A crash just after a same-size manifest replacement leaves the original pins behind.
+    manifest.write_text(json.dumps({"zenodo_references": complete}))
+    os.utime(manifest, (100, 100))
+    assert saved_references(cfg, resume=True) == complete
+    assert saved_references(cfg, resume=False) == complete
+
+
+def test_legacy_pending_still_resumes_unless_tied_with_completed_manifest(tmp_path, caplog):
+    import os
+
+    from openbench.config._zenodo_provenance import saved_references
+
+    cfg = _project(tmp_path, CLARA, [NET], [2020, 2020])
+    folder = Path(cfg.project.output_dir) / cfg.project.name
+    folder.mkdir(parents=True)
+    manifest = folder / "run_manifest.json"
+    pending = folder / ".openbench-zenodo-pending.json"
+    complete = {CLARA: {NET: {"record_id": 1}}}
+    interrupted = {CLARA: {NET: {"record_id": 2}}}
+    pending.write_text(json.dumps({"project": str(folder.resolve()), "zenodo_references": interrupted}))
+    os.utime(pending, (100, 100))
+    assert saved_references(cfg, resume=True) == interrupted
+    manifest.write_text(json.dumps({"zenodo_references": complete}))
+    os.utime(manifest, (99, 99))
+    assert saved_references(cfg, resume=True) == interrupted
+    os.utime(manifest, (100, 100))
+    assert saved_references(cfg, resume=True) == complete
+    assert "same timestamp" in caplog.text
+    assert pending.is_file()
+
+
 def test_native_whole_extension_checks_availability_without_claiming_ownership(tmp_path, monkeypatch, caplog):
     cfg = _project(tmp_path, TEMP, [TEMP_MAX], [2017, 2021])
     (ref,) = resolve_all_references(cfg, get_registry(), strict=True)
