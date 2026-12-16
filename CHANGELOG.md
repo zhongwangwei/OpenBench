@@ -1,5 +1,17 @@
 # Changelog
 
+## [3.2.1] - 2026-12-16
+
+### Added
+- Compare the 95th and 99th percentiles of streamflow with Q95_Bias and Q99_Bias. For daily or finer data, report flood peak timing error together with the fraction of observed events matched.
+- Measure inundation overlap with Inundation_CSI. Gridded evaluations save a temporal map, spatial time series and summary.
+- Save Overall_Score component availability and coverage in diagnostics/overall_score for grid cells and stations.
+
+### Fixed
+- Require at least one valid local component for Overall_Score. Locations with only a spatial score now return NaN. The standalone spatial score remains available.
+- Apply streamflow and inundation metrics only to the corresponding variables during evaluation, cache checks, comparisons and plotting.
+- Recognize Dam_Water_Storage in consolidated ResOpsUS station files and map CaMa storage to damsto. Check reservoir fields and flag conflicting storage units without rescaling values already in cubic metres.
+
 ## [3.2.0] - 2026-12-16
 
 ### Added

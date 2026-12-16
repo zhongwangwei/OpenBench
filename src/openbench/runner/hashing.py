@@ -55,6 +55,7 @@ COMMON_ALGORITHM_SOURCE_MODULES = (
     "openbench.core._hydrology_extreme_metrics",
     "openbench.core.registry",
     "openbench.core.scores",
+    "openbench.core._overall_diagnostics",
     "openbench.core.statistics.Mod_Statistics",
     "openbench.core.statistics.base",
     "openbench.core.statistics.stat_Basic",

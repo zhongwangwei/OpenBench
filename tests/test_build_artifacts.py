@@ -194,6 +194,7 @@ def test_sdist_contains_only_release_inputs() -> None:
         "scripts/benchmark_openbench.py",
         "scripts/build_zenodo_manifest.py",
         "scripts/plot_diff_kde.py",
+        "docs/hydrology_extreme_metrics.md",
         "docs/manual/gpcpv32-zenodo.yaml",
         "docs/manual/gcp-models-zenodo.md",
         "docs/manual/zenodo/era5-land.md",

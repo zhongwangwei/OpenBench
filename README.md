@@ -100,7 +100,7 @@ source .venv/bin/activate  # Windows: .venv\Scripts\activate
 python -m pip install --upgrade pip
 ```
 
-The current release is **3.2.0**.
+The current release is **3.2.1**.
 
 Install from PyPI:
 
@@ -122,7 +122,7 @@ pip install "colm-openbench[all]"
 Upgrade an existing installation to the latest release:
 
 ```bash
-python -m pip install --upgrade "colm-openbench==3.2.0"
+python -m pip install --upgrade "colm-openbench==3.2.1"
 openbench --version
 openbench smoke-test
 ```
@@ -167,7 +167,7 @@ post-release compatibility patches:
 ```bash
 conda create -n openbench-build --override-channels -c conda-forge python=3.12 conda-build
 conda run -n openbench-build conda build conda/ --python 3.12 --override-channels -c conda-forge --no-anaconda-upload --output-folder ./dist/conda
-conda create -n openbench-conda --override-channels -c ./dist/conda -c conda-forge colm-openbench=3.2.0
+conda create -n openbench-conda --override-channels -c ./dist/conda -c conda-forge colm-openbench=3.2.1
 conda run -n openbench-conda openbench smoke-test
 ```
 
@@ -493,9 +493,9 @@ invalidate existing station artifacts.
 
 ## Metrics & Scores
 
-OpenBench computes **25+ point-wise metrics** per `(variable, simulation,
-reference)` pair. By default all applicable metrics are produced; restrict with
-the top-level `metrics:` list.
+OpenBench offers **25+ point-wise metrics** for each variable, simulation and
+reference combination. The default metrics are bias, RMSE and correlation.
+Use the top-level metrics list to select others.
 
 | Metric | Range | Meaning |
 |---|---|---|
@@ -514,6 +514,14 @@ the top-level `metrics:` list.
 `percent_bias` uses the standard signed sum of observations as its denominator.
 Use it only when that aggregate is meaningfully non-zero; it is not robust for
 sign-changing anomaly or flux series whose positive and negative values cancel.
+
+For Streamflow, use Q95_Bias and Q99_Bias to compare high-flow percentiles.
+Read PeakTimingError in days alongside PeakTimingMatchRate to see how many
+observed peaks found a match. Peak timing requires daily or finer data.
+For Inundation_Fraction, Inundation_CSI measures wet area overlap. Gridded
+runs also save a spatial time series and summary. See the
+[hydrology metric guide](docs/hydrology_extreme_metrics.md) for definitions,
+thresholds and examples.
 
 **8 normalized skill scores** rescale metrics onto a comparable 0–1 axis
 (1 = best): `nBiasScore`, `nRMSEScore`, `nPhaseScore`, `nIavScore`,
@@ -607,9 +615,18 @@ like `GLEAM_v4.3a` resolves to its family, or you can pin a specific one such as
 `ET_Xu_etal_2025_LowRes`. GLEAM examples use v4.3a (1980–2025); v4.2a
 remains available under its original names for existing configurations.
 
+### Evaluate reservoir storage
+
+Select Dam_Water_Storage and OpenBench_ResOpsUS_Storage_Daily for the
+consolidated ResOpsUS station file. The storage field in this file and
+the CaMa and CaMaFlood damsto field are in cubic metres. The original
+per-station ResOpsUS reference remains available in its original units.
+The consolidated file must contain the requested field. Use openbench
+check --deep to verify the field and check for conflicting units.
+
 ### Download missing references from Zenodo
 
-OpenBench 3.2.0 adds on-demand downloads for the reference datasets
+OpenBench supports on-demand downloads for the reference datasets
 listed below. Enable downloads for a project to fetch missing files.
 Sources outside the download catalog still use local files. For example,
 GLEAM v4.3a and v4.3b require local data in this release. Selecting either
