@@ -600,7 +600,7 @@ def test_zenodo_catalog_keeps_smap_composite_variable_caches_separate(tmp_path, 
                 prefix_fallback=binding[f"{dataset}_prefix_fallback"],
                 candidate_varnames=[field],
             )
-            assert selected == [str(expected)]
+            assert [Path(path).as_posix() for path in selected] == [expected.as_posix()]
         assert native.read_bytes() == original_native
         assert baseflow.read_bytes() == original_baseflow
         assert snow.read_bytes() == content
