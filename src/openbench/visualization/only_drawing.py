@@ -15,6 +15,7 @@ from openbench.core._comparison_helpers import (
     _station_statistic_sources,
 )
 from openbench.core.metrics import metrics
+from openbench.core.registry import metrics_for_variable
 from openbench.core.scores import scores
 from openbench.core.statistics import statistics_calculate
 from openbench.data.time_utils import comparison_time_freq
@@ -435,7 +436,12 @@ class LC_groupby_only_drawing(metrics, scores):
                                 self._igbp_station_warning_shown = True
                             pass
                         else:
-                            if len(self.metrics) > 0:
+                            selected_metrics = [
+                                name
+                                for name in metrics_for_variable(evaluation_item, self.metrics)
+                                if name != "n_valid"
+                            ]
+                            if selected_metrics:
                                 output_file_path = _groupby_table_path(
                                     basedir, "IGBP_groupby", evaluation_item, sim_source, ref_source, "metrics"
                                 )
@@ -449,7 +455,6 @@ class LC_groupby_only_drawing(metrics, scores):
                                     ],
                                 )
 
-                                selected_metrics = [name for name in self.metrics if name != "n_valid"]
                                 option["path"] = (
                                     _groupby_pair_dir(self.casedir, "IGBP_groupby", sim_source, ref_source) + os.sep
                                 )
@@ -513,7 +518,12 @@ class LC_groupby_only_drawing(metrics, scores):
                                 logging.warning("warning: station data is not supported for PFT class comparison")
                                 self._pft_station_warning_shown = True
                         else:
-                            if len(self.metrics) > 0:
+                            selected_metrics = [
+                                name
+                                for name in metrics_for_variable(evaluation_item, self.metrics)
+                                if name != "n_valid"
+                            ]
+                            if selected_metrics:
                                 output_file_path = _groupby_table_path(
                                     basedir, "PFT_groupby", evaluation_item, sim_source, ref_source, "metrics"
                                 )
@@ -527,7 +537,6 @@ class LC_groupby_only_drawing(metrics, scores):
                                     ],
                                 )
 
-                                selected_metrics = [name for name in self.metrics if name != "n_valid"]
                                 option["path"] = (
                                     _groupby_pair_dir(self.casedir, "PFT_groupby", sim_source, ref_source) + os.sep
                                 )
@@ -627,7 +636,8 @@ class CZ_groupby_only_drawing(metrics, scores):
                     option["item"] = [evaluation_item, sim_source, ref_source]
                     option["groupby"] = "CZ_groupby"
 
-                    if len(self.metrics) > 0:
+                    selected_metrics = metrics_for_variable(evaluation_item, self.metrics)
+                    if selected_metrics:
                         metrics_path = _groupby_table_path(
                             casedir, "CZ_groupby", evaluation_item, sim_source, ref_source, "metrics"
                         )
@@ -640,7 +650,7 @@ class CZ_groupby_only_drawing(metrics, scores):
                                 )
                             ],
                         )
-                        make_CZ_based_heat_map(metrics_file, self.metrics, "metric", option)
+                        make_CZ_based_heat_map(metrics_file, selected_metrics, "metric", option)
                     else:
                         _skip_unrequested_only_drawing(figure="CZ_groupby", reason="no metrics were requested")
 
@@ -890,7 +900,7 @@ class ComparisonProcessing_only_drawing(metrics, scores, statistics_calculate):
                             )
                             raise
 
-                for metric in metrics:
+                for metric in metrics_for_variable(evaluation_item, metrics):
                     for ref_source in ref_sources:
                         datasets_filtered = []
                         for sim_source in sim_sources:
@@ -999,13 +1009,19 @@ class ComparisonProcessing_only_drawing(metrics, scores, statistics_calculate):
                 ],
                 index=df.index,
             )
+            selected_metrics = []
             for metric in metrics:
+                applicable = [item for item in evaluation_items if metrics_for_variable(item, [metric])]
+                if not applicable:
+                    continue
+                selected_metrics.append(metric)
+                grid_rows = ~station_rows & df["Item"].isin(applicable)
                 for season in ["DJF", "MAM", "JJA", "SON"]:
                     column = f"{metric}_{season}"
                     if column in df.columns:
-                        if not station_rows.all():
+                        if grid_rows.any():
                             _require_finite_values(
-                                df.loc[~station_rows, column].values, path=output_file_path, variable=column
+                                df.loc[grid_rows, column].values, path=output_file_path, variable=column
                             )
                     else:
                         raise KeyError(f"only_drawing input missing columns ['{column}']: {output_file_path}")
@@ -1020,7 +1036,7 @@ class ComparisonProcessing_only_drawing(metrics, scores, statistics_calculate):
                     else:
                         raise KeyError(f"only_drawing input missing columns ['{column}']: {output_file_path}")
             make_scenarios_comparison_Portrait_Plot_seasonal(
-                output_file_path, self.casedir, evaluation_items, scores, metrics, option
+                output_file_path, self.casedir, evaluation_items, scores, selected_metrics, option
             )
         finally:
             gc.collect()  # Final cleanup for the entire method
@@ -1101,7 +1117,7 @@ class ComparisonProcessing_only_drawing(metrics, scores, statistics_calculate):
                             )
                             raise
 
-                for metric in metrics:
+                for metric in metrics_for_variable(evaluation_item, metrics):
                     for ref_source in ref_sources:
                         datasets_filtered = []
                         for sim_source in sim_sources:
@@ -1316,7 +1332,7 @@ class ComparisonProcessing_only_drawing(metrics, scores, statistics_calculate):
                         )
                         raise
 
-            for metric in metrics:
+            for metric in metrics_for_variable(evaluation_item, metrics):
                 for ref_source in ref_sources:
                     dir_path = os.path.join(f"{basedir}", "comparisons", "Ridgeline_Plot")
                     if not os.path.exists(dir_path):
@@ -1399,6 +1415,9 @@ class ComparisonProcessing_only_drawing(metrics, scores, statistics_calculate):
             os.makedirs(dir_path)
 
         for evaluation_item in evaluation_items:
+            selected_metrics = metrics_for_variable(evaluation_item, metrics)
+            if not selected_metrics and not scores:
+                continue
             sim_sources = sim_nml["general"][f"{evaluation_item}_sim_source"]
             ref_sources = ref_nml["general"][f"{evaluation_item}_ref_source"]
 
@@ -1411,7 +1430,7 @@ class ComparisonProcessing_only_drawing(metrics, scores, statistics_calculate):
                 groups = _comparison_sim_groups(evaluation_item, sim_sources, ref_source, sim_nml, ref_nml)
                 for ref_data_type, group_sources in groups.items():
                     if ref_data_type == "stn":
-                        for item_type in [*metrics, *scores]:
+                        for item_type in [*selected_metrics, *scores]:
                             for sim_source in group_sources:
                                 anomaly_path = _require_only_drawing_file(
                                     _diff_station_anomaly_path(
@@ -1466,7 +1485,7 @@ class ComparisonProcessing_only_drawing(metrics, scores, statistics_calculate):
                                             required_columns=["ID", "lat", "lon"],
                                         )
                     else:
-                        for item_type in [*metrics, *scores]:
+                        for item_type in [*selected_metrics, *scores]:
                             for sim_source in group_sources:
                                 anomaly_path = _require_only_drawing_file(
                                     _diff_grid_anomaly_path(
@@ -1498,7 +1517,7 @@ class ComparisonProcessing_only_drawing(metrics, scores, statistics_calculate):
                                         _require_netcdf_finite(diff_path, f"{item_type}_diff")
                     make_scenarios_comparison_Diff_Plot(
                         dir_path,
-                        metrics,
+                        selected_metrics,
                         scores,
                         evaluation_item,
                         ref_source,

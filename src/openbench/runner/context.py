@@ -62,4 +62,9 @@ def build_runtime_context(task: dict[str, Any]) -> RuntimeContext:
 
 def build_bridge_runtime_info(task: dict[str, Any]) -> dict[str, Any]:
     """Build the runner-owned bridge info dict for one task."""
-    return build_runtime_context(task).to_info()
+    info = build_runtime_context(task).to_info()
+    if "metrics" in info:
+        from openbench.core.registry import metrics_for_variable
+
+        info["metrics"] = metrics_for_variable(task["var_name"], info["metrics"] or ())
+    return info

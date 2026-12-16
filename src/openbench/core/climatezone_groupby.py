@@ -20,6 +20,7 @@ from openbench.util.static_datasets import static_dataset_path
 
 from openbench.core._visualization_bridge import visualization_callable
 from openbench.core.metrics import metrics
+from openbench.core.registry import metrics_for_variable
 from openbench.core.scores import scores
 
 
@@ -256,6 +257,7 @@ class CZ_groupby(metrics, scores):
             }
 
             for evaluation_item in evaluation_items:
+                selected_metrics = metrics_for_variable(evaluation_item, self.metrics)
                 logging.info(f"now processing the evaluation item: {evaluation_item}")
                 sim_sources = sim_nml["general"][f"{evaluation_item}_sim_source"]
                 ref_sources = ref_nml["general"][f"{evaluation_item}_ref_source"]
@@ -281,7 +283,7 @@ class CZ_groupby(metrics, scores):
                             if not os.path.exists(dir_path):
                                 os.makedirs(dir_path)
 
-                            if len(self.metrics) > 0:
+                            if selected_metrics:
                                 output_file_path = os.path.join(
                                     dir_path, groupby_table_filename(evaluation_item, sim_source, ref_source, "metrics")
                                 )
@@ -306,7 +308,7 @@ class CZ_groupby(metrics, scores):
                                 header_index = len(rows)
                                 rows.append("\t".join(header_values) + "\n")
 
-                                for metric in self.metrics:
+                                for metric in selected_metrics:
                                     metric_file = _evaluation_netcdf_path(
                                         self.casedir, "metrics", evaluation_item, ref_source, sim_source, metric
                                     )
@@ -362,8 +364,6 @@ class CZ_groupby(metrics, scores):
                                 )
                                 _write_lines_atomic(output_file_path, rows)
 
-                                selected_metrics = self.metrics
-                                # selected_metrics = list(selected_metrics)
                                 option["path"] = _groupby_option_path(
                                     self.casedir, "CZ_groupby", sim_source, ref_source
                                 )

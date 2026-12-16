@@ -23,6 +23,7 @@ except ImportError:  # pragma: no cover - optional dep
 
 from matplotlib.cbook import flatten
 
+from openbench.core.registry import metrics_for_variable
 from openbench.util.converttype import Convert_Type
 from openbench.visualization._validation import require_finite_columns
 from openbench.visualization._filenames import join_filename_components
@@ -102,7 +103,7 @@ def make_scenarios_comparison_parallel_coordinates(file, basedir, evaluation_ite
         legend_bbox_to_anchor = (0.5, -0.15)
     else:
         legend_bbox_to_anchor = (option["bbox_to_anchor_x"], option["bbox_to_anchor_y"])
-    for evaluation_item in evaluation_items:
+    for evaluation_item in evaluation_items if scores else []:
         references = item_references[evaluation_item]
         for ref_source in references:
             df_selected = df.loc[(df["Item"] == evaluation_item) & (df["Reference"] == ref_source)]
@@ -234,18 +235,21 @@ def make_scenarios_comparison_parallel_coordinates(file, basedir, evaluation_ite
     sim_sources = df["Simulation"].unique()
 
     for evaluation_item in evaluation_items:
+        selected_metrics = metrics_for_variable(evaluation_item, metrics)
+        if not selected_metrics:
+            continue
         references = item_references[evaluation_item]
         for ref_source in references:
             df_selected = df.loc[(df["Item"] == evaluation_item) & (df["Reference"] == ref_source)]
 
             model_names = df_selected["Simulation"].values
 
-            data = df_selected[metrics].values
+            data = df_selected[selected_metrics].values
             try:
                 # # Create the parallel coordinate plot
                 fig, ax = parallel_coordinate_plot(
                     data,
-                    list(metrics),
+                    selected_metrics,
                     model_names,
                     models_to_highlight=model_names,
                     models_to_highlight_by_line=option["models_to_highlight_by_line"],
@@ -286,18 +290,15 @@ def make_scenarios_comparison_parallel_coordinates(file, basedir, evaluation_ite
     df = _read_comparison_file(file)
     df = Convert_Type.convert_Frame(df)
 
-    filtered_df = df.groupby("Item")[["Reference"]].agg(lambda x: list(x.unique())).reset_index()
-
-    unique_items = filtered_df["Item"].unique()
-
-    sim_sources = df["Simulation"].unique()
-
-    # scores = ['nBiasScore', 'overall_score']
-
-    all_combinations = list(limited_product(filtered_df["Reference"], option, context="Parallel Coordinates metrics"))
-
+    references_by_item = df.groupby("Item")["Reference"].unique()
     for metric in metrics:
-        for item_combination in all_combinations:
+        unique_items = [item for item in references_by_item.index if metrics_for_variable(item, [metric])]
+        if not unique_items:
+            continue
+        sim_sources = df.loc[df["Item"].isin(unique_items), "Simulation"].unique()
+        for item_combination in limited_product(
+            references_by_item.loc[unique_items], option, context="Parallel Coordinates metrics"
+        ):
             mask = pd.Series(False, index=df.index)
             for i, item in enumerate(unique_items):
                 mask |= (df["Item"] == item) & (df["Reference"] == item_combination[i])
@@ -757,7 +758,7 @@ def parallel_coordinate_plot(
             else:
                 label = model
 
-            if models_to_highlight_by_line:
+            if models_to_highlight_by_line and N > 1:
                 ax.plot(
                     range(N),
                     zs[j, :],

@@ -10,6 +10,7 @@ import sys
 import xarray as xr
 
 from openbench.core._comparison_helpers import _finite_distribution_values, _station_evaluation_frame
+from openbench.core.registry import metrics_for_variable
 from openbench.util.converttype import Convert_Type
 
 
@@ -102,7 +103,7 @@ class DistributionComparisonMixin:
                             )
                             raise
 
-                for metric in metrics:
+                for metric in metrics_for_variable(evaluation_item, metrics):
                     for ref_source in ref_sources:
                         datasets_filtered = []
                         for sim_source in sim_sources:
@@ -232,7 +233,7 @@ class DistributionComparisonMixin:
                             )
                             raise
 
-                for metric in metrics:
+                for metric in metrics_for_variable(evaluation_item, metrics):
                     for ref_source in ref_sources:
                         datasets_filtered = []
                         for sim_source in sim_sources:
@@ -356,7 +357,7 @@ class DistributionComparisonMixin:
                         )
                         raise
 
-            for metric in metrics:
+            for metric in metrics_for_variable(evaluation_item, metrics):
                 for ref_source in ref_sources:
                     dir_path = os.path.join(f"{basedir}", "comparisons", "Ridgeline_Plot")
                     if not os.path.exists(dir_path):

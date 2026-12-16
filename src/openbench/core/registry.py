@@ -53,6 +53,15 @@ IMPLEMENTED_SCORE_NAMES = tuple(_public_callable_names(scores, exclude=_SCORE_EX
 IMPLEMENTED_METRICS = set(IMPLEMENTED_METRIC_NAMES)
 IMPLEMENTED_SCORES = set(IMPLEMENTED_SCORE_NAMES)
 
+FLOW_METRICS = frozenset({"Q95_Bias", "Q99_Bias", "PeakTimingError", "PeakTimingMatchRate"})
+_METRIC_VARIABLES = {**dict.fromkeys(FLOW_METRICS, "Streamflow"), "Inundation_CSI": "Inundation_Fraction"}
+
+
+def metrics_for_variable(variable: str, selected: Iterable[str]) -> list[str]:
+    """Preserve the requested order while restricting item-specific measures."""
+    return [name for name in selected if _METRIC_VARIABLES.get(name, variable) == variable]
+
+
 METRIC_LABELS = {
     "percent_bias": "Percent Bias (PBIAS)",
     "absolute_percent_bias": "Absolute Percent Bias (APB)",
@@ -81,6 +90,11 @@ METRIC_LABELS = {
     "pc_min": "Relative Minimum Deviation (PCmin)",
     "pc_ampli": "Relative Amplitude Deviation (PCamp)",
     "APFB": "Annual Peak Flow Bias (APFB)",
+    "Q95_Bias": "High-Flow Q95 Quantile Bias (%)",
+    "Q99_Bias": "High-Flow Q99 Quantile Bias (%)",
+    "PeakTimingError": "Flood Peak Timing Error (days)",
+    "PeakTimingMatchRate": "Flood Peak Match Fraction (0-1)",
+    "Inundation_CSI": "Inundation CSI (temporal map + spatial time series)",
     "PBIAS_HF": "Percent Bias of High Flows (PBIAS-HF)",
     "PBIAS_LF": "Percent Bias of Low Flows (PBIAS-LF)",
     "pbiasfdc": "Flow Duration Curve Midsegment Slope Bias (PBIAS-FDC)",
@@ -167,9 +181,22 @@ METRICS_ITEMS = {
     ),
     "Agreement": _filtered(["index_agreement", "MIA", "RIA", "dr"], IMPLEMENTED_METRICS),
     "Hydrology": _filtered(
-        ["PBIAS_HF", "PBIAS_LF", "pbiasfdc", "APFB", "VE", "br2", "cp"],
+        [
+            "PBIAS_HF",
+            "PBIAS_LF",
+            "pbiasfdc",
+            "APFB",
+            "Q95_Bias",
+            "Q99_Bias",
+            "PeakTimingError",
+            "PeakTimingMatchRate",
+            "VE",
+            "br2",
+            "cp",
+        ],
         IMPLEMENTED_METRICS,
     ),
+    "Inundation": _filtered(["Inundation_CSI"], IMPLEMENTED_METRICS),
     "Variability": _filtered(["rv", "rSD", "pc_max", "pc_min", "pc_ampli"], IMPLEMENTED_METRICS),
     "Other": [],
 }

@@ -55,9 +55,14 @@ def task_output_requirement(task: dict[str, Any], key: str) -> list[str]:
     """Return requested output names from the task's runner-owned contract."""
     requirements = task.get("output_requirements")
     if isinstance(requirements, dict) and requirements.get(key) is not None:
-        return list(requirements.get(key) or [])
-    legacy_key = "metric_vars" if key == "metrics" else "score_vars"
-    return list(task.get(legacy_key) or [])
+        names = requirements[key]
+    else:
+        names = task.get("metric_vars" if key == "metrics" else "score_vars")
+    if key == "metrics" and task.get("var_name"):
+        from openbench.core.registry import metrics_for_variable
+
+        return metrics_for_variable(task["var_name"], names or ())
+    return list(names or ())
 
 
 def task_output_data_types(
@@ -219,6 +224,26 @@ def station_preprocessed_inputs_ready(
     return True, f"{len(station_list)} station rows have complete ref/sim preprocessing artifacts"
 
 
+_CSI_TABLE_COLUMNS = {
+    "_Inundation_CSI_spatial_timeseries.csv": {
+        "time",
+        "CSI_spatial",
+        "hit_weight",
+        "false_alarm_weight",
+        "miss_weight",
+        "valid_weight",
+        "threshold_fraction",
+    },
+    "_Inundation_CSI_spatial_summary.csv": {
+        "CSI_spatial_pooled",
+        "CSI_spatial_mean",
+        "n_defined_times",
+        "n_total_times",
+        "threshold_fraction",
+    },
+}
+
+
 def expected_output_paths(
     output_dir: Path,
     task: dict[str, Any],
@@ -249,6 +274,8 @@ def expected_output_paths(
     stem = f"{var_name}_ref_{ref_source}_sim_{sim_source}"
     expected.extend(output_dir / "metrics" / f"{stem}_{metric}.nc" for metric in metric_vars)
     expected.extend(output_dir / "scores" / f"{stem}_{score}.nc" for score in score_vars)
+    if "Inundation_CSI" in metric_vars:
+        expected.extend(output_dir / "metrics" / f"{stem}{suffix}" for suffix in _CSI_TABLE_COLUMNS)
     pair_ref = pair_ref_path(output_dir, task)
     if pair_ref is not None:
         expected.append(pair_ref)
@@ -320,6 +347,10 @@ def output_file_is_readable(path: Path, required_variable: str | None = None) ->
             import pandas as pd
 
             df = pd.read_csv(path, nrows=1)
+            for suffix, columns in _CSI_TABLE_COLUMNS.items():
+                if path.name.endswith(suffix) and (df.empty or not columns.issubset(df.columns)):
+                    logger.warning("Incomplete inundation CSI table %s", path)
+                    return False
             if required_variable is not None and required_variable not in df.columns:
                 logger.warning("Evaluation output %s is missing column %s", path, required_variable)
                 return False
