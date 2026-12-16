@@ -100,7 +100,7 @@ source .venv/bin/activate  # Windows: .venv\Scripts\activate
 python -m pip install --upgrade pip
 ```
 
-The current release is **3.1.3**.
+The current release is **3.2.0**.
 
 Install from PyPI:
 
@@ -122,7 +122,7 @@ pip install "colm-openbench[all]"
 Upgrade an existing installation to the latest release:
 
 ```bash
-python -m pip install --upgrade "colm-openbench==3.1.3"
+python -m pip install --upgrade "colm-openbench==3.2.0"
 openbench --version
 openbench smoke-test
 ```
@@ -167,7 +167,7 @@ post-release compatibility patches:
 ```bash
 conda create -n openbench-build --override-channels -c conda-forge python=3.12 conda-build
 conda run -n openbench-build conda build conda/ --python 3.12 --override-channels -c conda-forge --no-anaconda-upload --output-folder ./dist/conda
-conda create -n openbench-conda --override-channels -c ./dist/conda -c conda-forge colm-openbench=3.1.3
+conda create -n openbench-conda --override-channels -c ./dist/conda -c conda-forge colm-openbench=3.2.0
 conda run -n openbench-conda openbench smoke-test
 ```
 
@@ -598,18 +598,11 @@ remains available under its original names for existing configurations.
 
 ### Download missing references from Zenodo
 
-PyPI release 3.1.3 predates Zenodo reference downloads. With a checkout
-that includes this feature, run the following command from the repository root.
-
-```bash
-python -m pip install .
-```
-
-Once these changes land on main, you can also install directly from GitHub.
-
-```bash
-python -m pip install 'colm-openbench @ git+https://github.com/CoLM-SYSU/OpenBench.git@main'
-```
+OpenBench 3.2.0 adds on-demand downloads for the reference datasets
+listed below. Enable downloads for a project to fetch missing files.
+Sources outside the download catalog still use local files. For example,
+GLEAM v4.3a and v4.3b require local data in this release. Selecting either
+version never substitutes a different GLEAM release.
 
 In the interactive wizard, **Local** and **Partial** indicate filename coverage.
 **Zenodo** and **Partial + Zenodo** indicate a matching catalog entry for

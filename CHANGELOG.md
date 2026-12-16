@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [3.2.0] - 2026-12-16
 
 ### Added
 - Download missing grid references from published Zenodo records on demand. Preview file sizes before running, verify checksums and retain version information for offline runs and resumes.
