@@ -723,7 +723,7 @@ class GeneralInfoReader:
             mgr = get_registry()
             ref = mgr.get_reference(self.ref_source)
             if ref and ref.station_matching:
-                from openbench.data.station_matcher import is_station_matched_item
+                from openbench.data.station_matcher import RESERVOIR_STATION_MATCHED_ITEMS, is_station_matched_item
 
                 matched_items = [name for name in ref.variables if is_station_matched_item(name)]
                 if not matched_items:
@@ -737,7 +737,7 @@ class GeneralInfoReader:
                     # A multi-item dataset or the shared reservoir NC needs
                     # separate scratch files for each evaluated variable.
                     per_item_scratch = len(matched_items) > 1 or any(
-                        name.casefold() in {"dam_inflow", "dam_outflow"} for name in matched_items
+                        name.casefold() in RESERVOIR_STATION_MATCHED_ITEMS for name in matched_items
                     )
 
                     def _station_matcher_filter(info):

@@ -160,13 +160,13 @@ def resolve_station_dataset(root, dataset_file: str) -> Optional[Path]:
 # older OpenBench_Streamflow file that still calls it "area".
 AREA_VAR_FALLBACKS = ("upstream_area", "area")
 
-# Evaluation items whose station references are matched to the river network
-# (river discharge, reservoir flows and suspended sediment).
+RESERVOIR_STATION_MATCHED_ITEMS = frozenset({"dam_inflow", "dam_outflow", "dam_water_storage"})
+
+# Evaluation items whose station references are matched to the river network.
 STATION_MATCHED_ITEMS = frozenset(
     {
+        *RESERVOIR_STATION_MATCHED_ITEMS,
         "streamflow",
-        "dam_inflow",
-        "dam_outflow",
         "discharge_for_sediment",
         "suspended_sediment_concentration",
         "suspended_sediment_load",
@@ -177,6 +177,14 @@ STATION_MATCHED_ITEMS = frozenset(
 def is_station_matched_item(name) -> bool:
     """Whether an evaluation item uses the built-in station matching."""
     return str(name).casefold() in STATION_MATCHED_ITEMS
+
+
+def validate_storage_unit(unit: str, declared_unit: str, path: str | Path) -> None:
+    """The consolidated storage series is already converted. Ignore source_units."""
+    from openbench.data.unit import file_unit_differs
+
+    if file_unit_differs(unit, declared_unit, "Dam_Water_Storage"):
+        raise DataProcessingError(f"{path}: Dam_Water_Storage has units '{unit}', expected '{declared_unit}'.")
 
 
 def _station_area_key(ds: xr.Dataset, area_var: str, dataset_path: Path, min_uparea: float) -> Optional[str]:
@@ -681,6 +689,9 @@ def run_station_matching(
             hii_eligible = streamflow_hii_mask(ds, station_id_key, max_hii, dataset_path)
             logging.info("HII <= %g: %d/%d stations in %s", max_hii, hii_eligible.sum(), n_stations, dataset_path.name)
         discharge_da = ds[discharge_key]
+        if str(discharge_key).casefold() == "dam_water_storage":
+            unit = discharge_da.attrs.get("units") or discharge_da.attrs.get("unit", "")
+            validate_storage_unit(unit, getattr(info, "ref_varunit", "") or "m3", dataset_path)
         missing_sentinels = _as_missing_sentinels(discharge_da.attrs, discharge_da.encoding)
         worker_count = _station_matching_jobs(n_stations, n_jobs)
         normalized_station_ids = [_station_id_to_string(station_id) for station_id in station_ids]

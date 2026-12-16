@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 
 import pandas as pd
+import pytest
 import xarray as xr
 import yaml
 
@@ -119,20 +120,27 @@ def test_profile_rescan_keeps_each_variable_station_list(tmp_path, monkeypatch):
         assert len(read_station_csv(station_list)) == 2
 
 
-def test_resopsus_shared_file_scan_registers_both_flows(tmp_path, monkeypatch):
+@pytest.mark.parametrize("has_storage", [False, True])
+def test_resopsus_shared_file_scan_and_preflight_detect_storage(tmp_path, monkeypatch, has_storage):
+    from openbench.cli.check import reference_data_findings
+
     root = tmp_path / "Reference"
     monkeypatch.setenv("OPENBENCH_REF_ROOT", str(root))
     monkeypatch.setenv("OPENBENCH_HOME", str(tmp_path / "home"))
     directory = root / "Station/Anth/Dam/ResOpsUS"
     directory.mkdir(parents=True)
     path = directory / "OpenBench_ResOpsUS_Daily_full.nc"
-    xr.Dataset(
+    dataset = xr.Dataset(
         {
             "Dam_Inflow": (("station", "time"), [[1.0]]),
             "Dam_Outflow": (("station", "time"), [[2.0]]),
         },
         coords={"station": ["1"], "time": pd.date_range("2001-01-01", periods=1)},
-    ).to_netcdf(path)
+    )
+    dataset["storage"] = (("station", "time"), [[3.0]], {"units": "million cubic meters"})
+    if has_storage:
+        dataset["Dam_Water_Storage"] = (("station", "time"), [[3.0]], {"units": "m3"})
+    dataset.to_netcdf(path)
     monkeypatch.setattr(scanner, "_REFERENCE_PROFILES", None)
 
     variants = [variant for group in scanner.scan_reference_directory(root) for variant in group.variants.values()]
@@ -140,6 +148,9 @@ def test_resopsus_shared_file_scan_registers_both_flows(tmp_path, monkeypatch):
         "OpenBench_ResOpsUS_Inflow_Daily": "Dam_Inflow",
         "OpenBench_ResOpsUS_Outflow_Daily": "Dam_Outflow",
     }
+    storage_source = "OpenBench_ResOpsUS_Storage_Daily"
+    if has_storage:
+        expected[storage_source] = "Dam_Water_Storage"
     assert {variant.registry_name for variant in variants} == set(expected)
     catalog = scanner.register_scanned_datasets_batch(variants, catalog_path=tmp_path / "catalog.yaml")
     entries = yaml.safe_load(catalog.read_text())
@@ -152,6 +163,120 @@ def test_resopsus_shared_file_scan_registers_both_flows(tmp_path, monkeypatch):
         assert ref.station_matching.discharge_var == variable
         assert ref.station_matching.dataset_file == path.name
         assert not ref.fulllist
+        assert reference_data_findings(ref, ref.variables[variable], str(directory), str(directory))[:2] == ([], [])
+
+    builtin = manager.RegistryManager(user_dir=tmp_path / "registry").get_reference(storage_source)
+    storage = builtin.variables["Dam_Water_Storage"]
+    assert not reference_data_findings(builtin, storage, str(directory), str(directory), check_station_fields=False)[0]
+    errors, warnings, _ = reference_data_findings(builtin, storage, str(directory), str(directory))
+    assert storage.varunit == "m3"
+    assert not warnings
+    if has_storage:
+        assert not errors
+    else:
+        assert len(errors) == 1
+        assert "Dam_Water_Storage" in errors[0]
+        assert path.name in errors[0]
+
+
+@pytest.mark.parametrize("suffix", ["full", "dist"])
+def test_resopsus_storage_only_uses_available_shared_fields(tmp_path, monkeypatch, suffix):
+    from openbench.cli.check import reference_data_findings
+
+    root = tmp_path / "Reference"
+    monkeypatch.setenv("OPENBENCH_REF_ROOT", str(root))
+    directory = root / "Station/Anth/Dam/ResOpsUS"
+    directory.mkdir(parents=True)
+    path = directory / f"OpenBench_ResOpsUS_Daily_{suffix}.nc"
+    dataset = xr.Dataset({"Dam_Water_Storage": (("station", "time"), [[3e6]], {"units": "m3"})})
+    dataset.to_netcdf(path)
+    variants = [v.registry_name for group in scanner.scan_reference_directory(root) for v in group.variants.values()]
+    assert variants == ["OpenBench_ResOpsUS_Storage_Daily"]
+    registry = manager.RegistryManager(user_dir=tmp_path / "registry")
+    ref = registry.get_reference(variants[0])
+    storage = ref.variables["Dam_Water_Storage"]
+    assert not reference_data_findings(ref, storage, str(directory), str(directory))[0]
+
+    dataset["Dam_Water_Storage"].attrs["units"] = "million cubic meters"
+    dataset.to_netcdf(path)
+    errors, _, _ = reference_data_findings(ref, storage, str(directory), str(directory))
+    assert len(errors) == 1 and "million cubic meters" in errors[0] and "m3" in errors[0]
+
+
+@pytest.mark.parametrize("shared_source", [False, True])
+def test_resopsus_storage_matches_independently_and_preserves_station_ids(tmp_path, monkeypatch, shared_source):
+    from openbench.config.runtime_info import GeneralInfoReader
+
+    registry = manager.RegistryManager(user_dir=tmp_path / "registry")
+    monkeypatch.setattr(manager, "get_registry", lambda: registry)
+    path = tmp_path / "OpenBench_ResOpsUS_Daily_full.nc"
+    xr.Dataset(
+        {
+            "Dam_Inflow": (("station", "time"), [[1.0], [float("nan")], [2.0]]),
+            "Dam_Outflow": (("station", "time"), [[float("nan")], [4.0], [5.0]]),
+            "Dam_Water_Storage": (
+                ("station", "time"),
+                [[0.0], [3e6], [float("nan")]],
+                {"units": "m3", "source_units": "million cubic meters"},
+            ),
+            "lon": ("station", [10.0, 11.0, 12.0]),
+            "lat": ("station", [20.0, 21.0, 22.0]),
+            "upstream_area": ("station", [10_000.0, 10_000.0, 10_000.0]),
+            "cama_lon_03min": ("station", [10.0, 11.0, 12.0]),
+            "cama_lat_03min": ("station", [20.0, 21.0, 22.0]),
+            "cama_alloc_err_03min": ("station", [0.0, 0.0, 0.0]),
+        },
+        coords={
+            "station_id": ("station", ["001", "002", "003"]),
+            "time": pd.date_range("2001-01-01", periods=1),
+        },
+    ).to_netcdf(path)
+
+    if shared_source:
+        combined = registry.get_reference("OpenBench_ResOpsUS_Inflow_Daily")
+        for source in ("Storage", "Outflow"):
+            combined.variables.update(registry.get_reference(f"OpenBench_ResOpsUS_{source}_Daily").variables)
+        monkeypatch.setattr(registry, "get_reference", lambda name: combined)
+
+    for source, item, ids, values in [
+        ("Storage", "Dam_Water_Storage", ["001", "002"], [0.0, 3e6]),
+        ("Inflow", "Dam_Inflow", ["001", "003"], [1.0, 2.0]),
+        ("Outflow", "Dam_Outflow", ["002", "003"], [4.0, 5.0]),
+    ]:
+        info = object.__new__(GeneralInfoReader)
+        info.__dict__.update(
+            ref_source=combined.name if shared_source else f"OpenBench_ResOpsUS_{source}_Daily",
+            ref_dir=str(tmp_path),
+            ref_varname=item,
+            item=item,
+            casedir=str(tmp_path),
+            sim_source="CaMa",
+            sim_grid_res=0.05,
+            sim_syear=2001,
+            sim_eyear=2001,
+            syear=2001,
+            eyear=2001,
+            min_year=0,
+            min_lon=-180,
+            max_lon=180,
+            min_lat=-90,
+            max_lat=90,
+        )
+        info._get_custom_filter()(info)
+        station_list = read_station_csv(info.ref_fulllist)
+        assert station_list["ID"].tolist() == ids
+        for station_path, value in zip(station_list["ref_dir"], values):
+            assert Path(station_path).parent.name == f"{path.stem}_{item}_CaMa"
+            with xr.open_dataset(station_path) as station:
+                assert station[item].item() == value
+
+
+@pytest.mark.parametrize("model_name", ["CaMa", "CaMaFlood"])
+def test_cama_models_map_resopsus_reservoir_storage(tmp_path, model_name):
+    model = manager.RegistryManager(user_dir=tmp_path).get_model(model_name)
+    mapping = model.variables["Dam_Water_Storage"]
+    assert (mapping.varname, mapping.varunit) == ("damsto", "m3")
+    assert "Dam_Storage" not in model.variables
 
 
 def test_new_reference_catalog_excludes_unqualified_records_and_runoff(tmp_path):

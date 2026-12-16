@@ -942,7 +942,23 @@ def _scan_station_profile_layout(
         return None, set()
     nc_sub_dir = str(scan.get("nc_sub_dir") or "")
     nc_dir = dataset_root / nc_sub_dir if nc_sub_dir else dataset_root
-    files = _matching_nc_files(nc_dir, scan.get("file_glob"))
+    from openbench.data.station_matcher import RESERVOIR_STATION_MATCHED_ITEMS, resolve_station_dataset
+
+    matching = profile.get("station_matching")
+    required = str(matching.get("discharge_var", "")).casefold() if isinstance(matching, dict) else ""
+    if matching and required in RESERVOIR_STATION_MATCHED_ITEMS and matching.get("dataset_file"):
+        from openbench.data.file_lookup import variable_names
+
+        # Match the same full or redistributable file the runtime will use.
+        # Never reinterpret a consolidated file as legacy per-station data.
+        path = resolve_station_dataset(nc_dir, matching["dataset_file"])
+        if path is None:
+            return None, set()
+        if required not in (variable_names(str(path)) or ()):
+            return None, {dataset_root}
+        files = [path]
+    else:
+        files = _matching_nc_files(nc_dir, scan.get("file_glob"))
     if not files:
         return None, set()
 

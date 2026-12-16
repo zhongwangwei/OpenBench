@@ -395,6 +395,27 @@ def reference_data_findings(
         if dataset_path is None:
             tried = " or ".join(str(p) for p in station_dataset_candidates(root_path, dataset_file))
             return [f"Reference dataset file does not exist: {tried}"], warnings, info
+        if check_station_fields:
+            from openbench.data.station_matcher import RESERVOIR_STATION_MATCHED_ITEMS, validate_storage_unit
+
+            configured = _file_candidate_names(getattr(var_map, "varname", None))
+            required = (configured or [str(getattr(matching, "discharge_var", ""))])[0]
+            if required.casefold() in RESERVOIR_STATION_MATCHED_ITEMS:
+                import netCDF4
+
+                from openbench.util.exceptions import DataProcessingError
+                from openbench.util.names import get_mapping_value_case_insensitive
+
+                try:
+                    with netCDF4.Dataset(dataset_path, "r") as dataset:
+                        field = get_mapping_value_case_insensitive(dataset.variables, required)
+                        if field is None:
+                            return [f"Reference dataset {dataset_path} must contain '{required}'."], warnings, info
+                        if required.casefold() == "dam_water_storage":
+                            unit = getattr(field, "units", "") or getattr(field, "unit", "")
+                            validate_storage_unit(unit, getattr(var_map, "varunit", "") or "m3", dataset_path)
+                except (OSError, ValueError, RuntimeError, DataProcessingError) as exc:
+                    return [str(exc)], warnings, info
         if max_hii is not None:
             import xarray as xr
 

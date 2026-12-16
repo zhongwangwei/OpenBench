@@ -1109,6 +1109,9 @@ CaMa:
         - damouf
         - outflw
       varunit: m3 s-1
+    Dam_Water_Storage:
+      varname: damsto
+      varunit: m3
     Depth_Of_Surface_Water:
       varname: flddph
       varunit: m
