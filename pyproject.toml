@@ -37,6 +37,10 @@ exclude = [
 only-include = [
     "src/openbench",
     "tests",
+    "scripts/build_zenodo_manifest.py",
+    "docs/manual/gpcpv32-zenodo.yaml",
+    "docs/manual/gcp-models-zenodo.md",
+    "docs/manual/zenodo",
     "README.md",
     "LICENSE",
     "pyproject.toml",

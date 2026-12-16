@@ -120,6 +120,9 @@ Surface_Wind_Speed is the magnitude of the daily-mean 10 m wind vector.
 
 ### Publish an annual update
 
+Run the builder from the root of a Git checkout or an unpacked OpenBench
+source distribution with the project dependencies installed.
+
 1. Create a new version of the existing Zenodo record. Keep the existing files
    that still belong in the new release and upload the new annual NetCDF.
 2. Generate `openbench-manifest.json` for the complete new version. Reuse
@@ -137,7 +140,20 @@ Surface_Wind_Speed is the magnitude of the daily-mean 10 m wind vector.
    with open access. The Concept DOI stays the same. Projects using it see the
    new version on their next fresh run.
 
-| Dataset ID | Evaluation variable | Years | Cadence and grid | Zenodo DOI | Annual manifest |
+## Pin an annual release
+
+These YAML files contain the file names, sizes and checksums needed to
+use a specific release, including older releases published before Zenodo
+records carried an OpenBench manifest. The Concept DOI tables above list
+the first releases that support automatic version discovery.
+
+For ERA5LAND_MidRes Surface_Net_LW_Radiation, the YAML pins
+[version 1.0.1](https://doi.org/10.5281/zenodo.24975092). Its 51 annual
+files match the names, sizes and checksums in the original YAML for
+[version 1.0.0](https://doi.org/10.5281/zenodo.24872839). Existing projects
+can keep their original pin.
+
+| Dataset ID | Evaluation variable | Years | Cadence and grid | Pinned version DOI | Annual manifest |
 | --- | --- | --- | --- | --- | --- |
 | ERA5LAND_LowRes | Diurnal_Max_Temperature | 1950–2022 | Monthly · 0.25° | [24837633](https://doi.org/10.5281/zenodo.24837633) | [YAML](era5-land-lowres-diurnal-max-temperature.yaml) |
 | ERA5LAND_LowRes | Diurnal_Min_Temperature | 1950–2022 | Monthly · 0.25° | [24837675](https://doi.org/10.5281/zenodo.24837675) | [YAML](era5-land-lowres-diurnal-min-temperature.yaml) |
@@ -168,7 +184,7 @@ Surface_Wind_Speed is the magnitude of the daily-mean 10 m wind vector.
 | ERA5LAND_MidRes | Surface_Albedo | 1979–2020 | Daily · 0.25° | [24841787](https://doi.org/10.5281/zenodo.24841787) | [YAML](era5-land-midres-surface-albedo.yaml) |
 | ERA5LAND_MidRes | Surface_Downward_LW_Radiation | 1950–2022 | Daily · 0.25° | [24851892](https://doi.org/10.5281/zenodo.24851892) | [YAML](era5-land-midres-surface-downward-lw-radiation.yaml) |
 | ERA5LAND_MidRes | Surface_Downward_SW_Radiation | 1950–2022 | Daily · 0.25° | [24842574](https://doi.org/10.5281/zenodo.24842574) | [YAML](era5-land-midres-surface-downward-sw-radiation.yaml) |
-| ERA5LAND_MidRes | Surface_Net_LW_Radiation | 1970–2020 | Daily · 0.25° | [24872839](https://doi.org/10.5281/zenodo.24872839) | [YAML](era5-land-midres-surface-net-lw-radiation.yaml) |
+| ERA5LAND_MidRes | Surface_Net_LW_Radiation | 1970–2020 | Daily · 0.25° | [24975092](https://doi.org/10.5281/zenodo.24975092) | [YAML](era5-land-midres-surface-net-lw-radiation.yaml) |
 | ERA5LAND_MidRes | Surface_Net_SW_Radiation | 1970–2020 | Daily · 0.25° | [24842150](https://doi.org/10.5281/zenodo.24842150) | [YAML](era5-land-midres-surface-net-sw-radiation.yaml) |
 | ERA5LAND_MidRes | Surface_Pressure | 1950–2022 | Daily · 0.25° | [24848579](https://doi.org/10.5281/zenodo.24848579) | [YAML](era5-land-midres-surface-pressure.yaml) |
 | ERA5LAND_MidRes | Surface_Soil_Moisture | 1950–2022 | Daily · 0.25° | [24852489](https://doi.org/10.5281/zenodo.24852489) | [YAML](era5-land-midres-surface-soil-moisture.yaml) |

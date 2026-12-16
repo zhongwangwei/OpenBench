@@ -70,3 +70,54 @@ def test_split_annual_release_rejects_incomplete_or_oversize_input(tmp_path, siz
     assert result.returncode == 2
     assert error in result.stderr
     assert not result.stdout
+
+
+def _build(*args):
+    return subprocess.run(
+        [sys.executable, str(_SCRIPT), "Test_Data", *args], capture_output=True, text=True, check=False
+    )
+
+
+def test_build_adds_and_replaces_years_deterministically(tmp_path):
+    from hashlib import sha256
+
+    source = tmp_path / "original.yaml"
+    old = {str(y): {"filename": f"a_{y}.nc", "size": 1, "sha256": "a" * 64} for y in (2000, 2001)}
+    source.write_text(json.dumps({"record_id": 12, "years": old}))
+    assignments = []
+    for year in (2001, 2002):
+        path = tmp_path / f"new_{year}.nc"
+        path.write_bytes(str(year).encode())
+        assignments.append(f"--year={year}={path}")
+    args = ("Sensible_Heat_Flux", "--from-yaml", source)
+    built = _build(*args, *assignments)
+    assert built.returncode == 0, built.stderr
+    assert built.stdout == _build(*args, *reversed(assignments)).stdout
+    result = json.loads(built.stdout)
+    assert result["variable"] == "Sensible_Heat"
+    assert result["years"]["2000"] == old["2000"]
+    for year in ("2001", "2002"):
+        assert result["years"][year] == {
+            "filename": f"new_{year}.nc",
+            "size": 4,
+            "sha256": sha256(year.encode()).hexdigest(),
+        }
+    repeated = _build(*args, assignments[0], assignments[0])
+    assert repeated.returncode == 2 and "more than once" in repeated.stderr
+
+
+def test_shared_variable_builder_requires_a_single_record(tmp_path):
+    inputs = []
+    expected = {}
+    for name in ("Sensible_Heat", "Latent_Heat"):
+        source = tmp_path / f"{name}.yaml"
+        expected[name] = {"2000": {"filename": f"{name}_2000.nc", "size": 12, "sha256": "a" * 64}}
+        source.write_text(json.dumps({"record_id": 1, "years": expected[name]}))
+        inputs.append(f"--variable-yaml={name}={source}")
+    built = _build(*inputs)
+    assert built.returncode == 0, built.stderr
+    assert json.loads(built.stdout) == {"dataset": "Test_Data", "variables": expected}
+    source.write_text(json.dumps({"record_id": 2, "years": expected["Latent_Heat"]}))
+    conflicting = _build(*inputs)
+    assert conflicting.returncode == 2 and "same Zenodo record" in conflicting.stderr
+    assert not conflicting.stdout

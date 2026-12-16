@@ -172,10 +172,19 @@ def test_sdist_has_no_forbidden_files() -> None:
 
 def test_sdist_contains_only_release_inputs() -> None:
     root_files = {"README.md", "LICENSE", "pyproject.toml", "CHANGELOG.md", "PKG-INFO", ".gitignore"}
-    paths = [member.split("/", 1)[1] for member in _sdist_members()]
-    unexpected = [
-        path for path in paths if path not in root_files and not path.startswith(("src/openbench/", "tests/"))
-    ]
+    manual = _project_root() / "docs" / "manual"
+    zenodo = {
+        "scripts/build_zenodo_manifest.py",
+        "docs/manual/gpcpv32-zenodo.yaml",
+        "docs/manual/gcp-models-zenodo.md",
+        "docs/manual/zenodo/era5-land.md",
+        *(path.relative_to(_project_root()).as_posix() for path in (manual / "zenodo").glob("*.yaml")),
+    }
+    paths = {member.split("/", 1)[1] for member in _sdist_members()}
+    assert zenodo <= paths, f"Missing Zenodo release inputs: {zenodo - paths}"
+    unexpected = sorted(
+        path for path in paths - root_files - zenodo if not path.startswith(("src/openbench/", "tests/"))
+    )
     assert not unexpected, f"Sdist contains files outside the release inputs: {unexpected}"
 
 
@@ -183,6 +192,7 @@ def test_sdist_contains_only_release_inputs() -> None:
 def test_archives_contain_required_data_files(archive_members) -> None:
     """Sanity: the registry YAML files MUST ship in the wheel."""
     required = {
+        "openbench/config/zenodo_catalog.yaml",
         "openbench/data/registry/reference_catalog.yaml",
         "openbench/data/registry/reference_profiles.yaml",
         "openbench/data/registry/model_catalog.yaml",

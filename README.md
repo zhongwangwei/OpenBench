@@ -234,14 +234,16 @@ Use `--refresh-ref` only to explicitly rescan metadata and update the registry.
 For **Simulation**, enter a parent of several cases, a single case or its
 `history` directory. Separate paths with commas or leave the prompt empty
 for manual entry. Choose cases by number or name. The quick scan uses file
-names, up to three sample headers per case and at most nine latitude values
-from a one-dimensional coordinate to estimate spacing. It reads no model
-fields or time series. An absent variable in a partial sample is **Unknown**.
+names, up to three sample headers per case and up to nine latitude values
+per sampled grid to estimate spacing from a one-dimensional coordinate.
+It reads no model fields or time series. An absent variable in a partial
+sample is **Unknown**. If the sample cannot confirm the file layouts of
+the selected variables, run openbench sim scan for a detailed inspection.
 For a station case, provide the existing station CSV when prompted. If you
 need to create one, run openbench sim scan on the case directory first.
-The wizard displays the command for your model and leaves station files
-untouched. If a station cannot be prepared, fix its inputs or explicitly
-choose --allow-partial-stations when generating the list.
+The CLI wizard (openbench init) shows the command for your model and
+leaves station files untouched. If a station cannot be prepared, fix its
+inputs or choose --allow-partial-stations when generating the list.
 
 ### Checking data before a run
 
@@ -254,16 +256,24 @@ not list every year skipped by header sampling.
 
 Use `openbench check openbench.yaml --deep` to inspect all selected grid
 headers and simulation time coordinates. This also checks the complete
-station list for corrected water surface elevation. A missing required
-field or unreadable selected grid file fails the deep check. Recognized unit
-differences produce warnings. Both modes preview planned Zenodo files and
-download sizes without downloading the data. To limit the check to a
-specific variable, add `--variable Net_Radiation`.
+station list for corrected water surface elevation. Missing required
+fields and unreadable grid files fail the deep check. Recognized unit
+differences produce warnings. Both modes preview planned Zenodo files
+and download sizes without downloading the data. To limit the check
+to a specific variable, add `--variable Net_Radiation`.
 
 The GUI shows availability for each reference and resolution, including
-sources missing from the last scan. Changing the download setting leaves
-the list intact. Remote sessions check filenames on the server. If the
-server lacks reference preview support, the GUI displays **Unknown**.
+sources missing from the last scan. Yearly filename checks apply to grid
+files. For stations, **Local** confirms a consolidated file exists without
+checking its time coverage. Station directories and computed variables
+can show **Unknown** until their inputs are checked.
+For selected simulation cases without a station list, confirming **Prepare
+station data** lets the GUI read and merge station files and write the
+prepared files and station CSV under the output directory.
+
+Changing the download setting leaves the reference list intact. Remote
+sessions check filenames on the server. If the server lacks reference
+preview support, the GUI displays **Unknown**.
 For older simulation scanners, the GUI lists a bounded set of file names
 and flags incomplete results. Confirm the model and station layout before
 using this preview. No data variables are inspected in this mode.
@@ -611,9 +621,20 @@ openbench run openbench.yaml
 ```
 
 The wizard works offline. Both `openbench check` and `openbench run --dry-run`
-can query Zenodo for metadata. They list the files and total size without
-downloading the data. The evaluation fetches missing inputs before preprocessing
-and verifies their sizes and SHA-256 checksums. Existing local files stay in place.
+can query Zenodo for metadata. They list the planned downloads and total
+size without fetching the data. For existing files pinned by your project
+or managed by OpenBench, the default quick check and dry-run compare
+file sizes only. Add --deep to openbench check to verify SHA-256 as well.
+Before preprocessing, an evaluation verifies both size and SHA-256 for
+those files and every new download. A mismatch stops the run and leaves
+the original file in place.
+
+For published records with a CF time coordinate, the deep check and the
+evaluation compare the time axis with the annual file year or the declared
+first and last years. A whole-period file must include observations in the
+requested window. Sparse observations can have gaps between years.
+OpenBench warns if it cannot verify dates for static or non-CF inputs.
+
 Station data and sources without a matching catalog entry still require local files.
 
 For an existing project, set `reference.zenodo: auto` to use the bundled
@@ -625,8 +646,10 @@ Start a fresh run to include newly published volumes. This option uses the
 standard layouts listed in the [bundled catalog](src/openbench/config/zenodo_catalog.yaml).
 Each Zenodo record retains the source license and attribution.
 
-OpenBench prefers a complete set of local files for each year. An annual
-Zenodo cache can fill an incomplete year without joining overlapping files.
+In auto mode, complete local years take priority, even when you supplied
+the files yourself. OpenBench does not require your own files to match
+a Zenodo checksum. An annual Zenodo cache can fill an incomplete year
+without joining overlapping files.
 Keep the hidden JSON receipts alongside automatically downloaded data so
 later runs can restore coverage and verify checksums offline. OpenBench
 records each installed file’s version and saves the project’s selected
@@ -731,8 +754,11 @@ reference:
 ```
 
 Only missing files needed for the configured evaluation period are fetched.
-A missing year must be covered by the selected record or already available
-locally. Check and dry-run show the planned paths without downloading them.
+For the annual SMAPL3 series, keep the layout overrides above and use
+[Concept DOI 24788635](https://doi.org/10.5281/zenodo.24788635) to follow
+versions starting with [1.0.1](https://doi.org/10.5281/zenodo.24977212).
+With the default layout, auto mode uses [24787488](https://doi.org/10.5281/zenodo.24787488)
+for one combined file covering 2016–2020.
 
 For precipitation, the [annual GPCP v3.2 dataset](https://doi.org/10.5281/zenodo.24824611)
 covers 1983–2023 on the original 0.5° monthly grid. With `reference.zenodo: auto`,
@@ -778,8 +804,15 @@ annual downloads by Concept DOI.
 
 | Dataset | Annual coverage | Concept DOI | Version with a manifest |
 | --- | --- | --- | --- |
-| SMAPL3_LowRes | 2016–2020 | [24788635](https://doi.org/10.5281/zenodo.24788635) | [1.0.1](https://doi.org/10.5281/zenodo.24977212) |
 | GPCPv3.2_LowRes | 1983–2023 | [24824610](https://doi.org/10.5281/zenodo.24824610) | [1.0.1](https://doi.org/10.5281/zenodo.24977213) |
+| GRADES_LowRes (Total_Runoff) | 1979–2013 (monthly, 0.25°) | [25175744](https://doi.org/10.5281/zenodo.25175744) | [1.0.0](https://doi.org/10.5281/zenodo.25175745) |
+| GRADES_MidRes (Total_Runoff) | 1979–2013 (daily, 0.25°) | [25175749](https://doi.org/10.5281/zenodo.25175749) | [1.0.0](https://doi.org/10.5281/zenodo.25175750) |
+| GRFR_LowRes (Total_Runoff) | 1980–2019 (monthly, 0.25°) | [25175742](https://doi.org/10.5281/zenodo.25175742) | [1.0.0](https://doi.org/10.5281/zenodo.25175743) |
+| GRFR_MidRes (Total_Runoff) | 1979–2019 (daily, 0.25°) | [25175756](https://doi.org/10.5281/zenodo.25175756) | [1.0.0](https://doi.org/10.5281/zenodo.25175757) |
+| GRFR_HigRes (Total_Runoff) | 1979–1988 (daily, 0.1°) | [25176735](https://doi.org/10.5281/zenodo.25176735) | [1.0.0](https://doi.org/10.5281/zenodo.25176736) |
+| GRFR_HigRes (Total_Runoff) | 1989–1998 (daily, 0.1°) | [25177563](https://doi.org/10.5281/zenodo.25177563) | [1.0.0](https://doi.org/10.5281/zenodo.25177564) |
+| GRFR_HigRes (Total_Runoff) | 1999–2008 (daily, 0.1°) | [25212816](https://doi.org/10.5281/zenodo.25212816) | [1.0.0](https://doi.org/10.5281/zenodo.25212817) |
+| GRFR_HigRes (Total_Runoff) | 2009–2019 (daily, 0.1°) | [25215043](https://doi.org/10.5281/zenodo.25215043) | [1.0.0](https://doi.org/10.5281/zenodo.25215044) |
 | MSWX_0p25_LowRes (Surface_Downward_LW_Radiation) | 1979–2020 (monthly) | [24987524](https://doi.org/10.5281/zenodo.24987524) | [1.0.0](https://doi.org/10.5281/zenodo.24987525) |
 | MSWX_0p25_LowRes (Surface_Downward_SW_Radiation) | 1979–2020 (monthly) | [24987754](https://doi.org/10.5281/zenodo.24987754) | [1.0.0](https://doi.org/10.5281/zenodo.24987755) |
 | MSWX_0p25_LowRes (Diurnal_Max_Temperature) | 1979–2020 (monthly) | [24988194](https://doi.org/10.5281/zenodo.24988194) | [1.0.0](https://doi.org/10.5281/zenodo.24988195) |
@@ -839,7 +872,6 @@ annual downloads by Concept DOI.
 | FLUXCOM_RS_METEO_Ensemble_LowRes | 2001–2010 (carbon), 2001–2013 (energy) | [24989553](https://doi.org/10.5281/zenodo.24989553) | [1.0.0](https://doi.org/10.5281/zenodo.24989554) |
 | GIWUED_LowRes (Total_Irrigation_Amount) | 2011–2018 (monthly) | [24989947](https://doi.org/10.5281/zenodo.24989947) | [1.0.0](https://doi.org/10.5281/zenodo.24989948) |
 | IMERG_v7_LowRes (Precipitation) | January 1998–March 2025 (monthly) | [24989852](https://doi.org/10.5281/zenodo.24989852) | [1.0.0](https://doi.org/10.5281/zenodo.24989853) |
-| SWAMPS_v3.2_LowRes (Inundation_Fraction) | 1992–2020 (monthly) | [25001912](https://doi.org/10.5281/zenodo.25001912) | [1.0.0](https://doi.org/10.5281/zenodo.25001913) |
 | GLDAS-2.2_MidRes (Ground_Heat) | February 2003–June 2025 | [24984285](https://doi.org/10.5281/zenodo.24984285) | [1.0.0](https://doi.org/10.5281/zenodo.24984286) |
 | globsnow_v3_MidRes | January 1979–May 2018 (seasonal daily retrievals) | [24985374](https://doi.org/10.5281/zenodo.24985374) | [1.0.0](https://doi.org/10.5281/zenodo.24985375) |
 | ESACCI-L4_FIRE-BA-MODIS_LowRes (Burned_Area) | 2001–2020 (monthly) | [24987227](https://doi.org/10.5281/zenodo.24987227) | [1.0.0](https://doi.org/10.5281/zenodo.24987228) |
@@ -859,8 +891,6 @@ annual downloads by Concept DOI.
 | GLEAM_v4.2a_MidRes (Sensible_Heat) | 1980–2023 (daily) | [25081911](https://doi.org/10.5281/zenodo.25081911) | [1.0.0](https://doi.org/10.5281/zenodo.25081912) |
 | GLEAM_v4.2a_MidRes (Soil_Evaporation) | 1980–2023 (daily) | [25081454](https://doi.org/10.5281/zenodo.25081454) | [1.0.0](https://doi.org/10.5281/zenodo.25081455) |
 | GLEAM_v4.2a_MidRes (Surface_Soil_Moisture) | 1980–2023 (daily) | [25081802](https://doi.org/10.5281/zenodo.25081802) | [1.0.0](https://doi.org/10.5281/zenodo.25081803) |
-| GloFlux_LowRes | 2001–2023 (monthly, 0.25°) | [25004320](https://doi.org/10.5281/zenodo.25004320) | [1.0.0](https://doi.org/10.5281/zenodo.25004321) |
-| GloFlux_HigRes | 2001–2023 (monthly, native grid) | [25062161](https://doi.org/10.5281/zenodo.25062161) | [1.0.0](https://doi.org/10.5281/zenodo.25062162) |
 | Rn-Xu2022_0p25_MidRes (Net_Radiation) | 1982–2019 (daily) | [24997374](https://doi.org/10.5281/zenodo.24997374) | [1.0.0](https://doi.org/10.5281/zenodo.24997375) |
 | Rn-Xu2022_HigRes (Net_Radiation) | 1982–2002 (daily, 0.05°) | [25060208](https://doi.org/10.5281/zenodo.25060208) | [1.0.0](https://doi.org/10.5281/zenodo.25060209) |
 | Rn-Xu2022_HigRes (Net_Radiation) | 2003–2019 (daily, 0.05°) | [25082043](https://doi.org/10.5281/zenodo.25082043) | [1.0.0](https://doi.org/10.5281/zenodo.25082044) |
@@ -873,6 +903,12 @@ annual downloads by Concept DOI.
 | GDHY2019ver_LowRes (Crop_Yield_Rice) | 1981–2016 | [24986324](https://doi.org/10.5281/zenodo.24986324) | [1.0.0](https://doi.org/10.5281/zenodo.24986325) |
 | GDHY2019ver_LowRes (Crop_Yield_Soybean) | 1981–2016 | [24986355](https://doi.org/10.5281/zenodo.24986355) | [1.0.0](https://doi.org/10.5281/zenodo.24986356) |
 | GDHY2019ver_LowRes (Crop_Yield_Wheat) | 1981–2016 | [24986381](https://doi.org/10.5281/zenodo.24986381) | [1.0.0](https://doi.org/10.5281/zenodo.24986382) |
+| GDHY2019ver_MajorSeason_LowRes (Crop_Yield_Corn) | 1981–2016 (annual, 0.5°) | [25078532](https://doi.org/10.5281/zenodo.25078532) | [1.0.0](https://doi.org/10.5281/zenodo.25078533) |
+| GDHY2019ver_MajorSeason_LowRes (Crop_Yield_Rice) | 1981–2016 (annual, 0.5°) | [25078581](https://doi.org/10.5281/zenodo.25078581) | [1.0.0](https://doi.org/10.5281/zenodo.25078582) |
+| GDHY2019ver_SecondSeason_LowRes (Crop_Yield_Corn) | 1981–2016 (annual, 0.5°) | [25078661](https://doi.org/10.5281/zenodo.25078661) | [1.0.0](https://doi.org/10.5281/zenodo.25078662) |
+| GDHY2019ver_SecondSeason_LowRes (Crop_Yield_Rice) | 1981–2016 (annual, 0.5°) | [25078719](https://doi.org/10.5281/zenodo.25078719) | [1.0.0](https://doi.org/10.5281/zenodo.25078720) |
+| GDHY2019ver_WinterWheat_LowRes (Crop_Yield_Wheat) | 1981–2016 (annual, 0.5°) | [25078780](https://doi.org/10.5281/zenodo.25078780) | [1.0.0](https://doi.org/10.5281/zenodo.25078781) |
+| GDHY2019ver_SpringWheat_LowRes (Crop_Yield_Wheat) | 1981–2016 (annual, 0.5°) | [25078861](https://doi.org/10.5281/zenodo.25078861) | [1.0.0](https://doi.org/10.5281/zenodo.25078862) |
 | SMAP_L4_MidRes (Snow_Depth) | 2016–2024 (daily) | [24987978](https://doi.org/10.5281/zenodo.24987978) | [1.0.0](https://doi.org/10.5281/zenodo.24987979) |
 | SMAP_L4_0p25_MidRes (Baseflow) | 2016–2024 (daily) | [24993181](https://doi.org/10.5281/zenodo.24993181) | [1.0.0](https://doi.org/10.5281/zenodo.24993182) |
 | SMAP_L4_0p25_MidRes (Snow_Depth) | 2016–2024 (daily) | [25001790](https://doi.org/10.5281/zenodo.25001790) | [1.0.0](https://doi.org/10.5281/zenodo.25001791) |
@@ -880,6 +916,17 @@ annual downloads by Concept DOI.
 | SMAP_L4_Soil_MidRes | 2016–2024 (daily) | [24984879](https://doi.org/10.5281/zenodo.24984879) | [1.0.0](https://doi.org/10.5281/zenodo.24984880) |
 | FLUXCOM-X-BASE_LowRes | 2001–2020 | [24826712](https://doi.org/10.5281/zenodo.24826712) | [1.0.1](https://doi.org/10.5281/zenodo.24977216) |
 | FLUXCOM-X-BASE_MidRes | 2001–2021 (daily) | [24985689](https://doi.org/10.5281/zenodo.24985689) | [1.0.0](https://doi.org/10.5281/zenodo.24985690) |
+
+GRADES and GRFR retain the original VIC runoff values, including local
+extremes. On the 0.25° grid, monthly and daily downloads use distinct
+prefixes. GRADES uses runoff_zenodo_monthly_ and runoff_zenodo_daily_.
+GRFR uses RUNOFF_zenodo_monthly_ and RUNOFF_zenodo_daily_. The 0.1°
+GRFR_HigRes series spans four volumes. Auto mode downloads only the
+requested years and assembles their parts into RUNOFF_remap_YYYY.nc.
+
+For GDHY corn and rice, select the major or second growing season.
+For wheat, select winter or spring wheat. Each seasonal reference has
+its own dataset ID in the table.
 
 The CLARA-A3 net shortwave release and net radiation version 1.0.1 mark
 the February 1997 grid cell at 67.875° S, 62.625° W as missing because
@@ -890,6 +937,8 @@ The FireCCI v5.1 burned area files include the source provider's corrected
 October–December 2019 fields. Cite the [CEDA source data](https://doi.org/10.5285/3628cb2fdba443588155e15dee8e5352)
 and retain the [ESA Fire CCI terms and acknowledgments](https://artefacts.ceda.ac.uk/licences/specific_licences/esacci_fire_terms_and_conditions.pdf).
 
+Choose MSWEP_0p25_MidRes for daily precipitation. MSWEP_MidRes is a
+compatibility entry for older user registrations on that grid.
 The MSWEP v2.8 monthly archive computes mean daily precipitation rates
 after conservative remapping of the daily inputs. The OpenBench daily
 reference uses nearest-neighbor remapping. January 1979 covers January
@@ -924,8 +973,15 @@ or GPCP record. With `reference.zenodo: auto`, SMAP L4 daily snow depth and
 daily baseflow, as well as IMERG monthly precipitation, reuse complete
 local years and download only missing or incomplete years. Both 0.25° Rn-Xu
 reference names also reuse complete local monthly inputs and cache missing
-years as annual NetCDFs. Each archive keeps its observation cadence. The published IMERG archive for 2025 covers
-January through March. Use the overrides below when explicitly configuring
+years as annual NetCDFs. Each archive keeps its observation cadence.
+
+The published IMERG archive for 2025 covers January through March. With
+no annual cache, auto mode uses those three local months offline and
+looks up the archive only if a month is missing. An existing annual cache
+may cover more months, so it takes priority until all twelve native
+monthly files are present.
+
+Use the overrides below when explicitly configuring
 annual IMERG, SMAP L4 snow depth or baseflow, or Rn-Xu with a separate
 subfolder for the annual archive.
 
@@ -1000,6 +1056,11 @@ filenames. Each new run follows the latest published version of every record,
 downloads only the input files it needs, and verifies the file checksums.
 Resume uses the versions saved for all records in the run manifest.
 
+For the publishing examples, work from the root of a Git checkout or
+an unpacked source distribution with OpenBench's dependencies installed.
+The wheel contains the download catalog. The source distribution also
+includes the manifest builder and example YAML files.
+
 To split verified annual files before uploading, run the manifest builder
 with `--split`. It prints a JSON list in chronological order. Each entry
 has the dataset, variable, and years for one record. Save each entry as
@@ -1044,8 +1105,9 @@ python scripts/build_zenodo_manifest.py SMAP_L4_Soil_LowRes \
   > openbench-manifest.json
 ```
 
-For the other annual datasets, choose the manifest for the evaluation variable
-and include it under the corresponding dataset key.
+For [FLUXCOM-X-BASE](https://doi.org/10.5281/zenodo.24826713) or
+[GIMMS LAI4g](https://doi.org/10.5281/zenodo.24827139), choose the annual
+manifest for one evaluation variable and include it under the dataset key.
 
 | Dataset | Evaluation variable | Annual manifest |
 | --- | --- | --- |
@@ -1096,6 +1158,7 @@ new versions of the monthly 0.5° GSWP3v1 latent heat flux reference (1980–201
 | Johnson_etal_2022_LowRes | Lake_Methane_Emission | [24827305](https://doi.org/10.5281/zenodo.24827305) | `Johnson_etal_2022_FCH4.nc` | 74324427 | `33e27755c3afcc49e91192f4ba7cee489c33f62ae302d94b4b33a5b94a1c99cf` |
 | Johnson_etal_2022_LowRes | Lake_Fraction | [24827305](https://doi.org/10.5281/zenodo.24827305) | `Johnson_etal_2022_lake_fraction.nc` | 99885872 | `57de3f97b82d41a739ac8d5b7a617b76b639f5b9d9744dfbac0d1bb37ff2689d` |
 | UpCH4_v0.4_WAD2M_LowRes | Wetland_Methane_Emission | [24827299](https://doi.org/10.5281/zenodo.24827299) | `UpCH4_v0p4_WAD2M_gridcell_mean.nc` | 129978081 | `f85ee59769c36fbc5bcf6ee1463a1ad19f19f3b5550a7cba4e48fc3a14918580` |
+| UpCH4_v0.4_GIEMS2_LowRes | Wetland_Methane_Emission | [25078846](https://doi.org/10.5281/zenodo.25078846) | `UpCH4_v0p4_GIEMS2_gridcell_mean.nc` | 33203906 | `ac5b529472c034782d077ef4ab79b5ba7bd9ae711a48966660eed3c2c4eec595` |
 | WAD2M_v2.0_LowRes | Wetland_Fraction | [24805472](https://doi.org/10.5281/zenodo.24805472) | `WAD2M_v2.0_fw.nc` | 148886152 | `67f99e61fc8d2cea10d15e4afcc7a603292dd9df948e59cdc210f97ab913a3d6` |
 | globsnow_v3_LowRes | Snow_Water_Equivalent | [24827041](https://doi.org/10.5281/zenodo.24827041) | `globsnow_v3_swe_monthly_lonlat_0.25deg.nc` | 18609112 | `8e8467af4495bd91ec932a27d3b19ecf88b717939a151b4fcc321fa12da6904d` |
 
@@ -1118,9 +1181,12 @@ uses the same Concept DOI for 21 model and forcing combinations.
 | AH4GUC_LowRes | 2010 monthly climatology | [24805700](https://doi.org/10.5281/zenodo.24805700) | [1.0.1](https://doi.org/10.5281/zenodo.24987470) |
 | CERES_EBAF_Ed4.2_LowRes | March 2000–May 2024 | [24829496](https://doi.org/10.5281/zenodo.24829496) | [1.0.1](https://doi.org/10.5281/zenodo.24978846) |
 | CLASS_LowRes | 2003–2009 | [24985347](https://doi.org/10.5281/zenodo.24985347) | [1.0.0](https://doi.org/10.5281/zenodo.24985348) |
+| GloFlux_LowRes | 2001–2023 (monthly, 0.25°) | [25004320](https://doi.org/10.5281/zenodo.25004320) | [1.0.0](https://doi.org/10.5281/zenodo.25004321) |
+| GloFlux_HigRes | 2001–2023 (monthly, native grid) | [25062161](https://doi.org/10.5281/zenodo.25062161) | [1.0.0](https://doi.org/10.5281/zenodo.25062162) |
 | ETMonitor_LowRes (Urban_Latent_Heat_Flux) | 2001–2019 (monthly) | [24990218](https://doi.org/10.5281/zenodo.24990218) | [1.0.0](https://doi.org/10.5281/zenodo.24990219) |
 | HOMTS_LowRes (Surface_Soil_Temperature) | 1960–2017 (monthly) | [24989846](https://doi.org/10.5281/zenodo.24989846) | [1.0.0](https://doi.org/10.5281/zenodo.24989847) |
 | HOMTS_MidRes (six soil temperature depths) | 1960–2017 (daily, mainland China) | [24991085](https://doi.org/10.5281/zenodo.24991085) | [1.0.0](https://doi.org/10.5281/zenodo.24991086) |
+| SWAMPS_v3.2_LowRes (Inundation_Fraction) | 1992–2020 (monthly) | [25001912](https://doi.org/10.5281/zenodo.25001912) | [1.0.0](https://doi.org/10.5281/zenodo.25001913) |
 | SWAMPS_v3.2_MidRes (Inundation_Fraction) | 2000–2020 (daily, 19 missing dates) | [25005749](https://doi.org/10.5281/zenodo.25005749) | [1.0.0](https://doi.org/10.5281/zenodo.25005750) |
 | MCD43A3_LowRes (Urban_Albedo) | 2001–2020 monthly climatology, timestamps in 2010 | [24990094](https://doi.org/10.5281/zenodo.24990094) | [1.0.0](https://doi.org/10.5281/zenodo.24990095) |
 | TRIMS_LowRes (Urban_Surface_Temperature) | 2000–2020 (monthly) | [24989941](https://doi.org/10.5281/zenodo.24989941) | [1.0.0](https://doi.org/10.5281/zenodo.24989942) |
@@ -1149,6 +1215,7 @@ uses the same Concept DOI for 21 model and forcing combinations.
 | SMAPL3_LowRes | 2016–2020 | [24787488](https://doi.org/10.5281/zenodo.24787488) | [1.0.1](https://doi.org/10.5281/zenodo.24987957) |
 | TEMP_Zhang_etal_2022_LowRes | 2003–2020 | [24980526](https://doi.org/10.5281/zenodo.24980526) | [1.0.0](https://doi.org/10.5281/zenodo.24980527) |
 | UpCH4_v0.4_WAD2M_LowRes | 2001–2018 | [24827298](https://doi.org/10.5281/zenodo.24827298) | [1.0.1](https://doi.org/10.5281/zenodo.24978849) |
+| UpCH4_v0.4_GIEMS2_LowRes (Wetland_Methane_Emission) | 2001–2015 (monthly, 0.25°) | [25078845](https://doi.org/10.5281/zenodo.25078845) | [1.0.0](https://doi.org/10.5281/zenodo.25078846) |
 
 For AH4GUC, use a separate reference subdirectory for the online archive
 when the local copy uses a calendar-month time axis. The released file uses
@@ -1164,6 +1231,10 @@ For this layout, `openbench-manifest.json` maps canonical evaluation variables
 under `files`. Each entry provides `filename`, `size`, `sha256`, and `coverage`
 as a pair of inclusive years. A run keeps the exact resolved version and its
 checksums for resume.
+
+UpCH4_v0.4_GIEMS2_LowRes uses the GIEMS-2 freshwater wetland area
+and UpCH4_v0.4_WAD2M_LowRes uses WAD2M. Both report methane emissions
+per total grid-cell area. The wetland fraction is already included.
 
 The [GCP model file list](docs/manual/gcp-models-zenodo.md) includes the
 download metadata for 21 additional model and forcing combinations.

@@ -2301,7 +2301,7 @@ GRFR_MidRes:
   _provenance:
     data_groupby: profile
     tim_res: profile
-    grid_res: default
+    grid_res: existing
 GRUN_ENSEMBLE_LowRes:
   name: GRUN_ENSEMBLE_LowRes
   description: GRUN_ENSEMBLE reference dataset (LowRes)

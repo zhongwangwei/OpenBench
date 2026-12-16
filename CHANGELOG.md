@@ -11,6 +11,9 @@
 - Prefer complete native years over overlapping annual caches and honor project coverage overrides.
 - Keep variable-specific grid resolution when editing reference paths and report incomplete station preparation before accepting a selection.
 - Handle back navigation during reference setup and recognize variable aliases in download previews.
+- Check alternate simulation streams before reporting duplicate files or writing a shared resolution. Keep the quick scan limited to three sampled headers per case.
+- Verify pinned local files on run and deep check. Detect inconsistent Zenodo coverage, conflicting download paths and excessive retry waits.
+- Preserve the Zenodo selection across GUI scans and allow users to cancel metadata inspection before registration.
 
 ## [3.1.3] - 2026-12-03
 
