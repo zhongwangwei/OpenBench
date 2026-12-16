@@ -82,3 +82,39 @@ def test_managed_annual_file_must_match_its_source_filename(tmp_path, monkeypatc
     monkeypatch.setattr(zenodo_latest, "resolve_zenodo_manifest", _no_network)
     with pytest.raises(DataProcessingError, match="does not match Zenodo filename"):
         download_configured_references(prepare_zenodo(cfg))
+
+
+@pytest.mark.parametrize("new_volume", [False, True], ids=["extended-record", "added-volume"])
+def test_compatible_years_reuse_covering_version_offline(tmp_path, monkeypatch, new_volume):
+    from dataclasses import replace
+
+    first = _project(tmp_path, CLARA, [NET], [2020, 2020])
+    expanded = _project(tmp_path, CLARA, [NET], [2020, 2021])
+    original_doi = first.reference.zenodo[CLARA].variables[NET]["concept_doi"]
+    if new_volume:
+        expanded.reference.zenodo[CLARA] = replace(
+            expanded.reference.zenodo[CLARA],
+            variables={NET: {"concept_dois": [original_doi, "10.5281/zenodo.202"]}},
+        )
+
+    def lookup(doi):
+        years = {"2020": _file("Rnmm2020.nc")}
+        if doi != original_doi:
+            years = {"2021": _file("Rnmm2021.nc")}
+        elif not new_volume and (tmp_path / "ref").exists():
+            years["2021"] = _file("Rnmm2021.nc")
+        return (102 if "2021" in years else 101), {"dataset": CLARA, "variable": NET, "years": years}
+
+    monkeypatch.setattr(zenodo_latest, "resolve_zenodo_manifest", lookup)
+    monkeypatch.setattr(zenodo, "build_opener", lambda *_: SimpleNamespace(open=lambda *a, **kw: BytesIO(PAYLOAD)))
+    download_configured_references(prepare_zenodo(first))
+    online = prepare_zenodo(expanded)
+    download_configured_references(online)
+    monkeypatch.setattr(zenodo_latest, "resolve_zenodo_manifest", _no_network)
+    monkeypatch.setattr(zenodo, "build_opener", _no_network)
+    offline = prepare_zenodo(expanded)
+    assert zenodo_run_metadata(offline) == zenodo_run_metadata(online)
+    download_configured_references(offline)
+    next((tmp_path / "ref").rglob("Rnmm2020.nc")).write_bytes(b"x" * len(PAYLOAD))
+    with pytest.raises(DataProcessingError, match="differs from Zenodo record"):
+        download_configured_references(offline)

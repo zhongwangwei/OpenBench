@@ -169,28 +169,51 @@ def _local_catalog_version(cfg, ref, registry, options) -> dict | None:
         return None
     grouping = str(ref_ds.data_groupby).strip().lower()
     if grouping == "single":
-        paths = [
-            path
-            for prefix in prefix_candidates(mapping.prefix or "", mapping.prefix_fallback)
-            for path in single_file_paths(directory, prefix, mapping.suffix or "")
-        ]
-    else:
-        years = _catalog_probe_years(cfg, ref, registry, ref_ds, mapping)
-        local = _local_annual_inputs(directory, mapping, years, _annual_cache_prefix(mapping, options), grouping)
-        paths = [path for files in local.values() for path in files]
-    selected = None
-    for path in paths:
-        file = Path(path)
-        if file.parent != Path(directory) or file.name not in receipts:
-            continue
-        candidate = receipts[file.name]
-        if selected is not None and candidate is not selected and candidate != selected:
-            raise DataProcessingError(
-                f"Selected files for {ref.resolved_name}/{ref.var_name} come from different Zenodo versions. "
-                "Use separate reference directories or select one version."
-            )
-        selected = candidate
-    return selected
+        for prefix in prefix_candidates(mapping.prefix or "", mapping.prefix_fallback):
+            for path in single_file_paths(directory, prefix, mapping.suffix or ""):
+                if entry := receipts.get(Path(path).name):
+                    return entry
+        return None
+
+    years = _catalog_probe_years(cfg, ref, registry, ref_ds, mapping)
+    local = _local_annual_inputs(directory, mapping, years, _annual_cache_prefix(mapping, options), grouping)
+    selected = {
+        year: receipts[file.name]
+        for year, paths in local.items()
+        for path in paths
+        if (file := Path(path)).parent == Path(directory) and file.name in receipts
+    }
+    if not selected:
+        return None
+    return _covering_annual_version(selected, f"{ref.resolved_name}/{ref.var_name}")
+
+
+def _covering_annual_version(selected: dict[int, dict], label: str) -> dict:
+    """A larger release can cover earlier files only if their exact fingerprints agree."""
+    # read_receipt shares the same manifest object for all files from one release.
+    versions = {id(version): version for version in selected.values()}
+    if len(versions) == 1:
+        return next(iter(versions.values()))
+
+    def fingerprint(version, year):
+        parts = version.get("parts", [version])
+        if isinstance(parts, list):
+            for part in parts:
+                years = part.get("years") if isinstance(part, dict) else None
+                if isinstance(years, dict) and str(year) in years:
+                    entry = years[str(year)]
+                    if isinstance(entry, dict) and {"filename", "size", "sha256"} <= entry.keys():
+                        return entry["filename"], entry["size"], entry["sha256"]
+        return None
+
+    required = {year: fingerprint(version, year) for year, version in selected.items()}
+    for version in versions.values():
+        if all(value is not None and fingerprint(version, year) == value for year, value in required.items()):
+            return version
+    raise DataProcessingError(
+        f"Selected files for {label} come from different Zenodo versions. "
+        "Use separate reference directories or select one version."
+    )
 
 
 def prepare_zenodo(cfg: OpenBenchConfig, *, resolved=None, resume=False, output_only=False) -> OpenBenchConfig:
