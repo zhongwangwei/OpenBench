@@ -16,6 +16,7 @@ import re
 from calendar import isleap, monthrange
 from collections.abc import Callable, Iterable
 from functools import lru_cache
+from typing import TypeVar
 
 from openbench.data.coordinates import NC_SUFFIXES, glob_nc_pattern
 
@@ -272,7 +273,9 @@ def annual_cache_prefix(variants: list[str]) -> str | None:
     return variants[1] if re.fullmatch(r"_zenodo_(?:[a-z][a-z0-9]*_)*", marker) else None
 
 
-def complete_native_year(paths: list[str], prefix: str, suffix: str, year: int, grouping: str) -> bool:
+def complete_native_year(
+    paths: list[str], prefix: str, suffix: str, year: int, grouping: str, *, last_month: int = 12
+) -> bool:
     """A native annual file or every distinct dated input for a calendar year."""
     if not paths:
         return False
@@ -287,10 +290,10 @@ def complete_native_year(paths: list[str], prefix: str, suffix: str, year: int, 
                     return f"{prefix}{part}{suffix}{ext}"
         return name
 
-    if len(paths) == 1:
-        return dated_name(paths[0]) in {f"{prefix}{year}{suffix}{ext}" for ext in NC_SUFFIXES}
+    if len(paths) == 1 and dated_name(paths[0]) in {f"{prefix}{year}{suffix}{ext}" for ext in NC_SUFFIXES}:
+        return True
     daily = grouping.lower() == "day" or (grouping.lower() not in {"month", "day"} and len(paths) > 12)
-    if len(paths) != (365 + isleap(year) if daily else 12):
+    if len(paths) != (365 + isleap(year) if daily else last_month):
         return False
     expected: set[tuple[str, ...]]
     if daily:
@@ -300,7 +303,7 @@ def complete_native_year(paths: list[str], prefix: str, suffix: str, year: int, 
         }
     else:
         date_part = r"(\d{2})"
-        expected = {(f"{month:02d}",) for month in range(1, 13)}
+        expected = {(f"{month:02d}",) for month in range(1, last_month + 1)}
     pattern = re.compile(rf"{re.escape(prefix)}{year}[-_]?{date_part}{re.escape(suffix)}\.nc4?$", re.IGNORECASE)
     return {m.groups() for path in paths if (m := pattern.fullmatch(dated_name(path)))} == expected
 
@@ -464,13 +467,16 @@ def missing_data_files(
     return [os.path.join(dirx, f"{prefix}{year}*{suffix}.nc") for year, files in matches.items() if not files]
 
 
+_YearKey = TypeVar("_YearKey", bound=int | None)  # None represents a Single binding.
+
+
 def mixed_branches(
     dirx: str,
-    matches: dict[int, list[str]],
+    matches: dict[_YearKey, list[str]],
     *,
     dependencies: Iterable[str] | None = None,
     read_names: Callable[[str], frozenset[str] | None] | None = None,
-) -> dict[int, tuple[tuple[str, ...], bool]]:
+) -> dict[_YearKey, tuple[tuple[str, ...], bool]]:
     """Years whose files come from several folders of ``dirx``, and whether a file name repeats.
 
     Files directly in ``dirx`` and year folders form one layout; any other
@@ -506,7 +512,7 @@ def mixed_branches(
                 inputs = dependency_names if names is None else dependency_names & names
             for name in inputs:
                 branches.setdefault(branch, {}).setdefault(name, set()).add(os.path.normcase(os.path.basename(path)))
-        conflicting = set()
+        conflicting: set[str] = set()
         repeated = False
         items = list(branches.items())
         for index, (left, left_inputs) in enumerate(items):

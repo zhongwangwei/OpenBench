@@ -779,11 +779,20 @@ def _find_nc_dir(ref_dir: str, data_root: str, sub_dir: str | None, data_groupby
         dated = [] if single else [child for child in children if is_dated_directory(child)]
         if any(has_netcdf(os.path.join(ref_dir, child), recursive=True) for child in dated):
             return ref_dir
+        candidate = None
         for child in children:
             child_path = os.path.join(ref_dir, child)
             if child not in dated and has_netcdf(child_path):
-                logger.info("NC files found in subdirectory: %s", child_path)
-                return child_path
+                if candidate is not None:
+                    # The annual selector needs all sibling streams to resolve prefixes
+                    # and diagnose duplicate files. Never choose by directory sort order.
+                    return ref_dir
+                candidate = child_path
+                if single:
+                    break
+        if candidate is not None:
+            logger.info("NC files found in subdirectory: %s", candidate)
+            return candidate
 
     # Do not silently substitute a different requested resolution.
 

@@ -18,13 +18,14 @@ from openbench.data.registry.manager import get_registry
 from openbench.data.registry.schema import reference_years
 from openbench.runner.orchestration import _write_run_manifest
 from openbench.util.exceptions import DataProcessingError
+from tests.zenodo_samples import netcdf_bytes
 
 CLARA = "CLARA_3_LowRes"
 SMAP = "SMAPL3_LowRes"
 NET = "Net_Radiation"
 ALBEDO = "Surface_Albedo"
 MOISTURE = "Surface_Soil_Moisture"
-PAYLOAD = b"released"
+PAYLOAD = netcdf_bytes(*range(2003, 2027))
 
 
 def _project(tmp_path, name, variables, years, *, mode="auto"):

@@ -371,3 +371,12 @@ def test_years_read_through_compute_inputs_are_not_reported_missing(tmp_path):
     assert not errors
     assert len(warnings) == 1 and "for 2002" in warnings[0] and "2001" not in warnings[0]
     assert "no files holding all compute inputs (rain, snow)" in warnings[0]
+
+
+def test_reference_directory_keeps_sibling_streams_for_file_selection(tmp_path):
+    from openbench.config.adapter import _find_nc_dir
+
+    _touch(tmp_path / "a", "q_2002.nc")
+    _touch(tmp_path / "b", "q_alt_2001.nc", "q_alt_2002.nc")
+    _touch(tmp_path / "c", "q_2002.nc")
+    assert _find_nc_dir(str(tmp_path), str(tmp_path), None, "Year") == str(tmp_path)

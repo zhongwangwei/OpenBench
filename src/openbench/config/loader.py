@@ -1145,7 +1145,7 @@ def _validate_zenodo_concepts(entry, evaluation_lookup: dict[str, str], path: st
     doi_keys = {"concept_doi", "concept_dois"}
     permitted = doi_keys | {"manifest_dataset"}
     if fallback:
-        permitted.update({"grid_res", "annual_cache", "annual_prefix"})
+        permitted.update({"grid_res", "annual_cache", "annual_prefix", "last_month"})
     for variable, value in variables.items():
         if not isinstance(variable, str) or not variable.strip():
             raise ConfigError(f"{path}.variables keys must be variable names")
@@ -1193,6 +1193,15 @@ def _validate_zenodo_concepts(entry, evaluation_lookup: dict[str, str], path: st
             ):
                 raise ConfigError(f"{variable_path}.annual_prefix requires annual_cache and a plain filename prefix")
             normalized[variable]["annual_prefix"] = prefix
+        if "last_month" in value:
+            last = value["last_month"]
+            if (
+                not normalized[variable].get("annual_cache")
+                or not isinstance(last, str)
+                or re.fullmatch(r"[1-9][0-9]{3}-(0[1-9]|1[0-2])", last) is None
+            ):
+                raise ConfigError(f"{variable_path}.last_month requires annual_cache and a YYYY-MM date")
+            normalized[variable]["last_month"] = last
     canonical = _canonicalize_variable_mapping_keys(normalized, evaluation_lookup, path=f"{path}.variables")
     return ZenodoConcepts(canonical or {}, fallback=fallback)
 

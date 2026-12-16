@@ -621,6 +621,7 @@ IMERG_v7_LowRes:
       concept_doi: 10.5281/zenodo.24989852
       annual_cache: true
       annual_prefix: IMERG_monthly_0p25_
+      last_month: '2025-03'
 Johnson_etal_2022_LowRes:
   variables:
     Lake_Methane_Emission:

@@ -28,6 +28,10 @@ def test_root_guidance_stops_at_dataset_folders(tmp_path, monkeypatch):
     station = root / "Station/Heat/GEBA"
     for folder in (target, station, root / "Grid/LowRes/Composite/FLUXCOM", target.parent / ".cache"):
         folder.mkdir(parents=True)
+    (station / "station.nc").touch()
+    stations = root / "Station/Water/Streamflow"
+    for variant in ("Daily", "Monthly"):
+        (stations / variant).mkdir(parents=True)
     assert path_guidance.suggest_reference_root(tmp_path) == root
     assert path_guidance.suggest_reference_root(root) is None
     for wrong in (target, target.parent, root / "Grid/LowRes", root / "Grid", station, root / "Station"):
@@ -36,7 +40,12 @@ def test_root_guidance_stops_at_dataset_folders(tmp_path, monkeypatch):
     scandir = path_guidance.os.scandir
 
     def guarded(path):
-        assert Path(path) not in (target, station, root / "Grid/LowRes/Composite/FLUXCOM")
+        assert Path(path) not in (
+            target,
+            stations / "Daily",
+            stations / "Monthly",
+            root / "Grid/LowRes/Composite/FLUXCOM",
+        )
         return scandir(path)
 
     monkeypatch.setattr(path_guidance.os, "scandir", guarded)
@@ -44,7 +53,7 @@ def test_root_guidance_stops_at_dataset_folders(tmp_path, monkeypatch):
         "Grid/LowRes": 2,
         "Grid/MidRes": 0,
         "Grid/HigRes": 0,
-        "Station": 1,
+        "Station": 3,
     }
 
 

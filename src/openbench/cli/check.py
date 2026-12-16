@@ -388,7 +388,7 @@ def reference_data_findings(
     if not dataset_file and path != direct_path:
         warnings.append(f"Reference data path uses fallback: {path}")
     dataset_path = None
-    if dataset_file:
+    if dataset_file and matching is not None:
         from openbench.data.station_matcher import resolve_station_dataset, station_dataset_candidates
 
         dataset_path = resolve_station_dataset(root_path, dataset_file)
@@ -484,7 +484,13 @@ def data_file_findings(
     """Check the files runtime selects, including variable-aware compute fallback."""
     from openbench.cli._check_headers import check_fields, read_header, sample_paths
     from openbench.data.compute import compute_dependency_names, compute_inputs_known, compute_required_inputs
-    from openbench.data.file_lookup import mixed_branches, prefix_candidates, select_data_files, year_matches
+    from openbench.data.file_lookup import (
+        annual_cache_prefix,
+        mixed_branches,
+        prefix_candidates,
+        select_data_files,
+        year_matches,
+    )
 
     single = str(data_groupby).strip().lower() == "single"
     dependencies = compute_dependency_names(compute) if compute else []
@@ -523,9 +529,27 @@ def data_file_findings(
     sample_years = set(windows[:1] + windows[-1:])
     accepted = {name.lower() for name in candidates}
     uncertain = []
+    uncertain_branches = []
+    review_branches = (
+        mode == "quick"
+        and not dependencies
+        and candidates
+        and len(indexed) > 1
+        and not annual_cache_prefix(list(indexed))
+    )
+    branch_probes = 0
     for year in windows:
         named = None if year is None else {name: matches[year] for name, matches in indexed.items()}
         inspect = mode != "quick" or year in sample_years
+        if review_branches and not inspect and named and sum(bool(paths) for paths in named.values()) > 1:
+            # Filename order alone cannot tell which ordinary fallback preprocessing
+            # selects. Confirm a potential branch conflict before reporting it.
+            if any(len(paths) > 1 and mixed_branches(data_dir, {year: paths}) for paths in named.values()):
+                if branch_probes >= 3:
+                    uncertain_branches.append(year)
+                    continue
+                branch_probes += 1
+                inspect = True
         pool = inventory
         limited_pool = False
         if mode == "quick" and dependencies:
@@ -566,6 +590,11 @@ def data_file_findings(
         if used_compute:
             computed[year] = files
 
+    if uncertain_branches:
+        layout_warnings.append(
+            f"{kind} has multiple candidate folders for {_year_ranges(uncertain_branches)} in {data_dir}. "
+            "Use --deep to verify which files preprocessing selects."
+        )
     if uncertain:
         span = "the single-file layout" if single else _year_ranges(uncertain)
         layout_warnings.append(
@@ -672,9 +701,11 @@ def _naming_origin_hint(cfg, resolved_ref, var_map) -> str | None:
     if not changed:
         return None
     override = _source_override(cfg, resolved_ref.source_name) or _source_override(cfg, resolved_ref.resolved_name)
-    override_vars = override.get("variables") if isinstance(override.get("variables"), dict) else {}
+    override_vars = override.get("variables")
+    if not isinstance(override_vars, dict):
+        override_vars = {}
     var_override = next(
-        (value for key, value in override_vars.items() if str(key).lower() == str(resolved_ref.var_name).lower()), {}
+        (value for key, value in override_vars.items() if str(key).lower() == str(resolved_ref.var_name).lower()), None
     )
     fields = ", ".join(changed)
     if isinstance(var_override, dict) and any(field in var_override for field in changed):
@@ -875,6 +906,7 @@ def _effective_sim_values(entry, model_profile, var_name: str) -> dict[str, Any]
         "suffix": layout["suffix"],
         "prefix_fallback": layout["prefix_fallback"],
         "compute": layout["compute"],
+        "candidate_varnames": tuple(_simulation_candidate_names(layout)),
     }
 
 
@@ -1001,6 +1033,7 @@ def _simulation_findings(
         model_profile = registry.get_model(entry.model) if can_validate_model else None
         for var_name in cfg.evaluation.variables:
             values = _effective_sim_values(entry, model_profile, var_name)
+            values["required_years"] = probe_years[var_name]
             cache_key = (
                 str(entry.root_dir),
                 str(values["sub_dir"] or ""),
@@ -1008,7 +1041,9 @@ def _simulation_findings(
                 str(values["suffix"] or ""),
                 str(values["data_groupby"] or ""),
                 str(values["prefix_fallback"] or "") if mode else "",
-                bool(mode and values["compute"]),
+                (str(values["compute"]), values["candidate_varnames"], values["required_years"])
+                if mode and (values["compute"] or str(values["data_groupby"]).lower() == "single")
+                else None,
                 values["data_type"],
             )
             if cache_key not in year_cache:
@@ -1149,7 +1184,7 @@ def data_file_errors(cfg, resolved, registry, *, reference_info: list[str] | Non
     The reference and simulation lookups are the ones check and preprocessing
     use, so a dry run no longer accepts a configuration whose files are missing.
     """
-    errors = []
+    errors: list[str] = []
     downloads: dict[Path, ZenodoFile] = {}
     for r in resolved or []:
         if getattr(r, "status", "ok") != "ok":
@@ -1189,9 +1224,17 @@ def _reference_input_findings(cfg, resolved_ref, registry, downloads, *, mode=No
     if manifest is not None:
         layout = _effective_reference(cfg, resolved_ref)
         annual = isinstance(manifest, dict)
-        targets, errors = reference_download_plan(
-            cfg, resolved_ref, layout, registry, inventory=_file_inventory(layout[3]) if annual else None
-        )
+        try:
+            targets, errors = reference_download_plan(
+                cfg,
+                resolved_ref,
+                layout,
+                registry,
+                inventory=_file_inventory(layout[3]) if annual else None,
+                verify_existing=mode == "deep",
+            )
+        except DataProcessingError as exc:
+            return [str(exc)], [], info
         for source, path in targets:
             try:
                 if register_download(downloads, source, path):
@@ -1228,7 +1271,8 @@ def _format_optional_list(value: Any) -> str:
 @click.option(
     "--deep",
     is_flag=True,
-    help="Inspect all selected grid headers, compute inputs and simulation time axes. Default checks sample headers.",
+    help="Inspect all selected grid headers, compute inputs and simulation time axes. "
+    "Verify existing Zenodo files against their declared checksums.",
 )
 @click.option(
     "--comparison-only",
@@ -1268,7 +1312,7 @@ def check(config, comparison_only=False, strict_reference=False, variables=(), d
     click.secho("Config validation:", bold=True)
     if not (comparison_only or cfg.project.only_drawing):
         if deep:
-            click.echo("  Deep check · all selected grid file headers and simulation time axes")
+            click.echo("  Deep check · all selected grid file headers, simulation time axes and Zenodo checksums")
         else:
             click.echo("  Quick check · all required years by filename, sampled headers. Use --deep for full checks.")
     click.secho("  ✓ YAML syntax valid", fg="green")

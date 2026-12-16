@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 import os
+from dataclasses import replace
 from pathlib import Path
 
 from openbench.config.adapter import UNRESOLVED_ENV_RE
 from openbench.config.reference_coverage import probe_years
-from openbench.config.zenodo import missing_catalog_inputs, supports_catalog_download
+from openbench.config.schema import ZenodoFile
+from openbench.config.zenodo import _catalog_grid_matches, missing_catalog_inputs, supports_catalog_download
 from openbench.data.coordinates import NC_SUFFIXES
-from openbench.data.file_lookup import prefix_candidates, single_file_paths, year_matches
-from openbench.data.registry.schema import reference_grid_res, reference_years
+from openbench.data.file_lookup import prefix_candidates, single_file_paths, year_file_paths, year_matches
+from openbench.data.registry.schema import reference_years
 from openbench.util.exceptions import DataProcessingError
 from openbench.util.names import canonical_variable_name, get_mapping_value_case_insensitive
 
@@ -40,16 +42,34 @@ def _folders(path: Path):
         return
 
 
+def _station_candidates(path: Path) -> int:
+    """A station variable can contain datasets or be a direct collection of NC files."""
+    count = 0
+    try:
+        with os.scandir(path) as entries:
+            for entry in entries:
+                if entry.name.startswith("."):
+                    continue
+                if entry.name.endswith(NC_SUFFIXES) and entry.is_file():
+                    return 1
+                if entry.is_dir():
+                    count += 1
+    except OSError:
+        return 0
+    return count
+
+
 def reference_overview(path: Path) -> dict[str, int]:
-    """Count candidate folders at the standard depths, never entering datasets."""
+    """Estimate dataset counts without opening files or walking station collections."""
     counts = dict.fromkeys(_SCOPES, 0)
     for scope in _SCOPES:
         for category in _folders(path / scope):
             if scope == "Station" and category.name in {"metadata", "station_lists"}:
                 continue
             for item in _folders(category):
-                # Stations and multi-variable products sit directly under the category.
-                if scope == "Station" or category.name == "Composite":
+                if scope == "Station":
+                    counts[scope] += _station_candidates(item)
+                elif category.name == "Composite":
                     counts[scope] += 1
                 else:
                     counts[scope] += sum(1 for _ in _folders(item))
@@ -77,7 +97,7 @@ def _preview_files(directory: str) -> list[str] | None:
     return files
 
 
-def reference_availability(ref_ds, var_map, years: tuple[int, int], options, cache: dict) -> str:
+def reference_availability(ref_ds, var_map, years: tuple[int, int], options, cache: dict, *, pinned=None) -> str:
     """Estimate local coverage. Zenodo denotes catalog support, not a live lookup."""
     root = str(getattr(ref_ds, "root_dir", "") or "")
     if not root or var_map is None or UNRESOLVED_ENV_RE.search(root):
@@ -101,23 +121,47 @@ def reference_availability(ref_ds, var_map, years: tuple[int, int], options, cac
         return "Unknown" if Path(directory).is_dir() else "Unavailable"
     grouping = str(getattr(ref_ds, "data_groupby", "")).lower()
     if grouping == "single":
-        for prefix in prefix_candidates(var_map.prefix or "", var_map.prefix_fallback):
-            if any(Path(p).is_file() for p in single_file_paths(directory, prefix, var_map.suffix or "")):
+        prefixes = prefix_candidates(var_map.prefix or "", var_map.prefix_fallback)
+        suffix = var_map.suffix or ""
+        for prefix in prefixes:
+            if any(Path(p).is_file() for p in single_file_paths(directory, prefix, suffix)):
                 return "Local"
+        if isinstance(pinned, ZenodoFile) and ref_ds.data_type == "grid":
+            supported = any(pinned.filename == f"{prefix}{suffix}{ext}" for prefix in prefixes for ext in NC_SUFFIXES)
     if directory not in cache:
         cache[directory] = _preview_files(directory)
     inventory = cache[directory]
     if inventory is None:
         return "Unknown"
-    if supported:
+    annual = isinstance(pinned, dict) and grouping == "year" and ref_ds.data_type == "grid"
+    if supported or annual:
         try:
-            gaps = missing_catalog_inputs(ref_ds, var_map, root, directory, options, requested, inventory=inventory)
+            gaps = missing_catalog_inputs(
+                ref_ds, var_map, root, directory, options or {}, requested, inventory=inventory
+            )
         except DataProcessingError:
             return "Unknown"
         if grouping == "single":
             return "Zenodo" if gaps else "Unknown"
         if not gaps and not inventory:
             return "Unknown"
+        if annual:
+            prefixes = prefix_candidates(var_map.prefix or "", var_map.prefix_fallback)
+            supported = all(
+                year is not None
+                and year in pinned
+                and any(
+                    year_file_paths(
+                        directory,
+                        prefix,
+                        year,
+                        var_map.suffix or "",
+                        inventory=[os.path.join(directory, pinned[year].filename)],
+                    )
+                    for prefix in prefixes
+                )
+                for year in gaps
+            )
         missing = len(gaps)
     elif grouping == "single" or not inventory:
         return "Unavailable"
@@ -141,16 +185,19 @@ def reference_binding(ref, variable, catalog):
     if mapping is None and logical != variable:
         mapping = get_mapping_value_case_insensitive(mappings, variable)
     entry = catalog.get(ref.name) if catalog else None
-    options = get_mapping_value_case_insensitive(entry.variables, logical) if entry else None
+    options = get_mapping_value_case_insensitive(getattr(entry, "variables", {}), logical)
     return mapping, options
 
 
-def reference_statuses(registry, variables, years, *, data_root="", overrides=None) -> dict[str, dict[str, str]]:
+def reference_statuses(
+    registry, variables, years, *, data_root="", overrides=None, zenodo=None
+) -> dict[str, dict[str, str]]:
     """Preview only the requested bindings, sharing one listing per directory."""
     from openbench.config.adapter import _apply_reference_override
-    from openbench.config.loader import load_zenodo_catalog
+    from openbench.config.loader import _validate_zenodo_files, load_zenodo_catalog
 
-    catalog = load_zenodo_catalog()
+    custom = isinstance(zenodo, dict)
+    catalog = _validate_zenodo_files(zenodo, {}) if custom else load_zenodo_catalog()
     cache: dict[str, list[str] | None] = {}
     result = {}
     for variable in variables:
@@ -164,12 +211,13 @@ def reference_statuses(registry, variables, years, *, data_root="", overrides=No
             if data_root and not override.get("root_dir"):
                 if override.get("data_type", ref.data_type) != "stn" or not ref.root_dir:
                     override = {**override, "root_dir": data_root}
-            # As in _needs_catalog_download, an explicit dataset grid takes
-            # precedence over the registry's variable-specific spacing.
-            if options and "grid_res" in override:
-                if override["grid_res"] != options.get("grid_res", reference_grid_res(ref, mapping)):
-                    options = None
+            # Resolve the variable grid before overrides, just like resolve_reference.
+            if options and not custom and getattr(mapping, "grid_res", None) is not None:
+                ref = replace(ref, grid_res=mapping.grid_res)
             source, mapping = _apply_reference_override(ref, mapping, logical, override)
-            statuses[ref.name] = reference_availability(source, mapping, years, options, cache)
+            if options and not custom and not _catalog_grid_matches(ref, source, mapping, options):
+                options = None
+            pinned = catalog.get(ref.name) if custom else None
+            statuses[ref.name] = reference_availability(source, mapping, years, options, cache, pinned=pinned)
         result[variable] = statuses
     return result

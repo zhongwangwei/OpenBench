@@ -249,3 +249,155 @@ def test_cross_drive_diagnostic_shows_the_full_path(monkeypatch, unreadable, com
         pending=set(),
     )
     assert len(errors) == 1 and path in errors[0]
+
+
+@pytest.mark.parametrize("duplicate_selected", [False, True])
+def test_quick_confirms_prefix_selection_before_rejecting_duplicate_year(tmp_path, duplicate_selected):
+    from openbench.data.file_lookup import select_data_files
+
+    for year in (2001, 2002, 2003):
+        _write(tmp_path / "b" / f"q_alt_{year}.nc", "other" if year == 2002 and duplicate_selected else "ro")
+    for folder in ("a", "c"):
+        _write(tmp_path / folder / "q_2002.nc", "ro" if duplicate_selected else "other")
+    options = {"prefix_fallback": ["_alt_"], "candidate_varnames": ["ro"]}
+    files, _ = select_data_files(str(tmp_path), "q_", "", 2002, **options)
+    assert len(files) == (2 if duplicate_selected else 1)
+    for mode in ("quick", "deep"):
+        errors, warnings = data_file_findings(
+            "Reference",
+            str(tmp_path),
+            prefix="q_",
+            suffix="",
+            data_groupby="Year",
+            years=[2001, 2002, 2003],
+            mode=mode,
+            **options,
+        )
+        assert not warnings
+        assert bool(errors) == duplicate_selected
+        if errors:
+            assert "same names" in errors[0] and "2002" in errors[0]
+
+
+@pytest.mark.parametrize("mode", ["quick", "deep"])
+def test_standard_name_uses_primary_variable_units(tmp_path, mode):
+    from openbench.cli._check_headers import declared_units
+
+    _write(tmp_path / "q_2001.nc", "Net_Ecosystem_Exchange", units="g m-2 s-1")
+    errors, warnings = data_file_findings(
+        "Simulation",
+        str(tmp_path),
+        prefix="q_",
+        suffix="",
+        data_groupby="Year",
+        years=[2001],
+        candidate_varnames=["NEE"],
+        standard_varname="Net_Ecosystem_Exchange",
+        mode=mode,
+        units=declared_units(_var("NEE", varunit="mumolco2 m-2 s-1")),
+    )
+    assert not errors
+    assert len(warnings) == 1 and "differ from varunit 'mumolco2 m-2 s-1'" in warnings[0]
+
+
+@pytest.mark.parametrize(
+    "values,units,calendar,expect_error",
+    [
+        ([0, 1, 3], "days since 2001-01-01", "standard", False),
+        ([0, 24, 72], "hours since 2001-01-01", "gregorian", False),
+        ([24, 48, 96], "hours since 2000-12-31", "standard", False),
+        ([0, 1, 3], "days since 2001-01-01", "360_day", True),
+        ([0, 2, 3], "days since 2001-01-01", "standard", True),
+        ([4, 5, 6], "days since 2001-01-01", "standard", True),
+    ],
+)
+def test_deep_distinguishes_complementary_year_fields_from_time_shards(tmp_path, values, units, calendar, expect_error):
+    for part, field, times in [(1, "ro", [0, 1, 3]), (2, "aux", values)]:
+        with netCDF4.Dataset(tmp_path / f"q_2001_{part:02}.nc", "w") as nc:
+            nc.createDimension("time", len(times))
+            axis = nc.createVariable("time", "i4", ("time",))
+            axis.units = "days since 2001-01-01" if part == 1 else units
+            axis.calendar = "standard" if part == 1 else calendar
+            axis[:] = times
+            nc.createVariable(field, "f4", ("time",))
+    errors, _ = data_file_findings(
+        "Reference",
+        str(tmp_path),
+        prefix="q_",
+        suffix="",
+        data_groupby="Year",
+        years=[2001],
+        candidate_varnames=["ro"],
+        mode="deep",
+    )
+    assert bool(errors) == expect_error
+    if errors:
+        assert "q_2001_02.nc" in errors[0]
+
+
+def test_deep_single_checks_only_the_selected_file(tmp_path):
+    _write(tmp_path / "q.nc", "ro")
+    _write(tmp_path / "q.nc4", "other")
+    assert data_file_findings(
+        "Reference",
+        str(tmp_path),
+        prefix="q",
+        suffix="",
+        data_groupby="Single",
+        years=[2001],
+        candidate_varnames=["ro"],
+        mode="deep",
+    ) == ([], [])
+
+
+def test_check_accepts_unselected_duplicate_reference_branches(tmp_path, monkeypatch):
+    reference = tmp_path / "ref"
+    for year in range(2001, 2004):
+        _write(reference / "b" / f"q_alt_{year}.nc", "ro")
+        _write(tmp_path / "sim" / f"{year}.nc", "ro")
+    for branch in ("a", "c"):
+        _write(reference / branch / "q_2002.nc", "other")
+    mapping = _var()
+    mapping.prefix = "q_"
+    mapping.prefix_fallback = ["_alt_"]
+    ref = _ref("DemoRef", str(reference), var_map=mapping)
+    model = _model(variables={"Runoff": _var()})
+    _install_registry(monkeypatch, _Registry({"DemoRef": ref}, {"KnownModel": model}))
+    path = _write_config(tmp_path, _base_config(tmp_path, project={"years": [2001, 2003]}))
+    for flags in ((), ("--deep",)):
+        result = _check(path, *flags)
+        assert result.exit_code == 0, result.output
+        assert "Config valid" in result.output and "same names" not in result.output
+
+
+def test_quick_limits_ambiguous_fallback_probes(tmp_path, monkeypatch):
+    from openbench.cli._check_headers import header_cache
+
+    years = list(range(2000, 2020))
+    for year in years:
+        _write(tmp_path / "b" / f"q_alt_{year}.nc", "ro")
+        for branch in ("a", "c"):
+            _write(tmp_path / branch / f"q_{year}.nc", "other")
+
+    original = netCDF4.Dataset
+    opens = []
+
+    def observed(name, *args, **kwargs):
+        opens.append(name)
+        return original(name, *args, **kwargs)
+
+    monkeypatch.setattr(netCDF4, "Dataset", observed)
+    with header_cache():
+        errors, warnings = data_file_findings(
+            "Reference",
+            str(tmp_path),
+            prefix="q_",
+            suffix="",
+            data_groupby="Year",
+            years=years,
+            candidate_varnames=["ro"],
+            prefix_fallback=["_alt_"],
+            mode="quick",
+        )
+    assert not errors and any("--deep" in warning for warning in warnings)
+    assert len(opens) <= 5

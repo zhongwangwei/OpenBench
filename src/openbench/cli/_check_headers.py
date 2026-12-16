@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -77,6 +78,57 @@ def _display_path(path: str, data_dir: str) -> str:
         return str(path)
 
 
+def _time_axis_key(path):
+    """Compare only ambiguous Year files, including interior timestamps, in bounded memory."""
+    import netCDF4
+    import numpy as np
+
+    try:
+        with netCDF4.Dataset(path, "r") as dataset:
+            axis = dataset.variables.get("time")
+            if axis is None:
+                # xarray aligns dimensions without coordinates by position.
+                dimension = dataset.dimensions.get("time")
+                return ("unlabelled", len(dimension)) if dimension is not None else ("static",)
+            if axis.ndim != 1 or not axis.size:
+                return None
+            units = str(getattr(axis, "units", ""))
+            calendar = str(getattr(axis, "calendar", "standard"))
+            cf_time = "since" in units.lower().split()
+            epoch = "microseconds since 1970-01-01"
+            digest = hashlib.sha256()
+            for start in range(0, axis.size, 65536):
+                block = axis[start : start + 65536]
+                if np.ma.is_masked(block) or not np.isfinite(block).all():
+                    return None
+                if cf_time:
+                    # Compare decoded instants, independent of the CF unit and reference date.
+                    dates = netCDF4.num2date(block, units=units, calendar=calendar)
+                    calendar = dates[0].calendar  # cftime canonicalizes aliases such as gregorian.
+                    block = netCDF4.date2num(dates, units=epoch, calendar=calendar)
+                digest.update(np.asarray(block, dtype="i8" if cf_time else "f8").tobytes())
+            return (epoch if cf_time else units, calendar, digest.digest())
+    except (OSError, RuntimeError, ValueError, TypeError, OverflowError):
+        return None
+
+
+def _missing_year_fields(selected, names_by_file):
+    """A complementary field can coexist with the target, but cannot fill a gap in time."""
+    for files in selected.values():
+        missing = [path for path in files if path in names_by_file and not names_by_file[path]]
+        if not missing:
+            continue
+        available = [path for path in files if names_by_file.get(path)]
+        if not available:
+            yield from missing
+            continue
+        covered = {_time_axis_key(path) for path in available}
+        for path in missing:
+            key = _time_axis_key(path)
+            if key is None or (key != ("static",) and key not in covered):
+                yield path
+
+
 def check_fields(
     kind, data_dir, grouping, selected, *, mode, compute, dependencies, fallback_order, standard, units, pending
 ):
@@ -120,6 +172,8 @@ def check_fields(
         if not target or target in inputs or (compute and inputs and inputs <= header.units.keys()):
             continue
         actual, declared = header.units[target], units.get(target)
+        if declared is None and target == standard.lower():
+            declared = units.get(targets[0])
         key = (actual, declared)
         if actual and declared and key not in seen_units:
             seen_units.add(key)
@@ -132,7 +186,10 @@ def check_fields(
 
     if not compute:
         if targets:
-            missing = [_display_path(p, data_dir) for p, fields in names_by_file.items() if not fields]
+            if mode == "deep" and str(grouping).strip().lower() == "year":
+                missing = [_display_path(p, data_dir) for p in _missing_year_fields(selected, names_by_file)]
+            else:
+                missing = [_display_path(p, data_dir) for p, fields in names_by_file.items() if not fields]
             if missing:
                 message = f"{kind} expected one of {', '.join(targets)} in {data_dir}: {_examples(missing)}"
                 (errors if mode == "deep" else warnings).append(message)

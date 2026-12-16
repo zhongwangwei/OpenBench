@@ -151,6 +151,7 @@ class ZenodoConceptOptions(TypedDict, total=False):
     grid_res: float
     annual_cache: bool
     annual_prefix: str
+    last_month: str
 
 
 @dataclass(frozen=True)

@@ -16,6 +16,7 @@ from click.testing import CliRunner
 
 from openbench import __version__
 from openbench.cli.main import cli
+from tests.zenodo_samples import netcdf_bytes
 
 runner = CliRunner()
 FIXTURES = Path(__file__).parent / "test_config" / "fixtures"
@@ -202,7 +203,12 @@ def test_zenodo_reference_preflight_and_run(tmp_path, monkeypatch):
     data = yaml.safe_load(config.read_text(encoding="utf-8"))
     data["project"].update(years=[2016, 2016], tim_res="Month", output_dir=str(tmp_path / "output"))
     data["evaluation"]["variables"] = ["Surface_Soil_Moisture"]
-    source = {"record_id": 1234, "filename": "SMAPL3_05deg_monthly_2016.nc", "size": 1, "sha256": "a" * 64}
+    source = {
+        "record_id": 1234,
+        "filename": "SMAPL3_05deg_monthly_2016.nc",
+        "size": 1,
+        "sha256": sha256(b"x").hexdigest(),
+    }
     root = tmp_path / "ref"
     data["reference"] = {
         "data_root": str(root),
@@ -286,7 +292,7 @@ def test_zenodo_catalog_downloads_missing_year_and_uses_local_files_offline(tmp_
     existing = directory / "Rnmm1996.nc"
     existing.write_bytes(b"existing local reference")
     missing = directory / "Rnmm1997.nc"
-    remote = b"published reference"
+    remote = netcdf_bytes(1997)
     lookups, downloads = [], []
 
     def resolve(concept_doi):
@@ -436,7 +442,7 @@ def test_zenodo_catalog_fills_partial_year_without_combining_overlapping_files(
     for path in [*complete, *incomplete]:
         path.write_bytes(b"native")
     archive = directory / f"{prefix}zenodo_{end}{suffix}.nc"
-    content = b"published year"
+    content = netcdf_bytes(end)
     calls = []
 
     def resolve(doi):
@@ -727,14 +733,28 @@ def test_check_modes_preview_zenodo_without_opening_pending_files(annual_smap_co
 
 @pytest.mark.parametrize("has_local_year", [True, False], ids=["existing-year", "missing-root"])
 def test_zenodo_annual_downloads_only_missing_requested_year(annual_smap_config, monkeypatch, has_local_year):
+    from openbench.cli.cache import _format_bytes
     from openbench.data import zenodo
     from openbench.runner import local
 
     config, ref_dir = annual_smap_config
     first = ref_dir / "SMAPL3_05deg_monthly_2017.nc"
     second = ref_dir / "SMAPL3_05deg_monthly_2018.nc"
+
+    # The configured hashes are binding even on the second offline run.
+    data = yaml.safe_load(config.read_text())
+    published = {}
+    for path, year in ((first, 2017), (second, 2018)):
+        sample = config.parent / "published" / path.name
+        _write_smap_year(sample, year)
+        payload = published[path] = sample.read_bytes()
+        data["reference"]["zenodo"]["SMAPL3_LowRes"]["years"][year].update(
+            size=len(payload), sha256=sha256(payload).hexdigest()
+        )
+    config.write_text(yaml.safe_dump(data))
     if has_local_year:
-        _write_smap_year(first, 2017)
+        first.parent.mkdir(parents=True)
+        first.write_bytes(published[first])
     existing_mtime = first.stat().st_mtime_ns if has_local_year else None
     expected = [second] if has_local_year else [first, second]
     downloaded = []
@@ -743,7 +763,8 @@ def test_zenodo_annual_downloads_only_missing_requested_year(annual_smap_config,
         downloaded.append(path)
         assert artifact.record_id == 1234
         assert artifact.filename == path.name and path in expected
-        _write_smap_year(path, int(path.stem[-4:]))
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(published[path])
         return True
 
     def fake_evaluation(*args, **kwargs):
@@ -757,7 +778,8 @@ def test_zenodo_annual_downloads_only_missing_requested_year(annual_smap_config,
         result = runner.invoke(cli, [command, str(config), *flags])
         assert result.exit_code == 0, result.output
         assert second.name in result.output
-        summary = "1 file, 1 B" if has_local_year else "2 files, 2 B"
+        count = "1 file" if has_local_year else "2 files"
+        summary = f"{count}, {_format_bytes(sum(len(published[p]) for p in expected))}"
         assert f"Zenodo download: {summary}" in result.output
         assert (first.name in result.output) is (not has_local_year)
         for year in (2016, 2019):
@@ -774,6 +796,26 @@ def test_zenodo_annual_downloads_only_missing_requested_year(annual_smap_config,
     assert set(ref_dir.iterdir()) == {first, second}
 
 
+def test_pinned_local_file_checked_by_deep_check_and_run(annual_smap_config, monkeypatch):
+    from openbench.data import zenodo
+
+    config, ref_dir = annual_smap_config
+    ref_dir.mkdir(parents=True)
+    path = ref_dir / "SMAPL3_05deg_monthly_2017.nc"
+    path.write_bytes(b"x")
+    monkeypatch.setattr(zenodo, "download_missing_file", lambda *_: pytest.fail("unexpected transfer"))
+    for command in (["check", str(config)], ["run", str(config), "--dry-run"]):
+        result = runner.invoke(cli, command)
+        assert result.exit_code == 0, result.output
+    for command in (["check", str(config), "--deep"], ["run", str(config)], ["run", str(config), "--resume"]):
+        result = runner.invoke(cli, command)
+        assert result.exit_code == 1 and "differs from Zenodo record 1234" in result.output, result.output
+    path.write_bytes(b"wrong size")
+    for command in (["check", str(config)], ["run", str(config), "--dry-run"]):
+        result = runner.invoke(cli, command)
+        assert result.exit_code == 1 and "differs from Zenodo record 1234 in size" in result.output, result.output
+
+
 def test_zenodo_annual_reports_missing_manifest_year(annual_smap_config, monkeypatch):
     from openbench.data import zenodo
     from openbench.runner import local
@@ -782,6 +824,10 @@ def test_zenodo_annual_reports_missing_manifest_year(annual_smap_config, monkeyp
     _write_smap_year(ref_dir / "SMAPL3_05deg_monthly_2017.nc", 2017)
     data = yaml.safe_load(config.read_text(encoding="utf-8"))
     data["project"]["years"] = [2017, 2019]
+    payload = (ref_dir / "SMAPL3_05deg_monthly_2017.nc").read_bytes()
+    data["reference"]["zenodo"]["SMAPL3_LowRes"]["years"][2017].update(
+        size=len(payload), sha256=sha256(payload).hexdigest()
+    )
     del data["reference"]["zenodo"]["SMAPL3_LowRes"]["years"][2019]
     config.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
     called = []
@@ -827,6 +873,8 @@ def test_zenodo_shared_destination_preflight_matches_run(annual_smap_config, mon
 
     def download(source, destination):
         downloads.append(destination)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_bytes(netcdf_bytes(2018))
         return True
 
     monkeypatch.setattr(zenodo, "download_missing_file", download)
@@ -923,20 +971,21 @@ def test_zenodo_whole_period_files_use_one_doi_and_keep_resume_version(tmp_path,
     }
     (tmp_path / "sim" / "CoLM2024" / "2025.nc").touch()
     config.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
+    content = {var: netcdf_bytes(*range(2000, 2026), label=var) for var in variables}
     manifest = {
         "dataset": dataset,
         "files": {
             var: {
                 "filename": filename,
-                "size": len(var),
-                "sha256": sha256(var.encode()).hexdigest(),
+                "size": len(content[var]),
+                "sha256": sha256(content[var]).hexdigest(),
                 "coverage": [2000, 2025],
             }
             for var, filename in variables.items()
         },
     }
     destinations = {
-        root / "Heat" / var / "CERES_EBAF_Ed4.2" / filename: var.encode() for var, filename in variables.items()
+        root / "Heat" / var / "CERES_EBAF_Ed4.2" / filename: content[var] for var, filename in variables.items()
     }
     objects = {path.name: contents for path, contents in destinations.items()}
     if split:
@@ -1046,7 +1095,10 @@ def test_zenodo_shared_record_selects_the_same_variable_from_distinct_datasets(t
     models = ["GCP-ELM-CRU", "GCP-ELM-GSWP3"]
     sources = [f"{model}_LowRes" for model in models]
     alias = "GCP-ELM-GSWP3_Archive"
-    destinations = {root / "Bio" / variable / model / f"{model}_FCH4.nc": model.encode() for model in models}
+    destinations = {
+        root / "Bio" / variable / model / f"{model}_FCH4.nc": netcdf_bytes(*range(2000, 2020), label=model)
+        for model in models
+    }
     files = {
         path.name: {
             "filename": path.name,
