@@ -9,6 +9,7 @@ import pandas as pd
 import xarray as xr
 from joblib import Parallel, delayed
 
+from openbench.core._overall_diagnostics import NAMES, optional_diagnostics, prepare_diagnostics, write_diagnostics
 from openbench.data._system_resources import effective_cpu_count, get_system_resources
 from openbench.data.station_missing import StationDataUnavailable
 from openbench.data.time_utils import align_station_times, normalize_station_time
@@ -310,7 +311,16 @@ class Evaluation_grid(metrics, scores):
                 logging.error(f"No such metric: {metric}; skipping")
 
     def process_score(self, score, s, o, vkey=""):
-        pb = getattr(self, score)(s, o)
+        diagnostics = None
+        if score == "Overall_Score":
+            pb, components = self._overall_score_details(s, o)
+            with optional_diagnostics(self):
+                paired_s, paired_o = xr.align(s, o, join="inner")
+                paired = (np.isfinite(paired_s) & np.isfinite(paired_o)).any("time")
+                diagnostics = prepare_diagnostics([a for a, _ in components], pb, paired)
+                pb = diagnostics.Overall_Score
+        else:
+            pb = getattr(self, score)(s, o)
         pb_da = _grid_output_array(pb, o, score)
         # ponytail: compute before HDF5 write; lazy source reads inside to_netcdf can hang on Windows/netCDF4.
         pb_da = pb_da.load()
@@ -332,6 +342,10 @@ class Evaluation_grid(metrics, scores):
             os.makedirs(os.path.dirname(output_path), exist_ok=True)
             _write_netcdf_atomic(pb_da, output_path)
             logging.info(f"Saved score {score} to {output_path}")
+
+        if diagnostics is not None:
+            with optional_diagnostics(self):
+                write_diagnostics(self, diagnostics, vkey=vkey)
 
     def make_Evaluation(self, **kwargs):
         ref_ds = None
@@ -739,6 +753,10 @@ class Evaluation_stn(metrics, scores):
                         continue
                     if score == "Overall_Score":
                         components = self._overall_nonspatial_components(s, o)
+                        row["_overall_components"] = [
+                            _station_scalar_value(component.values, label=name, station_id=station_id)
+                            for name, (component, _) in zip(NAMES, components)
+                        ]
                         pb, numerator, denominator = self._weighted_score_components(components)
                         row["_overall_nonspatial_numerator"] = _station_scalar_value(
                             numerator.values,
@@ -866,6 +884,9 @@ class Evaluation_stn(metrics, scores):
                 raise RuntimeError(
                     f"Station evaluation produced no valid station results ({len(skipped)}/{len(results)} skipped)"
                 )
+            # Never join diagnostic fields into user-supplied station metadata.
+            station_components = [result.pop("_overall_components", None) for result in results]
+            diagnostics = None
             station_list = pd.concat(
                 [
                     station_list.iloc[valid_indices].reset_index(drop=True),
@@ -875,6 +896,7 @@ class Evaluation_stn(metrics, scores):
             )
             score_names = getattr(self, "scores", []) or []
             uses_station_network = "nSpatialScore" in score_names or "Overall_Score" in score_names
+            overall_without_temporal_support = False
             internal_columns = [
                 "_station_sim_mean",
                 "_station_ref_mean",
@@ -917,6 +939,8 @@ class Evaluation_stn(metrics, scores):
                     denominator = pd.to_numeric(
                         station_list["_overall_nonspatial_denominator"], errors="coerce"
                     ).to_numpy(dtype=float)
+                    has_nonspatial = np.isfinite(denominator) & (denominator > 0)
+                    overall_without_temporal_support = not has_nonspatial.any()
                     if np.isfinite(spatial_value):
                         numerator = numerator + spatial_value
                         denominator = denominator + 1.0
@@ -924,8 +948,23 @@ class Evaluation_stn(metrics, scores):
                         numerator,
                         denominator,
                         out=np.full(numerator.shape, np.nan, dtype=float),
-                        where=np.isfinite(numerator) & np.isfinite(denominator) & (denominator > 0),
+                        where=has_nonspatial & np.isfinite(numerator) & np.isfinite(denominator) & (denominator > 0),
                     )
+
+                    with optional_diagnostics(self):
+                        # Retain unavailable stations in diagnostics only, in their original order.
+                        fields = np.full((len(results), len(NAMES)), np.nan)
+                        fields[valid_indices, :-1] = [station_components[i] for i in valid_indices]
+                        fields[valid_indices, -1] = spatial_value
+                        overall = np.full(len(results), np.nan)
+                        overall[valid_indices] = station_list["Overall_Score"]
+                        paired = np.zeros(len(results), dtype=bool)
+                        paired[valid_indices] = finite
+                        diagnostics = prepare_diagnostics(
+                            [xr.DataArray(column, dims="station") for column in fields.T],
+                            xr.DataArray(overall, dims="station"),
+                            xr.DataArray(paired, dims="station"),
+                        )
 
             station_list = station_list.drop(columns=internal_columns, errors="ignore")
             requested_columns = list((getattr(self, "metrics", None) or []) + (getattr(self, "scores", None) or []))
@@ -939,7 +978,10 @@ class Evaluation_stn(metrics, scores):
             )
             numeric_results = station_list[requested_columns].apply(pd.to_numeric, errors="coerce")
             empty_columns = [
-                col for col in requested_columns if not np.isfinite(numeric_results[col].to_numpy(dtype=float)).any()
+                col
+                for col in requested_columns
+                if not np.isfinite(numeric_results[col].to_numpy(dtype=float)).any()
+                and not (col == "Overall_Score" and overall_without_temporal_support)
             ]
             if empty_columns:
                 raise RuntimeError(
@@ -1001,6 +1043,9 @@ class Evaluation_stn(metrics, scores):
                         suffix=".tmp.csv",
                     )
 
+            if diagnostics is not None:
+                with optional_diagnostics(self):
+                    write_diagnostics(self, diagnostics, stations=station_status["ID"])
             make_plot_index_stn(self)
             if skipped:
                 logging.warning(

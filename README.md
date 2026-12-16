@@ -520,6 +520,17 @@ sign-changing anomaly or flux series whose positive and negative values cancel.
 `nSpatialScore`, `nSeasonalityScore`, `index_agreement`, and the combined
 `Overall_Score` that drives portrait plots and rankings.
 
+Overall_Score requires at least one finite local score from bias, RMSE, phase
+or interannual variability. A spatial score alone leaves the overall result
+as NaN, even when nSpatialScore is available separately. OpenBench gives RMSE
+twice the weight of each other component and renormalizes the available weights.
+
+When you request Overall_Score, look under diagnostics/overall_score/ in the
+case directory for summary.json and per-location component validity masks
+(NetCDF for grids, CSV for stations). Counts include unpaired locations.
+Repeated runs keep earlier reports in separate directories. If writing a
+report fails, OpenBench logs a warning and keeps the saved scores.
+
 Beyond metrics/scores, the `statistics` block exposes **17 analysis modules**
 (correlation, ANOVA, Mann–Kendall trend, three-cornered hat, Hellinger distance,
 partial least squares, false discovery rate, …).
