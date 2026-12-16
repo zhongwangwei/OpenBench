@@ -15,6 +15,8 @@ from typing import Callable
 class Header:
     units: dict[str, str]
     years: tuple[int, int] | None
+    timed: frozenset[str] = frozenset()
+    endpoints: tuple = ()
 
 
 def _read_header(path: str, mode: str) -> Header | None:
@@ -28,7 +30,10 @@ def _read_header(path: str, mode: str) -> Header | None:
                 name.lower(): str(getattr(field, "units", "") or getattr(field, "unit", "") or "")
                 for name, field in nc.variables.items()
             }
-            return Header(units, time_years(nc, deep=mode == "deep"))
+            timed = frozenset(name.lower() for name, field in nc.variables.items() if "time" in field.dimensions)
+            endpoints: list = []
+            years = time_years(nc, deep=mode == "deep", endpoints=endpoints if mode == "quick" else None)
+            return Header(units, years, timed, tuple(endpoints))
     except (OSError, RuntimeError, ValueError, TypeError, OverflowError):
         return None
 
@@ -129,8 +134,57 @@ def _missing_year_fields(selected, names_by_file):
                 yield path
 
 
+def _compute_time_issue(paths, headers, required, years, mode):
+    """Only split operands need a second pass over their coordinates in deep mode."""
+    from openbench.data.time_coverage import ComputeTimeCoverage
+
+    if len(paths) < 2 or len(required) < 2:
+        return None
+    timed_inputs = [headers[path].timed & required for path in paths]
+    if len(set().union(*timed_inputs)) < 2 or all(names == timed_inputs[0] for names in timed_inputs):
+        return None
+    import netCDF4
+    import xarray as xr
+
+    coverage = ComputeTimeCoverage(required, years)
+    for path, timed in zip(paths, timed_inputs):
+        header = headers[path]
+        if not timed or mode == "quick":
+            index = xr.CFTimeIndex(header.endpoints) if header.endpoints else None
+            coverage.add(header.units.keys(), header.timed, index)
+            continue
+        try:
+            with netCDF4.Dataset(path) as nc:
+                time = nc.variables.get("time")
+                if time is None or time.ndim != 1:
+                    coverage.add(header.units.keys(), header.timed, None)
+                    continue
+                units = getattr(time, "units", "")
+                for start in range(0, time.size, 65536):
+                    raw = time[start : start + 65536]
+                    if "since" in units.lower().split():
+                        raw = xr.coding.times.decode_cf_datetime(raw, units, getattr(time, "calendar", "standard"))
+                    index = xr.IndexVariable("time", raw).to_index()
+                    coverage.add(header.units.keys(), header.timed, index)
+        except (OSError, RuntimeError, TypeError, ValueError, OverflowError) as exc:
+            return f"cannot check compute time coordinate in {path}: {exc}"
+    return coverage.mismatch(bounds_only=mode == "quick")
+
+
 def check_fields(
-    kind, data_dir, grouping, selected, *, mode, compute, dependencies, fallback_order, standard, units, pending
+    kind,
+    data_dir,
+    grouping,
+    selected,
+    *,
+    mode,
+    compute,
+    dependencies,
+    fallback_order,
+    standard,
+    units,
+    pending,
+    years=None,
 ):
     """Check whole-year input unions or per-file inputs according to preprocessing."""
     from openbench.data.compute import compute_inputs_known, compute_required_inputs
@@ -150,6 +204,7 @@ def check_fields(
     errors: list[str] = []
     warnings: list[str] = []
     names_by_file = {}
+    headers = {}
     targets = list(dict.fromkeys(name.lower() for name in fallback_order if name))
     inputs = {name.lower() for name in dependencies}
     relevant = inputs.union(targets)
@@ -166,6 +221,8 @@ def check_fields(
         if header is None:
             unreadable.append(_display_path(path, data_dir))
             continue
+        if compute and not per_file:
+            headers[path] = header
         names_by_file[path] = relevant.intersection(header.units)
         # A computed result's unit cannot be compared with its operands.
         target = next((name for name in targets if name in header.units), None)
@@ -203,11 +260,21 @@ def check_fields(
         groups = ((_display_path(path, data_dir), fields) for path, fields in names_by_file.items())
     else:
         # Multiple files in a yearly or single binding may supply complementary fields.
-        groups = (
-            (str(year or "Single"), set().union(*(names_by_file[path] for path in paths)))
-            for year, paths in selected.items()
-            if paths and all(path in names_by_file for path in paths)
-        )
+        groups = []
+        for year, paths in selected.items():
+            if not paths or not all(path in names_by_file for path in paths):
+                continue
+            label = str(year or "Single")
+            fields = set().union(*(names_by_file[path] for path in paths))
+            groups.append((label, fields))
+            if required <= fields:
+                issue = _compute_time_issue(paths, headers, required, [year] if year is not None else years, mode)
+                if issue:
+                    message = f"{kind} {label} in {data_dir}: {issue}"
+                    if mode == "deep":
+                        errors.append(message)
+                    else:
+                        warnings.append(f"{message} in the sample. Use --deep to verify.")
     for label, fields in groups:
         missing_names = required - fields
         target = next((name for name in targets if name in fields), None)

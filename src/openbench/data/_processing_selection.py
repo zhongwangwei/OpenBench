@@ -19,6 +19,8 @@ from openbench.data.compute import (
     MissingComputeVariable,
     compute_dependency_names,
     compute_inputs_known,
+    compute_required_inputs,
+    ComputeIntegrityError,
 )
 
 try:
@@ -75,14 +77,31 @@ class SelectionMixin:
         ds = None
         try:
             if isinstance(VarFile, list):
-                try:
-                    src_ds = open_mfdataset_chunked(VarFile, combine="by_coords", decode_timedelta=False)
-                except (ValueError, OSError):
-                    src_ds = open_mfdataset_chunked(
-                        VarFile, combine="by_coords", decode_times=False, decode_timedelta=False
+                from openbench.data.time_coverage import ComputeTimeCoverage
+
+                required: set[str] = set()
+                if len(VarFile) > 1 and datasource != "stat":
+                    for expression in self._compute_expressions_for_file_lookup(datasource):
+                        required.update(name.lower() for name in compute_required_inputs(expression)[0])
+
+                def open_inputs(*, decode_times):
+                    # A failed decode can already have seen some files. Start each pass fresh.
+                    coverage = ComputeTimeCoverage(required, range(syear, eyear + 1)) if len(required) > 1 else None
+                    options = {"preprocess": coverage.observe, "join": "outer"} if coverage else {}
+                    dataset = open_mfdataset_chunked(
+                        VarFile, combine="by_coords", decode_times=decode_times, decode_timedelta=False, **options
                     )
+                    return dataset, coverage
+
+                try:
+                    src_ds, coverage = open_inputs(decode_times=True)
+                except (ValueError, OSError):
+                    src_ds, coverage = open_inputs(decode_times=False)
                     source_path = str(VarFile[0]) if VarFile else None
                     src_ds = decode_nonstandard_time(src_ds, source_path=source_path)
+                if coverage and (issue := coverage.mismatch()):
+                    item = getattr(self, "item", datasource)
+                    raise ComputeIntegrityError(f"{item} ({syear}–{eyear}): {issue}")
             else:
                 try:
                     src_ds = (

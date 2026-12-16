@@ -616,6 +616,7 @@ def data_file_findings(
             standard=standard_varname,
             units=units or {},
             pending=pending,
+            years=years,
         )
         layout_errors.extend(errors)
         layout_warnings.extend(warnings)

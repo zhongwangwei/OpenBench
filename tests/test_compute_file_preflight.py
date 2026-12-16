@@ -254,3 +254,176 @@ def test_month_compute_check_reads_only_the_first_and_last_file(tmp_path, monkey
 
     assert not errors
     assert sorted(set(reads)) == [str(tmp_path / "runoff_2001-01.nc"), str(tmp_path / "runoff_2001-12.nc")]
+
+
+def _time_files(root, parts):
+    files = []
+    for i, (field, offsets) in enumerate(parts, 1):
+        path = root / f"q_2001_{i:02}.nc"
+        ds = xr.Dataset()
+        if offsets is None:
+            ds[field] = 2.0
+        else:
+            ds["time"] = ("time", offsets, {"units": "days since 2001-01-01"})
+            ds[field] = ("time", [1.0 if field.lower() == "rain" else 2.0] * len(offsets))
+        ds.to_netcdf(path)
+        files.append(str(path))
+    return files
+
+
+def _time_check(root, grouping, mode, expression="ds['rain'] + ds['snow']"):
+    return data_file_findings(
+        "Simulation",
+        str(root),
+        prefix="q_",
+        suffix="",
+        data_groupby=grouping,
+        years=[2001],
+        compute=expression,
+        candidate_varnames=["ro"],
+        standard_varname="Total_Runoff",
+        mode=mode,
+    )
+
+
+def _time_run(files, expression="ds['rain'] + ds['snow']", *, single=False):
+    from openbench.data.processing import BaseDatasetProcessing
+
+    processor = object.__new__(BaseDatasetProcessing)
+    processor.__dict__.update(
+        item="Total_Runoff",
+        sim_source="CaseA",
+        ref_source="Ref",
+        CaseA_compute=expression,
+        sim_data_type="grid",
+        sim_varunit="mm day-1",
+        sim_varname=["ro"],
+    )
+    if single:
+        files = processor._find_single_file(str(Path(files[0]).parent), "q_", "", "sim", ["ro"])
+    return processor.select_var(2001, 2001, "Day", files, ["ro"], "sim")
+
+
+@pytest.mark.parametrize("grouping", ["Year", "Single"])
+@pytest.mark.parametrize("rain,snow", [([0, 31], [59, 90]), ([0, 31, 59], [31, 59]), ([0, 31, 59], [0, 30, 59])])
+def test_compute_rejects_time_gaps_before_outer_join(tmp_path, grouping, rain, snow):
+    from openbench.data.compute import ComputeIntegrityError
+
+    files = _time_files(tmp_path, [("rain", rain), ("snow", snow)])
+    errors, _ = _time_check(tmp_path, grouping, "deep")
+    assert errors and "time" in errors[0] and "snow" in errors[0]
+    with pytest.raises(ComputeIntegrityError, match="time"):
+        _time_run(files, single=grouping == "Single")
+
+
+@pytest.mark.parametrize("grouping", ["Year", "Single"])
+@pytest.mark.parametrize("snow", [[[0, 31, 59]], [[0, 31], [59]], [None]])
+def test_compute_accepts_equivalent_coverage_and_static_fields(tmp_path, grouping, snow):
+    files = _time_files(tmp_path, [("Rain", [0, 31, 59]), *(("snow", part) for part in snow)])
+    assert _time_check(tmp_path, grouping, "deep") == ([], [])
+    assert _time_check(tmp_path, grouping, "quick") == ([], [])
+    assert _time_run(files, single=grouping == "Single").values.tolist() == [3.0] * 3
+
+
+def test_compute_quick_only_warns_on_sampled_time_extent(tmp_path, monkeypatch):
+    import netCDF4
+
+    from openbench.cli._check_headers import header_cache
+
+    _time_files(tmp_path, [("rain", [0, 31]), ("snow", [59, 90])])
+    opened = []
+    backend = netCDF4.Dataset
+
+    def counted(path, *args, **kwargs):
+        opened.append(path)
+        return backend(path, *args, **kwargs)
+
+    monkeypatch.setattr(netCDF4, "Dataset", counted)
+    with header_cache():
+        errors, warnings = _time_check(tmp_path, "Year", "quick")
+    assert not errors and any("--deep" in w and "time" in w for w in warnings)
+    assert len(opened) == 2
+
+
+def test_compute_time_check_preserves_raw_fallback_and_optional_branches(tmp_path):
+    files = _time_files(tmp_path, [("rain", [0, 31]), ("ro", [0, 31, 59])])
+    assert _time_check(tmp_path, "Year", "deep") == ([], [])
+    assert _time_run(files).values.tolist() == [2.0] * 3
+    expr = "ds['ro'] if 'ro' in ds else ds['rain']"
+    assert _time_check(tmp_path, "Year", "deep", expr) == ([], [])
+    assert _time_run(files, expr).values.tolist() == [2.0] * 3
+
+
+@pytest.mark.parametrize("calendar", ["standard", "360_day", "noleap"])
+@pytest.mark.parametrize("gap", [False, True])
+def test_compute_alignment_uses_decoded_dates_across_units(tmp_path, calendar, gap):
+    import netCDF4
+
+    from openbench.data.compute import ComputeIntegrityError
+
+    files = _time_files(tmp_path, [("rain", [0, 1, 2]), ("snow", [0, 12 if gap else 24, 48])])
+    for i, path in enumerate(files):
+        with netCDF4.Dataset(path, "r+") as ds:
+            ds["time"].calendar = calendar
+            if i:
+                ds["time"].units = "hours since 2001-01-01"
+    assert _time_check(tmp_path, "Year", "quick") == ([], [])
+    assert bool(_time_check(tmp_path, "Year", "deep")[0]) == gap
+    if gap:
+        with pytest.raises(ComputeIntegrityError, match="time"):
+            _time_run(files)
+    else:
+        assert _time_run(files).values.tolist() == [3.0] * 3
+
+
+def test_compute_single_ignores_difference_outside_requested_period(tmp_path):
+    files = _time_files(tmp_path, [("rain", [-1, 0, 31]), ("snow", [0, 31])])
+    assert _time_check(tmp_path, "Single", "deep") == ([], [])
+    assert _time_check(tmp_path, "Single", "quick") == ([], [])
+    assert _time_run(files, single=True).sel(time="2001").values.tolist() == [3.0, 3.0]
+
+
+def test_compute_uses_only_selected_operands_and_never_substitutes_raw_for_time_gap(tmp_path):
+    from openbench.data.compute import ComputeIntegrityError
+
+    files = _time_files(tmp_path, [("rain", [0, 31]), ("snow", [0, 59]), ("ro", [0, 31, 59])])
+    errors, _ = _time_check(tmp_path, "Year", "deep")
+    assert errors and "snow" in errors[0]
+    with pytest.raises(ComputeIntegrityError, match="time"):
+        _time_run(files)
+
+
+def test_cli_flags_compute_gap_despite_complete_year_after_alignment(tmp_path, monkeypatch):
+    from click.testing import CliRunner
+
+    from openbench.cli.main import cli
+    from tests.test_cli_check_preflight import (
+        _base_config,
+        _install_registry,
+        _model,
+        _ref,
+        _Registry,
+        _var,
+        _write_config,
+    )
+
+    simulation = tmp_path / "sim"
+    simulation.mkdir()
+    _time_files(simulation, [("rain", [0, 31, 59, 90, 120, 151]), ("snow", [181, 212, 243, 273, 304, 334])])
+    _write(tmp_path / "ref/2001.nc", ro=3)
+    mapping = _var("ro")
+    mapping.prefix = "q_"
+    mapping.compute = "ds['rain'] + ds['snow']"
+    _install_registry(
+        monkeypatch,
+        _Registry(
+            {"DemoRef": _ref("DemoRef", str(tmp_path / "ref"))}, {"KnownModel": _model(variables={"Runoff": mapping})}
+        ),
+    )
+    cfg = _base_config(tmp_path, project={"years": [2001, 2001]})
+    cfg["simulation"]["CaseA"]["data_groupby"] = "Year"
+    config = _write_config(tmp_path, cfg)
+    for flags, expected in (([], 0), (["--deep"], 1)):
+        result = CliRunner().invoke(cli, ["check", str(config), *flags])
+        assert result.exit_code == expected, result.output
+        assert "different time coverage" in result.output and "snow" in result.output
