@@ -52,54 +52,66 @@ class ComputeTimeCoverage:
     def __init__(self, required, years):
         self.required = set(required)
         self.years = tuple(years or ())
-        self.axes = {name: [] for name in self.required}
-        self.static = set()
+        self.shards = []
+        self.fields = set()
         self.unlabelled = set()
-        self.split = False
 
     def add(self, fields, timed, index):
-        """A static operand broadcasts, even if its file also has time-dependent fields."""
-        self.static.update((self.required & fields) - timed)
-        inputs = self.required & timed
-        if inputs and inputs != self.required:
-            self.split = True
-        for name in inputs:
-            if index is None:
-                self.unlabelled.add(name)
-            else:
-                self.axes[name].append(index)
+        """Keep native spellings. xarray aligns even files that supply only auxiliary fields."""
+        self.fields.update(fields)
+        if index is None:
+            self.unlabelled.update(timed)
+        else:
+            self.shards.append((timed, index))
 
     def observe(self, dataset):
         """xarray preprocess callback. Keep only coordinate indexes, never model data."""
-        fields = {str(name).lower() for name in dataset.variables}
-        timed = {str(name).lower() for name, var in dataset.variables.items() if "time" in var.dims}
-        self.add(fields, timed, dataset.indexes.get("time"))
+        timed = {name for name, var in dataset.variables.items() if "time" in var.dims}
+        self.add(dataset.variables, timed, dataset.indexes.get("time"))
         return dataset
 
-    def mismatch(self, *, bounds_only=False):
-        """Compare unions per input, allowing different file boundaries for the same dates."""
+    def _dates(self, axes, bounds_only):
         import numpy as np
 
-        names = sorted(self.required - self.static - self.unlabelled)
-        # Leave a completely absent input to the existing raw-variable fallback.
-        if not self.split or len(names) < 2 or any(not self.axes[name] for name in names):
-            return None
-        baseline = None
-        for name in names:
-            first, *rest = self.axes[name]
-            index = first.append(rest) if rest else first
+        selected = []
+        for index in axes:
+            # Apply the window before appending. Pandas can drop CFTimeIndex.year on concat.
             if self.years and hasattr(index, "year"):
                 inside = np.isin(index.year, self.years)
                 if bounds_only and not inside.all():
                     # Two endpoints cannot establish the extent inside a shorter request.
                     return None
                 index = index[inside]
-            if bounds_only:
-                index = index.take([index.argmin(), index.argmax()])
-            else:
-                index = index.unique().sort_values()
+            selected.append(index)
+        first, *rest = selected
+        index = first.append(rest) if rest else first
+        if bounds_only:
+            return index.take([index.argmin(), index.argmax()])
+        return index.unique().sort_values()
+
+    def mismatch(self, *, bounds_only=False):
+        """Every timed input must cover the merge, irrespective of how the files are split."""
+        from openbench.util.names import AmbiguousNameError, find_name_case_insensitive
+
+        if len(self.shards) < 2:
+            return None
+        try:
+            names = [find_name_case_insensitive(key, self.fields) for key in sorted(self.required)]
+        except AmbiguousNameError as exc:
+            return str(exc)
+        if None in names:
+            return None  # A fully absent input can trigger the independent raw fallback.
+        baseline = None
+        for name in names:
+            axes = [index for timed, index in self.shards if name in timed]
+            if not axes or name in self.unlabelled or len(axes) == len(self.shards):
+                # Static fields broadcast. Unlabelled inputs align by position.
+                continue
             if baseline is None:
-                baseline = index
-            elif not baseline.equals(index):
-                return f"compute inputs {names[0]} and {name} have different time coverage"
+                baseline = self._dates([index for _, index in self.shards], bounds_only)
+                if baseline is None:
+                    return None
+            dates = self._dates(axes, bounds_only)
+            if dates is not None and not baseline.equals(dates):
+                return f"compute inputs {', '.join(names)} have different time coverage ({name} does not cover all merged dates)"
         return None

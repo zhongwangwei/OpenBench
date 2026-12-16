@@ -17,6 +17,7 @@ class Header:
     years: tuple[int, int] | None
     timed: frozenset[str] = frozenset()
     endpoints: tuple = ()
+    fields: tuple[str, ...] = ()
 
 
 def _read_header(path: str, mode: str) -> Header | None:
@@ -30,10 +31,10 @@ def _read_header(path: str, mode: str) -> Header | None:
                 name.lower(): str(getattr(field, "units", "") or getattr(field, "unit", "") or "")
                 for name, field in nc.variables.items()
             }
-            timed = frozenset(name.lower() for name, field in nc.variables.items() if "time" in field.dimensions)
+            timed = frozenset(name for name, field in nc.variables.items() if "time" in field.dimensions)
             endpoints: list = []
             years = time_years(nc, deep=mode == "deep", endpoints=endpoints if mode == "quick" else None)
-            return Header(units, years, timed, tuple(endpoints))
+            return Header(units, years, timed, tuple(endpoints), tuple(nc.variables))
     except (OSError, RuntimeError, ValueError, TypeError, OverflowError):
         return None
 
@@ -138,26 +139,27 @@ def _compute_time_issue(paths, headers, required, years, mode):
     """Only split operands need a second pass over their coordinates in deep mode."""
     from openbench.data.time_coverage import ComputeTimeCoverage
 
-    if len(paths) < 2 or len(required) < 2:
+    if len(paths) < 2 or not required:
         return None
-    timed_inputs = [headers[path].timed & required for path in paths]
-    if len(set().union(*timed_inputs)) < 2 or all(names == timed_inputs[0] for names in timed_inputs):
+    targets = {key.lower() for key in required}
+    groups = [{name for name in headers[path].timed if name.lower() in targets} for path in paths]
+    if all(names == groups[0] for names in groups):
         return None
     import netCDF4
     import xarray as xr
 
     coverage = ComputeTimeCoverage(required, years)
-    for path, timed in zip(paths, timed_inputs):
+    for path in paths:
         header = headers[path]
-        if not timed or mode == "quick":
+        if not header.timed or mode == "quick":
             index = xr.CFTimeIndex(header.endpoints) if header.endpoints else None
-            coverage.add(header.units.keys(), header.timed, index)
+            coverage.add(header.fields, header.timed, index)
             continue
         try:
             with netCDF4.Dataset(path) as nc:
                 time = nc.variables.get("time")
                 if time is None or time.ndim != 1:
-                    coverage.add(header.units.keys(), header.timed, None)
+                    coverage.add(header.fields, header.timed, None)
                     continue
                 units = getattr(time, "units", "")
                 for start in range(0, time.size, 65536):
@@ -165,7 +167,7 @@ def _compute_time_issue(paths, headers, required, years, mode):
                     if "since" in units.lower().split():
                         raw = xr.coding.times.decode_cf_datetime(raw, units, getattr(time, "calendar", "standard"))
                     index = xr.IndexVariable("time", raw).to_index()
-                    coverage.add(header.units.keys(), header.timed, index)
+                    coverage.add(header.fields, header.timed, index)
         except (OSError, RuntimeError, TypeError, ValueError, OverflowError) as exc:
             return f"cannot check compute time coordinate in {path}: {exc}"
     return coverage.mismatch(bounds_only=mode == "quick")
@@ -268,7 +270,7 @@ def check_fields(
             fields = set().union(*(names_by_file[path] for path in paths))
             groups.append((label, fields))
             if required <= fields:
-                issue = _compute_time_issue(paths, headers, required, [year] if year is not None else years, mode)
+                issue = _compute_time_issue(paths, headers, required_names, [year] if year is not None else years, mode)
                 if issue:
                     message = f"{kind} {label} in {data_dir}: {issue}"
                     if mode == "deep":

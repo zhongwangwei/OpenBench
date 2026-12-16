@@ -376,8 +376,14 @@ def test_compute_alignment_uses_decoded_dates_across_units(tmp_path, calendar, g
         assert _time_run(files).values.tolist() == [3.0] * 3
 
 
-def test_compute_single_ignores_difference_outside_requested_period(tmp_path):
+@pytest.mark.parametrize("calendar", ["standard", "360_day"])
+def test_compute_single_ignores_difference_outside_requested_period(tmp_path, calendar):
+    import netCDF4
+
     files = _time_files(tmp_path, [("rain", [-1, 0, 31]), ("snow", [0, 31])])
+    for path in files:
+        with netCDF4.Dataset(path, "r+") as ds:
+            ds["time"].calendar = calendar
     assert _time_check(tmp_path, "Single", "deep") == ([], [])
     assert _time_check(tmp_path, "Single", "quick") == ([], [])
     assert _time_run(files, single=True).sel(time="2001").values.tolist() == [3.0, 3.0]
@@ -427,3 +433,34 @@ def test_cli_flags_compute_gap_despite_complete_year_after_alignment(tmp_path, m
         result = CliRunner().invoke(cli, ["check", str(config), *flags])
         assert result.exit_code == expected, result.output
         assert "different time coverage" in result.output and "snow" in result.output
+
+
+@pytest.mark.parametrize("grouping", ["Year", "Single"])
+def test_compute_does_not_pool_case_variants_of_the_same_operand(tmp_path, grouping):
+    from openbench.data.compute import ComputeIntegrityError
+
+    files = _time_files(tmp_path, [("rain", [0]), ("Rain", [1]), ("snow", [0, 1])])
+    errors, _ = _time_check(tmp_path, grouping, "deep")
+    assert errors and "rain" in errors[0]
+    with pytest.raises(ComputeIntegrityError, match="rain"):
+        _time_run(files, single=grouping == "Single")
+
+
+@pytest.mark.parametrize("expression", ["ds['rain'] + ds['snow']", "ds['rain'] * 2"])
+def test_compute_detects_dates_only_contributed_by_auxiliary_file(tmp_path, expression):
+    from openbench.data.compute import ComputeIntegrityError
+
+    files = _time_files(tmp_path, [("rain", [0, 1]), ("snow", [0, 1]), ("aux", [2])])
+    assert _time_check(tmp_path, "Year", "deep", expression)[0]
+    with pytest.raises(ComputeIntegrityError, match="time"):
+        _time_run(files, expression)
+    # The single-file fallback selects only files containing a dependency.
+    assert _time_check(tmp_path, "Single", "deep", expression) == ([], [])
+    assert _time_run(files, expression, single=True).sizes["time"] == 2
+
+
+def test_compute_prefers_exact_variable_with_full_coverage(tmp_path):
+    files = _time_files(tmp_path, [("Rain", [0, 1]), ("rain", [0]), ("snow", [0, 1])])
+    expression = "ds['Rain'] + ds['snow']"
+    assert _time_check(tmp_path, "Year", "deep", expression) == ([], [])
+    assert _time_run(files, expression).values.tolist() == [3.0, 3.0]

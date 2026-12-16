@@ -82,11 +82,11 @@ class SelectionMixin:
                 required: set[str] = set()
                 if len(VarFile) > 1 and datasource != "stat":
                     for expression in self._compute_expressions_for_file_lookup(datasource):
-                        required.update(name.lower() for name in compute_required_inputs(expression)[0])
+                        required.update(compute_required_inputs(expression)[0])
 
                 def open_inputs(**options):
                     # A failed decode can already have seen some files. Start each pass fresh.
-                    coverage = ComputeTimeCoverage(required, range(syear, eyear + 1)) if len(required) > 1 else None
+                    coverage = ComputeTimeCoverage(required, range(syear, eyear + 1)) if required else None
                     if coverage:
                         options.update(preprocess=coverage.observe, join="outer")
                     dataset = open_mfdataset_chunked(VarFile, combine="by_coords", decode_timedelta=False, **options)
