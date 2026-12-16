@@ -420,6 +420,7 @@ class SelectionMixin:
             suffix,
             year,
             prefix_fallback=getattr(self, f"{source}_prefix_fallback", None),
+            data_groupby=getattr(self, f"{datasource}_data_groupby", None) or "year",
             candidate_varnames=self._candidate_varnames_for_file_lookup(varname, datasource),
             dependencies=self._compute_dependency_varnames_for_file_lookup(datasource),
         )

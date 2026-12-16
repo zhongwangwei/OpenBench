@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
-import json
 import logging
 import os
-import re
-from calendar import monthrange
 from dataclasses import replace
 from pathlib import Path
 
-from openbench.config.adapter import UNRESOLVED_ENV_RE, effective_reference_layout
+from openbench.config._zenodo_provenance import read_receipt, record_install, save_pending, saved_references
+from openbench.config.adapter import (
+    UNRESOLVED_ENV_RE,
+    _source_override,
+    effective_reference_layout,
+    has_reference_year_override,
+)
 from openbench.config.reference_coverage import required_reference_years
 from openbench.config.schema import (
     OpenBenchConfig,
@@ -19,17 +22,20 @@ from openbench.config.schema import (
     ZenodoConcepts,
     ZenodoFile,
     ZenodoVersion,
-    is_simple_project_name,
 )
 from openbench.data.coordinates import NC_SUFFIXES
 from openbench.data.file_lookup import (
+    annual_cache_prefix,
+    complete_native_year,
     netcdf_inventory,
     prefix_candidates,
     single_file_paths,
     year_file_paths,
     year_matches,
 )
+from openbench.data.registry.schema import reference_grid_res
 from openbench.util.exceptions import DataProcessingError
+from openbench.util.names import get_mapping_value_case_insensitive
 
 logger = logging.getLogger(__name__)
 
@@ -50,139 +56,206 @@ def configured_zenodo_files(cfg: OpenBenchConfig, resolved_ref) -> ZenodoFile | 
 def _annual_cache_prefix(var_map, options) -> str | None:
     if not options.get("annual_cache"):
         return None
-    prefix = var_map.prefix or ""
-    prefixes = prefix_candidates(prefix, var_map.prefix_fallback)
-    if len(prefixes) != 2:
-        return None
-    cached = prefixes[1]
-    marker = cached[len(prefix.removesuffix("_")) :]
-    return cached if re.fullmatch(r"_zenodo_(?:[a-z][a-z0-9]*_)*", marker) else None
+    return annual_cache_prefix(prefix_candidates(var_map.prefix or "", var_map.prefix_fallback))
 
 
 def _local_annual_inputs(directory, var_map, years, cache_prefix, grouping, inventory=None):
-    # The separate cache prefix prevents merging an annual download with native files.
     prefix, suffix = var_map.prefix or "", var_map.suffix or ""
-    if cache_prefix is None:
-        return year_matches(directory, prefix, suffix, years, var_map.prefix_fallback, inventory=inventory)
+    variants = prefix_candidates(prefix, var_map.prefix_fallback)
+    archive = cache_prefix or annual_cache_prefix(variants)
     if inventory is None:
         inventory = netcdf_inventory(directory)
     native = year_matches(directory, prefix, suffix, years, inventory=inventory)
-    cached = year_matches(directory, cache_prefix, suffix, years, inventory=inventory)
+    if archive is None:
+        # Ordinary model fallbacks are header-dependent. Require a unique input
+        # when verifying a pinned file, instead of validating a different prefix.
+        for alternate in dict.fromkeys(variants[1:]):
+            alternatives = year_matches(directory, alternate, suffix, native, inventory=inventory)
+            for year, paths in alternatives.items():
+                native[year].extend(path for path in paths if path not in native[year])
+        return native
+    cached = year_matches(directory, archive, suffix, native, inventory=inventory)
     for year, paths in native.items():
-        archive_names = {f"{cache_prefix}{year}{suffix}{ext}" for ext in NC_SUFFIXES}
+        if complete_native_year(paths, prefix, suffix, year, grouping):
+            continue
         if cache_files := cached[year]:
+            archive_names = {f"{archive}{year}{suffix}{ext}" for ext in NC_SUFFIXES}
             if len(cache_files) != 1 or Path(cache_files[0]).name not in archive_names:
                 raise DataProcessingError(f"Expected one annual Zenodo cache file for {year} in {directory}")
             native[year] = cache_files
-            continue
-        names = {Path(path).name for path in paths}
-        if len(paths) == 1 and names & {f"{prefix}{year}{suffix}{ext}" for ext in NC_SUFFIXES}:
-            continue
-        if grouping == "day":
-            date_part = r"(\d{2})[-_]?(\d{2})"
-            expected = {
-                (f"{month:02d}", f"{day:02d}")
-                for month in range(1, 13)
-                for day in range(1, monthrange(year, month)[1] + 1)
-            }
-        else:
-            date_part = r"(\d{2})"
-            expected = {(f"{month:02d}",) for month in range(1, 13)}
-        pattern = re.compile(rf"{re.escape(prefix)}{year}[-_]?{date_part}{re.escape(suffix)}\.nc4?$", re.IGNORECASE)
-        if len(paths) != len(expected) or {m.groups() for name in names if (m := pattern.fullmatch(name))} != expected:
+        elif cache_prefix is not None:
             native[year] = []
     return native
 
 
-def _needs_catalog_download(cfg, ref, registry, options) -> bool:
-    ref_ds, var_map, root, directory = effective_reference_layout(cfg, ref)
+def supports_catalog_download(ref_ds, var_map, options: ZenodoConceptOptions | None) -> bool:
+    """Whether this grid layout can use a bundled Zenodo entry, independent of local files."""
     if (
-        ref_ds.data_type != "grid"
-        or ref_ds.grid_res != options.get("grid_res", ref.ref_ds.grid_res)
+        not options
+        or ref_ds.data_type != "grid"
+        or ("grid_res" in options and reference_grid_res(ref_ds, var_map) != options["grid_res"])
         or var_map is None
-        or var_map.compute
-        or not root
-        or not directory
-        or UNRESOLVED_ENV_RE.search(root)
-        or UNRESOLVED_ENV_RE.search(directory)
-        or (os.path.exists(directory) and not os.path.isdir(directory))
+        or getattr(var_map, "compute", None)
     ):
         return False
-    prefix, suffix = var_map.prefix or "", var_map.suffix or ""
+    grouping = str(getattr(ref_ds, "data_groupby", "")).strip().lower()
+    if options.get("annual_cache"):
+        return grouping in {"year", "month", "day"} and _annual_cache_prefix(var_map, options) is not None
+    return grouping in {"single", "year"}
+
+
+def missing_catalog_inputs(ref_ds, var_map, root, directory, options, years, *, inventory=None) -> list[int | None]:
+    """Find gaps in a supported layout without network I/O. None denotes a whole-period file."""
+    if not root or not directory or UNRESOLVED_ENV_RE.search(root) or UNRESOLVED_ENV_RE.search(directory):
+        return []
+    parent = Path(directory)
+    while not parent.exists() and parent != parent.parent:
+        parent = parent.parent
+    if not parent.is_dir():
+        return []
     grouping = str(ref_ds.data_groupby).strip().lower()
-    cache_prefix = _annual_cache_prefix(var_map, options)
-    if options.get("annual_cache") and (cache_prefix is None or grouping not in {"year", "month", "day"}):
-        return False
     if grouping == "single":
-        return not any(
+        prefix, suffix = var_map.prefix or "", var_map.suffix or ""
+        present = any(
             Path(path).is_file()
             for candidate in prefix_candidates(prefix, var_map.prefix_fallback)
             for path in single_file_paths(directory, candidate, suffix)
         )
-    if grouping == "year" or cache_prefix is not None:
-        # The remote record may already cover years beyond the bundled reference metadata.
-        years = required_reference_years(cfg, registry, ref.var_name, ref_ds, replace(var_map, years=cfg.project.years))
-        matches = _local_annual_inputs(directory, var_map, years, cache_prefix, grouping)
-        return any(not paths for paths in matches.values())
-    return False
+        return [] if present else [None]
+    cache_prefix = _annual_cache_prefix(var_map, options)
+    matches = _local_annual_inputs(directory, var_map, years, cache_prefix, grouping, inventory)
+    return [year for year, paths in matches.items() if not paths]
+
+
+def _catalog_probe_years(cfg, ref, registry, ref_ds, var_map) -> list[int]:
+    if str(ref_ds.data_groupby).strip().lower() == "single":
+        return []
+    override = _source_override(cfg, ref.source_name) or _source_override(cfg, ref.resolved_name)
+    if not has_reference_year_override(override, ref.var_name):
+        # A publication can extend catalog defaults, but never explicit project limits.
+        var_map = replace(var_map, years=cfg.project.years)
+    return required_reference_years(cfg, registry, ref.var_name, ref_ds, var_map)
+
+
+def _catalog_grid_matches(ref, ref_ds, var_map, options) -> bool:
+    expected = options.get("grid_res", ref.ref_ds.grid_res)
+    return ref_ds.grid_res == expected and reference_grid_res(ref_ds, var_map) == expected
+
+
+def _needs_catalog_download(cfg, ref, registry, options) -> bool:
+    ref_ds, var_map, root, directory = effective_reference_layout(cfg, ref)
+    # A project override takes precedence over the registry's per-variable spacing.
+    if not _catalog_grid_matches(ref, ref_ds, var_map, options):
+        return False
+    if not supports_catalog_download(ref_ds, var_map, options):
+        return False
+    years = _catalog_probe_years(cfg, ref, registry, ref_ds, var_map)
+    return bool(missing_catalog_inputs(ref_ds, var_map, root, directory, options, years))
+
+
+def _local_catalog_version(cfg, ref, registry, options) -> dict | None:
+    """Use a receipt only when its installed file is part of this evaluation."""
+    ref_ds, mapping, root, directory = effective_reference_layout(cfg, ref)
+    if (
+        not root
+        or not directory
+        or UNRESOLVED_ENV_RE.search(directory)
+        or not _catalog_grid_matches(ref, ref_ds, mapping, options)
+        or not supports_catalog_download(ref_ds, mapping, options)
+    ):
+        return None
+    receipts = read_receipt(Path(directory), options.get("manifest_dataset", ref.resolved_name))
+    if not receipts:
+        return None
+    grouping = str(ref_ds.data_groupby).strip().lower()
+    if grouping == "single":
+        paths = [
+            path
+            for prefix in prefix_candidates(mapping.prefix or "", mapping.prefix_fallback)
+            for path in single_file_paths(directory, prefix, mapping.suffix or "")
+        ]
+    else:
+        years = _catalog_probe_years(cfg, ref, registry, ref_ds, mapping)
+        local = _local_annual_inputs(directory, mapping, years, _annual_cache_prefix(mapping, options), grouping)
+        paths = [path for files in local.values() for path in files]
+    selected = None
+    for path in paths:
+        file = Path(path)
+        if file.parent != Path(directory) or file.name not in receipts:
+            continue
+        candidate = receipts[file.name]
+        if selected is not None and candidate is not selected and candidate != selected:
+            raise DataProcessingError(
+                f"Selected files for {ref.resolved_name}/{ref.var_name} come from different Zenodo versions. "
+                "Use separate reference directories or select one version."
+            )
+        selected = candidate
+    return selected
 
 
 def prepare_zenodo(cfg: OpenBenchConfig, *, resolved=None, resume=False, output_only=False) -> OpenBenchConfig:
     """Resolve selected Concept DOIs once and keep the caller's configuration reusable."""
     reference = getattr(cfg, "reference", None)
     entries = getattr(reference, "zenodo", None) or {}
-    if getattr(reference, "_zenodo_versions", None) is not None or not any(
-        isinstance(entry, ZenodoConcepts) for entry in entries.values()
+    if (
+        reference is None
+        or getattr(reference, "_zenodo_versions", None) is not None
+        or not any(isinstance(entry, ZenodoConcepts) for entry in entries.values())
     ):
         return cfg
 
     from openbench.config.resolver import resolve_all_references
     from openbench.data.registry.manager import get_registry
 
-    saved = {}
-    if resume or output_only:
-        if not is_simple_project_name(cfg.project.name):
-            raise DataProcessingError("Project name must be a simple directory name")
-        manifest_path = Path(cfg.project.output_dir) / cfg.project.name / "run_manifest.json"
-        try:
-            saved = json.loads(manifest_path.read_text(encoding="utf-8")).get("zenodo_references", {})
-        except FileNotFoundError:
-            pass
-        except (OSError, ValueError, AttributeError) as exc:
-            raise DataProcessingError(f"Cannot restore Zenodo versions from {manifest_path}: {exc}") from exc
-        if not isinstance(saved, dict) or any(not isinstance(group, dict) for group in saved.values()):
-            raise DataProcessingError(f"Invalid Zenodo versions in {manifest_path}")
-
+    saved = saved_references(cfg, resume=resume and not output_only) if resume or output_only else {}
     registry = None
     if resolved is None:
         registry = get_registry()
         resolved = resolve_all_references(cfg, registry, strict=cfg.project.strict_reference)
-    versions = {}
-    fetched = {}
-    for ref in resolved:
-        entry = entries.get(ref.resolved_name)
-        if ref.status != "ok" or not isinstance(entry, ZenodoConcepts):
+    versions: dict[str, dict[str, ZenodoVersion | ZenodoAnnualSeries]] = {}
+    fetched: dict[str, tuple[int, dict]] = {}
+    bindings = {(ref.resolved_name, ref.var_name): ref for ref in resolved if ref.status == "ok"}
+    if resume:
+        # A filtered resume still replaces the project manifest. Validate and retain
+        # the other configured pins without resolving or downloading those inputs.
+        excluded = {v.casefold() for v in reference.sources} - {v.casefold() for v in cfg.evaluation.variables}
+        for dataset, group in saved.items():
+            for variable in group:
+                if variable.casefold() in excluded:
+                    bindings.setdefault((dataset, variable), None)
+    for (dataset, variable), ref in bindings.items():
+        entry = entries.get(dataset)
+        if not isinstance(entry, ZenodoConcepts):
             continue
-        options = entry.variables.get(ref.var_name)
+        options = get_mapping_value_case_insensitive(entry.variables, variable)
         if options is None:
             continue
-        dataset, variable = ref.resolved_name, ref.var_name
         manifest_dataset = options.get("manifest_dataset", dataset)
-        previous = saved.get(dataset, {}).get(variable)
-        if previous is None and output_only:
+        previous = get_mapping_value_case_insensitive(saved.get(dataset, {}), variable)
+        if previous is None and (output_only or ref is None):
             continue
         if previous is None and entry.fallback:
             registry = registry or get_registry()
             if not _needs_catalog_download(cfg, ref, registry, options):
-                continue
+                previous = _local_catalog_version(cfg, ref, registry, options)
+                if previous is None:
+                    continue
         if previous is not None and (
             not isinstance(previous, dict) or previous.get("manifest_dataset", dataset) != manifest_dataset
         ):
             raise DataProcessingError(f"Saved Zenodo manifest dataset differs for {dataset}/{variable}")
 
+        if previous is not None and entry.fallback and ref is not None and not output_only:
+            layout, mapping, _, _ = effective_reference_layout(cfg, ref)
+            if not _catalog_grid_matches(ref, layout, mapping, options):
+                raise DataProcessingError(
+                    f"Saved Zenodo grid resolution differs from the active layout for {dataset}/{variable}"
+                )
+
         if previous is not None and entry.fallback and "concept_dois" in options:
             options = _pinned_catalog_concepts(previous, options["concept_dois"], f"{dataset}/{variable}")
 
+        version: ZenodoVersion | ZenodoAnnualSeries
         if "concept_dois" in options:
             dois = options["concept_dois"]
             saved_parts = previous.get("parts") if previous is not None else [None] * len(dois)
@@ -203,6 +276,11 @@ def prepare_zenodo(cfg: OpenBenchConfig, *, resolved=None, resume=False, output_
             )
         if manifest_dataset != dataset:
             version = replace(version, manifest_dataset=manifest_dataset)
+        if previous and entry.fallback and "_pending_files" in previous:
+            pending = previous["_pending_files"]
+            if not isinstance(pending, list) or not all(isinstance(item, str) for item in pending):
+                raise DataProcessingError(f"Invalid pending Zenodo files for {dataset}/{variable}")
+            version = replace(version, _pending_files=tuple(pending))
         versions.setdefault(dataset, {})[variable] = version
     return replace(cfg, reference=replace(cfg.reference, _zenodo_versions=versions))
 
@@ -229,6 +307,7 @@ def _select_zenodo_record(dataset, variable, manifest_dataset, concept_doi, prev
         _validate_whole_period_entry,
         resolve_zenodo_manifest,
     )
+    from openbench.util.names import AmbiguousNameError, get_mapping_key_case_insensitive
 
     if previous is not None:
         if previous.get("concept_doi") != concept_doi:
@@ -246,11 +325,15 @@ def _select_zenodo_record(dataset, variable, manifest_dataset, concept_doi, prev
             fetched[concept_doi] = (record_id, _manifest_dataset_entries(manifest, f"Zenodo record {record_id}"))
         record_id, datasets = fetched[concept_doi]
         whole_file, groups = datasets.get(manifest_dataset, (False, {}))
-        if variable not in groups:
+        try:
+            published = get_mapping_key_case_insensitive(groups, variable)
+        except AmbiguousNameError as exc:
+            raise DataProcessingError(f"Ambiguous variable in Zenodo record {record_id}: {variable}") from exc
+        if published is None:
             raise DataProcessingError(
                 f"Zenodo record {record_id} has the wrong dataset or variable for {dataset}/{variable}"
             )
-        raw_entries = groups[variable]
+        raw_entries = groups[published]
 
     doi = f"10.5281/zenodo.{record_id}"
     label = f"Zenodo record {record_id} for {dataset}/{variable}"
@@ -298,6 +381,8 @@ def _file_metadata(file: ZenodoFile) -> dict:
 def _version_metadata(version: ZenodoVersion) -> dict:
     entry = {"concept_doi": version.concept_doi, "record_id": version.record_id, "doi": version.doi}
     if version.file is not None:
+        if version.coverage is None:
+            raise DataProcessingError(f"Zenodo record {version.record_id} has no coverage")
         entry["file"] = {**_file_metadata(version.file), "coverage": list(version.coverage)}
     else:
         entry["years"] = {year: _file_metadata(file) for year, file in sorted(version.years.items())}
@@ -306,7 +391,7 @@ def _version_metadata(version: ZenodoVersion) -> dict:
 
 def zenodo_run_metadata(cfg: OpenBenchConfig) -> dict:
     """Serialize the selected published versions and file checksums."""
-    result = {}
+    result: dict[str, dict[str, dict]] = {}
     for dataset, variables in (getattr(cfg.reference, "_zenodo_versions", None) or {}).items():
         result[dataset] = {}
         for variable, version in variables.items():
@@ -316,6 +401,10 @@ def zenodo_run_metadata(cfg: OpenBenchConfig) -> dict:
                 entry = _version_metadata(version)
             if version.manifest_dataset is not None:
                 entry["manifest_dataset"] = version.manifest_dataset
+            # A filtered resume never validated the excluded variable. Keep its
+            # installation paths across both pending and completed manifest writes.
+            if version._pending_files and variable.casefold() not in {v.casefold() for v in cfg.evaluation.variables}:
+                entry["_pending_files"] = list(version._pending_files)
             result[dataset][variable] = entry
     return result
 
@@ -328,6 +417,7 @@ def reference_download_plan(
     *,
     inventory: list[str] | None = None,
     verify_existing: bool = False,
+    recovered: set[Path] | None = None,
 ) -> tuple[list[tuple[ZenodoFile, Path]], list[str]]:
     """Plan missing inputs using the same binding, coverage and names as preprocessing."""
     name = resolved_ref.resolved_name
@@ -343,7 +433,11 @@ def reference_download_plan(
     annual = isinstance(manifest, dict)
     expected_grouping = "year" if annual else "single"
     grouping = str(ref_ds.data_groupby).strip().lower()
-    options = entry.variables.get(resolved_ref.var_name, {}) if fallback else {}
+    options = (
+        (get_mapping_value_case_insensitive(entry.variables, resolved_ref.var_name) or {})
+        if isinstance(entry, ZenodoConcepts) and entry.fallback
+        else {}
+    )
     cache_prefix = _annual_cache_prefix(var_map, options) if annual and var_map is not None else None
     grouped_archive = grouping in {"month", "day"} and cache_prefix is not None
     if (
@@ -370,6 +464,24 @@ def reference_download_plan(
             return [], [f"Zenodo {kind} for {name} require a valid reference data directory"]
         return [], []
 
+    installed = read_receipt(Path(directory), options.get("manifest_dataset", name)) if online and fallback else {}
+
+    pending = set(version._pending_files) if version is not None and fallback else set()
+
+    def managed(paths):
+        return any(
+            (Path(path).parent == Path(directory) and Path(path).name in installed)
+            or str(Path(path).absolute()) in pending
+            for path in paths
+        )
+
+    def verify(source, path):
+        from openbench.data.zenodo import verify_local_file
+
+        verify_local_file(source, path)
+        if recovered is not None and str(path.absolute()) in pending and path.name not in installed:
+            recovered.add(path)
+
     prefix = var_map.prefix or ""
     prefixes = prefix_candidates(prefix, var_map.prefix_fallback)
     suffix = var_map.suffix or ""
@@ -380,6 +492,8 @@ def reference_download_plan(
                 return [], [f"Zenodo filename {manifest.filename!r} for {name} does not match its reference layout"]
             return [], []
         if version is not None:
+            if version.coverage is None:
+                return [], [f"Zenodo file for {name}/{resolved_ref.var_name} has no coverage"]
             start, end = version.coverage
             project_start, project_end = cfg.project.years
             years = required_reference_years(cfg, registry, resolved_ref.var_name, ref_ds, var_map)
@@ -395,15 +509,15 @@ def reference_download_plan(
         ]
         if files:
             first, *others = files
-            if online and not fallback:
+            if online and (not fallback or managed(files)):
+                if fallback and first.name != manifest.filename:
+                    return [], [f"Managed file {first.name} does not match Zenodo filename {manifest.filename}"]
                 if any(not first.samefile(path) for path in others):
                     return [], [
                         f"Zenodo record {manifest.record_id} requires one file for {name}/{resolved_ref.var_name}"
                     ]
                 if verify_existing:
-                    from openbench.data.zenodo import verify_local_file
-
-                    verify_local_file(manifest, first)
+                    verify(manifest, first)
             return [], []
         destination = Path(directory) / manifest.filename
         if os.path.lexists(destination):
@@ -419,7 +533,7 @@ def reference_download_plan(
     targets, errors = [], []
     for year, files in local.items():
         cached = cache_prefix is not None and files and Path(files[0]).name.startswith(cache_prefix)
-        if files and (not online or (fallback and not cached)):
+        if files and (not online or (fallback and not cached and not managed(files))):
             continue
         source = manifest.get(year)
         if source is None:
@@ -446,16 +560,27 @@ def reference_download_plan(
             if len(files) > 1:
                 errors.append(f"Zenodo record {source.record_id} requires one annual file for {name}/{year}")
                 continue
+            if fallback and managed(files) and Path(files[0]).name != destination.name:
+                errors.append(f"Managed file {Path(files[0]).name} does not match Zenodo filename for {name}/{year}")
+                continue
             if verify_existing:
-                from openbench.data.zenodo import verify_local_file
-
-                verify_local_file(source, Path(files[0]))
+                verify(source, Path(files[0]))
             continue
         if os.path.lexists(destination):
             errors.append(f"Zenodo download destination is not available: {destination}")
             continue
         targets.append((source, destination))
     return targets, errors
+
+
+def register_download(downloads: dict[Path, ZenodoFile], source: ZenodoFile, destination: Path) -> bool:
+    """Return whether this destination is new, rejecting conflicting sources before any transfer."""
+    if destination in downloads:
+        if downloads[destination] != source:
+            raise DataProcessingError(f"Conflicting Zenodo files configured for {destination}")
+        return False
+    downloads[destination] = source
+    return True
 
 
 def download_configured_references(cfg: OpenBenchConfig) -> None:
@@ -466,26 +591,47 @@ def download_configured_references(cfg: OpenBenchConfig) -> None:
 
     registry = get_registry()
     resolved = resolve_all_references(cfg, registry, strict=cfg.project.strict_reference)
-    downloads = {}
+    downloads: dict[Path, ZenodoFile] = {}
     online_destinations = set()
+    automatic: dict[Path, list[tuple[str, str]]] = {}
+    recovered: list[tuple[Path, str, str]] = []
     for ref in resolved:
         if ref.status != "ok" or configured_zenodo_files(cfg, ref) is None:
             continue
         version = zenodo_version(cfg, ref.resolved_name, ref.var_name)
         if version is not None:
             logger.info("Using Zenodo %s for %s/%s", ", ".join(version.dois), ref.resolved_name, ref.var_name)
+        verified: set[Path] = set()
         targets, errors = reference_download_plan(
-            cfg, ref, effective_reference_layout(cfg, ref), registry, verify_existing=version is not None
+            cfg,
+            ref,
+            effective_reference_layout(cfg, ref),
+            registry,
+            verify_existing=version is not None,
+            recovered=verified,
         )
+        recovered.extend((path, ref.resolved_name, ref.var_name) for path in verified)
         if errors:
             raise DataProcessingError("\n".join(errors))
         for source, destination in targets:
             if version is not None:
                 online_destinations.add(destination)
-            if downloads.setdefault(destination, source) != source:
-                raise DataProcessingError(f"Conflicting Zenodo files configured for {destination}")
+                if getattr(cfg.reference.zenodo.get(ref.resolved_name), "fallback", False):
+                    automatic.setdefault(destination, []).append((ref.resolved_name, ref.var_name))
+            register_download(downloads, source, destination)
+    versions = zenodo_run_metadata(cfg)
+    for path, dataset, variable in recovered:
+        record_install(path, dataset, versions[dataset][variable])
+    if online_destinations:
+        save_pending(cfg, versions, automatic)
+    if downloads:
+        total = sum(source.size for source in downloads.values())
+        logger.info("Zenodo download: %d file(s), %s bytes", len(downloads), f"{total:,}")
     for destination, source in downloads.items():
         logger.info("Downloading %s from Zenodo record %s to %s", source.filename, source.record_id, destination)
         created = download_missing_file(source, destination)
         if not created and destination in online_destinations:
             verify_local_file(source, destination)
+        if created:
+            for dataset, variable in automatic.get(destination, []):
+                record_install(destination, dataset, versions[dataset][variable])

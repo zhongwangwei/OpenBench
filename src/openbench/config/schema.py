@@ -172,6 +172,7 @@ class ZenodoVersion:
     file: ZenodoFile | None = None
     coverage: tuple[int, int] | None = None
     manifest_dataset: str | None = None
+    _pending_files: tuple[str, ...] = field(default=(), repr=False)
 
     @property
     def dois(self) -> tuple[str, ...]:
@@ -185,6 +186,7 @@ class ZenodoAnnualSeries:
     parts: tuple[ZenodoVersion, ...]
     years: dict[int, ZenodoFile]
     manifest_dataset: str | None = None
+    _pending_files: tuple[str, ...] = field(default=(), repr=False)
     file: ClassVar[None] = None
     coverage: ClassVar[None] = None
 

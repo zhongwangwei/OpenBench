@@ -13,7 +13,8 @@ import glob
 import logging
 import os
 import re
-from collections.abc import Iterable
+from calendar import isleap, monthrange
+from collections.abc import Callable, Iterable
 from functools import lru_cache
 
 from openbench.data.coordinates import NC_SUFFIXES, glob_nc_pattern
@@ -231,7 +232,12 @@ def variable_names(path: str) -> frozenset[str] | None:
 
 
 def compute_input_files(
-    dirx: str, year: int | None, dependencies: Iterable[str], *, inventory: list[str] | None = None
+    dirx: str,
+    year: int | None,
+    dependencies: Iterable[str],
+    *,
+    inventory: list[str] | None = None,
+    read_names: Callable[[str], frozenset[str] | None] | None = None,
 ) -> list[str]:
     """Files holding the inputs of a compute expression, as preprocessing selects them.
 
@@ -248,7 +254,7 @@ def compute_input_files(
     for path in inventory:
         if year is not None and not fnmatch.fnmatchcase(os.path.basename(path), f"*{year}*"):
             continue
-        names = variable_names(path)
+        names = (read_names or variable_names)(path)
         if names is None:
             continue
         hits = [name for name in dependencies if name.lower() in names]
@@ -258,6 +264,47 @@ def compute_input_files(
     return selected if set(dependencies) <= found else []
 
 
+def annual_cache_prefix(variants: list[str]) -> str | None:
+    """Recognize the reserved fallback for an annual archive, not model routing prefixes."""
+    if len(variants) != 2:
+        return None
+    marker = variants[1][len(variants[0].removesuffix("_")) :]
+    return variants[1] if re.fullmatch(r"_zenodo_(?:[a-z][a-z0-9]*_)*", marker) else None
+
+
+def complete_native_year(paths: list[str], prefix: str, suffix: str, year: int, grouping: str) -> bool:
+    """A native annual file or every distinct dated input for a calendar year."""
+    if not paths:
+        return False
+
+    def dated_name(path):
+        # year_file_paths also recognizes YYYY[-MM[-DD]]/prefix+suffix.nc.
+        name = os.path.basename(path)
+        stem, ext = os.path.splitext(name)
+        if os.path.normcase(stem) == os.path.normcase(prefix + suffix):
+            for part in reversed(os.path.normpath(os.path.dirname(path)).split(os.sep)):
+                if part.startswith(str(year)) and _DATED_DIRECTORY.fullmatch(part):
+                    return f"{prefix}{part}{suffix}{ext}"
+        return name
+
+    if len(paths) == 1:
+        return dated_name(paths[0]) in {f"{prefix}{year}{suffix}{ext}" for ext in NC_SUFFIXES}
+    daily = grouping.lower() == "day" or (grouping.lower() not in {"month", "day"} and len(paths) > 12)
+    if len(paths) != (365 + isleap(year) if daily else 12):
+        return False
+    expected: set[tuple[str, ...]]
+    if daily:
+        date_part = r"(\d{2})[-_]?(\d{2})"
+        expected = {
+            (f"{month:02d}", f"{day:02d}") for month in range(1, 13) for day in range(1, monthrange(year, month)[1] + 1)
+        }
+    else:
+        date_part = r"(\d{2})"
+        expected = {(f"{month:02d}",) for month in range(1, 13)}
+    pattern = re.compile(rf"{re.escape(prefix)}{year}[-_]?{date_part}{re.escape(suffix)}\.nc4?$", re.IGNORECASE)
+    return {m.groups() for path in paths if (m := pattern.fullmatch(dated_name(path)))} == expected
+
+
 def select_data_files(
     dirx: str,
     prefix: str,
@@ -265,10 +312,12 @@ def select_data_files(
     year: int | None,
     *,
     prefix_fallback: Iterable[str] | None = None,
+    data_groupby: str = "year",
     candidate_varnames: Iterable[str] = (),
     dependencies: Iterable[str] = (),
     inventory: list[str] | None = None,
     named_matches: dict[str, list[str]] | None = None,
+    read_names: Callable[[str], frozenset[str] | None] | None = None,
 ) -> tuple[list[str], bool]:
     """Select named files or compute inputs using preprocessing's lookup order.
 
@@ -279,8 +328,6 @@ def select_data_files(
     candidates = {str(name).lower() for name in candidate_varnames if name}
     dependencies = list(dependencies)
     prefixes = prefix_candidates(prefix, prefix_fallback)
-    if candidates and len(prefixes) > 1:
-        prefixes = [*prefixes[1:], prefixes[0]]
 
     def groups_of(candidate: str) -> list[list[str]]:
         if year is None:
@@ -289,6 +336,16 @@ def select_data_files(
             return [named_matches[candidate]]
         return [year_file_paths(dirx, candidate, year, suffix, inventory=inventory)]
 
+    if year is not None and not dependencies and annual_cache_prefix(prefixes) is not None:
+        # The annual archive replaces an incomplete year, never a complete native one.
+        # Use filenames only, even when checking the entire project offline.
+        native = groups_of(prefix)[0]
+        if complete_native_year(native, prefix, suffix, year, data_groupby):
+            return native, False
+        return groups_of(prefixes[1])[0] or native, False
+
+    if candidates and len(prefixes) > 1:
+        prefixes = [*prefixes[1:], prefixes[0]]
     if not dependencies:
         groups = [files for candidate in prefixes for files in groups_of(candidate) if files]
         if len(groups) <= 1:
@@ -309,7 +366,7 @@ def select_data_files(
                 return files, False
             inspected = False
             for path in files[:3]:
-                names = variable_names(path)
+                names = (read_names or variable_names)(path)
                 if names is None:
                     continue
                 inspected = True
@@ -317,7 +374,7 @@ def select_data_files(
                     return files, False
             if not inspected:
                 return files, False
-    compute_files = compute_input_files(dirx, year, dependencies, inventory=inventory)
+    compute_files = compute_input_files(dirx, year, dependencies, inventory=inventory, read_names=read_names)
     return (compute_files, True) if compute_files else (first_matches, False)
 
 
@@ -412,6 +469,7 @@ def mixed_branches(
     matches: dict[int, list[str]],
     *,
     dependencies: Iterable[str] | None = None,
+    read_names: Callable[[str], frozenset[str] | None] | None = None,
 ) -> dict[int, tuple[tuple[str, ...], bool]]:
     """Years whose files come from several folders of ``dirx``, and whether a file name repeats.
 
@@ -443,7 +501,7 @@ def mixed_branches(
         for path, branch in zip(files, file_branches):
             inputs = {"*"}
             if dependency_names is not None:
-                names = variable_names(path)
+                names = (read_names or variable_names)(path)
                 # An unreadable header may hold any input, so it may overlap.
                 inputs = dependency_names if names is None else dependency_names & names
             for name in inputs:

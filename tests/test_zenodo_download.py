@@ -1,7 +1,8 @@
 import hashlib
 import io
 from dataclasses import replace
-from http.client import IncompleteRead
+from http.client import HTTPMessage, IncompleteRead
+from unittest.mock import Mock
 from urllib.error import HTTPError, URLError
 from urllib.request import Request
 
@@ -155,6 +156,9 @@ def test_split_download_uses_larger_ranges_and_assembles_in_order(tmp_path, monk
     ],
 )
 def test_download_respects_zenodo_rate_limit(tmp_path, monkeypatch, headers, delay, ranged):
+    message = HTTPMessage()
+    for key, value in headers.items():
+        message[key] = value
     if ranged:
         monkeypatch.setattr(zenodo, "_RANGE_THRESHOLD", 4)
     opener = _stub_zenodo(monkeypatch)
@@ -166,7 +170,7 @@ def test_download_respects_zenodo_rate_limit(tmp_path, monkeypatch, headers, del
         request_range = request.get_header("Range")
         requests.append(request_range)
         if len(requests) == 1:
-            raise HTTPError(request.full_url, 429, "Too many requests", headers, None)
+            raise HTTPError(request.full_url, 429, "Too many requests", message, None)
         if ranged:
             return _range_response(_PAYLOAD, 206, f"bytes 0-{len(_PAYLOAD) - 1}/{len(_PAYLOAD)}")
         return io.BytesIO(_PAYLOAD)
@@ -295,3 +299,53 @@ def test_redirect_stays_on_https_zenodo(url):
     request = Request("https://zenodo.org/api/records/12345/files/reference.nc/content")
     with pytest.raises(URLError, match="redirected outside HTTPS zenodo.org"):
         zenodo._ZenodoRedirect().redirect_request(request, None, 302, "Found", {}, url)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        TimeoutError("read timed out"),
+        URLError(TimeoutError("timed out")),
+        URLError("network unavailable"),
+        HTTPError("https://zenodo.org", 408, "Request Timeout", {}, None),
+        HTTPError("https://zenodo.org", 503, "Service unavailable", {}, None),
+    ],
+)
+def test_whole_download_retries_transient_open_failure(tmp_path, monkeypatch, error):
+    opener = _stub_zenodo(monkeypatch)
+    waits = []
+    monkeypatch.setattr(zenodo.time, "sleep", waits.append)
+    opener.open = Mock(side_effect=[error, io.BytesIO(_PAYLOAD)])
+    destination = tmp_path / _SOURCE.filename
+    assert zenodo.download_missing_file(_SOURCE, destination)
+    assert destination.read_bytes() == _PAYLOAD
+    assert opener.open.call_count == 2 and waits == [1]
+
+
+def test_interrupted_whole_file_restarts_without_reusing_bad_bytes(tmp_path, monkeypatch):
+    class BrokenResponse(io.BytesIO):
+        def read(self, size):
+            if self.tell():
+                raise ConnectionResetError("connection reset")
+            return super().read(3)
+
+    opener = _stub_zenodo(monkeypatch)
+    waits = []
+    monkeypatch.setattr(zenodo.time, "sleep", waits.append)
+    opener.open = Mock(side_effect=[BrokenResponse(b"bad"), io.BytesIO(_PAYLOAD)])
+    destination = tmp_path / _SOURCE.filename
+    assert zenodo.download_missing_file(_SOURCE, destination)
+    assert destination.read_bytes() == _PAYLOAD
+    assert opener.open.call_count == 2 and waits == [1]
+
+
+@pytest.mark.parametrize("code,expected", [(403, 1), (404, 1), (408, 3), (429, 3), (502, 3)])
+def test_whole_download_has_a_bounded_http_retry_budget(tmp_path, monkeypatch, code, expected):
+    opener = _stub_zenodo(monkeypatch, HTTPError("https://zenodo.org", code, "error", {"Retry-After": "3"}, None))
+    waits = []
+    monkeypatch.setattr(zenodo.time, "sleep", waits.append)
+    destination = tmp_path / "data" / _SOURCE.filename
+    with pytest.raises(DataProcessingError, match=f"HTTP Error {code}"):
+        zenodo.download_missing_file(_SOURCE, destination)
+    assert len(opener.calls) == expected and len(waits) == expected - 1
+    assert not list(destination.parent.iterdir())

@@ -1197,16 +1197,21 @@ def _validate_zenodo_concepts(entry, evaluation_lookup: dict[str, str], path: st
     return ZenodoConcepts(canonical or {}, fallback=fallback)
 
 
+def load_zenodo_catalog(evaluation_lookup: dict[str, str] | None = None) -> dict[str, ZenodoConcepts]:
+    """Read the bundled download options without resolving any DOIs."""
+    catalog = files("openbench.config").joinpath("zenodo_catalog.yaml")
+    entries = yaml.safe_load(catalog.read_text(encoding="utf-8"))
+    return {
+        name: _validate_zenodo_concepts(entry, evaluation_lookup or {}, name, fallback=True)
+        for name, entry in entries.items()
+    }
+
+
 def _validate_zenodo_files(
     raw: Any, evaluation_lookup: dict[str, str]
 ) -> dict[str, ZenodoFile | dict[int, ZenodoFile] | ZenodoConcepts]:
     if raw == "auto":
-        catalog = files("openbench.config").joinpath("zenodo_catalog.yaml")
-        entries = yaml.safe_load(catalog.read_text(encoding="utf-8"))
-        return {
-            name: _validate_zenodo_concepts(entry, evaluation_lookup, name, fallback=True)
-            for name, entry in entries.items()
-        }
+        return dict(load_zenodo_catalog(evaluation_lookup))
     if not isinstance(raw, dict):
         raise ConfigError("reference.zenodo must be auto or map resolved dataset names to Zenodo files")
     result: dict[str, ZenodoFile | dict[int, ZenodoFile] | ZenodoConcepts] = {}

@@ -38,9 +38,11 @@ class _ZenodoRedirect(HTTPRedirectHandler):
 
 
 def _rate_limit_delay(error: HTTPError) -> float:
-    headers = error.headers or {}
+    headers = error.headers
+    if not headers:
+        return 60
     now = time.time()
-    delays = []
+    delays: list[float] = []
     retry_after = headers.get("Retry-After", "").strip()
     if retry_after:
         try:
@@ -51,7 +53,7 @@ def _rate_limit_delay(error: HTTPError) -> float:
         except (ValueError, OverflowError, OSError):
             pass
     try:
-        delays.append(int(headers["X-RateLimit-Reset"]) - now)
+        delays.append(int(headers.get("X-RateLimit-Reset", "")) - now)
     except (KeyError, ValueError, OverflowError):
         pass
     # At a stale or missing reset, wait out Zenodo's guest request window.
@@ -97,12 +99,28 @@ def verify_local_file(source: ZenodoFile, path: Path) -> None:
     )
 
 
+def _retry_download(error: OSError | HTTPException, attempt: int) -> bool:
+    """Wait for a transient transfer failure. Rate limiting has its own retry budget."""
+    delay: float = attempt + 1
+    if isinstance(error, HTTPError):
+        error.close()
+        if error.code != 408 and not 500 <= error.code < 600:
+            return False
+        if error.headers and error.headers.get("Retry-After"):
+            delay = _rate_limit_delay(error)
+    if attempt >= 2:
+        return False
+    time.sleep(delay)
+    return True
+
+
 def _download_range(url: str, total: int, start: int, *, range_size: int) -> bytes | None:
     end = min(start + range_size, total) - 1
     expected = end - start + 1
     data = bytearray()
     opener = build_opener(_ZenodoRedirect())
-    for attempt in range(3):
+    attempt = 0
+    while True:
         offset = start + len(data)
         request = Request(url, headers={"User-Agent": _USER_AGENT, "Range": f"bytes={offset}-{end}"})
         try:
@@ -120,9 +138,9 @@ def _download_range(url: str, total: int, start: int, *, range_size: int) -> byt
                 raise HTTPException(f"Zenodo byte range {start}-{end} returned {len(data)} of {expected} bytes")
             return bytes(data)
         except (OSError, HTTPException) as exc:
-            if attempt == 2 or (isinstance(exc, HTTPError) and exc.code != 408 and exc.code < 500):
+            if not _retry_download(exc, attempt):
                 raise
-            time.sleep(attempt + 1)
+            attempt += 1
 
 
 def _download_ranges(url: str, staged: Path, total: int, *, range_size: int) -> str | None:
@@ -144,13 +162,11 @@ def _download_ranges(url: str, staged: Path, total: int, *, range_size: int) -> 
 def _download_whole(url: str, staged: Path, expected_size: int) -> str:
     request = Request(url, headers={"User-Agent": _USER_AGENT})
     opener = build_opener(_ZenodoRedirect())
-    for delay in (0, 1, 2):
-        if delay:
-            time.sleep(delay)
+    for attempt in range(3):
         digest = hashlib.sha256()
         size = 0
         try:
-            with _open_rate_limited(opener, request, timeout=30) as response, staged.open("wb") as stream:
+            with _open_rate_limited(opener, request, timeout=30 * 2**attempt) as response, staged.open("wb") as stream:
                 while chunk := response.read(min(_CHUNK_SIZE, expected_size - size + 1)):
                     size += len(chunk)
                     if size > expected_size:
@@ -161,9 +177,15 @@ def _download_whole(url: str, staged: Path, expected_size: int) -> str:
                     stream.write(chunk)
         except IncompleteRead as exc:
             size += len(exc.partial)
+        except (URLError, TimeoutError, ConnectionError, HTTPException) as exc:
+            if not _retry_download(exc, attempt):
+                raise
+            continue
         else:
             if size == expected_size:
                 return digest.hexdigest()
+        if attempt < 2:
+            time.sleep(attempt + 1)
     raise DataProcessingError(f"Zenodo file size mismatch at {url}: expected {expected_size}, received {size}")
 
 

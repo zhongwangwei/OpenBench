@@ -1,0 +1,133 @@
+"""Local receipts for automatic downloads and pins for interrupted transfers."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import stat
+from pathlib import Path
+
+from openbench.config.schema import is_simple_project_name
+from openbench.util.exceptions import DataProcessingError
+
+_PENDING = ".openbench-zenodo-pending.json"
+_MAX_RECEIPT_BYTES = 16 * 1024 * 1024
+
+
+def _project_dir(cfg) -> Path:
+    if not is_simple_project_name(cfg.project.name):
+        raise DataProcessingError("Project name must be a simple directory name")
+    return Path(cfg.project.output_dir) / cfg.project.name
+
+
+def _write(path: Path, data: dict) -> None:
+    from openbench.util.netcdf import write_file_atomic
+
+    payload = json.dumps(data, separators=(",", ":")).encode()
+    if len(payload) > _MAX_RECEIPT_BYTES:
+        raise DataProcessingError(f"Zenodo metadata too large for {path}")
+    write_file_atomic(path, lambda tmp: tmp.write_bytes(payload))
+
+
+def _read(path: Path) -> dict | None:
+    try:
+        if not stat.S_ISREG(path.lstat().st_mode):
+            raise DataProcessingError(f"Expected a regular Zenodo metadata file: {path}")
+        with path.open("rb") as stream:
+            raw = stream.read(_MAX_RECEIPT_BYTES + 1)
+        if len(raw) > _MAX_RECEIPT_BYTES:
+            raise DataProcessingError(f"Zenodo metadata too large for {path}")
+        data = json.loads(raw)
+        if not isinstance(data, dict):
+            raise ValueError("expected a mapping")
+        return data
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError, RecursionError) as exc:
+        raise DataProcessingError(f"Cannot restore Zenodo versions from {path}: {exc}") from exc
+
+
+def saved_references(cfg, *, resume: bool) -> dict:
+    # A render uses the completed evaluation, never a subsequent interrupted transfer.
+    directory = _project_dir(cfg)
+    pending = _read(directory / _PENDING) if resume else None
+    if pending is not None:
+        if pending.get("project") != str(directory.resolve()):
+            raise DataProcessingError(f"Zenodo transfer pins belong to another project: {directory}")
+        saved = pending.get("zenodo_references")
+    else:
+        path = directory / "run_manifest.json"
+        try:
+            saved = json.loads(path.read_text(encoding="utf-8")).get("zenodo_references", {})
+        except FileNotFoundError:
+            return {}
+        except (OSError, ValueError, AttributeError, RecursionError) as exc:
+            raise DataProcessingError(f"Cannot restore Zenodo versions from {path}: {exc}") from exc
+    if not isinstance(saved, dict) or any(not isinstance(group, dict) for group in saved.values()):
+        raise DataProcessingError(f"Invalid Zenodo versions in {directory}")
+    return saved
+
+
+def save_pending(cfg, versions: dict, automatic: dict[Path, list[tuple[str, str]]]) -> None:
+    # Never treat other files mentioned in the remote manifest as downloads.
+    directory = _project_dir(cfg)
+    pins = {name: {var: entry.copy() for var, entry in group.items()} for name, group in versions.items()}
+    for path, bindings in automatic.items():
+        for dataset, variable in bindings:
+            pins[dataset][variable].setdefault("_pending_files", []).append(str(path.absolute()))
+    _write(directory / _PENDING, {"project": str(directory.resolve()), "zenodo_references": pins})
+
+
+def clear_pending(output_dir: Path) -> None:
+    (output_dir / _PENDING).unlink(missing_ok=True)
+
+
+def _receipt_path(directory: Path, publication: str) -> Path:
+    key = hashlib.sha256(publication.encode()).hexdigest()
+    return directory / f".openbench-zenodo-{key}.json"
+
+
+def _receipt_data(path: Path, publication: str) -> tuple[dict[str, str], dict[str, dict]]:
+    data = _read(path)
+    if data is None:
+        return {}, {}
+    installed, versions = data.get("installed"), data.get("versions")
+    if (
+        data.get("dataset") != publication
+        or not isinstance(installed, dict)
+        or not isinstance(versions, dict)
+        or not all(
+            Path(name).name == name
+            and name.lower().endswith((".nc", ".nc4"))
+            and isinstance(key, str)
+            and isinstance(versions.get(key), dict)
+            and versions[key].get("manifest_dataset") == publication
+            for name, key in installed.items()
+        )
+    ):
+        raise DataProcessingError(f"Invalid Zenodo download receipt: {path}")
+    return installed, versions
+
+
+def read_receipt(directory: Path, publication: str) -> dict[str, dict]:
+    """Index by installed basename, even when several variables share a NetCDF."""
+    installed, versions = _receipt_data(_receipt_path(directory, publication), publication)
+    return {name: versions[key] for name, key in installed.items()}
+
+
+def record_install(destination: Path, dataset: str, version: dict) -> None:
+    """Store each published manifest once and bind only newly installed files to it."""
+    from openbench.data.registry.scanner import _catalog_write_lock
+
+    publication = version.get("manifest_dataset", dataset)
+    path = _receipt_path(destination.parent, publication)
+    with _catalog_write_lock(path):
+        installed, versions = _receipt_data(path, publication)
+        entry = {**version, "manifest_dataset": publication}
+        key = hashlib.sha256(json.dumps(entry, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        installed[destination.name] = key
+        versions[key] = entry
+        # Only replace the version for this file. A different year may still
+        # depend on the previous checksums even after a new record is released.
+        versions = {key: versions[key] for key in set(installed.values())}
+        _write(path, {"dataset": publication, "installed": installed, "versions": versions})

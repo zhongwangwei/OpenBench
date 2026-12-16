@@ -157,7 +157,7 @@ def _manifest_dataset_entries(manifest: dict, label: str) -> dict[str | None, tu
     if not isinstance(datasets, dict) or not datasets:
         raise DataProcessingError(f"{label}.datasets must be a non-empty mapping")
 
-    result = {}
+    result: dict[str | None, tuple[bool, dict[str, dict]]] = {}
     for dataset, group in datasets.items():
         if not isinstance(dataset, str):
             raise DataProcessingError(f"{label}.datasets keys must be dataset names")

@@ -822,6 +822,13 @@ def reference_data_dir(
     return data_root, ref_dir
 
 
+def has_reference_year_override(override, variable: str) -> bool:
+    """Only user-supplied coverage limits take precedence over a new publication."""
+    variables = override.get("variables") or {}
+    key = get_mapping_key_case_insensitive(variables, variable)
+    return "years" in override or "years" in variables.get(key, {})
+
+
 def _effective_reference_metadata(cfg, resolved_ref, override):
     ref_ds, var_map = _apply_reference_override(
         resolved_ref.ref_ds, resolved_ref.var_map, resolved_ref.var_name, override
@@ -829,18 +836,15 @@ def _effective_reference_metadata(cfg, resolved_ref, override):
     from openbench.config.zenodo import zenodo_version
 
     version = zenodo_version(cfg, resolved_ref.resolved_name, resolved_ref.var_name)
-    if version is not None and var_map is not None and "years" not in override:
-        var_overrides = override.get("variables") or {}
-        variable_key = get_mapping_key_case_insensitive(var_overrides, resolved_ref.var_name)
-        if "years" not in var_overrides.get(variable_key, {}):
-            # Published coverage can extend the catalog's default reference window.
-            coverage = version.coverage or (min(version.years), max(version.years))
-            entry = cfg.reference.zenodo.get(resolved_ref.resolved_name)
-            if version.file is None and getattr(entry, "fallback", False):
-                local_years = reference_years(ref_ds, var_map)
-                if local_years:
-                    coverage = min(coverage[0], local_years[0]), max(coverage[1], local_years[1])
-            var_map = replace(var_map, years=list(coverage))
+    if version is not None and var_map is not None and not has_reference_year_override(override, resolved_ref.var_name):
+        # Published coverage can extend the catalog's default reference window.
+        coverage = version.coverage or (min(version.years), max(version.years))
+        entry = cfg.reference.zenodo.get(resolved_ref.resolved_name)
+        if version.file is None and getattr(entry, "fallback", False):
+            local_years = reference_years(ref_ds, var_map)
+            if local_years:
+                coverage = min(coverage[0], local_years[0]), max(coverage[1], local_years[1])
+        var_map = replace(var_map, years=list(coverage))
     return ref_ds, var_map
 
 

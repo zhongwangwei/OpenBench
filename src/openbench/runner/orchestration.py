@@ -110,6 +110,7 @@ def _write_run_manifest(
     tasks: list[dict[str, Any]],
 ) -> Path:
     """Persist the resolved configuration and the exact evidence behind task hashes."""
+    from openbench.config._zenodo_provenance import clear_pending
     from openbench.config.zenodo import zenodo_run_metadata
     from openbench.util.netcdf import write_file_atomic
 
@@ -160,6 +161,8 @@ def _write_run_manifest(
             handle.write("\n")
 
     write_file_atomic(path, _write, suffix=".tmp.json")
+    if not cfg.project.only_drawing:
+        clear_pending(output_dir)
     return path
 
 
