@@ -197,3 +197,63 @@ def test_init_confirms_unsampled_streams_once_per_selection(tmp_path, monkeypatc
         assert "Control" in selected and "Experiment" in selected
     else:
         assert selected is None
+
+
+@pytest.mark.parametrize(("evap", "lai"), [("QFLX_EVAP_TOT_", "TLAI_"), ("hist.h0.", "hist.h1.")])
+@pytest.mark.parametrize("item", ["Evapotranspiration", "Leaf_Area_Index", "both"])
+def test_init_matches_only_selected_streams_with_equal_time_counts(tmp_path, monkeypatch, evap, lai, item):
+    import netCDF4
+
+    from tests.test_sim_scanner import _write_grid_nc
+
+    _write_grid_nc(tmp_path / f"{evap}2000.nc")
+    second = tmp_path / f"{lai}2000.nc"
+    _write_grid_nc(second, var_name="TLAI", freq="8D", periods=12)
+    with netCDF4.Dataset(second, "r+") as nc:
+        nc.variables["lat"][:] = [10.0, 10.25, 10.5]
+    monkeypatch.setattr("openbench.cli.init_cmd._wizard_confirm", lambda *a, **kw: True)
+
+    def scan():
+        return _scan_simulation_config(
+            [str(tmp_path)],
+            model_name="CLM5",
+            output_path=tmp_path / "openbench.yaml",
+            variables=["Evapotranspiration", "Leaf_Area_Index"] if item == "both" else [item],
+            case_depth=5,
+            case_pattern=None,
+            exclude=(),
+            climatology="auto",
+        )
+
+    if item == "both":
+        with pytest.raises(click.ClickException, match="Ambiguous simulation files"):
+            scan()
+        return
+    (case,) = scan().values()
+    expected = (evap, 0.5, "Month") if item == "Evapotranspiration" else (lai, 0.25, "8Day")
+    assert (case["variables"][item]["prefix"], case["grid_res"], case["tim_res"]) == expected
+
+
+def test_init_rejects_different_grids_in_selected_computation(tmp_path, monkeypatch):
+    import netCDF4
+
+    from tests.test_sim_scanner import _write_grid_nc
+
+    _write_grid_nc(tmp_path / "FSR_2000.nc", var_name="FSR")
+    incoming = tmp_path / "FSDS_2000.nc"
+    _write_grid_nc(incoming, var_name="FSDS")
+    with netCDF4.Dataset(incoming, "r+") as nc:
+        nc.variables["lat"][:] = [10.0, 10.25, 10.5]
+
+    monkeypatch.setattr("openbench.cli.init_cmd._wizard_confirm", lambda *a, **kw: True)
+    with pytest.raises(click.ClickException, match="Ambiguous simulation files"):
+        _scan_simulation_config(
+            [str(tmp_path)],
+            model_name="CLM5",
+            output_path=tmp_path / "openbench.yaml",
+            variables=["Surface_Albedo"],
+            case_depth=5,
+            case_pattern=None,
+            exclude=(),
+            climatology="auto",
+        )

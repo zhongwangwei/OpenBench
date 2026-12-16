@@ -1,4 +1,4 @@
-"""Bound file opens and allow only a short latitude slice during quick discovery."""
+"""Bound file opens and read only short coordinate slices during quick discovery."""
 
 from contextlib import contextmanager
 from pathlib import Path
@@ -22,10 +22,20 @@ def headers_only(monkeypatch):
             self.variable = variable
             self.dimensions = variable.dimensions
             self.units = getattr(variable, "units", "")
+            self.calendar = getattr(variable, "calendar", "standard")
+            self.reads = 0
 
         def __getitem__(self, index):
-            assert self.variable.name == "lat" and self.dimensions == ("lat",)
-            assert isinstance(index, slice) and 0 < index.stop - index.start <= 9
+            self.reads += 1
+            assert self.reads == 1
+            assert isinstance(index, slice)
+            if self.variable.name == "time":
+                assert self.dimensions == ("time",)
+                assert 0 < index.stop - index.start <= 3
+                assert index.stop - index.start < self.variable.size
+            else:
+                assert self.variable.name == "lat" and self.dimensions == ("lat",)
+                assert 0 < index.stop - index.start <= 9
             return self.variable[index]
 
     @contextmanager
@@ -182,7 +192,7 @@ def test_quick_stops_after_three_broken_headers(tmp_path, request):
 
 
 @pytest.mark.parametrize(("evap", "lai"), [("QFLX_EVAP_TOT_", "TLAI_"), ("hist.h0.", "hist.h1.")])
-def test_quick_infers_spatial_and_temporal_overrides_without_reading_time(tmp_path, request, evap, lai):
+def test_quick_infers_spatial_and_temporal_overrides_from_bounded_samples(tmp_path, request, evap, lai):
     first = tmp_path / f"{evap}2000.nc"
     other = tmp_path / f"{lai}2000.nc"
     _write_grid_nc(first)
@@ -257,3 +267,122 @@ def test_stream_routing_uses_header_even_without_a_field_in_filename(tmp_path, q
     assert not case.unresolved
     assert case.variable_overrides["Evapotranspiration"]["prefix"] == "hist.h0."
     assert case.variable_overrides["Leaf_Area_Index"]["prefix"] == "hist.h1."
+
+
+@pytest.mark.parametrize("frequency, expected", [("8D", "8Day"), ("D", "Day"), ("6h", "6Hour")])
+def test_quick_distinguishes_same_length_time_coordinates(tmp_path, request, frequency, expected):
+    _write_grid_nc(tmp_path / "hist.h0.2000.nc")
+    _write_grid_nc(tmp_path / "hist.h1.2000.nc", var_name="TLAI", freq=frequency, periods=12)
+    opened = request.getfixturevalue("headers_only")
+    (case,) = scan_simulation_roots(
+        [tmp_path], model_name="CLM5", quick=True, quick_variables=["Evapotranspiration", "Leaf_Area_Index"]
+    ).cases
+    assert len(opened) == len(set(opened)) == 2
+    assert case.tim_res == "Month"
+    assert case.variable_overrides["Leaf_Area_Index"]["tim_res"] == expected
+    assert "variable_stream_inconsistent" in case.unresolved
+
+
+@pytest.mark.parametrize("frequency", ["7D", "11D"])
+def test_quick_does_not_guess_unsupported_cadence_from_equal_counts(tmp_path, request, frequency):
+    _write_grid_nc(tmp_path / "hist.h0.2000.nc")
+    _write_grid_nc(tmp_path / "hist.h1.2000.nc", var_name="TLAI", freq=frequency, periods=12)
+    opened = request.getfixturevalue("headers_only")
+    (case,) = scan_simulation_roots(
+        [tmp_path], model_name="CLM5", quick=True, quick_variables=["Evapotranspiration", "Leaf_Area_Index"]
+    ).cases
+    assert len(opened) == len(set(opened)) == 2
+    assert "unverified_streams" in case.unresolved
+
+
+@pytest.mark.parametrize("last_frequency", ["MS", "8D"])
+def test_quick_checks_only_selected_compute_dependencies(tmp_path, request, last_frequency):
+    for i, (name, freq) in enumerate([("TLAI", "D"), ("FSR", "MS"), ("FSDS", last_frequency)]):
+        _write_grid_nc(tmp_path / f"hist.h{i}.2000.nc", var_name=name, freq=freq, periods=12)
+    opened = request.getfixturevalue("headers_only")
+    (case,) = scan_simulation_roots([tmp_path], model_name="CLM5", quick=True, quick_variables=["Surface_Albedo"]).cases
+    assert len(opened) == len(set(opened)) == 3
+    assert case.tim_res == "Month"
+    assert case.variable_overrides["Surface_Albedo"] == {"prefix": "", "suffix": ""}
+    assert case.unresolved == ([] if last_frequency == "MS" else ["variable_stream_inconsistent"])
+
+
+def test_quick_rebases_grouping_and_years_on_nonfirst_selected_stream(tmp_path, request):
+    _write_grid_nc(tmp_path / "hist.h0.1998.nc")
+    _write_grid_nc(tmp_path / "hist.h1.2000-01.nc", var_name="TLAI", freq="D", periods=31)
+    opened = request.getfixturevalue("headers_only")
+    (case,) = scan_simulation_roots(
+        [tmp_path], model_name="CLM5", quick=True, quick_variables=["Leaf_Area_Index"]
+    ).cases
+    assert len(opened) == len(set(opened)) == 2
+    assert case.tim_res == "Day" and case.data_groupby == "Month" and case.prefix == "hist.h1."
+    assert case.years == [2000, 2000]
+    assert not case.unresolved
+
+
+@pytest.mark.parametrize("periods", [3, 12])
+def test_quick_time_sample_respects_cf_units_calendar_and_never_reads_entire_axis(tmp_path, request, periods):
+    import numpy as np
+
+    path = tmp_path / "hist.h0.2000.nc"
+    _write_grid_nc(path, periods=periods)
+    with netCDF4.Dataset(path, "r+") as nc:
+        time = nc.variables["time"]
+        time.units = "hours since 2000-02-30"
+        time.calendar = "360_day"
+        time[:] = np.arange(periods) * 8 * 24
+
+    opened = request.getfixturevalue("headers_only")
+    (case,) = scan_simulation_roots([tmp_path], model_name="CLM5", quick=True).cases
+    assert opened == [path]
+    assert case.tim_res == "8Day"
+
+
+@pytest.mark.parametrize("mismatch", [True, False])
+def test_quick_compares_grids_within_each_selected_computation(tmp_path, request, mismatch):
+    # TLAI is independent. Only FSR and FSDS must share the albedo grid.
+    for i, (name, spacing) in enumerate([("TLAI", 0.5), ("FSR", 0.25), ("FSDS", 0.5 if mismatch else 0.25)]):
+        path = tmp_path / f"hist.h{i}.2000.nc"
+        _write_grid_nc(path, var_name=name)
+        with netCDF4.Dataset(path, "r+") as nc:
+            nc.variables["lat"][:] = [10.0, 10.0 + spacing, 10.0 + 2 * spacing]
+    opened = request.getfixturevalue("headers_only")
+    (case,) = scan_simulation_roots(
+        [tmp_path], model_name="CLM5", quick=True, quick_variables=["Leaf_Area_Index", "Surface_Albedo"]
+    ).cases
+    assert len(opened) == len(set(opened)) == 3
+    if mismatch:
+        assert "variable_stream_inconsistent" in case.unresolved
+    else:
+        assert not case.unresolved
+        assert case.grid_res == 0.5
+        assert case.variable_overrides["Surface_Albedo"]["grid_res"] == 0.25
+
+
+@pytest.mark.parametrize("kind", ["unsupported_step", "irregular", "unsupported_calendar", "no_units", "climatology"])
+def test_quick_single_stream_never_defaults_unsupported_cf_cadence_to_model_month(tmp_path, request, kind):
+    path = tmp_path / "TLAI_2000.nc"
+    _write_grid_nc(path, var_name="TLAI", freq="7D" if kind in {"unsupported_step", "climatology"} else "MS")
+    with netCDF4.Dataset(path, "r+") as nc:
+        time = nc.variables["time"]
+        if kind == "irregular":
+            time[2] = time[1] + 8
+        if kind == "unsupported_calendar":
+            time.calendar = "unknown_calendar"
+        if kind == "no_units":
+            time.delncattr("units")
+
+    opened = request.getfixturevalue("headers_only")
+    (case,) = scan_simulation_roots(
+        [tmp_path],
+        model_name="CLM5",
+        quick=True,
+        quick_variables=["Leaf_Area_Index"],
+        climatology="month" if kind == "climatology" else "off",
+    ).cases
+    assert opened == [path]
+    if kind in {"climatology", "no_units"}:
+        assert not case.unresolved
+        assert case.tim_res == ("climatology-month" if kind == "climatology" else "Month")
+    else:
+        assert "unverified_streams" in case.unresolved

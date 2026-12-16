@@ -2332,7 +2332,9 @@ def init_cmd(
                 click.echo()
                 click.secho("4. Simulation Data", bold=True)
                 click.echo("  Choose a parent of cases, one case, or its history folder with NetCDF outputs.")
-                click.echo("  Quick scan samples up to 3 headers per case and a few latitudes for grid spacing.")
+                click.echo(
+                    "  Quick scan samples up to 3 headers per case, with up to 9 latitudes and 3 time values per grid."
+                )
                 click.echo("  Use openbench sim scan for detailed inspection.")
                 roots = _parse_simulation_root_values(list(sim_roots))
                 while True:

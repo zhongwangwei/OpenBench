@@ -21,18 +21,18 @@ def _write(path, *fields, units="mm day-1"):
             nc.createVariable(name, "f4", ("time",)).units = units
 
 
-def _config(tmp_path, monkeypatch, *, compute=None, years=(2001, 2008)):
+def _config(tmp_path, monkeypatch, *, compute=None, years=(2001, 2008), prefix="q_"):
     reference, simulation = tmp_path / "ref", tmp_path / "sim"
     ref = _ref("DemoRef", str(reference))
     mapping = _var()
     mapping.compute = compute
-    mapping.prefix = "q_"
+    mapping.prefix = prefix
     model = _model(variables={"Runoff": mapping})
     _install_registry(monkeypatch, _Registry({"DemoRef": ref}, {"KnownModel": model}))
     for year in range(years[0], years[1] + 1):
         _write(reference / f"{year}.nc", "ro")
         for month in range(1, 5):
-            _write(simulation / f"q_{year}{month:02}.nc", *(["rain", "snow"] if compute else ["ro"]))
+            _write(simulation / f"{prefix}{year}{month:02}.nc", *(["rain", "snow"] if compute else ["ro"]))
     cfg = _base_config(tmp_path, project={"years": list(years)})
     cfg["simulation"]["CaseA"]["data_groupby"] = "Month"
     return _write_config(tmp_path, cfg)
@@ -42,9 +42,9 @@ def _check(path, *args):
     return CliRunner().invoke(cli, ["check", str(path), *args])
 
 
-@pytest.mark.parametrize("compute", [None, RUNOFF])
-def test_check_header_budget_deep_cache_and_no_cross_command_cache(tmp_path, monkeypatch, compute):
-    path = _config(tmp_path, monkeypatch, compute=compute)
+@pytest.mark.parametrize("compute,prefix", [(None, "q_"), (RUNOFF, "q_"), (RUNOFF, "")])
+def test_check_header_budget_deep_cache_and_no_cross_command_cache(tmp_path, monkeypatch, compute, prefix):
+    path = _config(tmp_path, monkeypatch, compute=compute, prefix=prefix)
     opens = []
     original = netCDF4.Dataset
 

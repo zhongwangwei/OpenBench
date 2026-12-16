@@ -157,6 +157,9 @@ def test_compute_coverage_includes_complete_fallback_streams(tmp_path, mode):
 @pytest.mark.parametrize("mode", ["quick", "deep"])
 def test_compute_prefix_excludes_unrelated_stream_with_shared_prefix(tmp_path, mode, prefix):
     _write_times(tmp_path / f"{prefix}2001.nc", [360])
+    with netCDF4.Dataset(tmp_path / f"{prefix}2001.nc", "a") as nc:
+        for name in ("rain", "snow"):
+            nc.createVariable(name, "f4", ("time",))
     _write_times(tmp_path / f"{prefix}static_mask_2000.nc", [0])
     assert _years(tmp_path, mode=mode, prefix=prefix, compute="ds['rain'] + ds['snow']") == [2001, 2001]
 
@@ -178,11 +181,10 @@ def test_single_coverage_only_counts_selected_extension(tmp_path, mode):
 
 
 @pytest.mark.parametrize("fields", [("mask",), ("rain",), ("rain", "snow")])
-def test_compute_unnamed_stream_requires_dependencies_in_bounded_sample(tmp_path, monkeypatch, fields):
+@pytest.mark.parametrize("prefix", ["", "stream_"])
+def test_compute_unnamed_stream_requires_dependencies_in_bounded_sample(tmp_path, monkeypatch, fields, prefix):
     for year in range(2001, 2011):
-        with netCDF4.Dataset(tmp_path / f"stream_{year}.nc", "w") as nc:
-            for name in fields:
-                nc.createVariable(name, "f4")
+        _write_fields(tmp_path / f"{prefix}{year}.nc", *fields)
     opened = []
     original = netCDF4.Dataset
 
@@ -196,3 +198,89 @@ def test_compute_unnamed_stream_requires_dependencies_in_bounded_sample(tmp_path
     assert _years(tmp_path, mode="quick", **kwargs) == expected
     assert 0 < len(opened) <= 3
     assert _years(tmp_path, mode="deep", **kwargs) == expected
+
+
+def _write_fields(path, *names):
+    with netCDF4.Dataset(path, "w") as nc:
+        for name in names:
+            nc.createVariable(name, "f4")
+
+
+@pytest.mark.parametrize("mask", ["2020_mask.nc", "2004_mask.nc", "2004.nc"])
+@pytest.mark.parametrize("required", [(2001, 2002, 2003), (2004, 2005)])
+def test_empty_prefix_compute_rejects_unrelated_year_files(tmp_path, mask, required):
+    for year in range(2001, 2004):
+        _write_fields(tmp_path / f"{year}.nc", "rain", "snow")
+    _write_fields(tmp_path / mask, "mask")
+    for mode in ("quick", "deep"):
+        assert _years(tmp_path, mode=mode, prefix="", compute="ds['rain'] + ds['snow']", required_years=required) == [
+            2001,
+            2003,
+        ]
+
+
+@pytest.mark.parametrize("mask", ["2004_mask.nc", "2004.nc"])
+def test_empty_prefix_mask_alone_cannot_establish_compute_coverage(tmp_path, mask):
+    _write_fields(tmp_path / mask, "mask")
+    for mode in ("quick", "deep"):
+        assert _years(tmp_path, mode=mode, prefix="", compute="ds['rain'] + ds['snow']", required_years=(2004,)) is None
+
+
+def test_empty_prefix_quick_cannot_reject_unsampled_fallback(tmp_path):
+    _write_fields(tmp_path / "2001.nc", "rain", "snow")
+    for label in ("a", "b", "c", "d"):
+        _write_fields(tmp_path / f"2004_{label}.nc", *(("rain", "snow") if label == "b" else ("mask",)))
+    options = dict(prefix="", compute="ds['rain'] + ds['snow']", required_years=(2004,))
+    assert _years(tmp_path, mode="quick", **options) is None
+    assert _years(tmp_path, mode="deep", **options) == [2001, 2004]
+
+
+def test_empty_prefix_compute_allows_native_direct_output(tmp_path):
+    _write_fields(tmp_path / "2001.nc", "ro")
+    options = dict(prefix="", compute="ds['rain'] + ds['snow']", candidate_varnames=["ro"])
+    for mode in ("quick", "deep"):
+        assert _years(tmp_path, mode=mode, **options) == [2001, 2001]
+
+
+def test_empty_prefix_quick_does_not_skip_project_for_unrelated_outlier(tmp_path):
+    for year in range(2001, 2011):
+        _write_fields(tmp_path / f"{year}.nc", "rain", "snow")
+    _write_fields(tmp_path / "2020_mask.nc", "mask")
+    for mode in ("quick", "deep"):
+        assert _years(tmp_path, mode=mode, prefix="", compute="ds['rain'] + ds['snow']", required_years=(2010,)) == [
+            2001,
+            2010,
+        ]
+
+
+def test_empty_prefix_unconfirmed_endpoint_cannot_rule_out_project_year(tmp_path):
+    for year in range(2001, 2005):
+        _write_fields(tmp_path / f"{year}.nc", "rain", "snow")
+    _write_fields(tmp_path / "2005.nc", "mask")
+    options = dict(prefix="", compute="ds['rain'] + ds['snow']", required_years=(2004,))
+    quick = _years(tmp_path, mode="quick", **options)
+    assert quick is None or quick[0] <= 2004 <= quick[1]
+    assert _years(tmp_path, mode="deep", **options) == [2001, 2004]
+
+
+@pytest.mark.parametrize("has_inputs", [False, True])
+@pytest.mark.parametrize("compute", [None, "ds['rain'] + ds['snow']"])
+def test_tagged_year_is_not_a_direct_simulation_stream(tmp_path, monkeypatch, has_inputs, compute):
+    _write_fields(tmp_path / "run_2000_mask.nc", "mask")
+    if has_inputs:
+        for year in (2001, 2002):
+            _write_fields(tmp_path / f"run_{year}.nc", "rain", "snow")
+    options = dict(compute=compute, required_years=(2001, 2002))
+    expected = [2001, 2002] if has_inputs else None
+    with monkeypatch.context() as patch:
+        patch.setattr(netCDF4, "Dataset", lambda *a: pytest.fail("opened a file for a filename-only decision"))
+        assert _years(tmp_path, mode="quick", **options) == expected
+    assert _years(tmp_path, mode="deep", **options) == expected
+
+
+@pytest.mark.parametrize("mode", ["quick", "deep"])
+def test_tagged_compute_files_must_supply_inputs_unless_explicit_suffix(tmp_path, mode):
+    _write_fields(tmp_path / "run_2001_mask.nc", "mask")
+    _write_fields(tmp_path / "run_2002_fields.nc", "rain", "snow")
+    assert _years(tmp_path, mode=mode, suffix="_mask") == [2001, 2001]
+    assert _years(tmp_path, mode=mode, compute="ds['rain'] + ds['snow']", required_years=(2001, 2002)) == [2002, 2002]
