@@ -136,7 +136,7 @@ def test_retries_slow_lookups_without_reselecting_the_version(zenodo_service, mo
     opener.open.side_effect = slow
     assert zenodo_latest.resolve_zenodo_manifest(CONCEPT_DOI) == (RECORD_ID, manifest)
     assert waits == [1, 2]
-    assert timeouts == [15, 30, 60]
+    assert timeouts == [35, 45, 60]
     urls = [call.args[0].full_url for call in opener.open.call_args_list]
     assert urls == [step for step in (DOI_URL, RECORD_URL, MANIFEST_URL) for _ in range(3 if step == url else 1)]
 
@@ -309,7 +309,8 @@ def test_requires_year_entries_to_match_the_public_files(zenodo_service, field, 
     manifest["years"]["2026"][field] = value
     record["files"][0]["size"] = len(json.dumps(manifest).encode())
 
-    with pytest.raises(DataProcessingError, match="missing file or mismatched file size for '2026'"):
+    message = "size must be a positive integer" if value is True else "missing file or mismatched file size for '2026'"
+    with pytest.raises(DataProcessingError, match=message):
         zenodo_latest.resolve_zenodo_manifest(CONCEPT_DOI)
 
 
@@ -345,4 +346,115 @@ def test_wraps_network_errors_with_doi_context(zenodo_service):
     opener.open.side_effect = URLError("network unavailable")
 
     with pytest.raises(DataProcessingError, match="Could not resolve Zenodo Concept DOI .*24829172"):
+        zenodo_latest.resolve_zenodo_manifest(CONCEPT_DOI)
+
+
+@pytest.mark.parametrize("layout", ["annual", "variables", "files"])
+@pytest.mark.parametrize(
+    "field,bad_value,message",
+    [
+        ("filename", "../unsafe.nc", "filename"),
+        ("filename", "CON.nc", "path-safe"),
+        ("sha256", "bad", "sha256"),
+        ("url", "https://example.org", "requires filename"),
+    ],
+)
+def test_validates_unsplit_manifest_entries_before_returning(zenodo_service, layout, field, bad_value, message):
+    record, manifest, _ = zenodo_service
+    entry = manifest["years"]["2026"]
+    entry[field] = bad_value
+    record["files"][1]["key"] = entry["filename"]
+    if layout == "variables":
+        manifest["variables"] = {manifest.pop("variable"): manifest.pop("years")}
+    elif layout == "files":
+        manifest.pop("years")
+        manifest["files"] = {manifest.pop("variable"): {**entry, "coverage": [2000, 2026]}}
+    record["files"][0]["size"] = len(json.dumps(manifest).encode())
+    with pytest.raises(DataProcessingError, match=message):
+        zenodo_latest.resolve_zenodo_manifest(CONCEPT_DOI)
+
+
+@pytest.mark.parametrize(
+    "kind,message",
+    [
+        ("coverage", "coverage"),
+        ("year", "four-digit years"),
+        ("duplicate", "duplicate filename"),
+        ("dataset", "path-safe"),
+        ("missing", "dataset"),
+    ],
+)
+def test_validates_manifest_mapping_before_returning(zenodo_service, kind, message):
+    record, manifest, _ = zenodo_service
+    if kind == "coverage":
+        entry = manifest.pop("years")["2026"]
+        manifest["files"] = {manifest.pop("variable"): {**entry, "coverage": [2026, 2000]}}
+    elif kind == "year":
+        manifest["years"]["26"] = manifest["years"].pop("2026")
+    elif kind == "duplicate":
+        manifest["years"]["2025"] = manifest["years"]["2026"]
+    elif kind == "missing":
+        manifest.pop("dataset")
+    else:
+        manifest["dataset"] = "../unsafe"
+    record["files"][0]["size"] = len(json.dumps(manifest).encode())
+    with pytest.raises(DataProcessingError, match=message):
+        zenodo_latest.resolve_zenodo_manifest(CONCEPT_DOI)
+
+
+def test_combined_retry_budget_spans_record_lookup_and_manifest(zenodo_service, monkeypatch):
+    _, _, opener = zenodo_service
+    open_url = opener.open.side_effect
+    waits = []
+    monkeypatch.setattr(zenodo.time, "monotonic", lambda: sum(waits))
+    monkeypatch.setattr(zenodo.time, "sleep", waits.append)
+
+    def busy(request, *, timeout):
+        if request.full_url == RECORD_URL and not waits:
+            raise HTTPError(RECORD_URL, 429, "busy", {"Retry-After": "180"}, None)
+        if request.full_url == MANIFEST_URL:
+            raise HTTPError(MANIFEST_URL, 503, "busy", {"Retry-After": "150"}, None)
+        return open_url(request, timeout=timeout)
+
+    opener.open.side_effect = busy
+    with pytest.raises(DataProcessingError, match="retry budget.*[Rr]etry"):
+        zenodo_latest.resolve_zenodo_manifest(CONCEPT_DOI)
+    assert waits == [180]
+    assert [call.args[0].full_url for call in opener.open.call_args_list] == [
+        DOI_URL,
+        RECORD_URL,
+        RECORD_URL,
+        MANIFEST_URL,
+    ]
+
+
+def test_doi_lookup_cannot_start_another_request_after_deadline(zenodo_service, monkeypatch):
+    _, _, opener = zenodo_service
+    elapsed = [0]
+    monkeypatch.setattr(zenodo.time, "monotonic", lambda: elapsed[0])
+    open_url = opener.open.side_effect
+
+    def slow(request, *, timeout):
+        elapsed[0] += 301
+        return open_url(request, timeout=timeout)
+
+    opener.open.side_effect = slow
+    with pytest.raises(DataProcessingError, match="retry budget"):
+        zenodo_latest.resolve_zenodo_manifest(CONCEPT_DOI)
+    assert opener.open.call_count == 1
+
+
+def test_ambiguous_json_year_keys_cannot_overwrite_an_earlier_file(zenodo_service):
+    record, manifest, opener = zenodo_service
+    raw = json.dumps(manifest).replace('"2026":', '"2026": {}, "2026":').encode()
+    record["files"][0]["size"] = len(raw)
+    open_url = opener.open.side_effect
+
+    def duplicate(request, *, timeout):
+        if request.full_url == MANIFEST_URL:
+            return Response(raw, MANIFEST_URL)
+        return open_url(request, timeout=timeout)
+
+    opener.open.side_effect = duplicate
+    with pytest.raises(DataProcessingError, match="duplicate JSON key.*2026"):
         zenodo_latest.resolve_zenodo_manifest(CONCEPT_DOI)

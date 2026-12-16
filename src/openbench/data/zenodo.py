@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import hashlib
+import math
 import os
+import re
 import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -25,6 +27,7 @@ _CHUNK_SIZE = 1024 * 1024
 _RANGE_SIZE = 4 * _CHUNK_SIZE
 _PART_RANGE_SIZE = 16 * _CHUNK_SIZE
 _RANGE_WORKERS = 6
+_RETRY_BUDGET_SECONDS = 300
 _RANGE_THRESHOLD = 32 * _CHUNK_SIZE
 _USER_AGENT = "OpenBench (+https://github.com/CoLM-SYSU/OpenBench)"
 
@@ -37,40 +40,59 @@ class _ZenodoRedirect(HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
-def _rate_limit_delay(error: HTTPError) -> float:
+def _retry_deadline() -> float:
+    return time.monotonic() + _RETRY_BUDGET_SECONDS
+
+
+def _retry_delay(delay: float, deadline: float | None) -> float:
+    remaining = _RETRY_BUDGET_SECONDS if deadline is None else deadline - time.monotonic()
+    if not math.isfinite(delay):
+        raise DataProcessingError("Zenodo returned an invalid retry time. Retry later.")
+    if delay >= remaining:
+        raise DataProcessingError(
+            f"Zenodo wait exceeds the {_RETRY_BUDGET_SECONDS}-second retry budget. "
+            f"Retry in at least {math.ceil(delay)} seconds."
+        )
+    return delay
+
+
+def _rate_limit_delay(error: HTTPError, *, deadline: float | None = None) -> float:
     headers = error.headers
     if not headers:
-        return 60
+        return _retry_delay(60, deadline)
     now = time.time()
     delays: list[float] = []
     retry_after = headers.get("Retry-After", "").strip()
     if retry_after:
         try:
             if retry_after.isascii() and retry_after.isdecimal():
-                delays.append(int(retry_after))
+                delays.append(float(retry_after))
             else:
                 delays.append(parsedate_to_datetime(retry_after).timestamp() - now)
-        except (ValueError, OverflowError, OSError):
+        except (ValueError, OverflowError, OSError, TypeError):
             pass
-    try:
-        delays.append(int(headers.get("X-RateLimit-Reset", "")) - now)
-    except (KeyError, ValueError, OverflowError):
-        pass
+    reset = headers.get("X-RateLimit-Reset", "").strip()
+    if reset.isascii() and reset.isdecimal():
+        delays.append(float(reset) - now)
     # At a stale or missing reset, wait out Zenodo's guest request window.
-    return max(1, max((delay for delay in delays if delay > 0), default=60))
+    delay = max(1, max((delay for delay in delays if delay > 0), default=60))
+    return _retry_delay(delay, deadline)
 
 
-def _open_rate_limited(opener, request: Request, *, timeout: int):
+def _open_rate_limited(opener, request: Request, *, timeout: int, deadline: float):
     for attempt in range(3):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise DataProcessingError("Zenodo retry budget exhausted. Retry later.")
         try:
-            return opener.open(request, timeout=timeout)
+            return opener.open(request, timeout=min(timeout, remaining))
         except HTTPError as exc:
             if exc.code != 429:
                 raise
             exc.close()
             if attempt == 2:
                 raise
-            time.sleep(_rate_limit_delay(exc))
+            time.sleep(_rate_limit_delay(exc, deadline=deadline))
 
 
 def _local_file_exists(destination: Path) -> bool:
@@ -99,17 +121,23 @@ def verify_local_file(source: ZenodoFile, path: Path) -> None:
     )
 
 
-def _retry_download(error: OSError | HTTPException, attempt: int) -> bool:
+def _retry_download(error: OSError | HTTPException, attempt: int, deadline: float) -> bool:
     """Wait for a transient transfer failure. Rate limiting has its own retry budget."""
     delay: float = attempt + 1
     if isinstance(error, HTTPError):
         error.close()
         if error.code != 408 and not 500 <= error.code < 600:
             return False
-        if error.headers and error.headers.get("Retry-After"):
-            delay = _rate_limit_delay(error)
     if attempt >= 2:
         return False
+    if (
+        isinstance(error, HTTPError)
+        and error.headers
+        and (error.headers.get("Retry-After") or error.headers.get("X-RateLimit-Reset"))
+    ):
+        delay = _rate_limit_delay(error, deadline=deadline)
+    else:
+        delay = _retry_delay(delay, deadline)
     time.sleep(delay)
     return True
 
@@ -119,12 +147,13 @@ def _download_range(url: str, total: int, start: int, *, range_size: int) -> byt
     expected = end - start + 1
     data = bytearray()
     opener = build_opener(_ZenodoRedirect())
+    deadline = _retry_deadline()
     attempt = 0
     while True:
         offset = start + len(data)
         request = Request(url, headers={"User-Agent": _USER_AGENT, "Range": f"bytes={offset}-{end}"})
         try:
-            with _open_rate_limited(opener, request, timeout=30) as response:
+            with _open_rate_limited(opener, request, timeout=45, deadline=deadline) as response:
                 if response.status == 200:
                     return None  # The server ignored Range, so fall back to a whole-file request.
                 if response.status != 206 or response.headers.get("Content-Range") != f"bytes {offset}-{end}/{total}":
@@ -138,7 +167,7 @@ def _download_range(url: str, total: int, start: int, *, range_size: int) -> byt
                 raise HTTPException(f"Zenodo byte range {start}-{end} returned {len(data)} of {expected} bytes")
             return bytes(data)
         except (OSError, HTTPException) as exc:
-            if not _retry_download(exc, attempt):
+            if not _retry_download(exc, attempt, deadline):
                 raise
             attempt += 1
 
@@ -162,11 +191,15 @@ def _download_ranges(url: str, staged: Path, total: int, *, range_size: int) -> 
 def _download_whole(url: str, staged: Path, expected_size: int) -> str:
     request = Request(url, headers={"User-Agent": _USER_AGENT})
     opener = build_opener(_ZenodoRedirect())
+    deadline = _retry_deadline()
     for attempt in range(3):
         digest = hashlib.sha256()
         size = 0
         try:
-            with _open_rate_limited(opener, request, timeout=30 * 2**attempt) as response, staged.open("wb") as stream:
+            with (
+                _open_rate_limited(opener, request, timeout=(45, 60, 120)[attempt], deadline=deadline) as response,
+                staged.open("wb") as stream,
+            ):
                 while chunk := response.read(min(_CHUNK_SIZE, expected_size - size + 1)):
                     size += len(chunk)
                     if size > expected_size:
@@ -178,26 +211,38 @@ def _download_whole(url: str, staged: Path, expected_size: int) -> str:
         except IncompleteRead as exc:
             size += len(exc.partial)
         except (URLError, TimeoutError, ConnectionError, HTTPException) as exc:
-            if not _retry_download(exc, attempt):
+            if not _retry_download(exc, attempt, deadline):
                 raise
             continue
         else:
             if size == expected_size:
                 return digest.hexdigest()
         if attempt < 2:
-            time.sleep(attempt + 1)
+            time.sleep(_retry_delay(attempt + 1, deadline))
     raise DataProcessingError(f"Zenodo file size mismatch at {url}: expected {expected_size}, received {size}")
 
 
 def _validate_download_source(source: ZenodoFile) -> None:
-    if source.filename in {"", ".", ".."} or any(char in source.filename for char in ("/", "\\", "\0")):
-        raise DataProcessingError("Zenodo download requires a plain filename")
-    if source.size < 0:
-        raise DataProcessingError("Zenodo download requires a non-negative file size")
+    from openbench.config.loader import ConfigError, _validate_path_safe_source_name
+
+    # Check the complete transfer before contacting Zenodo, including directly
+    # constructed part names that did not go through the manifest loader.
+    for item in (source, *source.parts):
+        name = item.filename
+        pattern = r"[A-Za-z0-9][A-Za-z0-9_.-]*"
+        if item is source:
+            pattern += r"\.(?i:nc4?)"
+        if not isinstance(name, str) or not re.fullmatch(pattern, name):
+            raise DataProcessingError("Zenodo download requires a plain filename")
+        try:
+            _validate_path_safe_source_name(name, "Zenodo filename")
+        except ConfigError as exc:
+            raise DataProcessingError("Zenodo download requires a plain filename", original_error=exc) from exc
+        if item.size < 0:
+            raise DataProcessingError("Zenodo download requires a non-negative file size")
 
 
 def _download_content(source: ZenodoFile, staged: Path, *, range_size: int) -> None:
-    _validate_download_source(source)
     filename = quote(source.filename, safe="")
     url = f"https://zenodo.org/api/records/{source.record_id:d}/files/{filename}/content"
     checksum = (
@@ -228,11 +273,11 @@ def _assemble_parts(source: ZenodoFile, staged: Path) -> None:
 
 def download_missing_file(source: ZenodoFile, destination: Path) -> bool:
     """Install a verified file and return whether this call created it."""
+    _validate_download_source(source)
     try:
         if _local_file_exists(destination):
             return False
 
-        _validate_download_source(source)
         destination.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=destination.parent, prefix=".openbench-zenodo-") as staging_dir:
             staged = Path(staging_dir) / "download.part"

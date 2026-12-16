@@ -284,7 +284,20 @@ def test_download_rejects_an_occupied_nonfile_target(tmp_path, monkeypatch):
     assert not opener.calls
 
 
-@pytest.mark.parametrize("filename", ["../reference.nc", r"folder\reference.nc", ".."])
+@pytest.mark.parametrize(
+    "filename",
+    [
+        "../reference.nc",
+        r"folder\reference.nc",
+        "..",
+        "C:x.nc",
+        ".hidden.nc",
+        "CON.nc",
+        "file.nc:stream",
+        "NUL.nc4",
+        "unsafe.exe",
+    ],
+)
 def test_download_rejects_a_path_as_the_remote_filename(tmp_path, monkeypatch, filename):
     opener = _stub_zenodo(monkeypatch)
 
@@ -348,4 +361,33 @@ def test_whole_download_has_a_bounded_http_retry_budget(tmp_path, monkeypatch, c
     with pytest.raises(DataProcessingError, match=f"HTTP Error {code}"):
         zenodo.download_missing_file(_SOURCE, destination)
     assert len(opener.calls) == expected and len(waits) == expected - 1
+    assert not list(destination.parent.iterdir())
+
+
+def test_rejects_unsafe_part_before_requesting_any_part(tmp_path, monkeypatch):
+    opener = _stub_zenodo(monkeypatch)
+    source = replace(
+        _SOURCE, parts=(replace(_SOURCE, size=1), replace(_SOURCE, filename="D:x.nc", size=len(_PAYLOAD) - 1))
+    )
+    with pytest.raises(DataProcessingError, match="plain filename"):
+        zenodo.download_missing_file(source, tmp_path / _SOURCE.filename)
+    assert not opener.calls
+
+
+@pytest.mark.parametrize("ranged", [False, True])
+@pytest.mark.parametrize(
+    "code,headers",
+    [(429, {"Retry-After": "999999"}), (503, {"Retry-After": "999999"}), (429, {"X-RateLimit-Reset": "9999999999"})],
+)
+def test_excessive_retry_delay_does_not_sleep_or_retry_early(tmp_path, monkeypatch, ranged, code, headers):
+    if ranged:
+        monkeypatch.setattr(zenodo, "_RANGE_THRESHOLD", 4)
+    waits = []
+    monkeypatch.setattr(zenodo.time, "sleep", waits.append)
+    opener = _stub_zenodo(monkeypatch, HTTPError("https://zenodo.org", code, "busy", headers, None))
+    destination = tmp_path / "data" / _SOURCE.filename
+    with pytest.raises(DataProcessingError, match="retry budget.*[Rr]etry"):
+        zenodo.download_missing_file(_SOURCE, destination)
+    assert waits == []
+    assert len(opener.calls) == 1
     assert not list(destination.parent.iterdir())

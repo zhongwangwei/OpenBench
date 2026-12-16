@@ -11,7 +11,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, OpenerDirector, Request, build_opener
 
-from openbench.data.zenodo import _USER_AGENT, _open_rate_limited, _rate_limit_delay
+from openbench.data.zenodo import _USER_AGENT, _open_rate_limited, _rate_limit_delay, _retry_deadline, _retry_delay
 from openbench.util.exceptions import DataProcessingError
 
 if TYPE_CHECKING:
@@ -24,7 +24,8 @@ _RECORD_PATH = re.compile(r"/records?/([1-9][0-9]{0,18})/?")
 _MANIFEST_FILENAME = "openbench-manifest.json"
 _MAX_METADATA_BYTES = 2 * 1024 * 1024
 _MAX_MANIFEST_BYTES = 1024 * 1024
-_TIMEOUT = 15
+# Slow first responses commonly exceed 15s. Avoid restarting the DOI chain in that case.
+_LOOKUP_TIMEOUTS = (35, 45, 60)
 
 
 class _ZenodoVersionRedirect(HTTPRedirectHandler):
@@ -41,34 +42,38 @@ class _ZenodoVersionRedirect(HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
-def _lookup(opener: OpenerDirector, url: str, read, *, accept_json: bool = False):
+def _lookup(opener: OpenerDirector, url: str, read, *, deadline: float, accept_json: bool = False):
     """Retry only the failed GET, keeping a resolved version pinned throughout lookup."""
     headers = {"User-Agent": _USER_AGENT}
     if accept_json:
         headers["Accept"] = "application/json"
-    for attempt in range(3):
+    for attempt, timeout in enumerate(_LOOKUP_TIMEOUTS):
         delay: float = attempt + 1
         try:
             request = Request(url, headers=headers)
-            with _open_rate_limited(opener, request, timeout=_TIMEOUT * 2**attempt) as response:
+            with _open_rate_limited(opener, request, timeout=timeout, deadline=deadline) as response:
                 return read(response)
         except HTTPError as exc:
             exc.close()
             # Rate limits already have their own retry budget in _open_rate_limited.
-            if attempt == 2 or exc.code not in (408, 500, 502, 503, 504):
+            if attempt == len(_LOOKUP_TIMEOUTS) - 1 or exc.code not in (408, 500, 502, 503, 504):
                 raise
-            if exc.headers and exc.headers.get("Retry-After"):
+            if exc.headers and (exc.headers.get("Retry-After") or exc.headers.get("X-RateLimit-Reset")):
                 delay = _rate_limit_delay(exc)
         except (URLError, TimeoutError, ConnectionError, IncompleteRead) as exc:
             reason = exc.reason if isinstance(exc, URLError) else exc
-            if attempt == 2 or not isinstance(reason, (TimeoutError, ConnectionError, IncompleteRead)):
+            if attempt == len(_LOOKUP_TIMEOUTS) - 1 or not isinstance(
+                reason, (TimeoutError, ConnectionError, IncompleteRead)
+            ):
                 raise
-        time.sleep(delay)
+        time.sleep(_retry_delay(delay, deadline))
 
 
-def _resolve_record_id(opener: OpenerDirector, concept_doi: str) -> int:
+def _resolve_record_id(opener: OpenerDirector, concept_doi: str, deadline: float) -> int:
     try:
-        destination = urlsplit(_lookup(opener, f"https://doi.org/{concept_doi}", lambda response: response.geturl()))
+        destination = urlsplit(
+            _lookup(opener, f"https://doi.org/{concept_doi}", lambda response: response.geturl(), deadline=deadline)
+        )
     except (OSError, HTTPException, ValueError) as exc:
         raise DataProcessingError(f"Could not resolve Zenodo Concept DOI {concept_doi}", original_error=exc) from exc
 
@@ -78,14 +83,25 @@ def _resolve_record_id(opener: OpenerDirector, concept_doi: str) -> int:
     return int(match[1])
 
 
-def _read_json(opener: OpenerDirector, url: str, limit: int, label: str, *, expected_size: int | None = None) -> dict:
+def _unique_object(pairs: list[tuple[str, object]]) -> dict:
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate JSON key {key!r}")
+        result[key] = value
+    return result
+
+
+def _read_json(
+    opener: OpenerDirector, url: str, limit: int, label: str, *, deadline: float, expected_size: int | None = None
+) -> dict:
     try:
-        content = _lookup(opener, url, lambda response: response.read(limit + 1), accept_json=True)
+        content = _lookup(opener, url, lambda response: response.read(limit + 1), deadline=deadline, accept_json=True)
         if len(content) > limit:
             raise DataProcessingError(f"{label} exceeds the limit of {limit} bytes")
         if expected_size is not None and len(content) != expected_size:
             raise DataProcessingError(f"{label} size mismatch: expected {expected_size} bytes, received {len(content)}")
-        result = json.loads(content)
+        result = json.loads(content, object_pairs_hook=_unique_object)
     except (OSError, HTTPException, ValueError, RecursionError) as exc:
         raise DataProcessingError(f"Could not read {label}", original_error=exc) from exc
     if not isinstance(result, dict):
@@ -144,29 +160,32 @@ def _manifest_variable_entries(manifest: dict, label: str) -> tuple[bool, dict[s
     return whole_files, groups
 
 
-def _manifest_dataset_entries(manifest: dict, label: str) -> dict[str | None, tuple[bool, dict[str, dict]]]:
-    if "datasets" not in manifest:
-        dataset = manifest.get("dataset")
-        return {dataset if isinstance(dataset, str) else None: _manifest_variable_entries(manifest, label)}
-
+def _manifest_dataset_entries(manifest: dict, label: str) -> dict[str, tuple[bool, dict[str, dict]]]:
     from openbench.config.loader import ConfigError, _validate_path_safe_source_name
 
-    if set(manifest) != {"datasets"}:
-        raise DataProcessingError(f"{label} cannot combine datasets with another manifest layout")
-    datasets = manifest["datasets"]
-    if not isinstance(datasets, dict) or not datasets:
-        raise DataProcessingError(f"{label}.datasets must be a non-empty mapping")
+    shared = "datasets" in manifest
+    if shared:
+        if set(manifest) != {"datasets"}:
+            raise DataProcessingError(f"{label} cannot combine datasets with another manifest layout")
+        datasets = manifest["datasets"]
+        if not isinstance(datasets, dict) or not datasets:
+            raise DataProcessingError(f"{label}.datasets must be a non-empty mapping")
+    else:
+        dataset = manifest.get("dataset")
+        if not isinstance(dataset, str):
+            raise DataProcessingError(f"{label} must name a dataset")
+        datasets = {dataset: manifest}
 
-    result: dict[str | None, tuple[bool, dict[str, dict]]] = {}
+    result: dict[str, tuple[bool, dict[str, dict]]] = {}
     for dataset, group in datasets.items():
         if not isinstance(dataset, str):
             raise DataProcessingError(f"{label}.datasets keys must be dataset names")
         try:
-            _validate_path_safe_source_name(dataset, f"{label}.datasets key")
+            _validate_path_safe_source_name(dataset, f"{label}.dataset")
         except ConfigError as exc:
             raise DataProcessingError(str(exc)) from exc
-        dataset_label = f"{label}.datasets.{dataset}"
-        if not isinstance(group, dict) or set(group) != {"files"}:
+        dataset_label = f"{label}.datasets.{dataset}" if shared else label
+        if shared and (not isinstance(group, dict) or set(group) != {"files"}):
             raise DataProcessingError(f"{dataset_label} must contain a files mapping")
         result[dataset] = _manifest_variable_entries(group, dataset_label)
     return result
@@ -190,32 +209,20 @@ def _validate_whole_period_entry(entry, record_id: int, label: str) -> tuple[Zen
     return file, (start, end)
 
 
-def _validate_public_parts(entry: dict, record_id: int, sizes: dict[str, int], label: str, *, whole_file: bool) -> None:
-    from openbench.config.loader import ConfigError, _validate_zenodo_file
-
-    try:
-        if whole_file:
-            file, _ = _validate_whole_period_entry(entry, record_id, label)
-        else:
-            if set(entry) != {"filename", "size", "sha256", "parts"}:
-                raise ConfigError(f"{label} requires filename, size, sha256 and parts")
-            file = _validate_zenodo_file(entry, record_id, label)
-    except ConfigError as exc:
-        raise DataProcessingError(str(exc)) from exc
-    for part in file.parts:
-        if sizes.get(part.filename) != part.size:
-            raise DataProcessingError(f"{label} references a missing part or mismatched file size for {part.filename}")
-
-
 def resolve_zenodo_manifest(concept_doi: str) -> tuple[int, dict]:
     """Return the latest version's ID and manifest after checking its public file list."""
+    from openbench.config.loader import ConfigError, _validate_zenodo_years
+
     if not isinstance(concept_doi, str) or _DOI_PATTERN.fullmatch(concept_doi) is None:
         raise DataProcessingError("Expected a canonical Zenodo Concept DOI such as 10.5281/zenodo.123456")
 
     opener = build_opener(_ZenodoVersionRedirect())
-    record_id = _resolve_record_id(opener, concept_doi)
+    deadline = _retry_deadline()
+    record_id = _resolve_record_id(opener, concept_doi, deadline)
     record_url = f"https://zenodo.org/api/records/{record_id}"
-    record = _read_json(opener, record_url, _MAX_METADATA_BYTES, f"metadata for Zenodo record {record_id}")
+    record = _read_json(
+        opener, record_url, _MAX_METADATA_BYTES, f"metadata for Zenodo record {record_id}", deadline=deadline
+    )
     sizes = _public_file_sizes(record, record_id, concept_doi)
     manifest_size = sizes.get(_MANIFEST_FILENAME)
     if manifest_size is None:
@@ -224,34 +231,30 @@ def resolve_zenodo_manifest(concept_doi: str) -> tuple[int, dict]:
     if manifest_size == 0 or manifest_size > _MAX_MANIFEST_BYTES:
         raise DataProcessingError(f"{label} must be between 1 and {_MAX_MANIFEST_BYTES} bytes")
     manifest_url = f"{record_url}/files/{_MANIFEST_FILENAME}/content"
-    manifest = _read_json(opener, manifest_url, manifest_size, label, expected_size=manifest_size)
+    manifest = _read_json(opener, manifest_url, manifest_size, label, deadline=deadline, expected_size=manifest_size)
 
     multi_dataset = "datasets" in manifest
     for dataset, (whole_files, groups) in _manifest_dataset_entries(manifest, label).items():
         dataset_label = f"{label}.datasets.{dataset}" if multi_dataset else label
         for variable, group in groups.items():
-            entries = (
-                {variable: group} if whole_files else {f"{year!r} ({variable})": entry for year, entry in group.items()}
-            )
-            for name, entry in entries.items():
-                if not isinstance(entry, dict):
-                    raise DataProcessingError(f"{dataset_label} has an invalid file entry for {name}")
-                if "parts" in entry:
-                    _validate_public_parts(
-                        entry, record_id, sizes, f"{dataset_label} entry for {name}", whole_file=whole_files
-                    )
-                    continue
-                filename = entry.get("filename")
-                size = entry.get("size")
-                if (
-                    not isinstance(filename, str)
-                    or filename == _MANIFEST_FILENAME
-                    or type(size) is not int
-                    or sizes.get(filename) != size
-                ):
+            if whole_files:
+                file, _ = _validate_whole_period_entry(group, record_id, f"{dataset_label}.files.{variable}")
+                entries = {variable: file}
+            else:
+                try:
+                    years = _validate_zenodo_years(group, record_id, f"{dataset_label}.{variable}")
+                except ConfigError as exc:
+                    raise DataProcessingError(str(exc)) from exc
+                entries = {f"{str(year)!r} ({variable})": file for year, file in years.items()}
+            for name, file in entries.items():
+                if file.parts:
+                    for part in file.parts:
+                        if sizes.get(part.filename) != part.size:
+                            raise DataProcessingError(
+                                f"{dataset_label} references a missing part or mismatched file size for {part.filename}"
+                            )
+                elif sizes.get(file.filename) != file.size:
                     raise DataProcessingError(
                         f"{dataset_label} references a missing file or mismatched file size for {name}"
                     )
-                if multi_dataset:
-                    _validate_whole_period_entry(entry, record_id, f"{dataset_label}.files.{name}")
     return record_id, manifest
