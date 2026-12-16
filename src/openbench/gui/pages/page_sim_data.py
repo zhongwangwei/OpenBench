@@ -240,11 +240,12 @@ _REMOTE_PREVIEW_UNREADABLE = "Some directories were unreadable. Check permission
 
 
 def _preview_warning(diagnostics, language):
+    warnings = []
     if diagnostics.get("unreadable"):
-        return translate_text(_REMOTE_PREVIEW_UNREADABLE, language)
-    if diagnostics.get("truncated"):
-        return translate_text(_REMOTE_PREVIEW_LIMIT_MESSAGE, language)
-    return ""
+        warnings.append(translate_text(_REMOTE_PREVIEW_UNREADABLE, language))
+    if diagnostics.get("limit_reached", diagnostics.get("truncated")):
+        warnings.append(translate_text(_REMOTE_PREVIEW_LIMIT_MESSAGE, language))
+    return "\n".join(warnings)
 
 
 def _filename_preview_cases(root, directories):
@@ -389,7 +390,7 @@ else:
                     elif entry.name.endswith({NC_SUFFIXES!r}) and entry.is_file():
                         files.append(entry.name)
         except OSError:
-            truncated = unreadable = True
+            unreadable = True
         if files:
             directories[folder.as_posix()] = sorted(files)
         stack.extend(sorted(children, reverse=True))
@@ -422,7 +423,8 @@ print(json.dumps({{
     "directories": directories,
     "diagnostics": {{
         "filename_only": result is None,
-        "truncated": truncated,
+        "truncated": truncated or unreadable,
+        "limit_reached": truncated,
         "unreadable": unreadable,
         "python": sys.executable,
         "openbench_module": str(Path(module_file).resolve()) if module_file else "",
@@ -465,9 +467,22 @@ def _station_materialize_error(item: Dict[str, Any]) -> str:
     return f"station materialization dropped {len(dropped)} site(s): {shown}"
 
 
-def _station_list_error(item: Dict[str, Any]) -> str:
+def _station_lists(item, evaluation=None):
+    """Resolve the case default and active per-variable CSVs without reading files."""
     # Older servers may write a list even when some sites failed.
-    return _station_materialize_error(item) or ("" if item.get("fulllist") else "station fulllist is missing")
+    if error := _station_materialize_error(item):
+        return [], error
+    default = item.get("fulllist")
+    paths = [default]
+    overrides = item.get("variables")
+    if evaluation and isinstance(overrides, dict) and overrides:
+        by_variable = {canonical_variable_name(name).casefold(): fields for name, fields in overrides.items()}
+        selected = [canonical_variable_name(name).casefold() for name, enabled in evaluation.items() if enabled]
+        if selected:
+            paths = [by_variable.get(name, {}).get("fulllist", default) for name in selected]
+    if any(not path or not str(path).strip() for path in paths):
+        return [], "station fulllist is missing"
+    return list(dict.fromkeys(paths)), ""
 
 
 def _rehydrate_simulation_cases(payload) -> tuple[List[tuple], Dict[str, Dict[str, Any]]]:
@@ -1081,7 +1096,8 @@ class PageSimData(BasePage):
                 for station in stations:
                     label = station["label"]
                     item = prepared.get(label, {})
-                    if detail := _station_list_error(item):
+                    _, detail = _station_lists(item)
+                    if detail:
                         raise ValueError(f"{label}: {detail}")
                     case_meta[label]["fulllist"] = item["fulllist"]
             except Exception as exc:
@@ -1726,9 +1742,16 @@ class PageSimData(BasePage):
             if not c["model"]:
                 QMessageBox.warning(self, "No Model", f"Please select a model for case '{c['label']}'.")
                 return False
-            if c.get("data_type") == "stn" and c.get("station_layout"):
-                if detail := _station_list_error(c):
-                    QMessageBox.warning(self, "Prepare station data", f"{c['label']}: {detail}")
+            if c.get("data_type") == "stn":
+                config = getattr(getattr(self, "controller", None), "config", {}) or {}
+                _, detail = _station_lists(c, config.get("evaluation_items"))
+                if detail:
+                    language = get_language_manager().language if QApplication.instance() else "en"
+                    QMessageBox.warning(
+                        self,
+                        translate_text("Prepare station data", language),
+                        f"{c['label']}: {translate_text(detail, language)}",
+                    )
                     return False
             grid_res = c.get("grid_res")
             if grid_res is not None and not isinstance(grid_res, (int, float)):
@@ -1763,12 +1786,16 @@ class PageSimData(BasePage):
                 issues.append(f"{c['label']}: remote server is not connected")
                 continue
             if c.get("data_type") == "stn":
-                if detail := _station_list_error(c):
+                paths, detail = _station_lists(
+                    c, (getattr(self.controller, "config", {}) or {}).get("evaluation_items")
+                )
+                if detail:
                     issues.append(f"{c['label']}: {detail}")
                     continue
-                check = file_checker.check_file_exists(c["fulllist"])
-                if not check.passed:
-                    issues.append(f"{c['label']}: {check.message}")
+                for path in paths:
+                    check = file_checker.check_file_exists(path)
+                    if not check.passed:
+                        issues.append(f"{c['label']}: {check.message}")
                 continue
             if is_remote:
                 try:

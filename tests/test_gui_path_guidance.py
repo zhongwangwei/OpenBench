@@ -111,13 +111,16 @@ def test_gui_reference_preview_matches_cli_without_filtering_or_opening_files(qa
         assert f"[{status}]" in combo.itemText(index)
     assert not page.zenodo_auto.isChecked()
     assert "_reference_zenodo" not in config
+    combo.blockSignals(True)
+    combo.setCurrentIndex(2)
+    combo.blockSignals(False)
     manager = page_ref_data.get_language_manager()
     manager.language = "zh_CN"
     manager.apply(combo)
-    assert "[本地]" in combo.itemText(1)
+    assert "[本地]" in combo.itemText(1) and combo.currentData() == refs[1].name
     manager.language = "en"
     manager.apply(combo)
-    assert "[Local]" in combo.itemText(1)
+    assert "[Local]" in combo.itemText(1) and combo.currentData() == refs[1].name
     config["general"]["eyear"] = 2000
     page._rebuild_variable_groups()
     assert "[Local]" in page._var_combos[var].itemText(2)
@@ -282,7 +285,7 @@ def test_gui_remote_reference_preview_never_probes_desktop_paths(qapp, monkeypat
 
 
 @pytest.mark.parametrize("owner", ["reference", "registry"])
-@pytest.mark.parametrize("action", ["cancel", "close", "finish"])
+@pytest.mark.parametrize("action", ["cancel", "close", "finish", "error", "cancel_choice"])
 def test_selected_reference_inspection_guards_scan_and_registration(qapp, monkeypatch, owner, action):
     from PySide6.QtWidgets import QProgressDialog, QPushButton, QWidget
 
@@ -302,7 +305,13 @@ def test_selected_reference_inspection_guards_scan_and_registration(qapp, monkey
     dlg = SimpleNamespace(exec=lambda: True, get_selected=lambda: [("Found", "LowRes", selected)])
     monkeypatch.setattr(data_discovery, "DataDiscoveryDialog", lambda *_a, **_k: dlg)
     observed = []
-    page._choose_scanned_nc_variables = lambda *_: observed.append("choose")
+
+    def choose(*_):
+        observed.append("choose")
+        if action == "cancel_choice":
+            page.close()
+
+    page._choose_scanned_nc_variables = choose
     page._start_register_worker = lambda *_: observed.append("register")
     monkeypatch.setattr(QMessageBox, "critical", lambda *_: observed.append("error"))
 
@@ -315,11 +324,14 @@ def test_selected_reference_inspection_guards_scan_and_registration(qapp, monkey
                 progress.canceled.emit()
             elif action == "close":
                 page.close()
+            elif action == "error":
+                raise OSError("unreadable")
 
     monkeypatch.setattr(_ssh_worker, "call_responsive", inspect)
     callback = page._on_scan_data_root_finished if is_ref else page._on_scan_directory_finished
     callback(([scanner.DatasetGroup("Found", {"LowRes": selected})], []))
-    assert observed == [(False, True)] + (["choose", "register"] if action == "finish" else [])
+    expected = {"finish": ["choose", "register"], "cancel_choice": ["choose"], "error": ["error"]}
+    assert observed == [(False, True)] + expected.get(action, [])
     if action != "finish":
         assert page.btn_scan.isEnabled()
     page.close()
@@ -363,10 +375,10 @@ def test_reference_empty_scan_preserves_toggle_and_translates_status(qapp, monke
     page.close()
 
 
-def test_reference_preview_uses_project_download_mapping(qapp, monkeypatch, tmp_path):
+@pytest.mark.parametrize(("var", "project_key"), [("Precipitation", "Precipitation"), ("Total_Runoff", "Runoff")])
+def test_reference_preview_uses_project_download_mapping(qapp, monkeypatch, tmp_path, var, project_key):
     from openbench.data.registry.schema import ReferenceDataset, VariableMapping
 
-    var = "Precipitation"
     refs = [
         ReferenceDataset(
             name,
@@ -387,7 +399,7 @@ def test_reference_preview_uses_project_download_mapping(qapp, monkeypatch, tmp_
     monkeypatch.setattr("openbench.config.loader.load_zenodo_catalog", lambda: catalog)
     files = {year: {"filename": f"p_{year}.nc", "size": 1, "sha256": "a" * 64} for year in [2000, 2001]}
     custom = {
-        "Custom": {"variables": {var: {"concept_doi": "10.5281/zenodo.123"}}},
+        "Custom": {"variables": {project_key: {"concept_doi": "10.5281/zenodo.123"}}},
         "Pinned": {"record_id": 123, "years": files},
         "Incomplete": {"record_id": 123, "years": {2000: files[2000]}},
     }
@@ -431,3 +443,64 @@ def test_custom_single_file_must_match_reference_layout(tmp_path, filename, expe
     registry = SimpleNamespace(references_for_variable=lambda _: [ref])
     config = {"Rain": {"record_id": 123, "filename": filename, "size": 1, "sha256": "a" * 64}}
     assert reference_statuses(registry, [var], (2000, 2001), zenodo=config)[var]["Rain"] == expected
+
+
+def test_remote_preview_reports_missing_project_mapping_support(qapp, monkeypatch):
+    var = "Precipitation"
+    calls = []
+    registry = SimpleNamespace(reference_statuses=lambda *a, **kw: calls.append(kw))
+    page = _reference_page(monkeypatch, registry, {"_reference_zenodo": {}})
+    page.controller.is_remote_mode = lambda: True
+    page.availability_hint = QLabel()
+    manager = page_ref_data.get_language_manager()
+    assert page._preview_reference_statuses([var]) == {}
+    assert len(calls) == 1 and calls[0]["zenodo"] == {}
+    assert "custom Zenodo" in page.availability_hint.text()
+    manager.language = "zh_CN"
+    manager.apply(page.availability_hint)
+    assert "自定义 Zenodo" in page.availability_hint.text()
+
+
+def test_reference_preview_does_not_reenter_during_nested_events(qapp, monkeypatch):
+    variable = "Precipitation"
+    calls = []
+
+    def remote(*_args, **_kwargs):
+        calls.append("lookup")
+        if len(calls) == 1:
+            page._preview_reference_statuses([variable])
+        return {variable: {"Example": "Local"}}
+
+    page = _reference_page(monkeypatch, SimpleNamespace(reference_statuses=remote), {})
+    page.controller.is_remote_mode = lambda: True
+    page.availability_hint = QLabel()
+    assert page._preview_reference_statuses([variable])[variable]["Example"] == "Local"
+    assert calls == ["lookup"]
+    manager = page_ref_data.get_language_manager()
+    manager.language = "zh_CN"
+    manager.apply(page.availability_hint)
+    assert "站点数据" in page.availability_hint.text()
+
+
+def test_reference_browse_ignores_nested_requests_and_stale_results(qapp, monkeypatch, tmp_path):
+    from openbench.data import path_guidance
+
+    page = _reference_page(monkeypatch, SimpleNamespace(), {})
+    page.data_root_input = QLineEdit("original")
+    page.root_preview = QLabel()
+    page.root_preview.hide()
+    calls = []
+    monkeypatch.setattr(page_ref_data, "call_responsive", lambda fn: fn())
+    monkeypatch.setattr(page_ref_data, "browse_directory", lambda *_: str(tmp_path))
+
+    def preview(_path):
+        calls.append("overview")
+        if len(calls) == 1:
+            page._browse_data_root()
+            page.data_root_input.setText("user edit")
+        return {"Station": 1}
+
+    monkeypatch.setattr(path_guidance, "reference_overview", preview)
+    page._browse_data_root()
+    assert calls == ["overview"]
+    assert page.data_root_input.text() == "user edit" and page.root_preview.isHidden()

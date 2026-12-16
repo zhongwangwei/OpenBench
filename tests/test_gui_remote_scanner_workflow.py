@@ -1642,6 +1642,7 @@ def test_registry_scan_starts_remote_worker(monkeypatch):
 
     assert captured["args"] == ("/remote/ref",)
     assert captured["kwargs"] == {
+        "remember_root": True,
         "ssh_manager": page.controller.ssh_manager,
         "python_path": "/remote/python",
         "conda_env": "ob",
@@ -1963,3 +1964,15 @@ def test_remote_reference_page_refreshes_snapshot_after_empty_scan(monkeypatch):
     monkeypatch.setattr("PySide6.QtWidgets.QMessageBox.information", lambda *_: None)
     PageRefData._on_scan_data_root_finished(page, ([], []))
     assert calls == ["clear", "save", "refresh"]
+
+
+def test_registry_remote_scan_clears_cached_root_without_scanning_again(monkeypatch):
+    from openbench.gui.pages.page_registry import PageRegistry
+
+    calls = []
+    page = SimpleNamespace(
+        _finish_scan_worker=lambda: None, _scan_was_remote=True, _clear_registry_cache=lambda: calls.append("clear")
+    )
+    monkeypatch.setattr("PySide6.QtWidgets.QMessageBox.information", lambda *_: None)
+    PageRegistry._on_scan_directory_finished(page, ([], []))
+    assert calls == ["clear"]

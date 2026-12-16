@@ -990,7 +990,7 @@ class PageRegistry(BasePage):
         self._scan_was_remote = bool(worker_kwargs)
         self._scan_remote_context = (path, dict(worker_kwargs)) if worker_kwargs else None
 
-        worker = FindDatasetsWorker(path, **worker_kwargs)
+        worker = FindDatasetsWorker(path, remember_root=self._scan_was_remote, **worker_kwargs)
         self._scan_worker = worker
         self._scan_progress = progress
         worker.finished_with_result.connect(self._on_scan_directory_finished)
@@ -1146,6 +1146,9 @@ class PageRegistry(BasePage):
             from openbench.gui.pages._scan_worker import show_scan_incomplete, unpack_scan_result
 
             new_groups, skipped = unpack_scan_result(new_groups)
+            if getattr(self, "_scan_was_remote", False):
+                # The server saved the validated root, even for an empty folder.
+                self._clear_registry_cache()
             if skipped:
                 show_scan_incomplete(self, skipped)
 

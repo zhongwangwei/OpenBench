@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Dict, Any
 
 from PySide6.QtWidgets import (
+    QApplication,
     QVBoxLayout,
     QHBoxLayout,
     QFormLayout,
@@ -167,6 +168,7 @@ class PageRefData(BasePage):
     PAGE_SUBTITLE = "Configure reference data sources for each evaluation variable"
     CONTENT_EXPAND = True  # Allow content to fill available space
     zenodo_auto: QCheckBox | None = None
+    _preview_busy = False
 
     def _registry(self):
         controller = getattr(self, "controller", None)
@@ -275,6 +277,8 @@ class PageRefData(BasePage):
         Each variable gets a single combo box to select the registry dataset
         and a collapsible "Advanced" section with auto-filled fields.
         """
+        if self._preview_busy:
+            return
         # Clear existing
         while self.var_layout.count():
             child = self.var_layout.takeAt(0)
@@ -358,20 +362,32 @@ class PageRefData(BasePage):
 
     def _browse_data_root(self):
         """Browse for reference data root directory."""
-        path = browse_directory(
-            self.controller, self, "Select Reference Scan Root", self.data_root_input.text().strip()
-        )
+        if self._preview_busy:
+            return
+        original = self.data_root_input.text()
+        path = browse_directory(self.controller, self, "Select Reference Scan Root", original.strip())
         if not path:
             return
         if self.controller.is_remote_mode():
             self.data_root_input.setText(path)
             return
-        path = self._confirm_local_root(path)
-        if not path:
-            return
         from openbench.data.path_guidance import reference_overview
+        from shiboken6 import isValid
 
-        counts = call_responsive(lambda: reference_overview(Path(path)))
+        self._preview_busy = True
+        try:
+            path = self._confirm_local_root(path)
+            if not path:
+                return
+            QApplication.setOverrideCursor(Qt.WaitCursor)
+            try:
+                counts = call_responsive(lambda: reference_overview(Path(path)))
+            finally:
+                QApplication.restoreOverrideCursor()
+        finally:
+            self._preview_busy = False
+        if not isValid(self.data_root_input) or self.data_root_input.text() != original:
+            return
         self.data_root_input.setText(path)
         self.root_preview.setText("Candidate folders · " + " · ".join(f"{k} {v}" for k, v in counts.items()))
         get_language_manager().apply(self.root_preview)
@@ -397,7 +413,7 @@ class PageRefData(BasePage):
         """Scan the data root for new reference datasets."""
         from openbench.gui.pages._scan_worker import scan_busy
 
-        if scan_busy(self):
+        if self._preview_busy or scan_busy(self):
             return
         data_root = self.data_root_input.text().strip()
         if not data_root:
@@ -701,6 +717,10 @@ class PageRefData(BasePage):
         hint = (
             "Grid previews use filenames. Station and computed data may show Unknown because years are not verified. "
         )
+        if self._preview_busy:
+            return getattr(self, "_reference_statuses", {})
+        self._preview_busy = True
+        QApplication.setOverrideCursor(Qt.WaitCursor)
         result = {}
         try:
             config = self.controller.config
@@ -718,12 +738,19 @@ class PageRefData(BasePage):
                 # The SSH adapter keeps Qt responsive. Never probe remote paths on the desktop.
                 result = registry.reference_statuses(variables, years, **kwargs)
                 if result is None:
-                    hint = "Remote OpenBench lacks reference preview. Availability is unknown."
+                    hint = (
+                        "Remote OpenBench cannot preview custom Zenodo settings. Availability is unknown."
+                        if "zenodo" in kwargs
+                        else "Remote OpenBench lacks reference preview. Availability is unknown."
+                    )
             else:
                 result = call_responsive(lambda: reference_statuses(registry, variables, years, **kwargs))
         except Exception as exc:
             logger.warning("Reference preview failed: %s", exc)
             hint = "Reference preview failed. Use openbench check to verify availability."
+        finally:
+            QApplication.restoreOverrideCursor()
+            self._preview_busy = False
         if getattr(self, "availability_hint", None) is not None:
             self.availability_hint.setText(hint)
             get_language_manager().apply(self.availability_hint)

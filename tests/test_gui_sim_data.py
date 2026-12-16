@@ -551,8 +551,11 @@ def test_station_confirmation_rejects_partial_lists_before_replacing_rows(qapp, 
 
 
 @pytest.mark.parametrize("csv_path", ["", "partial.csv"])
-def test_station_selection_cannot_advance_after_loading_partial_or_unprepared_cases(monkeypatch, csv_path):
-    case = dict(label="Case", model="CoLM", data_type="stn", station_layout="flat", fulllist=csv_path)
+@pytest.mark.parametrize("scanned", [True, False])
+def test_station_selection_cannot_advance_after_loading_partial_or_unprepared_cases(monkeypatch, csv_path, scanned):
+    case = dict(label="Case", model="CoLM", data_type="stn", fulllist=csv_path)
+    if scanned:
+        case["station_layout"] = "flat"
     if csv_path:
         case["station_dropped_sites"] = ["missing_site"]
     warnings = []
@@ -1294,7 +1297,8 @@ def test_save_water_alias_sources_preserve_native_fields(monkeypatch, old, canon
         assert saved["source_configs"]["CaseA"]["variables"] == {canonical: native}
 
 
-def test_remote_legacy_preview_keeps_readable_folders_on_permission_error(tmp_path, monkeypatch):
+@pytest.mark.parametrize("limited", [True, False])
+def test_remote_legacy_preview_keeps_readable_folders_on_permission_error(tmp_path, monkeypatch, limited):
     import os
 
     from openbench.data import sim_scanner
@@ -1306,6 +1310,9 @@ def test_remote_legacy_preview_keeps_readable_folders_on_permission_error(tmp_pa
     history = tmp_path / "B" / "history"
     history.mkdir(parents=True)
     (history / "run_2001.nc").touch()
+    if limited:
+        monkeypatch.setattr(page_sim_data, "_REMOTE_PREVIEW_FILES", 1)
+        (history / "run_2002.nc").touch()
     original = os.scandir
 
     def scandir(path):
@@ -1317,4 +1324,83 @@ def test_remote_legacy_preview_keeps_readable_folders_on_permission_error(tmp_pa
     cases, meta = page_sim_data.scan_simulation_cases_remote(object(), str(tmp_path))
     assert [case[0] for case in cases] == ["B"]
     assert meta["__scan__"]["truncated"]
-    assert "unreadable" in page_sim_data._scan_summary({}, meta, [], None, "en").lower()
+    for language, inaccessible, cap in [
+        ("en", "unreadable", "Preview limit reached"),
+        ("zh_CN", "无法读取", "已达到预览上限"),
+    ]:
+        summary = page_sim_data._scan_summary({}, meta, [], None, language)
+        assert inaccessible in summary
+        assert (cap in summary) == limited
+
+
+def test_cli_station_case_can_use_variable_lists_without_duplicate_validation(monkeypatch, tmp_path):
+    from openbench.gui.data_validator import LocalNetCDFValidator
+
+    case = dict(
+        label="Case",
+        model="CoLM",
+        data_type="stn",
+        variables={"Latent_Heat": {"fulllist": "station.csv"}, "Sensible_Heat": {"fulllist": "station.csv"}},
+    )
+    config = {"evaluation_items": {"Latent_Heat": True, "Sensible_Heat": True}}
+    controller = SimpleNamespace(config=config, storage=object())
+    page = SimpleNamespace(controller=controller, get_selected_cases=lambda: [case])
+    calls = []
+    warnings = []
+    monkeypatch.setattr(
+        LocalNetCDFValidator, "check_file_exists", lambda self, path: calls.append(path) or SimpleNamespace(passed=True)
+    )
+    monkeypatch.setattr(page_sim_data.QMessageBox, "warning", lambda *args: warnings.append(args[2]))
+    monkeypatch.setattr(page_sim_data.QMessageBox, "information", lambda *_: None)
+    assert page_sim_data.PageSimData.validate(page)
+    page_sim_data.PageSimData._validate_data(page)
+    assert calls == ["station.csv"] and not warnings
+    del case["variables"]["Sensible_Heat"]
+    assert not page_sim_data.PageSimData.validate(page)
+    assert "fulllist is missing" in warnings[-1]
+
+
+@pytest.mark.parametrize("boundary", ["directories", "entries"])
+def test_legacy_remote_preview_bounds_directory_and_entry_visits(monkeypatch, tmp_path, boundary):
+    import os
+    from contextlib import nullcontext
+    from itertools import repeat
+
+    from openbench.data import sim_scanner
+
+    monkeypatch.setattr("openbench.gui.remote_python.run_remote_python_json", _execute_remote_preview)
+    monkeypatch.delattr(sim_scanner, "scan_simulation_roots")
+    root = tmp_path / "cases"
+    root.mkdir()
+    visited = []
+    original = os.scandir
+
+    def listing(folder):
+        if not isinstance(folder, Path) or not folder.is_relative_to(root):
+            return original(folder)
+        visited.append(folder)
+        if folder != root:
+            return nullcontext(())
+        if boundary == "entries":
+            return nullcontext(repeat(SimpleNamespace(name=".hidden"), 16385))
+        children = (
+            SimpleNamespace(name=f"case{i}", path=str(root / f"case{i}"), is_dir=lambda **_: True) for i in range(513)
+        )
+        return nullcontext(children)
+
+    monkeypatch.setattr(os, "scandir", listing)
+    cases, meta = page_sim_data.scan_simulation_cases_remote(object(), str(root))
+    assert not cases and meta["__scan__"]["limit_reached"]
+    assert len(visited) == (512 if boundary == "directories" else 1)
+
+
+def test_station_validation_translates_cli_missing_list(qapp, monkeypatch):
+    case = dict(label="Case", model="CoLM", data_type="stn")
+    page = SimpleNamespace(get_selected_cases=lambda: [case])
+    warnings = []
+    monkeypatch.setattr(page_sim_data, "get_language_manager", lambda: SimpleNamespace(language="zh_CN"))
+    monkeypatch.setattr(
+        page_sim_data.QMessageBox, "warning", lambda _page, title, message: warnings.append((title, message))
+    )
+    assert not page_sim_data.PageSimData.validate(page)
+    assert warnings[0][0] == "准备站点数据" and "缺少站点清单" in warnings[0][1]

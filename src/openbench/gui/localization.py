@@ -214,6 +214,7 @@ ZH_CN = {
         "可选择包含多个案例的目录、单个案例目录，或存放 NetCDF 输出的 history 目录。"
     ),
     "Prepare station data": "准备站点数据",
+    "station fulllist is missing": "缺少站点清单，请指定 fulllist 或准备站点数据。",
     "Preparing the selected stations reads and merges files. Continue?": "准备所选站点数据需要读取并合并文件。继续吗？",
     "Years unknown": "年份未知",
     "Model unresolved": "未识别模型",
@@ -232,6 +233,9 @@ ZH_CN = {
     "Grid previews use filenames. Station and computed data may show Unknown because years are not verified. "
     "Zenodo indicates a project mapping only.": (
         "格点数据按文件名预览。站点数据和计算变量未核实年份，可能显示未知。Zenodo 仅表示项目已配置下载来源。"
+    ),
+    "Remote OpenBench cannot preview custom Zenodo settings. Availability is unknown.": (
+        "远端 OpenBench 无法预览自定义 Zenodo 配置，可用性未知。"
     ),
     "Remote OpenBench lacks reference preview. Availability is unknown.": (
         "远端 OpenBench 不支持参考数据预览，可用性未知。"
