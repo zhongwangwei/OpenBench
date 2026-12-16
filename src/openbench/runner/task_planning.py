@@ -29,11 +29,13 @@ def build_evaluation_tasks(
     task_hash_payload_fn: TaskHashPayload,
 ) -> list[dict[str, Any]]:
     """Build one runner task per variable/reference/simulation source triple."""
+    from openbench.core.registry import metrics_for_variable
     from openbench.runner.cache import EvaluationCache, make_cache_key
 
     tasks: list[dict[str, Any]] = []
     for source in bindings.iter_task_sources(cfg.evaluation.variables):
         var_name = source.var_name
+        metrics = metrics_for_variable(var_name, metric_vars)
         sim_source = source.sim_source
         ref_source = source.ref_source
         cache_key = make_cache_key(var_name, sim_source, ref_source)
@@ -43,7 +45,7 @@ def build_evaluation_tasks(
             var_name=var_name,
             sim_source=sim_source,
             ref_source=ref_source,
-            metric_vars=metric_vars,
+            metric_vars=metrics,
             score_vars=score_vars,
             comparison_vars=comparison_vars,
             statistic_vars=statistic_vars,
@@ -62,7 +64,7 @@ def build_evaluation_tasks(
                 "update_cache": not only_drawing,
                 "cache_dir": str(output_dir),
                 "output_requirements": {
-                    "metrics": metric_vars,
+                    "metrics": metrics,
                     "scores": score_vars,
                 },
             }

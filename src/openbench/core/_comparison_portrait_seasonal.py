@@ -23,6 +23,7 @@ from openbench.core._comparison_portrait_calculations import (
     process_portrait_metric,
     process_portrait_score,
 )
+from openbench.core.registry import metrics_for_variable
 from openbench.util.converttype import Convert_Type
 from openbench.util.names import select_data_array
 
@@ -109,6 +110,9 @@ class PortraitSeasonalComparisonMixin:
                 output_file.write("\n")
 
                 for evaluation_item in evaluation_items:
+                    selected_metrics = metrics_for_variable(evaluation_item, metrics)
+                    if not selected_metrics and not scores:
+                        continue
                     logging.info(f"now processing the evaluation item: {evaluation_item}")
                     sim_sources = sim_nml["general"][f"{evaluation_item}_sim_source"]
                     ref_sources = ref_nml["general"][f"{evaluation_item}_ref_source"]
@@ -135,7 +139,11 @@ class PortraitSeasonalComparisonMixin:
                                         ref_varname = evaluation_item
 
                                     station_list = _station_evaluation_frame(
-                                        basedir, evaluation_item, ref_source, sim_source, kind="metrics"
+                                        basedir,
+                                        evaluation_item,
+                                        ref_source,
+                                        sim_source,
+                                        kind="metrics" if selected_metrics else "scores",
                                     )
 
                                     def _process_station_data_parallel(
@@ -203,6 +211,9 @@ class PortraitSeasonalComparisonMixin:
                                     station_rows = [row for _, row in station_list.iterrows()]
                                     seasons = ["DJF", "MAM", "JJA", "SON"]
                                     for metric in metrics:
+                                        if metric not in selected_metrics:
+                                            output_file.write("N/A\t" * 4)
+                                            continue
                                         if not hasattr(self, metric):
                                             raise ValueError(f"No such metric: {metric}")
                                         for season in seasons:
@@ -314,6 +325,9 @@ class PortraitSeasonalComparisonMixin:
                                     o_SON = o.sel(time=o["time.season"] == "SON")
 
                                     for metric in metrics:
+                                        if metric not in selected_metrics:
+                                            output_file.write("N/A\t" * 4)
+                                            continue
                                         if hasattr(self, metric):
                                             k = process_portrait_metric(
                                                 self,

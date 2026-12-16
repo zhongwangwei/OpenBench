@@ -12,6 +12,8 @@ _DEFAULT_SCORES = ("Overall_Score",)
 # these calculations. Data-dependent requirements remain runtime checks.
 _SINGLE_ANNUAL_SAMPLE_METRICS = frozenset(
     {
+        "Q95_Bias",
+        "Q99_Bias",
         "RSR",
         "ubRMSE",
         "CRMSD",
@@ -59,7 +61,7 @@ def effective_metric_tim_res(cfg: Any, registry: Any = None) -> str | None:
 
 def metric_score_errors(cfg: Any, effective_tim_res: str | None) -> list[str]:
     """Return only configuration-proven metric/score calculation failures."""
-    from openbench.core.registry import IMPLEMENTED_METRICS, IMPLEMENTED_SCORES
+    from openbench.core.registry import FLOW_METRICS, IMPLEMENTED_METRICS, IMPLEMENTED_SCORES, metrics_for_variable
 
     selected_metrics = tuple(dict.fromkeys(cfg.metrics if cfg.metrics is not None else _DEFAULT_METRICS))
     selected_scores = tuple(dict.fromkeys(cfg.scores if cfg.scores is not None else _DEFAULT_SCORES))
@@ -73,6 +75,47 @@ def metric_score_errors(cfg: Any, effective_tim_res: str | None) -> list[str]:
     n_years = last - first + 1
     resolution = str(effective_tim_res or "").strip().lower()
     errors: list[str] = []
+
+    # Time of flood peaks cannot be inferred from monthly or annual means.
+    peak_metrics = {"PeakTimingError", "PeakTimingMatchRate"} & set(selected_metrics)
+    if peak_metrics and resolution and not resolution.startswith("climatology"):
+        from pandas.tseries.frequencies import to_offset
+
+        from openbench.data.time_utils import comparison_time_freq
+
+        try:
+            # Reuse the evaluation parser, including supported 3Hour/6Hour
+            # resolutions. Non-fixed frequencies (months/years) raise here.
+            nanos = to_offset(comparison_time_freq(resolution)).nanos
+            daily_or_finer = 0 < nanos <= 86400 * 10**9
+        except ValueError:
+            daily_or_finer = False
+        if not daily_or_finer:
+            for name in sorted(peak_metrics):
+                errors.append(
+                    f"{name} cannot be calculated for {effective_tim_res!r}: "
+                    "flood peak timing requires daily or finer observations."
+                )
+
+    variables = getattr(getattr(cfg, "evaluation", None), "variables", None)
+    if "Inundation_CSI" in selected_metrics:
+        if variables is not None and "Inundation_Fraction" not in variables:
+            errors.append(
+                "Inundation_CSI requires Inundation_Fraction in evaluation.variables; "
+                "it cannot be evaluated directly on Inundation_Area or Streamflow."
+            )
+
+    if FLOW_METRICS.intersection(selected_metrics):
+        if variables is not None and "Streamflow" not in variables:
+            errors.append(
+                "High-flow quantiles and flood-peak timing require Streamflow in "
+                "evaluation.variables; these metrics are skipped for other variables."
+            )
+
+    if selected_metrics and not selected_scores and not errors:
+        for variable in variables or ():
+            if not metrics_for_variable(variable, selected_metrics):
+                errors.append(f"No selected metric applies to {variable}. Select a shared metric or score.")
 
     if resolution in {"climatology-month", "climatology-year"}:
         from openbench.data.climatology import ClimatologyProcessor

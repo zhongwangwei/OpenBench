@@ -11,6 +11,7 @@ import xarray as xr
 from openbench.core._comparison_helpers import _comparison_sim_groups
 from openbench.core._comparison_diff_grid import process_grid_diff_plot
 from openbench.core._comparison_diff_station import process_station_diff_plot
+from openbench.core.registry import metrics_for_variable
 from openbench.util.filenames import diff_grid_difference_filename
 
 
@@ -30,9 +31,9 @@ def render_grid_diff_kdes(basedir, sim_nml, ref_nml, evaluation_items, scores, m
 
     diff_dir = os.path.join(basedir, "comparisons", "Diff_Plot")
     output_dir = os.path.join(basedir, "comparisons", "Kernel_Density_Estimate")
-    item_types = [*metrics, *(score for score in scores if score != "nSpatialScore")]
 
     for evaluation_item in evaluation_items:
+        item_types = [*metrics_for_variable(evaluation_item, metrics), *(s for s in scores if s != "nSpatialScore")]
         sim_sources = sim_nml["general"][f"{evaluation_item}_sim_source"]
         ref_sources = ref_nml["general"][f"{evaluation_item}_ref_source"]
         if isinstance(sim_sources, str):
@@ -89,6 +90,9 @@ class DiffPlotScenarioMixin:
         os.makedirs(dir_path, exist_ok=True)
 
         for evaluation_item in evaluation_items:
+            selected_metrics = metrics_for_variable(evaluation_item, metrics)
+            if not selected_metrics and not scores:
+                continue
             sim_sources = sim_nml["general"][f"{evaluation_item}_sim_source"]
             ref_sources = ref_nml["general"][f"{evaluation_item}_ref_source"]
             if isinstance(sim_sources, str):
@@ -107,7 +111,7 @@ class DiffPlotScenarioMixin:
                         evaluation_item=evaluation_item,
                         ref_source=ref_source,
                         sim_sources=sources,
-                        metrics=metrics,
+                        metrics=selected_metrics,
                         scores=scores,
                     )
                     if data_type == "stn":
@@ -116,7 +120,7 @@ class DiffPlotScenarioMixin:
                         process_grid_diff_plot(**kwargs)
                     _comparison_callable("make_scenarios_comparison_Diff_Plot")(
                         dir_path,
-                        metrics,
+                        selected_metrics,
                         scores,
                         evaluation_item,
                         ref_source,

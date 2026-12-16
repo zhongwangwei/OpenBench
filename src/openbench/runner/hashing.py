@@ -52,6 +52,8 @@ COMMON_ALGORITHM_SOURCE_MODULES = (
     "openbench.core._comparison_target",
     "openbench.core._comparison_taylor",
     "openbench.core.metrics",
+    "openbench.core._hydrology_extreme_metrics",
+    "openbench.core.registry",
     "openbench.core.scores",
     "openbench.core.statistics.Mod_Statistics",
     "openbench.core.statistics.base",

@@ -12,6 +12,7 @@ import pandas as pd
 import xarray as xr
 
 from openbench.core._comparison_helpers import _finite_reduced_value, _station_evaluation_frame, _write_csv_atomic
+from openbench.core.registry import metrics_for_variable
 from openbench.util.converttype import Convert_Type
 from openbench.util.names import select_data_array
 from openbench.util.netcdf import write_file_atomic as _write_file_atomic
@@ -47,6 +48,9 @@ class ParallelCoordinatesComparisonMixin:
                     output_file.write("\n")
 
                     for evaluation_item in evaluation_items:
+                        selected_metrics = metrics_for_variable(evaluation_item, metrics)
+                        if not selected_metrics and not scores:
+                            continue
                         sim_sources = sim_nml["general"][f"{evaluation_item}_sim_source"]
                         ref_sources = ref_nml["general"][f"{evaluation_item}_ref_source"]
                         if isinstance(sim_sources, str):
@@ -82,7 +86,7 @@ class ParallelCoordinatesComparisonMixin:
                                             _station_evaluation_frame(
                                                 basedir, evaluation_item, ref_source, sim_source, kind="metrics"
                                             )
-                                            if metrics
+                                            if selected_metrics
                                             else None
                                         )
 
@@ -100,6 +104,9 @@ class ParallelCoordinatesComparisonMixin:
                                             output_file.write(f"{kk_str}\t")
 
                                         for metric in metrics:
+                                            if metric not in selected_metrics:
+                                                output_file.write("N/A\t")
+                                                continue
                                             metric_values = metric_df[metric].replace([np.inf, -np.inf], np.nan)
                                             finite_count = np.isfinite(metric_values).sum()
                                             if finite_count > 2:
@@ -191,6 +198,9 @@ class ParallelCoordinatesComparisonMixin:
                                             output_file.write(f"{kk_str}\t")
 
                                         for metric in metrics:
+                                            if metric not in selected_metrics:
+                                                output_file.write("N/A\t")
+                                                continue
                                             metric_path = os.path.join(
                                                 self.casedir,
                                                 "metrics",
