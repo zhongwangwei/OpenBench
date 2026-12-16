@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
+import errno
 import logging
 import os
+import socket
 from dataclasses import dataclass, replace
+from functools import partial
+from http.client import HTTPException, IncompleteRead
 from pathlib import Path
+from urllib.error import HTTPError, URLError
 
 from openbench.config._zenodo_provenance import read_receipt, record_install, save_pending, saved_references
 from openbench.config.adapter import (
@@ -33,7 +38,7 @@ from openbench.data.file_lookup import (
     year_file_paths,
     year_matches,
 )
-from openbench.data.registry.schema import reference_grid_res
+from openbench.data.registry.schema import reference_grid_res, reference_years
 from openbench.util.exceptions import DataProcessingError
 from openbench.util.names import get_mapping_value_case_insensitive
 
@@ -140,7 +145,12 @@ def _catalog_probe_years(cfg, ref, registry, ref_ds, var_map) -> list[int]:
     override = _source_override(cfg, ref.source_name) or _source_override(cfg, ref.resolved_name)
     if not has_reference_year_override(override, ref.var_name):
         # A publication can extend catalog defaults, but never explicit project limits.
-        var_map = replace(var_map, years=cfg.project.years)
+        start, end = cfg.project.years
+        known = reference_years(ref_ds, var_map)
+        if known and end >= known[0] and cfg.project.time_alignment != "strict":
+            # Earlier project spin-up years do not imply missing observations.
+            start = max(start, known[0])
+        var_map = replace(var_map, years=[start, end])
     return required_reference_years(cfg, registry, ref.var_name, ref_ds, var_map)
 
 
@@ -171,14 +181,25 @@ def _local_catalog_version(cfg, ref, registry, options) -> dict | None:
         or not supports_catalog_download(ref_ds, mapping, options)
     ):
         return None
-    receipts = read_receipt(Path(directory), options.get("manifest_dataset", ref.resolved_name))
+    receipts = read_receipt(Path(directory), options.get("manifest_dataset", ref.resolved_name), ref.var_name)
     if not receipts:
         return None
     grouping = str(ref_ds.data_groupby).strip().lower()
     if grouping == "single":
         for prefix in prefix_candidates(mapping.prefix or "", mapping.prefix_fallback):
             for path in single_file_paths(directory, prefix, mapping.suffix or ""):
-                if entry := receipts.get(Path(path).name):
+                if Path(path).name in receipts:
+                    entry = receipts[Path(path).name]
+                    if not entry:
+                        raise DataProcessingError(f"Managed file {path} has no binding for {ref.var_name}")
+                    if entry.get("_legacy_file"):
+                        # Old receipts only remember the last binding. Restore its
+                        # sibling from a completed run only for the exact same object.
+                        prior = saved_references(cfg, resume=False).get(ref.resolved_name, {})
+                        candidate = get_mapping_value_case_insensitive(prior, ref.var_name)
+                        if isinstance(candidate, dict) and _same_whole_file(candidate, entry):
+                            return candidate
+                        logger.warning("Legacy Zenodo receipt for %s has no per-variable coverage.", path)
                     return entry
         return None
 
@@ -200,6 +221,18 @@ def _local_catalog_version(cfg, ref, registry, options) -> dict | None:
     if not selected:
         return None
     return _covering_annual_version(selected, f"{ref.resolved_name}/{ref.var_name}")
+
+
+def _same_whole_file(candidate: dict, installed: dict) -> bool:
+    if not all(candidate.get(k) == installed.get(k) for k in ("concept_doi", "record_id")):
+        return False
+    source = candidate.get("file")
+    local = installed["file"]
+    return (
+        isinstance(source, dict)
+        and isinstance(local, dict)
+        and all(source.get(k) == local.get(k) for k in ("filename", "size", "sha256", "parts"))
+    )
 
 
 def _covering_annual_version(selected: dict[int, dict], label: str) -> dict:
@@ -276,6 +309,8 @@ def prepare_zenodo(cfg: OpenBenchConfig, *, resolved=None, resume=False, output_
             if not _needs_catalog_download(cfg, ref, registry, options):
                 previous = _local_catalog_version(cfg, ref, registry, options)
                 if previous is None:
+                    if not resume and "concept_doi" in options:
+                        _check_native_extension(cfg, ref, options, manifest_dataset, fetched)
                     continue
         if previous is not None and (
             not isinstance(previous, dict) or previous.get("manifest_dataset", dataset) != manifest_dataset
@@ -289,37 +324,146 @@ def prepare_zenodo(cfg: OpenBenchConfig, *, resolved=None, resume=False, output_
                     f"Saved Zenodo grid resolution differs from the active layout for {dataset}/{variable}"
                 )
 
-        if previous is not None and entry.fallback and "concept_dois" in options:
-            options = _pinned_catalog_concepts(previous, options["concept_dois"], f"{dataset}/{variable}")
-
-        version: ZenodoVersion | ZenodoAnnualSeries
-        if "concept_dois" in options:
-            dois = options["concept_dois"]
-            saved_parts = previous.get("parts") if previous is not None else [None] * len(dois)
-            if previous is not None and (
-                not isinstance(saved_parts, list)
-                or len(saved_parts) != len(dois)
-                or any(not isinstance(part, dict) for part in saved_parts)
+        try:
+            version = _binding_version(dataset, variable, manifest_dataset, options, previous, fetched, entry.fallback)
+        except (DataProcessingError, OSError, HTTPException) as exc:
+            # A transport outage is tolerable only for an optional annual extension.
+            if not (
+                entry.fallback
+                and ref is not None
+                and previous is None
+                and not resume
+                and _offline(exc)
+                and _complete_local_intersection(cfg, ref, registry, options)
             ):
-                raise DataProcessingError(f"Saved Zenodo record parts differ for {dataset}/{variable}")
-            parts = tuple(
-                _select_zenodo_record(dataset, variable, manifest_dataset, doi, saved_part, fetched)
-                for doi, saved_part in zip(dois, saved_parts, strict=True)
-            )
-            version = _combine_annual_records(parts, f"{dataset}/{variable}", allow_gaps=entry.fallback)
-        else:
-            version = _select_zenodo_record(
-                dataset, variable, manifest_dataset, options["concept_doi"], previous, fetched
-            )
-        if manifest_dataset != dataset:
-            version = replace(version, manifest_dataset=manifest_dataset)
-        if previous and entry.fallback and "_pending_files" in previous:
-            pending = previous["_pending_files"]
-            if not isinstance(pending, list) or not all(isinstance(item, str) for item in pending):
-                raise DataProcessingError(f"Invalid pending Zenodo files for {dataset}/{variable}")
-            version = replace(version, _pending_files=tuple(pending))
+                raise
+            logger.warning("Zenodo is offline. Using local coverage for %s/%s.", dataset, variable)
+            local = _local_catalog_version(cfg, ref, registry, options)
+            if local is None:
+                continue
+            version = _binding_version(dataset, variable, manifest_dataset, options, local, fetched, True)
+        if previous and entry.fallback and not resume and not output_only and version.file is not None:
+            if version.coverage:
+                # A sibling with a later end can explain a shorter variable span.
+                published_end = max([version.coverage[1], *(span[1] for span in version.shared_coverage.values())])
+                if cfg.project.years[1] > published_end or cfg.project.years[1] < version.coverage[0]:
+                    _check_whole_extension(cfg, ref, version.coverage, version.concept_doi, manifest_dataset, fetched)
         versions.setdefault(dataset, {})[variable] = version
     return replace(cfg, reference=replace(cfg.reference, _zenodo_versions=versions))
+
+
+def _offline(error: Exception) -> bool:
+    cause: object = error.original_error if isinstance(error, DataProcessingError) else error
+    if isinstance(cause, HTTPError):
+        return cause.code in (408, 500, 502, 503, 504)
+    if isinstance(cause, URLError):
+        cause = cause.reason
+    return isinstance(cause, (TimeoutError, ConnectionError, socket.gaierror, IncompleteRead)) or (
+        isinstance(cause, OSError) and cause.errno in (errno.ENETUNREACH, errno.EHOSTUNREACH, errno.ENETDOWN)
+    )
+
+
+def _complete_local_intersection(cfg, ref, registry, options) -> bool:
+    """A failed expansion must never hide a hole in the local evaluation period."""
+    if cfg.project.time_alignment == "strict":
+        return False
+    ref_ds, mapping, root, directory = effective_reference_layout(cfg, ref)
+    if str(ref_ds.data_groupby).lower() == "single":
+        return False
+    years = required_reference_years(cfg, registry, ref.var_name, ref_ds, mapping)
+    return bool(years) and not missing_catalog_inputs(ref_ds, mapping, root, directory, options, years)
+
+
+def _check_native_extension(cfg, ref, options, publication, fetched) -> None:
+    """Check only a whole file whose requested window exceeds the known catalog range."""
+    ref_ds, mapping, root, directory = effective_reference_layout(cfg, ref)
+    known = reference_years(ref_ds, mapping)
+    if (
+        str(ref_ds.data_groupby).lower() != "single"
+        or not root
+        or not directory
+        or not known
+        or known[0] <= cfg.project.years[1] <= known[-1]
+        or not _catalog_grid_matches(ref.ref_ds, ref_ds, mapping, options)
+        or not supports_catalog_download(ref_ds, mapping, options)
+    ):
+        return
+    from netCDF4 import Dataset
+
+    from openbench.data.time_coverage import time_years
+
+    for prefix in prefix_candidates(mapping.prefix or "", mapping.prefix_fallback):
+        for path in single_file_paths(directory, prefix, mapping.suffix or ""):
+            try:
+                with Dataset(path) as nc:
+                    bounds = time_years(nc, deep=False)
+            except (OSError, RuntimeError):
+                return  # Preflight reports unreadable headers.
+            if bounds and not bounds[0] <= cfg.project.years[1] <= bounds[1]:
+                _check_whole_extension(cfg, ref, bounds, options["concept_doi"], publication, fetched)
+            return
+
+
+def _check_whole_extension(cfg, ref, coverage, concept_doi, publication, fetched) -> None:
+    """Advertise extended whole files without substituting or overwriting a local version."""
+    override = _source_override(cfg, ref.source_name) or _source_override(cfg, ref.resolved_name)
+    if has_reference_year_override(override, ref.var_name):
+        return
+    first, last = coverage
+    start, end = cfg.project.years
+    label = f"{ref.resolved_name}/{ref.var_name}"
+    usable = cfg.project.time_alignment != "strict" and start <= last and end >= first
+    try:
+        latest = _select_zenodo_record(ref.resolved_name, ref.var_name, publication, concept_doi, None, fetched)
+    except (DataProcessingError, OSError, HTTPException) as exc:
+        if not usable or not _offline(exc):
+            raise
+        logger.warning("Zenodo is offline. Using local coverage %s–%s for %s.", first, last, label)
+        return
+    if latest.coverage is None:
+        raise DataProcessingError(f"Zenodo layout changed for {label}. Expected a whole-period file.")
+    new_start, new_end = latest.coverage
+    if new_end <= last and new_start >= first:
+        logger.warning("No extended Zenodo coverage for %s. Local coverage is %s–%s.", label, first, last)
+        return
+    message = (
+        f"Zenodo {latest.doi} covers {new_start}–{new_end} for {label}. "
+        f"The local file covers only {first}–{last}. Use a separate reference directory to download the new version."
+    )
+    if not usable:
+        raise DataProcessingError(message)
+    logger.warning("%s Keeping the local version for this run.", message)
+
+
+def _binding_version(dataset, variable, manifest_dataset, options, previous, fetched, fallback):
+    if previous is not None and fallback and "concept_dois" in options:
+        options = _pinned_catalog_concepts(previous, options["concept_dois"], f"{dataset}/{variable}")
+
+    version: ZenodoVersion | ZenodoAnnualSeries
+    if "concept_dois" in options:
+        dois = options["concept_dois"]
+        saved_parts = previous.get("parts") if previous is not None else [None] * len(dois)
+        if (
+            not isinstance(saved_parts, list)
+            or len(saved_parts) != len(dois)
+            or (previous is not None and any(not isinstance(part, dict) for part in saved_parts))
+        ):
+            raise DataProcessingError(f"Saved Zenodo record parts differ for {dataset}/{variable}")
+        parts = tuple(
+            _select_zenodo_record(dataset, variable, manifest_dataset, doi, saved_part, fetched)
+            for doi, saved_part in zip(dois, saved_parts, strict=True)
+        )
+        version = _combine_annual_records(parts, f"{dataset}/{variable}", allow_gaps=fallback)
+    else:
+        version = _select_zenodo_record(dataset, variable, manifest_dataset, options["concept_doi"], previous, fetched)
+    if manifest_dataset != dataset:
+        version = replace(version, manifest_dataset=manifest_dataset)
+    if previous and fallback and "_pending_files" in previous:
+        pending = previous["_pending_files"]
+        if not isinstance(pending, list) or not all(isinstance(item, str) for item in pending):
+            raise DataProcessingError(f"Invalid pending Zenodo files for {dataset}/{variable}")
+        version = replace(version, _pending_files=tuple(pending))
+    return version
 
 
 def _pinned_catalog_concepts(previous: dict, available: list[str], label: str) -> ZenodoConceptOptions:
@@ -376,7 +520,28 @@ def _select_zenodo_record(dataset, variable, manifest_dataset, concept_doi, prev
     label = f"Zenodo record {record_id} for {dataset}/{variable}"
     if whole_file:
         file, coverage = _validate_whole_period_entry(raw_entries, record_id, label)
-        return ZenodoVersion(concept_doi, record_id, doi, file=file, coverage=coverage)
+        # A downloaded NetCDF can later be opened for a different variable.
+        # Save all ranges for that exact object, including unselected variables.
+        shared = {}
+        if previous is None:
+            for key, value in groups.items():
+                if isinstance(value, dict) and value.get("filename") == file.filename:
+                    sibling, span = _validate_whole_period_entry(value, record_id, label)
+                    if sibling != file:
+                        raise DataProcessingError(f"Conflicting Zenodo files configured for {file.filename}")
+                    shared[key.casefold()] = span
+        else:
+            saved_ranges = previous.get("shared_coverage", {})
+            if not isinstance(saved_ranges, dict):
+                raise DataProcessingError(f"Invalid shared variable ranges in {label}")
+            for key, dates in saved_ranges.items():
+                _, span = _validate_whole_period_entry({**raw_entries, "coverage": dates}, record_id, label)
+                shared[key.casefold()] = span
+            if shared and shared.get(variable.casefold()) != coverage:
+                raise DataProcessingError(f"Saved coverage differs for {dataset}/{variable}")
+        return ZenodoVersion(
+            concept_doi, record_id, doi, file=file, coverage=coverage, shared_coverage=shared if len(shared) > 1 else {}
+        )
     try:
         years = _validate_zenodo_years(raw_entries, record_id, label)
         return ZenodoVersion(concept_doi, record_id, doi, years)
@@ -421,6 +586,8 @@ def _version_metadata(version: ZenodoVersion) -> dict:
         if version.coverage is None:
             raise DataProcessingError(f"Zenodo record {version.record_id} has no coverage")
         entry["file"] = {**_file_metadata(version.file), "coverage": list(version.coverage)}
+        if version.shared_coverage:
+            entry["shared_coverage"] = {k: list(v) for k, v in version.shared_coverage.items()}
     else:
         entry["years"] = {year: _file_metadata(file) for year, file in sorted(version.years.items())}
     return entry
@@ -448,37 +615,38 @@ def zenodo_run_metadata(cfg: OpenBenchConfig) -> dict:
 
 @dataclass(frozen=True)
 class _Coverage:
-    first: int
-    last: int
+    first: int | None
+    last: int | None
     requested: tuple[int, ...]
 
 
-def _check_published_years(path: Path, claims: list[_Coverage]) -> None:
+def _check_published_years(path: Path, claims: list[_Coverage], *, destination: Path | None = None) -> None:
     """Verify all bindings of one file, allowing sparse multi-year observations."""
     import netCDF4
 
     from openbench.data.time_coverage import time_years
 
+    label = destination or path
     observed: set[int] = set()
     try:
         with netCDF4.Dataset(path) as nc:
             axis = nc.variables.get("time")
             if axis is None or "since" not in str(getattr(axis, "units", "")).lower().split():
                 # Static fields and non-CF time coordinates do not provide year evidence.
-                logger.warning("Cannot check Zenodo years without a CF time coordinate in %s", path)
+                logger.warning("Cannot check Zenodo years without a CF time coordinate in %s", label)
                 return
             bounds = time_years(nc, deep=True, observed=observed)
     except (OSError, RuntimeError) as exc:
-        raise DataProcessingError(f"Cannot open Zenodo NetCDF input {path}", original_error=exc) from exc
+        raise DataProcessingError(f"Cannot open Zenodo NetCDF input {label}", original_error=exc) from exc
     if bounds is None:
-        raise DataProcessingError(f"Invalid or empty Zenodo time coordinate in {path}")
+        raise DataProcessingError(f"Invalid or empty Zenodo time coordinate in {label}")
     for claim in claims:
-        missing = {claim.first, claim.last} - observed
+        missing = {year for year in (claim.first, claim.last) if year is not None} - observed
         if observed.isdisjoint(claim.requested):
             missing.update(claim.requested)
         if missing:
             years = ", ".join(map(str, sorted(missing)))
-            raise DataProcessingError(f"Zenodo input {path} lacks published or requested years: {years}")
+            raise DataProcessingError(f"Zenodo input {label} lacks published or requested years: {years}")
 
 
 def reference_download_plan(
@@ -537,7 +705,11 @@ def reference_download_plan(
             return [], [f"Zenodo {kind} for {name} require a valid reference data directory"]
         return [], []
 
-    installed = read_receipt(Path(directory), options.get("manifest_dataset", name)) if online and fallback else {}
+    installed = (
+        read_receipt(Path(directory), options.get("manifest_dataset", name), resolved_ref.var_name)
+        if online and fallback
+        else {}
+    )
 
     pending = set(version._pending_files) if version is not None and fallback else set()
 
@@ -575,18 +747,18 @@ def reference_download_plan(
             if online:
                 return [], [f"Zenodo filename {manifest.filename!r} for {name} does not match its reference layout"]
             return [], []
-        expected_years = None
+        years = required_reference_years(cfg, registry, resolved_ref.var_name, ref_ds, var_map)
         if version is not None:
             if version.coverage is None:
                 return [], [f"Zenodo file for {name}/{resolved_ref.var_name} has no coverage"]
             start, end = version.coverage
             project_start, project_end = cfg.project.years
-            years = required_reference_years(cfg, registry, resolved_ref.var_name, ref_ds, var_map)
             if project_end < start or project_start > end or (years and (years[0] < start or years[-1] > end)):
                 return [], [f"Zenodo file for {name}/{resolved_ref.var_name} covers only {start}–{end}"]
-            if not years:
-                return [], []
-            expected_years = _Coverage(start, end, tuple(years))
+        if not years:
+            return [], []
+        period = version.coverage if version is not None else None
+        expected_years = _Coverage(period[0] if period else None, period[1] if period else None, tuple(years))
         files = [
             Path(path)
             for prefix in prefixes
@@ -596,6 +768,8 @@ def reference_download_plan(
         if files:
             first, *others = files
             if not fallback or managed(files):
+                if fallback and first.name in installed and not installed[first.name]:
+                    raise DataProcessingError(f"Managed file {first} has no binding for {resolved_ref.var_name}")
                 if fallback and first.name != manifest.filename:
                     return [], [f"Managed file {first.name} does not match Zenodo filename {manifest.filename}"]
                 if any(not first.samefile(path) for path in others):
@@ -607,8 +781,8 @@ def reference_download_plan(
         destination = Path(directory) / manifest.filename
         if os.path.lexists(destination):
             return [], [f"Zenodo download destination is not available: {destination}"] if online else []
-        if coverage is not None and expected_years:
-            coverage.setdefault(destination, []).append(expected_years)
+        if coverage is not None:
+            coverage.setdefault(_download_identity(destination), []).append(expected_years)
         return [(manifest, destination)], []
 
     years = required_reference_years(cfg, registry, resolved_ref.var_name, ref_ds, var_map)
@@ -658,13 +832,12 @@ def reference_download_plan(
             errors.append(f"Zenodo download destination is not available: {destination}")
             continue
         if coverage is not None:
-            coverage.setdefault(destination, []).append(_Coverage(year, year, (year,)))
+            coverage.setdefault(_download_identity(destination), []).append(_Coverage(year, year, (year,)))
         targets.append((source, destination))
     return targets, errors
 
 
-def register_download(downloads: dict[Path, ZenodoFile], source: ZenodoFile, destination: Path) -> bool:
-    """Return whether this destination is new, rejecting conflicting sources before any transfer."""
+def _download_identity(destination: Path) -> Path:
     # Resolve directory aliases only. Never follow a link at the file being installed.
     identity = destination.parent.resolve() / destination.name
     parent = identity.parent
@@ -682,6 +855,12 @@ def register_download(downloads: dict[Path, ZenodoFile], source: ZenodoFile, des
             parent = parent.parent
     except OSError:
         pass
+    return identity
+
+
+def register_download(downloads: dict[Path, ZenodoFile], source: ZenodoFile, destination: Path) -> bool:
+    """Return whether this destination is new, rejecting conflicting sources before any transfer."""
+    identity = _download_identity(destination)
     if identity in downloads:
         if downloads[identity] != source:
             raise DataProcessingError(f"Conflicting Zenodo files configured for {destination}")
@@ -699,7 +878,7 @@ def download_configured_references(cfg: OpenBenchConfig) -> None:
     registry = get_registry()
     resolved = resolve_all_references(cfg, registry, strict=cfg.project.strict_reference)
     downloads: dict[Path, ZenodoFile] = {}
-    transfers: dict[Path, ZenodoFile] = {}
+    transfers: dict[Path, tuple[ZenodoFile, list[_Coverage]]] = {}
     coverage: dict[Path, list[_Coverage]] = {}
     automatic: dict[Path, list[tuple[str, str]]] = {}
     recovered: list[tuple[Path, str, str]] = []
@@ -726,25 +905,27 @@ def download_configured_references(cfg: OpenBenchConfig) -> None:
             if version is not None and getattr(cfg.reference.zenodo.get(ref.resolved_name), "fallback", False):
                 automatic.setdefault(destination, []).append((ref.resolved_name, ref.var_name))
             if register_download(downloads, source, destination):
-                transfers[destination] = source
+                # Keep the list shared with any later alias of this destination.
+                transfers[destination] = (source, coverage[_download_identity(destination)])
     versions = zenodo_run_metadata(cfg)
     for path, dataset, variable in recovered:
-        record_install(path, dataset, versions[dataset][variable])
+        record_install(path, dataset, variable, versions[dataset][variable])
     if versions and transfers:
         save_pending(cfg, versions, automatic)
     if downloads:
         total = sum(source.size for source in downloads.values())
         logger.info("Zenodo download: %d file(s), %s bytes", len(downloads), f"{total:,}")
-    for destination, source in transfers.items():
+    for destination, (source, claims) in transfers.items():
         logger.info("Downloading %s from Zenodo record %s to %s", source.filename, source.record_id, destination)
-        created = download_missing_file(source, destination)
+        validate = partial(_check_published_years, claims=claims, destination=destination)
+        created = download_missing_file(source, destination, validate_staged=validate)
         if not created:
+            # A concurrent writer won the hard-link race. Validate those bytes too.
             verify_local_file(source, destination)
+            _check_published_years(destination, claims)
         for dataset, variable in automatic.pop(destination, []):
-            record_install(destination, dataset, versions[dataset][variable])
+            record_install(destination, dataset, variable, versions[dataset][variable])
     # Alias bindings share the transfer but keep their own provenance.
     for destination, bindings in automatic.items():
         for dataset, variable in bindings:
-            record_install(destination, dataset, versions[dataset][variable])
-    for destination, claims in coverage.items():
-        _check_published_years(destination, claims)
+            record_install(destination, dataset, variable, versions[dataset][variable])

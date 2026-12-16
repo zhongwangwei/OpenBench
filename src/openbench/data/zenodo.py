@@ -8,6 +8,7 @@ import os
 import re
 import tempfile
 import time
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from email.utils import parsedate_to_datetime
 from functools import partial
@@ -271,8 +272,14 @@ def _assemble_parts(source: ZenodoFile, staged: Path) -> None:
         raise DataProcessingError(f"Zenodo assembled file SHA-256 mismatch: {source.filename}")
 
 
-def download_missing_file(source: ZenodoFile, destination: Path) -> bool:
-    """Install a verified file and return whether this call created it."""
+def download_missing_file(
+    source: ZenodoFile, destination: Path, *, validate_staged: Callable[[Path], None] | None = None
+) -> bool:
+    """Check the verified download before installation.
+
+    The optional validator must only read the staged file and raise on failure.
+    A False result leaves validation of an existing or concurrent file to the caller.
+    """
     _validate_download_source(source)
     try:
         if _local_file_exists(destination):
@@ -285,6 +292,8 @@ def download_missing_file(source: ZenodoFile, destination: Path) -> bool:
                 _assemble_parts(source, staged)
             else:
                 _download_content(source, staged, range_size=_RANGE_SIZE)
+            if validate_staged is not None:
+                validate_staged(staged)
 
             # A hard link installs the validated file without overwriting a concurrent writer.
             try:

@@ -174,6 +174,7 @@ class ZenodoVersion:
     coverage: tuple[int, int] | None = None
     manifest_dataset: str | None = None
     _pending_files: tuple[str, ...] = field(default=(), repr=False)
+    shared_coverage: dict[str, tuple[int, int]] = field(default_factory=dict, repr=False)
 
     @property
     def dois(self) -> tuple[str, ...]:

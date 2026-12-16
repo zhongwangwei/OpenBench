@@ -42,7 +42,7 @@ def test_explicit_hashes_apply_to_existing_and_concurrent_files(tmp_path, monkey
     cfg = _project(tmp_path, dataset, [variable], [2017, 2017], mode={dataset: manifest})
     ref, layout = _layout(cfg)
 
-    def concurrent_write(source, target):
+    def concurrent_write(source, target, **kwargs):
         assert race and target == path
         target.write_bytes(tampered)
         return False

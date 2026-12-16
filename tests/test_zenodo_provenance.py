@@ -108,7 +108,7 @@ def test_interrupted_transfer_pins_before_request_without_overwriting_complete_m
     old = _output(cfg) / "run_manifest.json"
     old.write_text('{"tasks": []}')
 
-    def interrupt(*args):
+    def interrupt(*args, **kwargs):
         raise DataProcessingError("interrupted")
 
     with monkeypatch.context() as m:

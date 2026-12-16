@@ -50,13 +50,23 @@ def _read(path: Path) -> dict | None:
 def saved_references(cfg, *, resume: bool) -> dict:
     # A render uses the completed evaluation, never a subsequent interrupted transfer.
     directory = _project_dir(cfg)
-    pending = _read(directory / _PENDING) if resume else None
+    path = directory / "run_manifest.json"
+    pending_path = directory / _PENDING
+    pending = None
+    if resume:
+        # A crash between replacing the manifest and removing the older pins
+        # must not roll the next resume back. Rendering never clears a newer transfer.
+        try:
+            pending_time = pending_path.lstat().st_mtime_ns
+            if not path.exists() or pending_time >= path.stat().st_mtime_ns:
+                pending = _read(pending_path)
+        except FileNotFoundError:
+            pass
     if pending is not None:
         if pending.get("project") != str(directory.resolve()):
             raise DataProcessingError(f"Zenodo transfer pins belong to another project: {directory}")
         saved = pending.get("zenodo_references")
     else:
-        path = directory / "run_manifest.json"
         try:
             saved = json.loads(path.read_text(encoding="utf-8")).get("zenodo_references", {})
         except FileNotFoundError:
@@ -87,11 +97,19 @@ def _receipt_path(directory: Path, publication: str) -> Path:
     return directory / f".openbench-zenodo-{key}.json"
 
 
-def _receipt_data(path: Path, publication: str) -> tuple[dict[str, str], dict[str, dict]]:
+def _receipt_data(path: Path, publication: str) -> tuple[dict[str, str | dict[str, str]], dict[str, dict]]:
     data = _read(path)
     if data is None:
         return {}, {}
     installed, versions = data.get("installed"), data.get("versions")
+
+    def valid(key):
+        return (
+            isinstance(key, str)
+            and isinstance(versions.get(key), dict)
+            and versions[key].get("manifest_dataset") == publication
+        )
+
     if (
         data.get("dataset") != publication
         or not isinstance(installed, dict)
@@ -99,9 +117,14 @@ def _receipt_data(path: Path, publication: str) -> tuple[dict[str, str], dict[st
         or not all(
             Path(name).name == name
             and name.lower().endswith((".nc", ".nc4"))
-            and isinstance(key, str)
-            and isinstance(versions.get(key), dict)
-            and versions[key].get("manifest_dataset") == publication
+            and (
+                valid(key)
+                or (
+                    isinstance(key, dict)
+                    and key
+                    and all(variable and valid(digest) for variable, digest in key.items())
+                )
+            )
             for name, key in installed.items()
         )
     ):
@@ -109,14 +132,23 @@ def _receipt_data(path: Path, publication: str) -> tuple[dict[str, str], dict[st
     return installed, versions
 
 
-def read_receipt(directory: Path, publication: str) -> dict[str, dict]:
-    """Index by installed basename, even when several variables share a NetCDF."""
+def read_receipt(directory: Path, publication: str, variable: str) -> dict[str, dict]:
+    """Resolve a variable's pins, including old filename-only receipts."""
     installed, versions = _receipt_data(_receipt_path(directory, publication), publication)
-    return {name: versions[key] for name, key in installed.items()}
+    result = {}
+    for name, binding in installed.items():
+        key = binding.get(variable.casefold()) if isinstance(binding, dict) else binding
+        # A known file without this variable is still managed. The caller
+        # must not treat an unrecognised binding as an independent native file.
+        entry = versions[key] if key is not None else {}
+        if isinstance(binding, str) and "file" in entry:
+            entry = {**entry, "_legacy_file": True}
+        result[name] = entry
+    return result
 
 
-def record_install(destination: Path, dataset: str, version: dict) -> None:
-    """Store each published manifest once and bind only newly installed files to it."""
+def record_install(destination: Path, dataset: str, variable: str, version: dict) -> None:
+    """Bind the file and all its published variable ranges in one locked update."""
     from openbench.data.registry.scanner import _catalog_write_lock
 
     publication = version.get("manifest_dataset", dataset)
@@ -124,10 +156,25 @@ def record_install(destination: Path, dataset: str, version: dict) -> None:
     with _catalog_write_lock(path):
         installed, versions = _receipt_data(path, publication)
         entry = {**version, "manifest_dataset": publication}
-        key = hashlib.sha256(json.dumps(entry, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-        installed[destination.name] = key
-        versions[key] = entry
-        # Only replace the version for this file. A different year may still
-        # depend on the previous checksums even after a new record is released.
-        versions = {key: versions[key] for key in set(installed.values())}
+
+        def store(item):
+            key = hashlib.sha256(json.dumps(item, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+            versions[key] = item
+            return key
+
+        if "file" in entry:
+            bindings = {}
+            for name, span in entry.get("shared_coverage", {}).items():
+                bindings[name.casefold()] = store({**entry, "file": {**entry["file"], "coverage": span}})
+            bindings[variable.casefold()] = store(entry)
+            installed[destination.name] = bindings
+        else:
+            installed[destination.name] = store(entry)
+        # Other years or other variables may still need an earlier version.
+        used = {
+            key
+            for binding in installed.values()
+            for key in (binding.values() if isinstance(binding, dict) else (binding,))
+        }
+        versions = {key: versions[key] for key in used}
         _write(path, {"dataset": publication, "installed": installed, "versions": versions})

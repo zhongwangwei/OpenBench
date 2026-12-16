@@ -203,11 +203,12 @@ def test_zenodo_reference_preflight_and_run(tmp_path, monkeypatch):
     data = yaml.safe_load(config.read_text(encoding="utf-8"))
     data["project"].update(years=[2016, 2016], tim_res="Month", output_dir=str(tmp_path / "output"))
     data["evaluation"]["variables"] = ["Surface_Soil_Moisture"]
+    payload = netcdf_bytes(2016)
     source = {
         "record_id": 1234,
         "filename": "SMAPL3_05deg_monthly_2016.nc",
-        "size": 1,
-        "sha256": sha256(b"x").hexdigest(),
+        "size": len(payload),
+        "sha256": sha256(payload).hexdigest(),
     }
     root = tmp_path / "ref"
     data["reference"] = {
@@ -226,15 +227,16 @@ def test_zenodo_reference_preflight_and_run(tmp_path, monkeypatch):
     destination = root / "Water" / "Surface_Soil_Moisture" / "SMAPL3" / source["filename"]
     downloaded = []
 
-    def fake_download(artifact, path):
+    def fake_download(artifact, path, *, validate_staged):
         downloaded.append(artifact.record_id)
         assert path == destination
         path.parent.mkdir(parents=True)
-        path.write_bytes(b"x")
+        path.write_bytes(payload)
+        validate_staged(path)
         return True
 
     def fake_evaluation(*args, **kwargs):
-        assert destination.read_bytes() == b"x"
+        assert destination.read_bytes() == payload
         return {"status": "success"}
 
     monkeypatch.setattr(zenodo, "download_missing_file", fake_download)
@@ -759,12 +761,13 @@ def test_zenodo_annual_downloads_only_missing_requested_year(annual_smap_config,
     expected = [second] if has_local_year else [first, second]
     downloaded = []
 
-    def fake_download(artifact, path):
+    def fake_download(artifact, path, *, validate_staged):
         downloaded.append(path)
         assert artifact.record_id == 1234
         assert artifact.filename == path.name and path in expected
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(published[path])
+        validate_staged(path)
         return True
 
     def fake_evaluation(*args, **kwargs):
@@ -871,10 +874,11 @@ def test_zenodo_shared_destination_preflight_matches_run(annual_smap_config, mon
     monkeypatch.setattr(zenodo_latest, "resolve_zenodo_manifest", lambda _: (1235, manifest))
     downloads = []
 
-    def download(source, destination):
+    def download(source, destination, *, validate_staged):
         downloads.append(destination)
         destination.parent.mkdir(parents=True, exist_ok=True)
         destination.write_bytes(netcdf_bytes(2018))
+        validate_staged(destination)
         return True
 
     monkeypatch.setattr(zenodo, "download_missing_file", download)

@@ -76,14 +76,22 @@ def test_download_assembles_and_verifies_parts_in_order(tmp_path, monkeypatch, b
 
     monkeypatch.setattr(opener, "open", open_part)
     destination = tmp_path / "reference" / _SOURCE.filename
+    validated = []
+
+    def validate(staged):
+        assert not destination.exists()
+        validated.append(staged.read_bytes())
+
     if bad_checksum:
         with pytest.raises(DataProcessingError, match="SHA-256 mismatch"):
-            zenodo.download_missing_file(source, destination)
+            zenodo.download_missing_file(source, destination, validate_staged=validate)
         assert list(destination.parent.iterdir()) == []
+        assert validated == []
     else:
-        assert zenodo.download_missing_file(source, destination)
+        assert zenodo.download_missing_file(source, destination, validate_staged=validate)
         assert destination.read_bytes() == _PAYLOAD
-        assert not zenodo.download_missing_file(source, destination)
+        assert not zenodo.download_missing_file(source, destination, validate_staged=validate)
+        assert validated == [_PAYLOAD]
     assert requested == [f"https://zenodo.org/api/records/12345/files/{part.filename}/content" for part in parts]
 
 
@@ -257,6 +265,23 @@ def test_download_failure_keeps_no_partial_files(tmp_path, monkeypatch, payload,
     assert not list(destination.parent.iterdir())
 
 
+def test_rejected_staged_file_is_never_installed(tmp_path, monkeypatch):
+    _stub_zenodo(monkeypatch)
+    destination = tmp_path / "data" / _SOURCE.filename
+    link = Mock()
+    monkeypatch.setattr(zenodo.os, "link", link)
+
+    def reject(staged):
+        assert staged.read_bytes() == _PAYLOAD
+        assert not destination.exists()
+        raise DataProcessingError("missing published year")
+
+    with pytest.raises(DataProcessingError, match="missing published year"):
+        zenodo.download_missing_file(_SOURCE, destination, validate_staged=reject)
+    link.assert_not_called()
+    assert not list(destination.parent.iterdir())
+
+
 def test_download_does_not_replace_a_concurrent_local_file(tmp_path, monkeypatch):
     _stub_zenodo(monkeypatch)
     destination = tmp_path / "data" / _SOURCE.filename
@@ -267,7 +292,10 @@ def test_download_does_not_replace_a_concurrent_local_file(tmp_path, monkeypatch
 
     monkeypatch.setattr(zenodo.os, "link", local_file_appeared)
 
-    assert not zenodo.download_missing_file(_SOURCE, destination)
+    validate = Mock()
+    assert not zenodo.download_missing_file(_SOURCE, destination, validate_staged=validate)
+    validate.assert_called_once()
+    assert validate.call_args.args[0] != destination
     assert destination.read_bytes() == b"existing local data"
     assert list(destination.parent.iterdir()) == [destination]
 
