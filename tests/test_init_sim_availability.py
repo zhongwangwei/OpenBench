@@ -106,3 +106,94 @@ def test_retry_scans_only_selected_unresolved_case_and_preserves_its_label(tmp_p
     assert selected["Control"]["model"] == "CoLM"
     assert selected["Known"]["model"] == "CLM5"
     assert "Other" not in selected
+
+
+@pytest.mark.parametrize(("evap", "lai"), [("QFLX_EVAP_TOT_", "TLAI_"), ("hist.h0.", "hist.h1.")])
+def test_init_rejects_incompatible_simulation_streams(tmp_path, monkeypatch, evap, lai):
+    from tests.test_sim_scanner import _write_grid_nc
+
+    _write_grid_nc(tmp_path / f"{evap}2000.nc")
+    _write_grid_nc(tmp_path / f"{lai}2000.nc", var_name="TLAI", freq="D", periods=366)
+    monkeypatch.setattr("openbench.cli.init_cmd._wizard_confirm", lambda *a, **kw: True)
+
+    with pytest.raises(click.ClickException, match="Ambiguous simulation files"):
+        _scan_simulation_config(
+            [str(tmp_path)],
+            model_name="CLM5",
+            output_path=tmp_path / "openbench.yaml",
+            variables=["Evapotranspiration", "Leaf_Area_Index"],
+            case_depth=5,
+            case_pattern=None,
+            exclude=(),
+            climatology="auto",
+        )
+
+
+@pytest.mark.parametrize("periods", [12, 6])
+def test_init_keeps_grid_override_and_rejects_unknown_cadence(tmp_path, monkeypatch, periods):
+    import netCDF4
+
+    from tests.test_sim_scanner import _write_grid_nc
+
+    _write_grid_nc(tmp_path / "QFLX_EVAP_TOT_2000.nc")
+    lai = tmp_path / "TLAI_2000.nc"
+    _write_grid_nc(lai, var_name="TLAI", periods=periods)
+    with netCDF4.Dataset(lai, "r+") as nc:
+        nc.variables["lat"][:] = [10.0, 10.25, 10.5]
+    monkeypatch.setattr("openbench.cli.init_cmd._wizard_confirm", lambda *a, **kw: True)
+
+    def scan():
+        return _scan_simulation_config(
+            [str(tmp_path)],
+            model_name="CLM5",
+            output_path=tmp_path / "openbench.yaml",
+            variables=["Evapotranspiration", "Leaf_Area_Index"],
+            case_depth=5,
+            case_pattern=None,
+            exclude=(),
+            climatology="auto",
+        )
+
+    if periods == 6:
+        with pytest.raises(click.ClickException, match="could not verify"):
+            scan()
+    else:
+        (case,) = scan().values()
+        assert case["grid_res"] == 0.5
+        assert case["variables"]["Leaf_Area_Index"]["grid_res"] == 0.25
+
+
+@pytest.mark.parametrize("accept", [True, False])
+def test_init_confirms_unsampled_streams_once_per_selection(tmp_path, monkeypatch, capsys, accept):
+    from tests.test_sim_scanner import _write_grid_nc
+
+    for label in ("Control", "Experiment"):
+        for field in ("QFLX_EVAP_TOT", "QSOIL", "TLAI", "ZWT"):
+            _write_grid_nc(tmp_path / label / f"{field}_2000.nc", var_name=field)
+    prompts = []
+    monkeypatch.setattr("openbench.cli.init_cmd._choose_simulation_cases", lambda cases: cases)
+
+    def confirm(message, *, default):
+        prompts.append((message, default))
+        return accept
+
+    monkeypatch.setattr("openbench.cli.init_cmd._wizard_confirm", confirm)
+    selected = _scan_simulation_config(
+        [str(tmp_path)],
+        model_name="CLM5",
+        output_path=tmp_path / "openbench.yaml",
+        variables=["Evapotranspiration", "Water_Table_Depth", "Leaf_Area_Index", "Ground_Evaporation"],
+        case_depth=5,
+        case_pattern=None,
+        exclude=(),
+        climatology="auto",
+    )
+    assert len(prompts) == 1 and prompts[0][1] is False
+    output = capsys.readouterr().out
+    assert output.count("ZWT_2000.nc") == 2
+    assert "Control" in output and "Experiment" in output
+    assert "0.5°" in output and "Month" in output and "Year" in output
+    if accept:
+        assert "Control" in selected and "Experiment" in selected
+    else:
+        assert selected is None

@@ -70,16 +70,24 @@ def _glob_nc(directory: Path) -> list[Path]:
     return result
 
 
-def _scan_nc_info(directory: Path) -> dict:
+def _scan_nc_info(directory: Path, *, probe_limit: int = _QUICK_HEADER_LIMIT) -> dict:
     cache = _SCAN_CACHE.get()
     key = ("scan_nc_info", Path(directory))
     if cache is not None and key in cache:
         return dict(cache[key])
     if _quick_scan():
-        files = _glob_nc(directory)
-        result = dict(_quick_header(files[0], sample_spacing=True)) if files else {}
-        if files:
-            result["prefix"], result["suffix"] = _filename_pattern_for_file(files[0])
+        result: dict[str, Any] = {}
+        for attempt, path in enumerate(_glob_nc(directory)[:probe_limit], 1):
+            header = _quick_header(path, sample_spacing=True)
+            result["_probes"] = attempt
+            if header:
+                result.update(header)
+                result["_sample"] = path
+                result["prefix"], result["suffix"] = _filename_pattern_for_file(path)
+                break
+        # A nested station probe may have only part of a case's budget left.
+        if not result.get("_sample") and probe_limit < _QUICK_HEADER_LIMIT:
+            return result
     else:
         result = inspect_nc_file(directory)
     if cache is not None:
@@ -169,6 +177,7 @@ def scan_simulation_roots(
     exclude: tuple[str, ...] | list[str] = (),
     climatology: str = "auto",
     quick: bool = False,
+    quick_variables: Sequence[str] = (),
 ) -> SimulationScanResult:
     """Discover simulation cases below roots.
 
@@ -176,7 +185,8 @@ def scan_simulation_roots(
     bounded by ``case_depth`` from each input root. Directories named like
     ``history`` or ``output`` use their parent directory as the case label.
     Quick mode samples up to three headers per case and a short 1-D latitude
-    slice for grid spacing. It never reads time series or geophysical fields.
+    slice per sampled grid. Prefer streams matching quick_variables and flag
+    any that could not be verified. Do not read time series or model fields.
     """
     root_paths = [Path(root).expanduser() for root in roots]
     exclude_patterns = tuple(_DEFAULT_EXCLUDES | {str(item) for item in exclude})
@@ -199,6 +209,7 @@ def scan_simulation_roots(
                         model_name,
                         climatology,
                         station_layout=station_layout,
+                        quick_variables=quick_variables if quick else (),
                     )
                 )
     finally:
@@ -220,6 +231,7 @@ def _build_case(
     climatology: str,
     *,
     station_layout: str | None = None,
+    quick_variables: Sequence[str] = (),
 ) -> SimulationCase:
     info = _scan_nc_info(metadata_dir)
     date_subdir_files = _date_subdir_files(case_dir, metadata_dir)
@@ -238,6 +250,10 @@ def _build_case(
         data_groupby, filename_years = _infer_date_subdir_grouping(date_subdir_files)
     else:
         data_groupby, filename_years = _infer_file_grouping(metadata_dir)
+        if quick and info.get("_sample") and len(_stream_representatives(metadata_dir)) > 1:
+            # The time dimension belongs to the sampled stream, not to the
+            # finest date token in a different stream in the same directory.
+            data_groupby, _ = _infer_file_grouping_for_files([info["_sample"]])
     if quick:
         count = info.get("time_size")
         time_coverage: dict[str, Any] = {"file_time_counts": [count] if count else []}
@@ -262,7 +278,16 @@ def _build_case(
         climatology=climatology,
     )
     years = filename_years or time_coverage.get("years")
-    variable_metadata = _per_bucket_variable_metadata(metadata_dir, info=info, station_layout=station_layout)
+    preferred: set[Path] = set()
+    if quick_variables and not station_layout and len(_stream_representatives(metadata_dir)) > _QUICK_HEADER_LIMIT:
+        # Resolve an automatic model early only when it helps choose between
+        # more streams than the remaining sample can cover.
+        names = [item["name"] for item in info.get("all_data_vars", [])]
+        stream_model, _, _ = _resolve_model(model_name, root, case_dir, label, names)
+        preferred = _requested_streams(metadata_dir, stream_model, quick_variables)
+    variable_metadata, stream_fields = _per_bucket_variable_metadata(
+        metadata_dir, info=info, station_layout=station_layout, preferred=preferred
+    )
     variables = [item["name"] for item in variable_metadata]
     model, model_source, model_unresolved = _resolve_model(model_name, root, case_dir, label, variables)
     tim_res, tim_res_source = _infer_tim_res(
@@ -273,12 +298,14 @@ def _build_case(
         data_groupby=data_groupby,
     )
     case_data_type = "stn" if station_layout else info.get("detected_data_type")
-    variable_overrides = (
-        {}
+    streams = (
+        _StreamBindings()
         if station_layout
         else _infer_variable_file_overrides(
             metadata_dir,
             model=model,
+            fields=stream_fields,
+            selected=quick_variables,
             default_grid_res=info.get("detected_grid_res"),
             default_tim_res=tim_res,
             default_data_type=case_data_type,
@@ -286,11 +313,14 @@ def _build_case(
         )
     )
 
+    variable_overrides = streams.overrides
     unresolved = []
     if model_unresolved:
         unresolved.append(model_unresolved)
     if multi_undated:
         unresolved.append("multi_undated_files")
+    if quick and not info.get("_sample"):
+        unresolved.append("unreadable_headers")
     if any(
         override.get("tim_res") or override.get("data_type") or override.get("data_groupby")
         for override in variable_overrides.values()
@@ -301,6 +331,16 @@ def _build_case(
     if quick:
         cache = _SCAN_CACHE.get() or {}
         files = _glob_nc(metadata_dir)
+        unsampled = []
+        for path in sorted(streams.requested):
+            key = ("header", path)
+            if key not in cache:
+                unsampled.append(path.name)
+            elif not cache[key] or not _stream_metadata_known(info, cache[key], data_groupby):
+                streams.unverified = True
+                break
+        if unsampled:
+            variable_source["unsampled_streams"] = ", ".join(unsampled)
         sampled = (
             station_layout
             or date_subdir_files
@@ -309,6 +349,8 @@ def _build_case(
         )
         variable_source["variables"] = "sample" if sampled or not variable_metadata else "header"
 
+    if streams.unverified:
+        unresolved.append("unverified_streams")
     return SimulationCase(
         label=label,
         root_dir=case_dir,
@@ -599,43 +641,112 @@ def _files_for_case_time_coverage(nc_dir: Path, *, info: dict) -> list[Path]:
     return selected
 
 
+def _stream_metadata_known(primary: dict, header: dict, grouping: str) -> bool:
+    """Never inherit case defaults when a different stream cannot be classified."""
+    if primary.get("detected_grid_res") and header.get("detected_data_type") == "grid":
+        if header.get("detected_grid_res") is None:
+            return False
+    if primary.get("time_size") != header.get("time_size"):
+        # Different lengths are normal for a leap year, but ambiguous for a
+        # partial year or an unknown cadence. Do not open the time axis here.
+        return all(_tim_res_from_time_info(item, data_groupby=grouping) for item in (primary, header))
+    return True
+
+
+def _model_profile(model: str):
+    try:
+        from openbench.data.registry.manager import get_registry
+
+        return get_registry().get_model(model)
+    except Exception:
+        return None
+
+
+def _requested_streams(nc_dir: Path, model: str, variables: Sequence[str]) -> set[Path]:
+    """Find the streams that must be checked before init writes a configuration."""
+    from openbench.util.names import canonical_variable_name, get_mapping_value_case_insensitive
+
+    files = _stream_representatives(nc_dir)
+    profile = _model_profile(model)
+    if not profile or len(files) < 2:
+        return set()
+    requested: set[Path] = set()
+    for variable in variables:
+        mapping = get_mapping_value_case_insensitive(profile.variables, canonical_variable_name(variable))
+        if not mapping:
+            continue
+        if getattr(mapping, "compute", None) and _compute_dependencies_span_file_patterns(files, mapping):
+            deps = compute_dependency_names(mapping.compute)
+            requested.update(path for path in files if any(_stem_contains_var_token(path.stem, dep) for dep in deps))
+        elif matched := _match_profile_variable_file(files, mapping):
+            requested.add(matched[0])
+    return requested
+
+
+@dataclass
+class _StreamBindings:
+    overrides: dict[str, dict[str, Any]] = field(default_factory=dict)
+    requested: set[Path] = field(default_factory=set)
+    unverified: bool = False
+
+
 def _infer_variable_file_overrides(
     nc_dir: Path,
     *,
     model: str,
+    fields: dict[str, list[Path]],
+    selected: Sequence[str],
     default_grid_res: float | None,
     default_tim_res: str | None = None,
     default_data_type: str | None = None,
     default_data_groupby: str | None = None,
-) -> dict[str, dict[str, Any]]:
+) -> _StreamBindings:
+    from openbench.util.names import canonical_variable_name
+
+    result = _StreamBindings()
     if not model or model == "UNRESOLVED":
-        return {}
-    files = _glob_nc(nc_dir)
-    if len(files) < 2:
-        return {}
+        return result
     representatives = _stream_representatives(nc_dir)
     if len(representatives) < 2:
-        return {}
-    if _quick_scan():
-        files = representatives
-
-    try:
-        from openbench.data.registry.manager import get_registry
-
-        profile = get_registry().get_model(model)
-    except Exception:
-        profile = None
+        return result
+    quick = _quick_scan()
+    files = representatives if quick else _glob_nc(nc_dir)
+    profile = _model_profile(model)
     if not profile:
-        return {}
+        return result
 
-    overrides: dict[str, dict[str, Any]] = {}
+    requested = {canonical_variable_name(name).casefold() for name in selected}
+    cache = _SCAN_CACHE.get() or {}
+    incomplete = quick and any(not cache.get(("header", path)) for path in representatives)
+    overrides = result.overrides
+    stream_overrides: dict[Path, dict[str, Any]] = {}
     for variable_name, mapping in profile.variables.items():
+        needed = variable_name.casefold() in requested
         if getattr(mapping, "compute", None) and _compute_dependencies_span_file_patterns(files, mapping):
             overrides[variable_name] = {"prefix": "", "suffix": ""}
+            if needed:
+                for dep in compute_dependency_names(mapping.compute):
+                    paths = fields.get(dep.casefold()) or [p for p in files if _stem_contains_var_token(p.stem, dep)]
+                    result.requested.update(paths)
             continue
         matched = _match_profile_variable_file(files, mapping)
         if matched is None:
+            # CLM history files (h0, h1, ...) identify the stream, not its
+            # variables. Resolve only a unique candidate in the sampled headers.
+            for candidate in [*_mapping_candidate_varnames(mapping), variable_name]:
+                paths = fields.get(candidate.casefold(), [])
+                if paths:
+                    if len(paths) == 1:
+                        matched = paths[0], candidate
+                    elif needed or not requested:
+                        result.unverified = True
+                    break
+        if matched is None:
+            if needed and incomplete and not getattr(mapping, "compute", None):
+                result.unverified = True
             continue
+        if needed:
+            result.requested.add(matched[0])
         file_path, candidate = matched
         prefix, suffix = _filename_pattern_for_file(file_path)
         override: dict[str, Any] = {"prefix": prefix}
@@ -644,52 +755,59 @@ def _infer_variable_file_overrides(
 
         # Filename matches remain useful even outside the header sample.
         actual_var = None
-        if not _quick_scan() or ("header", file_path) in (_SCAN_CACHE.get() or {}):
+        header = cache.get(("header", file_path))
+        if not quick or header:
             actual_var = _matching_data_var(file_path, candidate)
         if actual_var and not getattr(mapping, "compute", None):
             primary = _primary_mapping_varname(mapping)
             if not primary or actual_var != primary:
                 override["varname"] = actual_var
 
-        if _quick_scan():
+        # History streams often contain dozens of variables. Infer their
+        # shared grid and timing only once per representative.
+        if file_path in stream_overrides:
+            override.update(stream_overrides[file_path])
             overrides[variable_name] = _ordered_variable_override(override)
             continue
+        if quick:
+            # A representative carries the date pattern of its stream. Use the
+            # sampled header only, without opening time coordinates or fields.
+            bucket_groupby, _ = _infer_file_grouping_for_files([file_path])
+            time_info = header or {}
+            grid_res = time_info.get("detected_grid_res")
+            file_data_type = time_info.get("detected_data_type")
+        else:
+            grid_res = _grid_res_from_file(file_path)
+            try:
+                from openbench.data.registry.scanner import _detect_data_type_from_nc
 
-        grid_res = _grid_res_from_file(file_path)
+                file_data_type = _detect_data_type_from_nc(file_path)
+            except Exception:
+                file_data_type = None
+            bucket_files = _files_for_filename_pattern(nc_dir, prefix, suffix) or [file_path]
+            bucket_groupby, _ = _infer_file_grouping_for_files(bucket_files)
+            sample = _select_time_sample_files(bucket_files)
+            time_info = next(
+                (
+                    info
+                    for info in (_time_info_from_file(path) for path in sample)
+                    if info.get("readable") and info.get("has_time")
+                ),
+                {},
+            )
         if grid_res is not None and (default_grid_res is None or abs(float(grid_res) - float(default_grid_res)) > 1e-6):
             override["grid_res"] = grid_res
-
-        try:
-            from openbench.data.registry.scanner import _detect_data_type_from_nc
-
-            file_data_type = _detect_data_type_from_nc(file_path)
-        except Exception:
-            file_data_type = None
         if file_data_type and default_data_type and file_data_type != default_data_type:
             override["data_type"] = file_data_type
-
-        bucket_files = _files_for_filename_pattern(nc_dir, prefix, suffix) or [file_path]
-        bucket_groupby, _ = _infer_file_grouping_for_files(bucket_files)
         if bucket_groupby and default_data_groupby and bucket_groupby != default_data_groupby:
             override["data_groupby"] = bucket_groupby
-        sample = _select_time_sample_files(bucket_files)
-        time_info = next(
-            (
-                info
-                for info in (_time_info_from_file(path) for path in sample)
-                if info.get("readable") and info.get("has_time")
-            ),
-            {},
-        )
-        bucket_tim_res = _tim_res_from_time_info(
-            time_info,
-            data_groupby=bucket_groupby or default_data_groupby,
-        )
+        bucket_tim_res = _tim_res_from_time_info(time_info, data_groupby=bucket_groupby or default_data_groupby)
         if bucket_tim_res and default_tim_res and bucket_tim_res != default_tim_res:
             override["tim_res"] = bucket_tim_res
 
+        stream_overrides[file_path] = {key: value for key, value in override.items() if key != "varname"}
         overrides[variable_name] = _ordered_variable_override(override)
-    return overrides
+    return result
 
 
 def _infer_file_grouping_for_files(files: list[Path]) -> tuple[str, list[int] | None]:
@@ -761,7 +879,7 @@ def _compute_dependencies_span_file_patterns(files: list[Path], mapping) -> bool
     deps = compute_dependency_names(getattr(mapping, "compute", ""))
     if len(deps) < 2:
         return False
-    patterns = set()
+    patterns: set[tuple[str, str]] = set()
     for dep in deps:
         matched = [path for path in files if _stem_contains_var_token(path.stem, dep)]
         if not matched:
@@ -867,7 +985,7 @@ def _sample_grid_spacing(nc) -> float | None:
 
 
 def _quick_header(file_path: Path, *, sample_spacing: bool = False) -> dict:
-    """Reuse discovery probes in case inference, with one grid spacing sample per case."""
+    """Reuse discovery probes, including grid spacing for sampled streams."""
     import netCDF4
 
     from openbench.data.coordinates import LAT_NAMES, LON_NAMES, STN_DIM_NAMES
@@ -916,7 +1034,12 @@ def _stream_representatives(directory: Path) -> list[Path]:
         return cache[key]
     buckets: dict[tuple[str, str], Path] = {}
     for path in _glob_nc(directory):
-        buckets.setdefault(_filename_pattern_for_file(path), path)
+        pattern = _filename_pattern_for_file(path)
+        if cache and cache.get(("header", path)):
+            # A readable fallback may follow a broken first file in this stream.
+            buckets[pattern] = path
+        else:
+            buckets.setdefault(pattern, path)
     result = list(buckets.values())
     if cache is not None:
         cache[key] = result
@@ -993,13 +1116,20 @@ def _data_var_metadata(nc) -> list[dict[str, Any]]:
 def _data_var_metadata_from_file(file_path: Path) -> list[dict[str, Any]]:
     if _quick_scan():
         return _quick_header(file_path).get("all_data_vars", [])
+    cache = _SCAN_CACHE.get()
+    key = ("fields", file_path)
+    if cache is not None and key in cache:
+        return cache[key]
     try:
         import netCDF4
 
         with netCDF4.Dataset(str(file_path), "r") as nc:
-            return _data_var_metadata(nc)
+            metadata = _data_var_metadata(nc)
     except Exception:
-        return []
+        metadata = []
+    if cache is not None:
+        cache[key] = metadata
+    return metadata
 
 
 def _per_bucket_variable_metadata(
@@ -1007,7 +1137,8 @@ def _per_bucket_variable_metadata(
     *,
     info: dict,
     station_layout: str | None,
-) -> list[dict[str, Any]]:
+    preferred: set[Path],
+) -> tuple[list[dict[str, Any]], dict[str, list[Path]]]:
     """Collect variable metadata across distinct prefix/suffix buckets.
 
     A directory with one file per variable (e.g. CTSM ``*.h0.QFLX.nc``,
@@ -1018,19 +1149,34 @@ def _per_bucket_variable_metadata(
     """
     base_metadata = list(info.get("all_data_vars", []))
     if station_layout:
-        return base_metadata
+        return base_metadata, {}
 
     representatives = _stream_representatives(metadata_dir)
     if len(representatives) <= 1:
-        return base_metadata
-    if _quick_scan():
-        representatives = representatives[:_QUICK_HEADER_LIMIT]
+        return base_metadata, {}
+    fields: dict[str, list[Path]] = {}
+    quick = _quick_scan()
+    if quick:
+        for entry in base_metadata:
+            fields.setdefault(entry["name"].casefold(), []).append(info["_sample"])
+        cache = _SCAN_CACHE.get() or {}
+        remaining = _QUICK_HEADER_LIMIT - info["_probes"]
+        representatives = [path for path in representatives if ("header", path) not in cache]
+        if preferred and len(representatives) > remaining:
+            representatives.sort(key=lambda path: path not in preferred)
+        representatives = representatives[:remaining]
 
     seen: dict[str, dict[str, Any]] = {item["name"]: dict(item) for item in base_metadata}
     for representative in representatives:
-        for entry in _data_var_metadata_from_file(representative):
+        entries = (
+            _quick_header(representative, sample_spacing=True).get("all_data_vars", [])
+            if quick
+            else _data_var_metadata_from_file(representative)
+        )
+        for entry in entries:
+            fields.setdefault(entry["name"].casefold(), []).append(representative)
             seen.setdefault(entry["name"], entry)
-    return list(seen.values())
+    return list(seen.values()), fields
 
 
 def _grid_res_from_file(file_path: Path) -> float | None:
@@ -1058,7 +1204,7 @@ def _grid_res_from_file(file_path: Path) -> float | None:
 
 
 def _ordered_variable_override(override: dict[str, Any]) -> dict[str, Any]:
-    ordered = {}
+    ordered: dict[str, Any] = {}
     for key in ("varname", "prefix", "suffix", "grid_res", "tim_res", "data_groupby"):
         if key in override:
             ordered[key] = override[key]
@@ -1137,7 +1283,7 @@ def _raw_time_metadata_from_file(file_path: Path) -> dict:
             if "time" not in ds.coords and "time" not in ds.variables:
                 return {}
             time_var = ds["time"]
-            result = {"raw_time_units": str(time_var.attrs.get("units", ""))}
+            result: dict[str, Any] = {"raw_time_units": str(time_var.attrs.get("units", ""))}
             values = np.asarray(time_var.values).reshape(-1)
             if values.size >= 2 and np.issubdtype(values.dtype, np.number):
                 diffs = np.diff(values.astype(float))
@@ -1263,7 +1409,7 @@ def _infer_tim_res_from_time_shape(time_coverage: dict, *, data_groupby: str) ->
             if rounded > 1 and abs(raw_step - rounded) < 0.2:
                 return f"{rounded}month"
         return "Month"
-    if not counts:
+    if count is None:
         return None
 
     if data_groupby == "Year":
@@ -1813,13 +1959,13 @@ def _station_child_nc_dirs(path: Path) -> list[Path]:
             history = child / "history"
             candidate = history if history in _child_directories(child) and _glob_nc(history) else child
             if _glob_nc(candidate):
-                probes += 1
-                info = _scan_nc_info(candidate)
+                info = _scan_nc_info(candidate, probe_limit=_QUICK_HEADER_LIMIT - probes)
+                probes += info["_probes"]
                 if info.get("has_time"):
                     if info.get("detected_data_type") != "stn":
                         return []
                     nc_dirs.append(candidate)
-                if probes == _QUICK_HEADER_LIMIT:
+                if probes >= _QUICK_HEADER_LIMIT:
                     break
             continue
         history = child / "history"

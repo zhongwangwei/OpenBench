@@ -3882,6 +3882,7 @@ def test_init_scans_simulation_roots_into_generated_config(tmp_path, monkeypatch
                 "exclude": (),
                 "climatology": "auto",
                 "quick": True,
+                "quick_variables": ["Evapotranspiration"],
             },
         )
     ]

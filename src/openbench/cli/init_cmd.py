@@ -858,6 +858,7 @@ def _scan_simulation_config(
             exclude=exclude,
             climatology=climatology,
             quick=True,
+            quick_variables=variables,
         )
         if not result.cases:
             raise click.ClickException("Simulation scan found no cases.")
@@ -889,6 +890,15 @@ def _scan_simulation_config(
                 result.unresolved = [case for case in result.cases if case.unresolved]
         if result.unresolved:
             labels = ", ".join(case.label for case in result.unresolved)
+            if any("unreadable_headers" in case.unresolved for case in result.unresolved):
+                raise click.ClickException(
+                    f"No readable simulation header for {labels}. Check the files or use openbench sim scan."
+                )
+            if any("unverified_streams" in case.unresolved for case in result.unresolved):
+                raise click.ClickException(
+                    f"The quick scan could not verify all selected file streams for {labels}. "
+                    "Use openbench sim scan to inspect their resolutions."
+                )
             if any("model" not in case.unresolved for case in result.unresolved):
                 raise click.ClickException(
                     f"Ambiguous simulation files for: {labels}. Use openbench sim scan to inspect these cases."
@@ -901,6 +911,22 @@ def _scan_simulation_config(
             raise click.ClickException(f"Simulation scan has unresolved model inference for: {labels}. {hint}")
 
     _handle_climatology_candidates(result, climatology=climatology, auto=False, dry_run=False)
+    unsampled = [case for case in result.cases if case.provenance.get("unsampled_streams")]
+    if unsampled:
+        click.echo("  Selected simulation streams outside the header sample:")
+        for case in unsampled:
+            if not case.tim_res or not case.data_type or (case.data_type == "grid" and not case.grid_res):
+                raise click.ClickException(
+                    f"Unknown resolution for {case.label}. Use openbench sim scan to inspect the selected streams."
+                )
+            grid = f"{case.grid_res}°, " if case.grid_res else ""
+            click.echo(
+                f"    {case.label}: {case.provenance['unsampled_streams']} "
+                f"({case.data_type}, {grid}{case.tim_res}, grouped by {case.data_groupby})"
+            )
+        if not _wizard_confirm("  Do all these streams use the settings shown?", default=False):
+            click.echo("  Use openbench sim scan for detailed inspection or enter the settings manually.")
+            return None
     if variables:
         _show_simulation_availability(result.cases, variables)
 

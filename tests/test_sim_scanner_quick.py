@@ -152,3 +152,108 @@ def test_dropped_stations_do_not_replace_a_valid_list_without_consent(tmp_path, 
         assert csv.read_text() == original
         assert case.fulllist is None and "fulllist" not in case.provenance
         assert result.unresolved == [case] and "station_partial" in case.unresolved
+
+
+@pytest.mark.parametrize("bad_name", ["AAA_bad.nc", "QFLX_EVAP_TOT_1999.nc"])
+def test_quick_falls_back_to_first_readable_file(tmp_path, request, bad_name):
+    broken = tmp_path / bad_name
+    broken.write_bytes(b"broken")
+    usable = tmp_path / "QFLX_EVAP_TOT_2000.nc"
+    _write_grid_nc(usable)
+    _write_grid_nc(tmp_path / "QFLX_EVAP_TOT_2001.nc")
+    opened = request.getfixturevalue("headers_only")
+
+    (case,) = scan_simulation_roots([tmp_path], quick=True, model_name="CLM5").cases
+    assert opened == [broken, usable]
+    assert case.prefix == "QFLX_EVAP_TOT_"
+    assert (case.data_type, case.grid_res, case.tim_res) == ("grid", 0.5, "Month")
+    assert case.variables == ["QFLX_EVAP_TOT"]
+    assert not case.unresolved
+
+
+def test_quick_stops_after_three_broken_headers(tmp_path, request):
+    for year in range(1995, 2000):
+        (tmp_path / f"QFLX_EVAP_TOT_{year}.nc").write_bytes(b"broken")
+    _write_grid_nc(tmp_path / "QFLX_EVAP_TOT_2000.nc")
+    opened = request.getfixturevalue("headers_only")
+    (case,) = scan_simulation_roots([tmp_path], quick=True, model_name="CLM5").cases
+    assert len(opened) == len(set(opened)) == 3
+    assert "unreadable_headers" in case.unresolved
+
+
+@pytest.mark.parametrize(("evap", "lai"), [("QFLX_EVAP_TOT_", "TLAI_"), ("hist.h0.", "hist.h1.")])
+def test_quick_infers_spatial_and_temporal_overrides_without_reading_time(tmp_path, request, evap, lai):
+    first = tmp_path / f"{evap}2000.nc"
+    other = tmp_path / f"{lai}2000.nc"
+    _write_grid_nc(first)
+    _write_grid_nc(other, var_name="TLAI", freq="D", periods=366)
+    with netCDF4.Dataset(other, "r+") as nc:
+        nc.variables["lat"][:] = [10.0, 10.25, 10.5]
+    opened = request.getfixturevalue("headers_only")
+
+    (case,) = scan_simulation_roots([tmp_path], quick=True, model_name="CLM5").cases
+    assert opened == [first, other]
+    assert (case.grid_res, case.tim_res) == (0.5, "Month")
+    assert case.variable_overrides["Evapotranspiration"]["prefix"] == evap
+    assert case.variable_overrides["Leaf_Area_Index"] == {"prefix": lai, "grid_res": 0.25, "tim_res": "Day"}
+    assert "variable_stream_inconsistent" in case.unresolved
+
+
+def test_quick_infers_each_stream_grouping_and_type(tmp_path, request):
+    _write_grid_nc(tmp_path / "QFLX_EVAP_TOT_2000.nc")
+    _write_station_nc(tmp_path / "TLAI_2000-01.nc", var_name="TLAI", freq="D", periods=31)
+    opened = request.getfixturevalue("headers_only")
+    (case,) = scan_simulation_roots([tmp_path], quick=True, model_name="CLM5").cases
+    assert len(opened) == 2
+    assert case.data_groupby == "Year" and case.tim_res == "Month"
+    assert case.variable_overrides["Leaf_Area_Index"] == {
+        "prefix": "TLAI_",
+        "data_groupby": "Month",
+        "tim_res": "Day",
+        "data_type": "stn",
+    }
+    assert "variable_stream_inconsistent" in case.unresolved
+
+
+@pytest.mark.parametrize("selected_count", [2, 4])
+def test_quick_prefers_requested_streams_and_flags_unchecked_ones(tmp_path, request, selected_count):
+    for name in ("QFLX_EVAP_TOT", "QSOIL", "TLAI", "ZWT"):
+        _write_grid_nc(tmp_path / f"{name}_2000.nc", var_name=name)
+    opened = request.getfixturevalue("headers_only")
+    selected = ["Evapotranspiration", "Water_Table_Depth", "Leaf_Area_Index", "Ground_Evaporation"]
+    (case,) = scan_simulation_roots(
+        [tmp_path], quick=True, model_name="CLM5", quick_variables=selected[:selected_count]
+    ).cases
+    assert len(opened) == len(set(opened)) == 3
+    if selected_count == 2:
+        assert tmp_path / "ZWT_2000.nc" in opened
+        assert not case.unresolved
+    else:
+        assert case.provenance["unsampled_streams"] == "ZWT_2000.nc"
+        assert not case.unresolved
+
+
+@pytest.mark.parametrize("unseen", [False, True])
+def test_quick_never_guesses_ambiguous_or_unsampled_history_stream(tmp_path, request, unseen):
+    names = ["QFLX_EVAP_TOT", "QSOIL", "ZWT", "TLAI"] if unseen else ["QFLX_EVAP_TOT", "TLAI", "TLAI"]
+    for i, name in enumerate(names):
+        _write_grid_nc(tmp_path / f"hist.h{i}.2000.nc", var_name=name)
+    opened = request.getfixturevalue("headers_only")
+    (case,) = scan_simulation_roots(
+        [tmp_path], model_name="CLM5", quick=True, quick_variables=["Leaf_Area_Index"]
+    ).cases
+    assert len(opened) == len(set(opened)) == 3
+    assert "Leaf_Area_Index" not in case.variable_overrides
+    assert "unverified_streams" in case.unresolved
+
+
+@pytest.mark.parametrize("quick", [True, False])
+def test_stream_routing_uses_header_even_without_a_field_in_filename(tmp_path, quick):
+    for i, name in enumerate(["QFLX_EVAP_TOT", "TLAI"]):
+        _write_grid_nc(tmp_path / f"hist.h{i}.2000.nc", var_name=name)
+    (case,) = scan_simulation_roots(
+        [tmp_path], model_name="CLM5", quick=quick, quick_variables=["Leaf_Area_Index"]
+    ).cases
+    assert not case.unresolved
+    assert case.variable_overrides["Evapotranspiration"]["prefix"] == "hist.h0."
+    assert case.variable_overrides["Leaf_Area_Index"]["prefix"] == "hist.h1."
