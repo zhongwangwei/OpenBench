@@ -16,6 +16,8 @@
 - Preserve the Zenodo selection across GUI scans and allow users to cancel metadata inspection before registration.
 - Retain the date range of each variable sharing a Zenodo file, validate staged inputs before installation, and report newer whole-file releases without replacing local data.
 - Base simulation defaults on selected streams, check sampled time intervals and exclude unrelated masks from computed-variable coverage.
+- Detect mismatched time coverage across computed inputs before evaluating data split across files.
+- Recover the correct Zenodo download when an interrupted transfer and a run manifest share a timestamp.
 
 ## [3.1.3] - 2026-12-03
 

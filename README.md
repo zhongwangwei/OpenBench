@@ -236,8 +236,8 @@ For **Simulation**, enter a parent of several cases, a single case or its
 for manual entry. Choose cases by number or name. The quick scan uses file
 names, up to three sample headers per case and up to nine latitude values
 per sampled grid to estimate spacing from a one-dimensional coordinate.
-It samples at most three time coordinates per file to distinguish time
-intervals, without loading model fields. An absent variable in a partial
+It reads at most three time coordinates per sampled grid file to infer
+the time interval, without loading model fields. An absent variable in a partial
 sample is **Unknown**. If the sample cannot confirm the file layouts of
 the selected variables, run openbench sim scan for a detailed inspection.
 For a station case, provide the existing station CSV when prompted. If you
@@ -256,10 +256,16 @@ The report flags missing years and issues found in the sample. It does
 not list every year skipped by header sampling.
 
 Use `openbench check openbench.yaml --deep` to inspect all selected grid
-headers and simulation time coordinates. Deep checks read pinned and
-OpenBench-managed Zenodo files to verify SHA-256 checksums. Large files
-can take time to verify. Deep checks also inspect the complete station list for corrected water surface elevation. Missing required
-fields and unreadable grid files fail the deep check. Recognized unit
+headers and simulation time coordinates. For multi-file Year and Single
+calculations, the deep check and evaluation compare the timestamps of
+required inputs within the requested years. Files can split the same
+dates differently. Static fields can be shared across all dates. The
+quick check only compares the sampled time ranges.
+
+Deep checks read pinned and OpenBench-managed Zenodo files to verify
+SHA-256 checksums. Large files can take time to verify. Deep checks also
+inspect the complete station list for corrected water surface elevation.
+Missing required fields and unreadable grid files fail the deep check. Recognized unit
 differences produce warnings. Both modes preview planned Zenodo files
 and download sizes without downloading the data. To limit the check
 to a specific variable, add `--variable Net_Radiation`.
