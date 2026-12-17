@@ -18,7 +18,7 @@ def _grid(size):
 
 
 @pytest.mark.parametrize("size", [1, 3])
-@pytest.mark.parametrize("value", [np.nan, np.inf, -9999, pd.NA])
+@pytest.mark.parametrize("value", [np.nan, np.inf, -9999, pd.NA, "", " ", "missing"])
 @pytest.mark.parametrize("source", ["sim", "ref"])
 def test_invalid_coordinates_are_known_gaps(size, value, source):
     station = pd.Series(dict(ID="bad", ref_lat=value, ref_lon=value, sim_lat=value, sim_lon=value))
@@ -32,8 +32,9 @@ def test_missing_value_in_only_available_column_is_a_gap():
         Processor().extract_single_station_data(_grid(3), station, "sim")
 
 
-def test_use_intact_fallback_pair_when_primary_contains_invalid_coordinate():
-    station = pd.Series(dict(ID="ok", ref_lat=10, ref_lon=-9999, sim_lat=20, sim_lon=30))
+@pytest.mark.parametrize("longitude", [-9999, "", "unknown"])
+def test_use_intact_fallback_pair_when_primary_contains_invalid_coordinate(longitude):
+    station = pd.Series(dict(ID="ok", ref_lat=10, ref_lon=longitude, sim_lat="20", sim_lon="30"))
     result = Processor().extract_single_station_data(_grid(3), station, "sim")
     assert result.q.item() == 5
 

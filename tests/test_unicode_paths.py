@@ -29,7 +29,9 @@ def project_dir(tmp_path, monkeypatch):
 
         return open_text
 
-    for module in (builtins, io):
+    # Python 3.10's Path.open delegates to a cached filesystem accessor
+    # instead of io.open, so simulate the same locale at both boundaries.
+    for module in (builtins, io, Path):
         monkeypatch.setattr(module, "open", localized(module.open))
     return directory
 

@@ -2,7 +2,6 @@
 
 import os
 import threading
-import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -45,23 +44,28 @@ def test_cold_filesystem_cache_shares_one_key(tmp_path, monkeypatch):
     from openbench.data import cache as disk
 
     monkeypatch.setattr(disk, "_HAS_DISKCACHE", False)
-    random_bytes = disk.secrets.token_bytes
-    barrier = threading.Barrier(5)
+    lock, random_bytes = cache._file_lock, disk.secrets.token_bytes
+    all_ready = threading.Event()
+    barrier = threading.Barrier(5, action=all_ready.set)
     generated = []
 
-    def delay(count):
-        # Widen the race between deciding to initialize and publishing a key.
+    @contextmanager
+    def synchronized_lock(path):
+        # All constructors must reach the key lock before the first one can generate a key.
+        assert path == tmp_path / ".cache_hmac_key.lock"
+        barrier.wait(timeout=10)
+        with lock(path):
+            yield
+
+    def track_generation(count):
+        assert all_ready.is_set()
         generated.append(count)
-        time.sleep(0.02)
         return random_bytes(count)
 
-    def cold_start(_):
-        barrier.wait(timeout=10)
-        return disk.FileSystemCache(str(tmp_path))
-
-    monkeypatch.setattr(disk.secrets, "token_bytes", delay)
+    monkeypatch.setattr(cache, "_file_lock", synchronized_lock)
+    monkeypatch.setattr(disk.secrets, "token_bytes", track_generation)
     with ThreadPoolExecutor(max_workers=5) as executor:
-        caches = list(executor.map(cold_start, range(5)))
+        caches = list(executor.map(disk.FileSystemCache, [str(tmp_path)] * 5))
     key_file = tmp_path / ".cache_hmac_key"
     assert generated == [32]
     assert all(c._hmac_key == key_file.read_bytes() for c in caches)

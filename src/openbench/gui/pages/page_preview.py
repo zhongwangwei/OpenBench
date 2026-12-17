@@ -17,7 +17,7 @@ from openbench.remote.ssh import expand_remote_home
 from openbench.gui.widgets._ssh_worker import call_responsive, execute_responsive
 from openbench.gui.pages.base_page import BasePage
 from openbench.gui.widgets import YamlPreview
-from openbench.gui.config_manager import ConfigManager, _source_binding_time_range
+from openbench.gui.config_manager import ConfigManager, _read_definition, _source_binding_time_range
 # get_openbench_root is now inherited from BasePage via _get_openbench_root()
 
 logger = logging.getLogger(__name__)
@@ -179,7 +179,12 @@ class PagePreview(BasePage):
                 path, remote_path_base, ssh_manager
             )
 
-        config_yaml = self.config_manager.generate_config_yaml(config, **generate_kwargs)
+        try:
+            config_yaml = self.config_manager.generate_config_yaml(config, **generate_kwargs)
+        except ValueError as exc:
+            self.config_preview.set_content("")
+            QMessageBox.warning(self, "Preview Failed", str(exc))
+            return
         self.config_preview.set_content(config_yaml)
 
     def export_and_run(self) -> bool:
@@ -196,6 +201,11 @@ class PagePreview(BasePage):
 
     def _export_and_run_once(self) -> bool:
         """Export files and trigger one run attempt."""
+        errors = self.config_manager.validate(self.controller.config)
+        if errors:
+            error_msg = "Cannot run with validation errors:\n\n" + "\n".join(f"• {e}" for e in errors)
+            QMessageBox.warning(self, "Validation Failed", error_msg)
+            return False
         output_dir = self.controller.get_output_dir()
 
         # Execution mode is authoritative. Storage can still be local while a
@@ -212,12 +222,6 @@ class PagePreview(BasePage):
                 logger.exception("Could not prepare station simulation data")
                 QMessageBox.critical(self, "Station Preparation Failed", str(exc))
                 return False
-
-        errors = self.config_manager.validate(self.controller.config)
-        if errors:
-            error_msg = "Cannot run with validation errors:\n\n" + "\n".join(f"• {e}" for e in errors)
-            QMessageBox.warning(self, "Validation Failed", error_msg)
-            return False
 
         if is_remote:
             if not isinstance(self.controller.storage, RemoteStorage):
@@ -792,13 +796,9 @@ class PagePreview(BasePage):
                 logger.warning("Could not read remote model definition %s: %s", src_path, last_error)
         else:
             try:
-                with open(src_path, "r", encoding="utf-8") as f:
-                    content = yaml.safe_load(f) or {}
-            except OSError as exc:
-                logger.warning("Could not read local model definition %s: %s", src_path, exc)
-                return False
-            except yaml.YAMLError as exc:
-                raise RemoteNamelistSyncError(f"Invalid YAML in model definition {src_path}: {exc}") from exc
+                content = _read_definition(src_path)
+            except ValueError as exc:
+                raise RemoteNamelistSyncError(str(exc)) from exc
 
         if not content:
             return False

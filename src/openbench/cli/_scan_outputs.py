@@ -43,7 +43,13 @@ def _is_link(path: Path) -> bool:
 
 def validate_destinations(sim: Path, report: Path | None, station: Path | None, inputs) -> None:
     """Run before creating any directory, including parents of staging areas."""
-    from openbench.data.registry.manager import get_writable_model_catalog_path, get_writable_reference_catalog_path
+    from openbench.config.user_settings import get_user_settings_path
+    from openbench.data.registry.manager import (
+        get_legacy_reference_profiles_path,
+        get_writable_model_catalog_path,
+        get_writable_reference_catalog_path,
+        get_writable_reference_profiles_path,
+    )
 
     outputs = [sim] if report is None else [sim, report]
     output_keys = [_path_key(path) for path in outputs]
@@ -55,12 +61,18 @@ def validate_destinations(sim: Path, report: Path | None, station: Path | None, 
     destinations = output_keys.copy()
     if station is not None:
         destinations.append(_path_key(station))
-    for catalog in (get_writable_model_catalog_path(), get_writable_reference_catalog_path()):
+    for config in (
+        get_writable_model_catalog_path(),
+        get_writable_reference_catalog_path(),
+        get_writable_reference_profiles_path(),
+        get_legacy_reference_profiles_path(),
+        get_user_settings_path(),
+    ):
         for suffix in ("", ".bak", ".lock"):
-            protected = _path_key(Path(str(catalog) + suffix))
+            protected = _path_key(Path(str(config) + suffix))
             if any(_overlap(key, protected) for key in destinations):
                 raise click.ClickException(
-                    f"Scan outputs must be separate from the registry catalog and backups: {catalog}"
+                    f"Scan output conflicts with a protected catalog, profile or settings path: {config}{suffix}"
                 )
     if station is None:
         return

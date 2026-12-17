@@ -156,6 +156,23 @@ def test_model_registration_cannot_use_catalog_as_scan_output(tmp_path, monkeypa
     assert not list(tmp_path.glob("*.yaml"))
 
 
+@pytest.mark.parametrize("relative", ["settings.yaml", "references/reference_profiles.yaml", "reference_profiles.yaml"])
+@pytest.mark.parametrize("suffix", ["", ".bak", ".lock"])
+def test_scan_preserves_user_settings_and_profiles(tmp_path, monkeypatch, relative, suffix):
+    import click
+
+    from openbench.cli._scan_outputs import validate_destinations
+
+    monkeypatch.setenv("OPENBENCH_HOME", str(tmp_path))
+    target = tmp_path / ".openbench" / (relative + suffix)
+    config, report = tmp_path / "sim.yaml", tmp_path / "report.yaml"
+    for args in ((target, report, None), (config, target, None), (config, None, target.parent)):
+        with pytest.raises(click.ClickException, match="catalog"):
+            validate_destinations(*args, inputs=[])
+    assert not target.parent.exists()
+    validate_destinations(tmp_path / relative, report, None, inputs=[])
+
+
 @pytest.mark.skipif(os.name == "nt", reason="POSIX file modes")
 def test_existing_yaml_permissions_are_preserved(tmp_path):
     root = tmp_path / "data"

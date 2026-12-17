@@ -9,8 +9,9 @@ from pathlib import Path
 
 import yaml
 
+from openbench.config._legacy_text import read_legacy_text
 from openbench.config.loader import _merge_reference_sources
-from openbench.config.schema import DEFAULT_NUM_CORES
+from openbench.config.schema import DEFAULT_NUM_CORES, is_simple_project_name
 from openbench.core.evaluation_items import (
     LEGACY_CORRECTED_WSE,
     WATER_SURFACE_ELEVATION,
@@ -28,6 +29,29 @@ from openbench.util.names import get_mapping_key_case_insensitive, get_mapping_v
 
 _BUILTIN_MODEL_KEYS: Optional[Set[str]] = None
 _LEGACY_WSE_SOURCES = "_legacy_corrected_wse_sources"
+
+
+def _read_definition(path: str) -> dict:
+    """Read legacy YAML without silently dropping an unreadable definition."""
+    try:
+        data = yaml.safe_load(read_legacy_text(Path(path)))
+    except (OSError, UnicodeError, yaml.YAMLError) as exc:
+        raise ValueError(f"Cannot read definition {path}. Check the YAML and save it as UTF-8. {exc}") from exc
+    if not isinstance(data, dict) or not isinstance(data.get("general", {}), dict):
+        raise ValueError(f"Invalid definition {path}. Expected a YAML mapping and a mapping for general.")
+    return data
+
+
+def _simulation_general(sim_data: dict, source_name: str) -> dict:
+    """Use the same source settings for validation and export."""
+    source = sim_data.get("source_configs", {}).get(source_name)
+    general = source.get("general", {}) if isinstance(source, dict) else {}
+    path = sim_data.get("def_nml", {}).get(source_name)
+    if not general and path:
+        general = _read_definition(path).get("general")
+        if not general:
+            raise ValueError(f"Missing general settings in simulation definition {path}.")
+    return general
 
 
 def _reference_general_overrides(source: dict) -> dict:
@@ -495,8 +519,7 @@ class ConfigManager:
             FileNotFoundError: If file doesn't exist
             yaml.YAMLError: If YAML parsing fails
         """
-        with open(path, "r", encoding="utf-8") as f:
-            config = yaml.safe_load(f)
+        config = yaml.safe_load(read_legacy_text(Path(path)))
         self._last_dir = os.path.dirname(path)
         return config or {}
 
@@ -976,6 +999,10 @@ class ConfigManager:
 
         if not general.get("basename"):
             errors.append("Project name is required")
+        elif not is_simple_project_name(general["basename"]):
+            errors.append(
+                "Invalid project name. Use a portable directory name without path separators or reserved names."
+            )
 
         if not general.get("basedir"):
             errors.append("Output directory is required")
@@ -1011,7 +1038,6 @@ class ConfigManager:
         # `openbench run/check` will reject.
         sim_data = config.get("sim_data", {})
         sim_general = sim_data.get("general", {})
-        sim_source_configs = sim_data.get("source_configs", {})
         seen_sim_sources = set()
         for item in selected_items:
             key = f"{item}_sim_source"
@@ -1026,11 +1052,14 @@ class ConfigManager:
                 if source_name in seen_sim_sources:
                     continue
                 seen_sim_sources.add(source_name)
-                source_config = sim_source_configs.get(source_name)
-                if not source_config:
+                try:
+                    source_general = _simulation_general(sim_data, source_name)
+                except ValueError as exc:
+                    errors.append(str(exc))
+                    continue
+                if not source_general:
                     errors.append(f"Simulation source '{source_name}' is missing configuration")
                     continue
-                source_general = source_config.get("general", {}) if isinstance(source_config, dict) else {}
                 if not (source_general.get("root_dir") or source_general.get("dir")):
                     errors.append(f"Simulation source '{source_name}' root directory is required")
                 if not (source_general.get("model_namelist") or source_general.get("model")):
@@ -1172,7 +1201,6 @@ class ConfigManager:
 
         sim_data = config.get("sim_data", {})
         sim_general = sim_data.get("general", {})
-        sim_def_nml = sim_data.get("def_nml", {})
         sim_source_configs = sim_data.get("source_configs", {})
 
         # Collect all sim source names
@@ -1189,17 +1217,7 @@ class ConfigManager:
         sim_entries: Dict[str, Dict[str, Any]] = {}
         for source_name in all_sources:
             src_cfg = sim_source_configs.get(source_name, {})
-            src_general = src_cfg.get("general", {}) if src_cfg else {}
-
-            if not src_general and source_name in sim_def_nml:
-                def_path = sim_def_nml[source_name]
-                if os.path.exists(def_path):
-                    try:
-                        with open(def_path, encoding="utf-8-sig") as f:
-                            def_data = yaml.safe_load(f) or {}
-                        src_general = def_data.get("general", {})
-                    except Exception:
-                        pass
+            src_general = _simulation_general(sim_data, source_name)
 
             model_nml = src_general.get("model_namelist", "") or src_general.get("model", "")
             model = self._detect_model_from_path(model_nml) if model_nml else "unknown"
@@ -1880,11 +1898,7 @@ class ConfigManager:
         Returns:
             Model definition path if found, None otherwise
         """
-        try:
-            with open(src_path, "r", encoding="utf-8") as f:
-                content = yaml.safe_load(f) or {}
-        except Exception:
-            return None
+        content = _read_definition(src_path)
 
         filtered = {}
         model_path = None
@@ -1942,11 +1956,7 @@ class ConfigManager:
             dest_path: Destination file path
             selected_items: List of selected evaluation items
         """
-        try:
-            with open(src_path, "r", encoding="utf-8") as f:
-                content = yaml.safe_load(f) or {}
-        except Exception:
-            return
+        content = _read_definition(src_path)
 
         filtered = {}
 

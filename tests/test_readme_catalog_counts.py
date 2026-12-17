@@ -19,16 +19,17 @@ def test_readme_matches_bundled_catalog(catalog, monkeypatch, tmp_path):
         refs = manager.list_references()
         grid = sum(ref.data_type == "grid" for ref in refs)
         stations = sum(ref.data_type == "stn" for ref in refs)
-        assert f"**{len(refs)}** built-in reference datasets" in readme
+        count = len(refs)
+        assert f"**{count}** built-in reference datasets" in readme
         assert f"{grid} gridded and {stations} station" in readme
     else:
-        assert f"**{len(manager.list_models())}** built-in profiles" in readme
+        count = len(manager.list_models())
+        assert f"**{count}** built-in profiles" in readme
 
     result = CliRunner().invoke(cli, [catalog, "list"])
     assert result.exit_code == 0, result.output
     example = readme.split(f"Example `openbench {catalog} list` output:", 1)[1].split("```", 2)[1]
-    lines = {" ".join(line.split()) for line in result.output.splitlines()}
-    assert example.strip().splitlines()[-1] == result.output.strip().splitlines()[-1]
-    for row in example.strip().splitlines():
-        if not row.startswith(("...", "─")):
-            assert " ".join(row.split()) in lines
+    lines = [line.rstrip() for line in result.output.splitlines() if line.strip()]
+    # Two header lines, one row per entry and the total. The README shows the first seven entries.
+    assert len(lines) == count + 3
+    assert example.strip().splitlines() == [*lines[:9], "...", lines[-1]]

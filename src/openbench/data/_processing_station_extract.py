@@ -63,8 +63,10 @@ def _station_target(station: pd.Series, datasource: str) -> tuple[float, float]:
         raise ValueError(f"Invalid datasource: {datasource}")
 
     def coordinate(key: str) -> float:
-        value = station.get(key)
-        return np.nan if pd.isna(value) else float(value)
+        try:
+            return float(station.get(key))
+        except (TypeError, ValueError, OverflowError):
+            return np.nan
 
     lat, lon = coordinate(lat_key), coordinate(lon_key)
     if valid_station_location(lon, lat):

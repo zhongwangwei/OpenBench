@@ -68,8 +68,12 @@ test_river.yaml
 test_lu_stn.yaml
 openbench_full_options.yaml
 outputs/
-openbench_init_*.yaml
-openbench_sim_scan_report_*.yaml
+# Only timestamped wizard and scan outputs, keeping user-named examples visible.
+openbench_init_[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]-[0-9][0-9][0-9][0-9][0-9][0-9].yaml
+openbench_init_[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]-[0-9][0-9][0-9][0-9][0-9][0-9]_sim_station_lists/
+openbench_sim_scan_[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]-[0-9][0-9][0-9][0-9][0-9][0-9].yaml
+openbench_sim_scan_report_[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]-[0-9][0-9][0-9][0-9][0-9][0-9].yaml
+openbench_sim_scan_station_lists_[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]-[0-9][0-9][0-9][0-9][0-9][0-9]/
 /test_*.yaml
 
 docs/superpowers/

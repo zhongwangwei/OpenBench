@@ -458,11 +458,15 @@ class PageRefData(BasePage):
                 data_root = self._confirm_local_root(data_root)
                 if not data_root:
                     return
-                self.data_root_input.setText(data_root)
-                os.environ["OPENBENCH_REF_ROOT"] = data_root
                 from openbench.config.user_settings import remember_reference_root
 
-                remember_reference_root(data_root)
+                try:
+                    remember_reference_root(data_root)
+                except OSError as exc:
+                    QMessageBox.warning(self, "Cannot Save Reference Root", str(exc))
+                    return
+                self.data_root_input.setText(data_root)
+                os.environ["OPENBENCH_REF_ROOT"] = data_root
                 # Re-expand bundled paths even if discovery finds no new datasets.
                 self._clear_registry_cache()
                 self.save_to_config()
@@ -1012,7 +1016,6 @@ class PageRefData(BasePage):
         source that the single-select GUI can display.
         """
         import os
-        import yaml
 
         try:
             registry = self._registry()
@@ -1098,9 +1101,10 @@ class PageRefData(BasePage):
                             full_path = self._resolve_def_nml_path(def_nml_path)
                             if full_path and os.path.exists(full_path):
                                 try:
-                                    with open(full_path, "r", encoding="utf-8") as f:
-                                        nml_content = yaml.safe_load(f) or {}
-                                except Exception as e:
+                                    from openbench.gui.config_manager import _read_definition
+
+                                    nml_content = _read_definition(full_path)
+                                except ValueError as e:
                                     logger.warning("Failed to load def_nml file %s: %s", full_path, e)
 
                         if nml_content:
