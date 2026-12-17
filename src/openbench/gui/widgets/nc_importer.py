@@ -23,6 +23,8 @@ from PySide6.QtWidgets import (
 )
 from PySide6.QtCore import Qt
 
+from openbench.util._nc_paths import open_nc_dataset
+
 logger = logging.getLogger(__name__)
 
 # Coordinate-like variable names that are auto-unchecked on import
@@ -228,7 +230,7 @@ class NCImporterDialog(QDialog):
         try:
             # Use a with-block so the file handle is released even if
             # _populate_table raises mid-iteration.
-            with xr.open_dataset(path) as ds:
+            with open_nc_dataset(xr.open_dataset, path) as ds:
                 self.info_label.setText(f"Opened: {path}  ({len(ds.data_vars)} data variables)")
                 self._populate_table(ds)
         except Exception as exc:

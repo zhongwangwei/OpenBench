@@ -18,11 +18,13 @@ from .Fig_toolbox import get_index, tick_length
 from ._geo_axes import add_rivers, configure_geo_axis
 from ._validation import finite_min_max
 
+from openbench.util._nc_paths import open_nc_dataset
+
 
 @with_isolated_rc
 def make_Standard_Deviation(file, method_name, data_sources, main_nml, option):
     option = option.copy()
-    with xr.open_dataset(f"{file}") as ds:
+    with open_nc_dataset(xr.open_dataset, f"{file}") as ds:
         ds = Convert_Type.convert_nc(ds)
         data = ds.Standard_Deviation.load()  # Load into memory
         ilat = ds.lat.values.copy()

@@ -8,6 +8,8 @@ import pandas as pd
 import pytest
 import xarray as xr
 
+from openbench.util._nc_paths import netcdf_write_path
+
 
 def _write_grid_nc(
     path: Path,
@@ -55,7 +57,8 @@ def _write_station_nc(
         attrs={"station_id": site_id},
     )
     ds[var_name].attrs["units"] = "mm day-1"
-    ds.to_netcdf(path)
+    with netcdf_write_path(path) as temp:
+        ds.to_netcdf(temp)
 
 
 def test_scan_simulation_roots_discovers_cases_at_default_depth_five(tmp_path: Path):

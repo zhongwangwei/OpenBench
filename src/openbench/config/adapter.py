@@ -16,6 +16,7 @@ from typing import Any
 from openbench.config.schema import OpenBenchConfig, is_simple_project_name
 from openbench.data._system_resources import effective_cpu_count
 from openbench.data.registry.schema import reference_years
+from openbench.util._nc_paths import open_nc_dataset
 from openbench.util.names import (
     canonical_variable_name,
     get_mapping_key_case_insensitive,
@@ -719,7 +720,7 @@ def _resolve_varname(
 
         # Use a context manager so the file handle is released even if
         # data_vars probing or any later step inside this try block raises.
-        with xr.open_dataset(nc_files[0], decode_timedelta=False) as ds:
+        with open_nc_dataset(xr.open_dataset, nc_files[0], decode_timedelta=False) as ds:
             available = {str(name): str(name) for name in ds.data_vars}
 
         actual_primary = get_mapping_value_case_insensitive(available, primary)

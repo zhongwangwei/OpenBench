@@ -10,6 +10,8 @@ from openbench.util.filenames import station_file_path
 from openbench.util.netcdf import write_file_atomic
 from openbench.util.netcdf import write_netcdf_atomic
 
+from openbench.util._nc_paths import open_nc_dataset
+
 
 def process_site(station_idx, dataset, info):
     """Extract metadata for a single station and persist its series as NetCDF."""
@@ -87,7 +89,7 @@ def filter_CH4_FluxnetANN(info, ds=None):
     if not dataset_path.exists():
         raise FileNotFoundError(f"CH4_FluxnetANN dataset not found: {dataset_path}")
 
-    with xr.open_dataset(dataset_path) as ds_file:
+    with open_nc_dataset(xr.open_dataset, dataset_path) as ds_file:
         station_rows = []
         for idx in range(ds_file.dims["data"]):
             result = process_site(idx, ds_file, info)

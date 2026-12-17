@@ -23,6 +23,8 @@ from openbench.util.converttype import Convert_Type
 from openbench.util.names import select_data_array
 from openbench.util.filenames import join_filename_components
 
+from openbench.util._nc_paths import open_nc_dataset
+
 
 def _to_float(value):
     arr = np.asarray(value).squeeze()
@@ -230,9 +232,9 @@ class TargetDiagramComparisonMixin:
                                         casedir, "data", f"{evaluation_item}_sim_{sim_source}_{sim_varname}.nc"
                                     )
 
-                                    with xr.open_dataset(ref_path) as ref_ds:
+                                    with open_nc_dataset(xr.open_dataset, ref_path) as ref_ds:
                                         reffile = select_data_array(ref_ds, ref_varname).load()
-                                    with xr.open_dataset(sim_path) as sim_ds:
+                                    with open_nc_dataset(xr.open_dataset, sim_path) as sim_ds:
                                         simfile = select_data_array(sim_ds, sim_varname).load()
                                     reffile = Convert_Type.convert_nc(reffile).astype("float64")
                                     simfile = Convert_Type.convert_nc(simfile).astype("float64")

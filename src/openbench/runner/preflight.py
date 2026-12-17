@@ -18,6 +18,7 @@ from stat import S_ISREG
 from typing import Any, Callable
 
 from openbench.runner.pair_ref import pair_ref_path
+from openbench.util._nc_paths import open_nc_dataset
 from openbench.util.station_ids import read_station_csv
 
 logger = logging.getLogger(__name__)
@@ -359,7 +360,7 @@ def output_file_is_readable(path: Path, required_variable: str | None = None) ->
         if suffix in {".nc", ".nc4", ".cdf"}:
             import xarray as xr
 
-            with xr.open_dataset(path) as ds:
+            with open_nc_dataset(xr.open_dataset, path) as ds:
                 if required_variable is not None:
                     if required_variable in ds.data_vars:
                         data = ds[required_variable]

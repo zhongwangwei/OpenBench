@@ -35,6 +35,8 @@ from openbench.util.names import get_xarray_key_case_insensitive
 from openbench.util.netcdf import write_file_atomic
 from openbench.util.netcdf import write_netcdf_atomic
 
+from openbench.util._nc_paths import open_nc_dataset
+
 
 def _require_dataset_field(ds: xr.Dataset, requested: str, label: str, dataset_path: Path) -> str:
     key = get_xarray_key_case_insensitive(ds, requested)
@@ -639,7 +641,7 @@ def run_station_matching(
     info.min_uparea = min_uparea
     info.max_uparea = max_uparea
 
-    with xr.open_dataset(dataset_path) as ds:
+    with open_nc_dataset(xr.open_dataset, dataset_path) as ds:
         station_id_key = _require_dataset_field(ds, station_id_var, "station_id_var", dataset_path)
         lon_key = _require_dataset_field(ds, lon_var, "lon_var", dataset_path)
         lat_key = _require_dataset_field(ds, lat_var, "lat_var", dataset_path)

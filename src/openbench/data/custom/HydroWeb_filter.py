@@ -9,6 +9,8 @@ import xarray as xr
 from openbench.util.station_ids import read_station_csv, station_id_key
 from joblib import Parallel, delayed
 
+from openbench.util._nc_paths import open_nc_dataset
+
 logger = logging.getLogger(__name__)
 
 
@@ -47,7 +49,7 @@ def process_station(station, info):
         return result
     if os.path.exists(file_path):
         result["ref_dir"] = file_path
-        with xr.open_dataset(file_path) as df:
+        with open_nc_dataset(xr.open_dataset, file_path) as df:
             if info.debug_mode:
                 logger.info("Processing station %s...", station["ID"])
             years = pd.to_datetime(df["time"].values).year

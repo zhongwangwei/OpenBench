@@ -39,6 +39,7 @@ from openbench.data.file_lookup import (
     year_matches,
 )
 from openbench.data.registry.schema import reference_grid_res, reference_years
+from openbench.util._nc_paths import open_nc_header
 from openbench.util.exceptions import DataProcessingError
 from openbench.util.names import get_mapping_value_case_insensitive
 
@@ -395,7 +396,7 @@ def _check_native_extension(cfg, ref, options, publication, fetched) -> None:
     for prefix in prefix_candidates(mapping.prefix or "", mapping.prefix_fallback):
         for path in single_file_paths(directory, prefix, mapping.suffix or ""):
             try:
-                with Dataset(path) as nc:
+                with open_nc_header(Dataset, path) as nc:
                     bounds = time_years(nc, deep=False)
             except (OSError, RuntimeError):
                 return  # Preflight reports unreadable headers.
@@ -629,7 +630,7 @@ def _check_published_years(path: Path, claims: list[_Coverage], *, destination: 
     label = destination or path
     observed: set[int] = set()
     try:
-        with netCDF4.Dataset(path) as nc:
+        with open_nc_header(netCDF4.Dataset, path) as nc:
             axis = nc.variables.get("time")
             if axis is None or "since" not in str(getattr(axis, "units", "")).lower().split():
                 # Static fields and non-CF time coordinates do not provide year evidence.

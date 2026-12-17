@@ -59,6 +59,8 @@ from openbench.visualization import (
     make_stn_plot_index,
 )
 
+from openbench.util._nc_paths import open_nc_dataset
+
 
 def _relative_station_scores_path(dir_path: str, evaluation_item: str, ref_source: str, sim_source: str) -> str:
     return os.path.join(dir_path, relative_station_scores_filename(evaluation_item, ref_source, sim_source))
@@ -299,7 +301,7 @@ def _require_station_csv_values(path, value_column, *, required_columns=None):
 def _require_netcdf_finite(path: str, variable: str, *, producer: str = "comparison") -> None:
     """Require a precomputed NetCDF variable to exist and contain at least one finite value."""
     path = _require_only_drawing_file(path, producer=producer)
-    with xr.open_dataset(path) as ds:
+    with open_nc_dataset(xr.open_dataset, path) as ds:
         if variable not in ds:
             raise KeyError(f"only_drawing input missing variable {variable}: {path}")
         data = ds[variable].load()
@@ -312,7 +314,7 @@ def _require_netcdf_variables(
     """Require precomputed NetCDF variables, optionally requiring finite values in selected variables."""
     path = _require_only_drawing_file(path, producer=producer)
     finite_variables = finite_variables or []
-    with xr.open_dataset(path) as ds:
+    with open_nc_dataset(xr.open_dataset, path) as ds:
         for variable in variables:
             if variable not in ds:
                 raise KeyError(f"only_drawing input missing variable {variable}: {path}")
@@ -878,7 +880,7 @@ class ComparisonProcessing_only_drawing(metrics, scores, statistics_calculate):
                                     f"{evaluation_item}_ref_{ref_source}_sim_{sim_source}_{score}.nc",
                                 )
                                 file_path = _require_only_drawing_file(file_path, producer="evaluation")
-                                with xr.open_dataset(file_path) as _ds:
+                                with open_nc_dataset(xr.open_dataset, file_path) as _ds:
                                     ds = _ds.load()
                                 ds = Convert_Type.convert_nc(ds)
                                 data = ds[score].values
@@ -933,7 +935,7 @@ class ComparisonProcessing_only_drawing(metrics, scores, statistics_calculate):
                                     f"{evaluation_item}_ref_{ref_source}_sim_{sim_source}_{metric}.nc",
                                 )
                                 file_path = _require_only_drawing_file(file_path, producer="evaluation")
-                                with xr.open_dataset(file_path) as _ds:
+                                with open_nc_dataset(xr.open_dataset, file_path) as _ds:
                                     ds = _ds.load()
                                 ds = Convert_Type.convert_nc(ds)
                                 data = ds[metric].values
@@ -1095,7 +1097,7 @@ class ComparisonProcessing_only_drawing(metrics, scores, statistics_calculate):
                                 if not os.path.exists(file_path):
                                     _require_only_drawing_file(file_path, producer="evaluation")
                                 file_path = _require_only_drawing_file(file_path, producer="evaluation")
-                                with xr.open_dataset(file_path) as _ds:
+                                with open_nc_dataset(xr.open_dataset, file_path) as _ds:
                                     ds = _ds.load()
                                 ds = Convert_Type.convert_nc(ds)
                                 data = ds[score].values
@@ -1152,7 +1154,7 @@ class ComparisonProcessing_only_drawing(metrics, scores, statistics_calculate):
                                 if not os.path.exists(file_path):
                                     _require_only_drawing_file(file_path, producer="evaluation")
                                 file_path = _require_only_drawing_file(file_path, producer="evaluation")
-                                with xr.open_dataset(file_path) as _ds:
+                                with open_nc_dataset(xr.open_dataset, file_path) as _ds:
                                     ds = _ds.load()
                                 ds = Convert_Type.convert_nc(ds)
                                 data = ds[metric].values
@@ -1316,7 +1318,7 @@ class ComparisonProcessing_only_drawing(metrics, scores, statistics_calculate):
                             if not os.path.exists(file_path):
                                 _require_only_drawing_file(file_path, producer="evaluation")
                             file_path = _require_only_drawing_file(file_path, producer="evaluation")
-                            with xr.open_dataset(file_path) as _ds:
+                            with open_nc_dataset(xr.open_dataset, file_path) as _ds:
                                 ds = _ds.load()
                             ds = Convert_Type.convert_nc(ds)
                             data = ds[score].values
@@ -1367,7 +1369,7 @@ class ComparisonProcessing_only_drawing(metrics, scores, statistics_calculate):
                             if not os.path.exists(file_path):
                                 _require_only_drawing_file(file_path, producer="evaluation")
                             file_path = _require_only_drawing_file(file_path, producer="evaluation")
-                            with xr.open_dataset(file_path) as _ds:
+                            with open_nc_dataset(xr.open_dataset, file_path) as _ds:
                                 ds = _ds.load()
                             ds = Convert_Type.convert_nc(ds)
                             data = ds[metric].values

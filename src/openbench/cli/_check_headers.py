@@ -10,6 +10,8 @@ from dataclasses import dataclass
 from functools import lru_cache
 from typing import Callable
 
+from openbench.util._nc_paths import open_nc_header
+
 
 @dataclass(frozen=True)
 class Header:
@@ -28,7 +30,7 @@ def _read_header(path: str, mode: str) -> Header | None:
     from openbench.data.time_coverage import time_encoding
 
     try:
-        with netCDF4.Dataset(path, "r") as nc:
+        with open_nc_header(netCDF4.Dataset, path, "r") as nc:
             units = {
                 name.lower(): str(getattr(field, "units", "") or getattr(field, "unit", "") or "")
                 for name, field in nc.variables.items()
@@ -103,7 +105,7 @@ def _time_axis_key(path):
     import numpy as np
 
     try:
-        with netCDF4.Dataset(path, "r") as dataset:
+        with open_nc_header(netCDF4.Dataset, path, "r") as dataset:
             axis = dataset.variables.get("time")
             if axis is None:
                 # xarray aligns dimensions without coordinates by position.
@@ -178,7 +180,7 @@ def _compute_time_issue(paths, headers, required, years, mode):
                     return f"cannot check compute time coordinate in {path}"
                 coverage.add(header.fields, header.timed, index)
                 continue
-            with netCDF4.Dataset(path) as nc:
+            with open_nc_header(netCDF4.Dataset, path) as nc:
                 time = nc.variables.get("time")
                 if time is None or time.ndim != 1:
                     coverage.add(header.fields, header.timed, None)

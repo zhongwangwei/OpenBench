@@ -20,6 +20,8 @@ from typing import TypeVar
 
 from openbench.data.coordinates import NC_SUFFIXES, glob_nc_pattern
 
+from openbench.util._nc_paths import open_nc_dataset
+
 _DATED_DIRECTORY = re.compile(r"(\d{4})(?:[-_]\d{2}){0,2}")
 
 
@@ -212,7 +214,7 @@ def _variable_names(path: str, _mtime_ns: int, _size: int) -> frozenset[str] | N
     import xarray as xr
 
     try:
-        with xr.open_dataset(path, decode_times=False) as ds:
+        with open_nc_dataset(xr.open_dataset, path, decode_times=False) as ds:
             return frozenset(str(name).lower() for name in ds.variables)
     except Exception as exc:
         # Cached too: an unreadable file is otherwise reopened for every year and variable.

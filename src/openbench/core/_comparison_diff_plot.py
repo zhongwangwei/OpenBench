@@ -14,6 +14,8 @@ from openbench.core._comparison_diff_station import process_station_diff_plot
 from openbench.core.registry import metrics_for_variable
 from openbench.util.filenames import diff_grid_difference_filename
 
+from openbench.util._nc_paths import open_nc_dataset
+
 
 def _comparison_callable(name: str):
     """Resolve monkeypatch-friendly callables from openbench.core.comparison."""
@@ -59,7 +61,7 @@ def render_grid_diff_kdes(basedir, sim_nml, ref_nml, evaluation_items, scores, m
                             diff_dir,
                             diff_grid_difference_filename(evaluation_item, ref_source, sim1, sim2, item_type),
                         )
-                        with xr.open_dataset(path) as dataset:
+                        with open_nc_dataset(xr.open_dataset, path) as dataset:
                             if variable not in dataset:
                                 raise KeyError(f"{variable!r} not found in Diff_Plot file: {path}")
                             values = finite_values(

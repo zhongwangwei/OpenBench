@@ -28,6 +28,8 @@ from ._downsample import downsample_for_plot
 from ._geo_axes import add_rivers, configure_geo_axis
 from ._validation import finite_min_max, finite_values
 
+from openbench.util._nc_paths import open_nc_dataset
+
 logger = logging.getLogger(__name__)
 
 _QUANTILE_BIAS_METRICS = {"Q95_Bias", "Q99_Bias"}
@@ -113,7 +115,7 @@ def plot_grid_map(basedir, filename, main_nml, metric, xitem, option):
     }
     rcParams.update(params)
 
-    with xr.open_dataset(f"{basedir}/{filename}") as _ds:
+    with open_nc_dataset(xr.open_dataset, f"{basedir}/{filename}") as _ds:
         ds = _ds.load()
     ds = Convert_Type.convert_nc(ds)
 

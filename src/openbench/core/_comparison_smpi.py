@@ -26,6 +26,8 @@ from openbench.util.converttype import Convert_Type
 from openbench.util.names import select_data_array
 from openbench.util.netcdf import write_netcdf_atomic as _write_netcdf_atomic
 
+from openbench.util._nc_paths import open_nc_dataset
+
 
 def _station_metadata_for_results(station_list: pd.DataFrame, results: pd.DataFrame) -> pd.DataFrame:
     """Keep station metadata only before appending freshly computed result columns."""
@@ -261,9 +263,9 @@ class SingleModelPerformanceIndexComparisonMixin:
                                 basedir, "data", f"{evaluation_item}_sim_{sim_source}_{sim_varname}.nc"
                             )
 
-                            with xr.open_dataset(o_path) as o_ds:
+                            with open_nc_dataset(xr.open_dataset, o_path) as o_ds:
                                 o = select_data_array(o_ds, ref_varname, evaluation_item).load()
-                            with xr.open_dataset(s_path) as s_ds:
+                            with open_nc_dataset(xr.open_dataset, s_path) as s_ds:
                                 s = select_data_array(s_ds, sim_varname, evaluation_item).load()
 
                             o = Convert_Type.convert_nc(o)

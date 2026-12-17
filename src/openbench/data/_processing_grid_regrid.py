@@ -14,13 +14,15 @@ from joblib import Parallel, delayed
 from openbench.util.converttype import Convert_Type
 from openbench.util.netcdf import write_netcdf_atomic as _write_netcdf_atomic
 
+from openbench.util._nc_paths import open_nc_dataset, open_nc_mfdataset
+
 try:
     from openbench.util.dataset_loader import cached_glob, write_mfdataset_atomic as write_mfdataset_chunked_atomic
 except ImportError:  # pragma: no cover - mirrors processing.py fallback
     cached_glob = lambda pattern, **kwargs: sorted(glob.glob(pattern))
 
     def write_mfdataset_chunked_atomic(paths, output_path, *, sortby=None, compression=None, **kwargs):
-        with xr.open_mfdataset(paths, **kwargs) as ds:
+        with open_nc_mfdataset(xr.open_mfdataset, paths, **kwargs) as ds:
             if sortby is not None:
                 ds = ds.sortby(sortby)
             _write_netcdf_atomic(ds, output_path, compression=compression)
@@ -351,7 +353,7 @@ class GridRegridMixin:
             subprocess.run(cmd, check=True, capture_output=True, text=True)
 
             # Read result and load into memory before cleanup
-            with xr.open_dataset(temp_output_name) as result_ds:
+            with open_nc_dataset(xr.open_dataset, temp_output_name) as result_ds:
                 result_data = result_ds.load()
             return Convert_Type.convert_nc(result_data)
 

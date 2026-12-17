@@ -22,6 +22,8 @@ import xarray as xr
 
 from openbench.util.netcdf import write_netcdf_atomic
 
+from openbench.util._nc_paths import open_nc_dataset, open_nc_mfdataset
+
 # =============================================================================
 # Glob Caching
 # =============================================================================
@@ -187,7 +189,7 @@ def _open_dataset_with_fallback(path: str, **kwargs) -> xr.Dataset:
         The opened dataset
     """
     try:
-        return xr.open_dataset(path, **kwargs)
+        return open_nc_dataset(xr.open_dataset, path, **kwargs)
     except Exception as e:
         # Retry with decode_times=False unless caller explicitly disabled it.
         # Pop decode_times from kwargs before re-passing so we don't trigger
@@ -197,7 +199,7 @@ def _open_dataset_with_fallback(path: str, **kwargs) -> xr.Dataset:
             logging.warning(f"Failed to open {path} with default time decoding: {e}. Retrying with decode_times=False")
             retry_kwargs = {k: v for k, v in kwargs.items() if k != "decode_times"}
             try:
-                ds = xr.open_dataset(path, decode_times=False, **retry_kwargs)
+                ds = open_nc_dataset(xr.open_dataset, path, decode_times=False, **retry_kwargs)
                 from openbench.data.time_utils import decode_nonstandard_time
 
                 return decode_nonstandard_time(ds, source_path=str(path))
@@ -366,7 +368,7 @@ def _get_auto_chunks(path: str) -> Dict[str, int]:
     try:
         # Chunk sizes depend only on the stored layout. Do not decode a raw
         # offset (e.g. "days") as a timedelta during this metadata probe.
-        with xr.open_dataset(path, decode_times=False, decode_timedelta=False) as ds:
+        with open_nc_dataset(xr.open_dataset, path, decode_times=False, decode_timedelta=False) as ds:
             dims = ds.sizes
             if any(ds[name].encoding.get("chunksizes") for name in ds.data_vars):
                 return _merged_native_time_chunks(ds)
@@ -434,7 +436,7 @@ def open_mfdataset(
             chunks = DEFAULT_CHUNKS.copy()
 
     logging.debug(f"Loading {len(paths) if isinstance(paths, list) else 'multiple'} files with chunks={chunks}")
-    return xr.open_mfdataset(paths, chunks=chunks, combine=combine, **kwargs)
+    return open_nc_mfdataset(xr.open_mfdataset, paths, chunks=chunks, combine=combine, **kwargs)
 
 
 def _parse_int_env(name: str, default: int, *, minimum: int | None = None) -> int:

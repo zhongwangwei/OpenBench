@@ -21,6 +21,8 @@ from openbench.util.converttype import Convert_Type
 from openbench.util.filenames import relative_grid_score_filename, relative_station_scores_filename
 from openbench.util.netcdf import write_netcdf_atomic as _write_netcdf_atomic
 
+from openbench.util._nc_paths import open_nc_dataset
+
 
 def _comparison_callable(name: str):
     """Resolve monkeypatch-friendly callables from openbench.core.comparison."""
@@ -162,7 +164,7 @@ class RelativeScoreComparisonMixin:
                                     "scores",
                                     f"{evaluation_item}_ref_{ref_source}_sim_{source}_{score}.nc",
                                 )
-                                with xr.open_dataset(file) as ds_file:
+                                with open_nc_dataset(xr.open_dataset, file) as ds_file:
                                     ds = Convert_Type.convert_nc(ds_file.load())
                                 datasets.append(ds)
 
@@ -176,7 +178,7 @@ class RelativeScoreComparisonMixin:
                                 "scores",
                                 f"{evaluation_item}_ref_{ref_source}_sim_{sim_source}_{score}.nc",
                             )
-                            with xr.open_dataset(file) as ds_file:
+                            with open_nc_dataset(xr.open_dataset, file) as ds_file:
                                 ds = Convert_Type.convert_nc(ds_file.load())
                             relative_score = xr.where(
                                 (len(grid_sources) >= 2) & (score_std != 0),

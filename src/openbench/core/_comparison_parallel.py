@@ -17,6 +17,8 @@ from openbench.util.converttype import Convert_Type
 from openbench.util.names import select_data_array
 from openbench.util.netcdf import write_file_atomic as _write_file_atomic
 
+from openbench.util._nc_paths import open_nc_dataset
+
 
 def _comparison_callable(name: str):
     """Resolve monkeypatch-friendly callables from openbench.core.comparison."""
@@ -139,7 +141,7 @@ class ParallelCoordinatesComparisonMixin:
                                             ref_path = self._ref_data_path(
                                                 basedir, evaluation_item, ref_source, ref_varname, sim_source
                                             )
-                                            with xr.open_dataset(ref_path, chunks="auto") as ref_ds:
+                                            with open_nc_dataset(xr.open_dataset, ref_path, chunks="auto") as ref_ds:
                                                 ref = Convert_Type.convert_nc(select_data_array(ref_ds, ref_varname))
                                                 mass_weights = np.abs(ref.mean("time")).load()
                                                 mass_weights = (mass_weights * np.cos(np.deg2rad(ref.lat))).fillna(0)
@@ -150,7 +152,7 @@ class ParallelCoordinatesComparisonMixin:
                                                 "scores",
                                                 f"{evaluation_item}_ref_{ref_source}_sim_{sim_source}_{score}.nc",
                                             )
-                                            with xr.open_dataset(score_path) as ds_file:
+                                            with open_nc_dataset(xr.open_dataset, score_path) as ds_file:
                                                 ds = Convert_Type.convert_nc(ds_file.load())
 
                                             if self.weight.lower() == "area":
@@ -194,7 +196,7 @@ class ParallelCoordinatesComparisonMixin:
                                                 "metrics",
                                                 f"{evaluation_item}_ref_{ref_source}_sim_{sim_source}_{metric}.nc",
                                             )
-                                            with xr.open_dataset(metric_path) as ds_file:
+                                            with open_nc_dataset(xr.open_dataset, metric_path) as ds_file:
                                                 ds = Convert_Type.convert_nc(ds_file.load())
                                             ds = ds.where(np.isfinite(ds), np.nan)
                                             q_value = ds[metric].quantile([0.05, 0.95], dim=["lat", "lon"], skipna=True)

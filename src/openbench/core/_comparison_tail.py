@@ -27,6 +27,8 @@ from openbench.util.converttype import Convert_Type
 from openbench.util.names import select_data_array
 from openbench.util.netcdf import dataset_to_dataarray
 
+from openbench.util._nc_paths import open_nc_dataset
+
 
 def _comparison_callable(name: str):
     """Resolve monkeypatch-friendly callables from openbench.core.comparison."""
@@ -105,7 +107,7 @@ class TailComparisonMixin:
                 else:
                     try:
                         sim_path = os.path.join(basedir, "data", f"{evaluation_item}_sim_{sim_source}_{sim_varname}.nc")
-                        with xr.open_dataset(sim_path) as sim_ds:
+                        with open_nc_dataset(xr.open_dataset, sim_path) as sim_ds:
                             sim = select_data_array(sim_ds, sim_varname, evaluation_item).load()
                         sim = Convert_Type.convert_nc(sim)
 
@@ -137,7 +139,7 @@ class TailComparisonMixin:
                             ref_path = self._ref_data_path(
                                 basedir, evaluation_item, ref_source, ref_varname, sim_source
                             )
-                            with xr.open_dataset(ref_path) as ref_ds:
+                            with open_nc_dataset(xr.open_dataset, ref_path) as ref_ds:
                                 ref = select_data_array(ref_ds, ref_varname, evaluation_item).load()
                             ref = Convert_Type.convert_nc(ref)
                             result = method_function(*[ref])
@@ -157,7 +159,7 @@ class TailComparisonMixin:
                 else:
                     try:
                         ref_path = self._ref_data_path(basedir, evaluation_item, ref_source, ref_varname)
-                        with xr.open_dataset(ref_path) as ref_ds:
+                        with open_nc_dataset(xr.open_dataset, ref_path) as ref_ds:
                             ref = select_data_array(ref_ds, ref_varname, evaluation_item).load()
                         ref = Convert_Type.convert_nc(ref)
                         result = method_function(*[ref])
@@ -279,7 +281,7 @@ class TailComparisonMixin:
                                     f"{method_name}: required simulation input is missing for "
                                     f"{evaluation_item}/{sim_source}: {sim_path}"
                                 )
-                            with xr.open_dataset(sim_path) as sim_ds:
+                            with open_nc_dataset(xr.open_dataset, sim_path) as sim_ds:
                                 sim = select_data_array(sim_ds, sim_varname).load()
                             sim = Convert_Type.convert_nc(sim)
 
@@ -325,7 +327,7 @@ class TailComparisonMixin:
                                         f"{method_name}: required reference input is missing for "
                                         f"{evaluation_item}/{ref_source}: {ref_path}"
                                     )
-                                with xr.open_dataset(ref_path) as ref_ds:
+                                with open_nc_dataset(xr.open_dataset, ref_path) as ref_ds:
                                     ref = select_data_array(ref_ds, ref_varname).load()
                                 ref = Convert_Type.convert_nc(ref)
 
@@ -486,13 +488,13 @@ class TailComparisonMixin:
                                     ref_path = self._ref_data_path(
                                         basedir, evaluation_item, ref_source, ref_varname, sim_source
                                     )
-                                    with xr.open_dataset(ref_path) as ref_ds:
+                                    with open_nc_dataset(xr.open_dataset, ref_path) as ref_ds:
                                         ref = select_data_array(ref_ds, ref_varname).load()
                                     ref = Convert_Type.convert_nc(ref)
                                     sim_path = os.path.join(
                                         basedir, "data", f"{evaluation_item}_sim_{sim_source}_{sim_varname}.nc"
                                     )
-                                    with xr.open_dataset(sim_path) as sim_ds:
+                                    with open_nc_dataset(xr.open_dataset, sim_path) as sim_ds:
                                         sim = select_data_array(sim_ds, sim_varname).load()
                                     sim = Convert_Type.convert_nc(sim)
 
@@ -755,9 +757,9 @@ class TailComparisonMixin:
                                     basedir, "data", f"{evaluation_item}_sim_{sim2}_{sim_varname2}.nc"
                                 )
 
-                                with xr.open_dataset(ds1_path) as ds1_file:
+                                with open_nc_dataset(xr.open_dataset, ds1_path) as ds1_file:
                                     ds1 = select_data_array(ds1_file, sim_varname1, evaluation_item).load()
-                                with xr.open_dataset(ds2_path) as ds2_file:
+                                with open_nc_dataset(xr.open_dataset, ds2_path) as ds2_file:
                                     ds2 = select_data_array(ds2_file, sim_varname2, evaluation_item).load()
 
                                 ds1 = Convert_Type.convert_nc(ds1)

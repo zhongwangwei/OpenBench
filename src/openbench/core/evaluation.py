@@ -14,6 +14,8 @@ from openbench.data._system_resources import effective_cpu_count, get_system_res
 from openbench.data.station_missing import StationDataUnavailable
 from openbench.data.time_utils import align_station_times, normalize_station_time
 
+from openbench.util._nc_paths import open_nc_dataset
+
 try:
     from openbench.util.dataset_loader import open_dataset as open_dataset_chunked
 except ImportError:
@@ -22,7 +24,7 @@ except ImportError:
     # would raise TypeError: unexpected keyword argument).
     def open_dataset_chunked(path, *args, **kwargs):
         kwargs.pop("use_chunking", None)
-        return xr.open_dataset(path, *args, **kwargs)
+        return open_nc_dataset(xr.open_dataset, path, *args, **kwargs)
 
 
 try:
@@ -214,6 +216,8 @@ def _grid_output_array(value, template: xr.DataArray, name: str) -> xr.DataArray
 
 class _TaskMetrics(metrics, scores):
     """Share read-only inputs and composite calculations only inside one evaluation."""
+
+    metrics: list[str]
 
     def _validate_inputs(self, s, o):
         pair = getattr(self, "_prepared_pair", None)

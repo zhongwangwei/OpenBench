@@ -10,6 +10,8 @@ import numpy as np
 import pandas as pd
 import xarray as xr
 
+from openbench.util._nc_paths import open_nc_dataset
+
 
 def _normalized_longitudes(values) -> np.ndarray:
     values = np.asarray(values, dtype=float)
@@ -20,7 +22,7 @@ def _normalized_longitudes(values) -> np.ndarray:
 def _load_basin_mask_cached(path: str, size: int, mtime_ns: int) -> xr.DataArray:
     del size, mtime_ns  # Cache-key inputs; the resolved path is the file to read.
     try:
-        with xr.open_dataset(path) as dataset:
+        with open_nc_dataset(xr.open_dataset, path) as dataset:
             if "basin_mask" not in dataset.data_vars:
                 raise ValueError(f"Basin mask file does not contain a 'basin_mask' variable: {path}")
             mask = dataset["basin_mask"]

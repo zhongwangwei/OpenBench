@@ -27,6 +27,8 @@ from jinja2 import Environment, select_autoescape
 from openbench.core.registry import IMPLEMENTED_METRIC_NAMES, IMPLEMENTED_SCORE_NAMES
 from openbench.util.filenames import filename_component, join_filename_components
 
+from openbench.util._nc_paths import open_nc_dataset
+
 
 # HTML escaping is enabled by default to prevent XSS in user-controlled
 # fields (e.g. evaluation_item names, file paths). Use a single shared
@@ -312,7 +314,7 @@ class ReportGenerator:
                 if metric_type == "Unknown":
                     continue
                 try:
-                    with xr.open_dataset(nc_file) as ds:
+                    with open_nc_dataset(xr.open_dataset, nc_file) as ds:
                         data_vars = [var for var in ds.data_vars if var not in ds.coords]
                         if data_vars:
                             main_var = ds[data_vars[0]]
@@ -1350,7 +1352,7 @@ class ReportGenerator:
                     continue
 
                 try:
-                    with xr.open_dataset(nc_file) as ds:
+                    with open_nc_dataset(xr.open_dataset, nc_file) as ds:
                         data_vars = [var for var in ds.data_vars if var not in ds.coords]
                         if data_vars:
                             main_var = ds[data_vars[0]]
@@ -1517,7 +1519,7 @@ class ReportGenerator:
             ]
             for data_file in data_files:
                 try:
-                    with xr.open_dataset(data_file) as ds:
+                    with open_nc_dataset(xr.open_dataset, data_file) as ds:
                         if "time" in ds.dims or "time" in ds.coords:
                             time_var = ds["time"]
                             if len(time_var) > 0:

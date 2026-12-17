@@ -13,6 +13,8 @@ from openbench.core._comparison_helpers import _finite_distribution_values, _sta
 from openbench.core.registry import metrics_for_variable
 from openbench.util.converttype import Convert_Type
 
+from openbench.util._nc_paths import open_nc_dataset
+
 
 def _station_summary_values(basedir, item, ref_source, sim_source, kind, variable):
     """Return status-aware station summary values for distribution comparisons."""
@@ -73,7 +75,7 @@ class DistributionComparisonMixin:
                                     "scores",
                                     f"{evaluation_item}_ref_{ref_source}_sim_{sim_source}_{score}.nc",
                                 )
-                                with xr.open_dataset(file_path) as ds_file:
+                                with open_nc_dataset(xr.open_dataset, file_path) as ds_file:
                                     ds = Convert_Type.convert_nc(ds_file.load())
                                 data = ds[score].values
                             datasets_filtered.append(
@@ -127,7 +129,7 @@ class DistributionComparisonMixin:
                                     "metrics",
                                     f"{evaluation_item}_ref_{ref_source}_sim_{sim_source}_{metric}.nc",
                                 )
-                                with xr.open_dataset(file_path) as ds_file:
+                                with open_nc_dataset(xr.open_dataset, file_path) as ds_file:
                                     ds = Convert_Type.convert_nc(ds_file.load())
                                 data = ds[metric].values
 
@@ -203,7 +205,7 @@ class DistributionComparisonMixin:
                                     "scores",
                                     f"{evaluation_item}_ref_{ref_source}_sim_{sim_source}_{score}.nc",
                                 )
-                                with xr.open_dataset(file_path) as ds_file:
+                                with open_nc_dataset(xr.open_dataset, file_path) as ds_file:
                                     ds = Convert_Type.convert_nc(ds_file.load())
                                 data = ds[score].values
                             datasets_filtered.append(
@@ -257,7 +259,7 @@ class DistributionComparisonMixin:
                                     "metrics",
                                     f"{evaluation_item}_ref_{ref_source}_sim_{sim_source}_{metric}.nc",
                                 )
-                                with xr.open_dataset(file_path) as ds_file:
+                                with open_nc_dataset(xr.open_dataset, file_path) as ds_file:
                                     ds = Convert_Type.convert_nc(ds_file.load())
                                 data = ds[metric].values
 
@@ -333,7 +335,7 @@ class DistributionComparisonMixin:
                             file_path = os.path.join(
                                 basedir, "scores", f"{evaluation_item}_ref_{ref_source}_sim_{sim_source}_{score}.nc"
                             )
-                            with xr.open_dataset(file_path) as ds_file:
+                            with open_nc_dataset(xr.open_dataset, file_path) as ds_file:
                                 ds = Convert_Type.convert_nc(ds_file.load())
                             data = ds[score].values
                         datasets_filtered.append(
@@ -386,7 +388,7 @@ class DistributionComparisonMixin:
                                 basedir, "metrics", f"{evaluation_item}_ref_{ref_source}_sim_{sim_source}_{metric}.nc"
                             )
 
-                            with xr.open_dataset(file_path) as ds_file:
+                            with open_nc_dataset(xr.open_dataset, file_path) as ds_file:
                                 ds = Convert_Type.convert_nc(ds_file.load())
                             data = ds[metric].values
                         if metric == "percent_bias":

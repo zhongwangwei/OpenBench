@@ -22,6 +22,8 @@ from openbench.data.station_missing import StationDataUnavailable
 from openbench.util.converttype import Convert_Type
 from openbench.util.netcdf import write_netcdf_atomic as _write_netcdf_atomic
 
+from openbench.util._nc_paths import open_nc_dataset, open_nc_mfdataset
+
 try:
     from openbench.util.dataset_loader import (
         open_mfdataset as open_mfdataset_chunked,
@@ -31,7 +33,7 @@ except ImportError:  # pragma: no cover - mirrors processing.py fallback
     open_mfdataset_chunked = xr.open_mfdataset
 
     def write_mfdataset_chunked_atomic(paths, output_path, *, sortby=None, compression=None, **kwargs):
-        with xr.open_mfdataset(paths, **kwargs) as ds:
+        with open_nc_mfdataset(xr.open_mfdataset, paths, **kwargs) as ds:
             if sortby is not None:
                 ds = ds.sortby(sortby)
             _write_netcdf_atomic(ds, output_path, compression=compression)
@@ -398,7 +400,7 @@ class GridProcessingCoreMixin:
             try:
                 from openbench.data.coordinates import find_lat_name, find_lon_name
 
-                with xr.open_dataset(sample_file, decode_times=False) as sample:
+                with open_nc_dataset(xr.open_dataset, sample_file, decode_times=False) as sample:
                     lat_name = find_lat_name(sample.dims) or find_lat_name(sample.coords) or "lat"
                     lon_name = find_lon_name(sample.dims) or find_lon_name(sample.coords) or "lon"
                     source_shape = (int(sample.sizes.get(lat_name, 1)), int(sample.sizes.get(lon_name, 1)))
@@ -483,7 +485,7 @@ class GridProcessingCoreMixin:
             if source_files:
                 dataset_context = open_mfdataset_chunked(source_files, combine="by_coords")
             else:
-                dataset_context = xr.open_dataset(output_file, cache=False)
+                dataset_context = open_nc_dataset(xr.open_dataset, output_file, cache=False)
 
             with dataset_context as ds:
                 if not source_files:
@@ -637,7 +639,11 @@ class GridProcessingCoreMixin:
 
         # Match select_var: days/hours can be numeric quantities, while the
         # time coordinate still needs CF timestamp decoding.
-        source = xr.open_dataset(var_file, decode_timedelta=False) if prepared is None else nullcontext(prepared)
+        source = (
+            open_nc_dataset(xr.open_dataset, var_file, decode_timedelta=False)
+            if prepared is None
+            else nullcontext(prepared)
+        )
         with source as data:
             data = Convert_Type.convert_nc(data)
             data = self.preprocess_grid_data(data)

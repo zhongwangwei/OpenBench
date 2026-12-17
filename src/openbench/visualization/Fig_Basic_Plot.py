@@ -10,6 +10,8 @@ import numpy as np
 import pandas as pd
 import xarray as xr
 
+from openbench.util._nc_paths import open_nc_dataset
+
 # Try to import cftime for datetime conversion
 try:
     import cftime
@@ -134,7 +136,7 @@ def determine_display_unit(self):
 
 def _load_grid_field(renderer, section, name):
     filename = f"{renderer.item}_ref_{renderer.ref_source}_sim_{renderer.sim_source}_{name}.nc"
-    with xr.open_dataset(os.path.join(renderer.casedir, section, filename)) as dataset:
+    with open_nc_dataset(xr.open_dataset, os.path.join(renderer.casedir, section, filename)) as dataset:
         return Convert_Type.convert_nc(dataset[name].load())
 
 
@@ -829,7 +831,7 @@ def make_Basic(file, method_name, data_sources, main_nml, option):
     import xarray as xr
     from matplotlib import rcParams
 
-    with xr.open_dataset(file) as _ds:
+    with open_nc_dataset(xr.open_dataset, file) as _ds:
         ds = _ds.load()
     ds = Convert_Type.convert_nc(ds)
     data = downsample_for_plot(ds[method_name], option)

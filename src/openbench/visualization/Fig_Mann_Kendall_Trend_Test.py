@@ -18,6 +18,8 @@ from openbench.util.converttype import Convert_Type
 from .Fig_toolbox import get_index, tick_length
 from ._geo_axes import add_rivers, configure_geo_axis
 
+from openbench.util._nc_paths import open_nc_dataset
+
 
 @with_isolated_rc
 def map(file, method_name, data_sources, ilon, ilat, data, title, p_value, significant, main_nml, option):
@@ -152,7 +154,7 @@ def map(file, method_name, data_sources, ilon, ilat, data, title, p_value, signi
 
 def make_Mann_Kendall_Trend_Test(file, method_name, data_sources, main_nml, option):
     option = option.copy()
-    with xr.open_dataset(f"{file}") as _ds:
+    with open_nc_dataset(xr.open_dataset, f"{file}") as _ds:
         ds = _ds.load()
     ds = Convert_Type.convert_nc(ds)
     trend = ds.trend

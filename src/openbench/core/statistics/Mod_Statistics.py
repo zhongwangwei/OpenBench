@@ -16,6 +16,8 @@ from openbench.util.netcdf import write_netcdf_atomic as _write_netcdf_atomic
 from openbench.core.statistics import statistics_calculate
 from openbench.data.processing import BaseDatasetProcessing
 
+from openbench.util._nc_paths import open_nc_dataset
+
 
 class BasicProcessing(statistics_calculate, BaseDatasetProcessing):
     def __init__(self, info):
@@ -290,7 +292,7 @@ class BasicProcessing(statistics_calculate, BaseDatasetProcessing):
             subprocess.run(cmd, check=True)
             # Eagerly load and close the dataset BEFORE deleting temp_output.
             # Previously returned a lazy DataArray pointing at a deleted file.
-            with xr.open_dataset(temp_output_name) as ds:
+            with open_nc_dataset(xr.open_dataset, temp_output_name) as ds:
                 ds = ds.load()
             return list(Convert_Type.convert_nc(ds.data_vars).values())[0]
         finally:

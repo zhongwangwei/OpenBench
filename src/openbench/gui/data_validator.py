@@ -18,6 +18,8 @@ from openbench.gui.remote_python import quote_remote_path
 from openbench.gui.widgets._ssh_worker import execute_responsive
 from openbench.gui.path_utils import to_absolute_path, get_openbench_root
 
+from openbench.util._nc_paths import open_nc_dataset
+
 logger = logging.getLogger(__name__)
 
 
@@ -37,9 +39,9 @@ def safe_open(path: str):
     import xarray as xr
 
     try:
-        return xr.open_dataset(path)
+        return open_nc_dataset(xr.open_dataset, path)
     except Exception:
-        return xr.open_dataset(path, decode_times=False)
+        return open_nc_dataset(xr.open_dataset, path, decode_times=False)
 
 
 def _longitude_range_covers(

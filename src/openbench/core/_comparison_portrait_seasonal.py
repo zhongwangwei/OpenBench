@@ -27,6 +27,8 @@ from openbench.core.registry import metrics_for_variable
 from openbench.util.converttype import Convert_Type
 from openbench.util.names import select_data_array
 
+from openbench.util._nc_paths import open_nc_dataset
+
 
 _ANNUAL_CYCLE_SCORES = {"nPhaseScore", "nSeasonalityScore"}
 
@@ -243,9 +245,9 @@ class PortraitSeasonalComparisonMixin:
                                         f"{evaluation_item}_sim_{sim_source}_{sim_varname}.nc",
                                     )
 
-                                    with xr.open_dataset(ref_path) as ref_ds:
+                                    with open_nc_dataset(xr.open_dataset, ref_path) as ref_ds:
                                         o = select_data_array(ref_ds, ref_varname).load()
-                                    with xr.open_dataset(sim_path) as sim_ds:
+                                    with open_nc_dataset(xr.open_dataset, sim_path) as sim_ds:
                                         s = select_data_array(sim_ds, sim_varname).load()
                                     o = Convert_Type.convert_nc(o)
                                     s = Convert_Type.convert_nc(s)

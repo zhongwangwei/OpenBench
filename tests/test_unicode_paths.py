@@ -13,6 +13,7 @@ from openbench.cli import init_cmd
 from openbench.cli.sim import _rebase_station_fulllist_sim_dirs
 from openbench.config.loader import ConfigError, collect_include_files, load_config
 from openbench.config.user_settings import load_user_settings, remember_reference_root, save_user_settings
+from openbench.util._nc_paths import netcdf_write_path
 
 
 @pytest.fixture
@@ -157,7 +158,7 @@ def test_reference_registration_keeps_utf8_paths(project_dir, monkeypatch):
     root = project_dir / "参考 数据"
     dataset = root / "Grid/LowRes/Heat/Sensible_Heat/站点插值"
     dataset.mkdir(parents=True)
-    with netCDF4.Dataset(str(dataset / "通量_2001.nc"), "w") as ds:
+    with netcdf_write_path(dataset / "通量_2001.nc") as temp, netCDF4.Dataset(str(temp), "w") as ds:
         for name in ("lat", "lon"):
             ds.createDimension(name, 2)
             ds.createVariable(name, "f4", (name,))[:] = [1.0, 1.5]

@@ -10,6 +10,7 @@ import yaml
 from click.testing import CliRunner
 
 from openbench.cli.main import cli
+from openbench.util._nc_paths import netcdf_write_path
 
 runner = CliRunner()
 
@@ -28,7 +29,8 @@ def _write_case_nc(
         coords={"time": times, "lat": [10.0, 10.5, 11.0], "lon": [100.0, 100.5, 101.0, 101.5]},
     )
     ds[var_name].attrs["units"] = "mm day-1"
-    ds.to_netcdf(history / (filename or f"{var_name}_2000.nc"))
+    with netcdf_write_path(history / (filename or f"{var_name}_2000.nc")) as temp:
+        ds.to_netcdf(temp)
     return history
 
 

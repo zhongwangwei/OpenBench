@@ -20,6 +20,7 @@ from openbench.config.provenance import PROVENANCE_FIELDS
 from openbench.config.reference_coverage import probe_years, required_reference_years, station_year_span
 from openbench.config.schema import ZenodoFile
 from openbench.data.registry.schema import reference_years
+from openbench.util._nc_paths import open_nc_dataset, open_nc_header
 from openbench.util.names import get_mapping_key_case_insensitive
 from openbench.util.static_datasets import static_dataset_candidates, static_dataset_exists
 
@@ -407,7 +408,7 @@ def reference_data_findings(
                 from openbench.util.names import get_mapping_value_case_insensitive
 
                 try:
-                    with netCDF4.Dataset(dataset_path, "r") as dataset:
+                    with open_nc_header(netCDF4.Dataset, dataset_path, "r") as dataset:
                         field = get_mapping_value_case_insensitive(dataset.variables, required)
                         if field is None:
                             return [f"Reference dataset {dataset_path} must contain '{required}'."], warnings, info
@@ -423,7 +424,7 @@ def reference_data_findings(
             from openbench.util.exceptions import DataProcessingError
 
             try:
-                with xr.open_dataset(dataset_path, decode_times=False) as dataset:
+                with open_nc_dataset(xr.open_dataset, dataset_path, decode_times=False) as dataset:
                     streamflow_hii_mask(dataset, matching.station_id_var, max_hii, dataset_path)
             except (OSError, ValueError, DataProcessingError) as exc:
                 return [str(exc)], warnings, info

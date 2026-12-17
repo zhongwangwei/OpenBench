@@ -15,11 +15,13 @@ from openbench.util.converttype import Convert_Type
 from .Fig_toolbox import get_index
 from ._geo_axes import add_rivers, configure_geo_axis
 
+from openbench.util._nc_paths import open_nc_dataset
+
 
 @with_isolated_rc
 def make_Correlation(file, method_name, main_nml, option):
     option = option.copy()
-    with xr.open_dataset(f"{file}") as _ds:
+    with open_nc_dataset(xr.open_dataset, f"{file}") as _ds:
         ds = _ds.load()
     ds = Convert_Type.convert_nc(ds)
     data = ds.Correlation

@@ -21,6 +21,8 @@ from openbench.data.station_missing import StationDataUnavailable
 from openbench.util.converttype import Convert_Type
 from openbench.util.names import select_data_array
 
+from openbench.util._nc_paths import open_nc_dataset
+
 
 def _comparison_callable(name: str):
     """Resolve monkeypatch-friendly callables from openbench.core.comparison."""
@@ -155,7 +157,7 @@ class BasicComparisonMixin:
                                 ref_varname,
                                 ref_sim_source,
                             )
-                            with xr.open_dataset(ref_path) as ds_file:
+                            with open_nc_dataset(xr.open_dataset, ref_path) as ds_file:
                                 ds = select_data_array(ds_file, ref_varname, evaluation_item).load()
                             ds = Convert_Type.convert_nc(ds)
                             method_function = _require_stat_method(self, basic_method)
@@ -187,8 +189,9 @@ class BasicComparisonMixin:
                     ref_nml[evaluation_item][f"{source}_data_type"] != "stn" for source in ref_sources
                 ):
                     try:
-                        with xr.open_dataset(
-                            os.path.join(basedir, "data", f"{evaluation_item}_sim_{sim_source}_{sim_varname}.nc")
+                        with open_nc_dataset(
+                            xr.open_dataset,
+                            os.path.join(basedir, "data", f"{evaluation_item}_sim_{sim_source}_{sim_varname}.nc"),
                         ) as ds_file:
                             ds = select_data_array(ds_file, sim_varname, evaluation_item).load()
                         ds = Convert_Type.convert_nc(ds)

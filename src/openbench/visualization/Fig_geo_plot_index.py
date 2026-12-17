@@ -15,6 +15,8 @@ from ._downsample import downsample_for_plot, lat_lon_plot_args
 from ._geo_axes import add_rivers, configure_geo_axis
 from ._validation import finite_min_max
 
+from openbench.util._nc_paths import open_nc_dataset
+
 
 @with_isolated_rc
 def make_geo_plot_index(file, method_name, main_nml, option):
@@ -22,7 +24,7 @@ def make_geo_plot_index(file, method_name, main_nml, option):
     import cartopy.feature as cfeature
     from matplotlib import rcParams
 
-    with xr.open_dataset(f"{file}") as _ds:
+    with open_nc_dataset(xr.open_dataset, f"{file}") as _ds:
         ds = _ds.load()
     ds = Convert_Type.convert_nc(ds)
     data = downsample_for_plot(ds[method_name], option)

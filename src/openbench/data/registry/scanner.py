@@ -34,6 +34,8 @@ from openbench.config.user_settings import resolve_home_dir, resolve_reference_r
 from openbench.util.names import AmbiguousNameError, canonical_variable_name
 from openbench.util.netcdf import write_file_atomic
 
+from openbench.util._nc_paths import open_nc_dataset, open_nc_header
+
 logger = logging.getLogger(__name__)
 
 # NetCDF file discovery — supports .nc and .nc4
@@ -2295,7 +2297,7 @@ def _check_station_matching_fields(descriptor: dict, name: str) -> None:
         )
         return
     defaults = StationMatchingConfig()
-    with xr.open_dataset(path, decode_cf=False) as ds:
+    with open_nc_dataset(xr.open_dataset, path, decode_cf=False) as ds:
         for field in ("station_id_var", "lon_var", "lat_var", "area_var", "discharge_var", "time_var"):
             requested = matching.get(field, getattr(defaults, field))
             if field == "area_var" and not requested:
@@ -3149,7 +3151,7 @@ def _detect_data_type_from_nc(nc_file: Path) -> str | None:
     try:
         import netCDF4
 
-        with netCDF4.Dataset(str(nc_file), "r") as nc:
+        with open_nc_header(netCDF4.Dataset, str(nc_file), "r") as nc:
             return detect_open_data_type(nc)
     except Exception:
         return None
@@ -3257,7 +3259,7 @@ def _inspect_nc_file(
             samples = {}
             for candidate in sample_files:
                 try:
-                    samples[candidate] = stack.enter_context(netCDF4.Dataset(str(candidate), "r"))
+                    samples[candidate] = stack.enter_context(open_nc_header(netCDF4.Dataset, str(candidate), "r"))
                 except Exception as exc:
                     errors.append(f"{candidate.name}: {exc}")
 
@@ -3719,7 +3721,7 @@ def _parse_single_station_file(nc_file: Path) -> list | None:
     try:
         import netCDF4
 
-        with netCDF4.Dataset(str(nc_file), "r") as nc:
+        with open_nc_header(netCDF4.Dataset, str(nc_file), "r") as nc:
             station_like_dims = {
                 name.lower(): dim.size
                 for name, dim in nc.dimensions.items()

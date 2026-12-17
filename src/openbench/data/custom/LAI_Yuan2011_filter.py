@@ -10,6 +10,8 @@ from openbench.util.filenames import station_file_path
 from openbench.util.netcdf import write_file_atomic
 from openbench.util.netcdf import write_netcdf_atomic
 
+from openbench.util._nc_paths import open_nc_dataset
+
 
 def process_site(site, dataset, info, site_index=None, duplicate_station_ids=None):
     """Extract metadata for a single site and persist its series as NetCDF."""
@@ -70,7 +72,7 @@ def filter_LAI_Yuan2011(info, ds=None):
     if not dataset_path.exists():
         raise FileNotFoundError(f"LAI_Yuan2011 dataset not found: {dataset_path}")
 
-    with xr.open_dataset(dataset_path) as ds_file:
+    with open_nc_dataset(xr.open_dataset, dataset_path) as ds_file:
         station_rows = []
         site_ids = [str(value) for value in ds_file["site"].values]
         duplicate_site_ids = {site_id for site_id in site_ids if site_ids.count(site_id) > 1}

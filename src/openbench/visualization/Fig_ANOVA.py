@@ -17,6 +17,8 @@ from openbench.util.converttype import Convert_Type
 from openbench.visualization._geo_axes import add_rivers, configure_geo_axis
 from openbench.visualization._validation import finite_min_max
 
+from openbench.util._nc_paths import open_nc_dataset
+
 
 def get_index(vmin, vmax, colormap):
     def get_ticks(vmin, vmax):
@@ -162,7 +164,7 @@ def map(file, method_name, data_sources, ilon, ilat, data, title, main_nml, opti
 def make_ANOVA(file, method_name, data_sources, main_nml, statistic_nml, option):  # outpath, source
     option = option.copy()
 
-    with xr.open_dataset(f"{file}") as _ds:
+    with open_nc_dataset(xr.open_dataset, f"{file}") as _ds:
         ds = _ds.load()
     ds = Convert_Type.convert_nc(ds)
     ilat = ds.lat.values

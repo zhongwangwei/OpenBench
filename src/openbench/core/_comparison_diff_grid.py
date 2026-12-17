@@ -11,6 +11,8 @@ from openbench.util.converttype import Convert_Type
 from openbench.util.filenames import diff_grid_anomaly_filename, diff_grid_difference_filename
 from openbench.util.netcdf import write_netcdf_atomic as _write_netcdf_atomic
 
+from openbench.util._nc_paths import open_nc_dataset
+
 
 def process_grid_diff_plot(
     *,
@@ -26,12 +28,13 @@ def process_grid_diff_plot(
         try:
             datasets = []
             for sim_source in sim_sources:
-                with xr.open_dataset(
+                with open_nc_dataset(
+                    xr.open_dataset,
                     os.path.join(
                         basedir,
                         "metrics",
                         f"{evaluation_item}_ref_{ref_source}_sim_{sim_source}_{metric}.nc",
-                    )
+                    ),
                 ) as ds_file:
                     ds = Convert_Type.convert_nc(ds_file.load())
                 datasets.append(ds[metric])
@@ -63,12 +66,13 @@ def process_grid_diff_plot(
         try:
             datasets = []
             for sim_source in sim_sources:
-                with xr.open_dataset(
+                with open_nc_dataset(
+                    xr.open_dataset,
                     os.path.join(
                         basedir,
                         "scores",
                         f"{evaluation_item}_ref_{ref_source}_sim_{sim_source}_{score}.nc",
-                    )
+                    ),
                 ) as ds_file:
                     ds = Convert_Type.convert_nc(ds_file.load())
                 datasets.append(ds[score])
@@ -101,20 +105,22 @@ def process_grid_diff_plot(
             for i, sim1 in enumerate(sim_sources):
                 for j, sim2 in enumerate(sim_sources[i + 1 :], i + 1):
                     try:
-                        with xr.open_dataset(
+                        with open_nc_dataset(
+                            xr.open_dataset,
                             os.path.join(
                                 basedir,
                                 "metrics",
                                 f"{evaluation_item}_ref_{ref_source}_sim_{sim1}_{metric}.nc",
-                            )
+                            ),
                         ) as ds1_file:
                             ds1 = Convert_Type.convert_nc(ds1_file.load())
-                        with xr.open_dataset(
+                        with open_nc_dataset(
+                            xr.open_dataset,
                             os.path.join(
                                 basedir,
                                 "metrics",
                                 f"{evaluation_item}_ref_{ref_source}_sim_{sim2}_{metric}.nc",
-                            )
+                            ),
                         ) as ds2_file:
                             ds2 = Convert_Type.convert_nc(ds2_file.load())
                         diff = ds1[metric] - ds2[metric]
@@ -138,20 +144,22 @@ def process_grid_diff_plot(
             for i, sim1 in enumerate(sim_sources):
                 for j, sim2 in enumerate(sim_sources[i + 1 :], i + 1):
                     try:
-                        with xr.open_dataset(
+                        with open_nc_dataset(
+                            xr.open_dataset,
                             os.path.join(
                                 basedir,
                                 "scores",
                                 f"{evaluation_item}_ref_{ref_source}_sim_{sim1}_{score}.nc",
-                            )
+                            ),
                         ) as ds1_file:
                             ds1 = Convert_Type.convert_nc(ds1_file.load())
-                        with xr.open_dataset(
+                        with open_nc_dataset(
+                            xr.open_dataset,
                             os.path.join(
                                 basedir,
                                 "scores",
                                 f"{evaluation_item}_ref_{ref_source}_sim_{sim2}_{score}.nc",
-                            )
+                            ),
                         ) as ds2_file:
                             ds2 = Convert_Type.convert_nc(ds2_file.load())
                         diff = ds1[score] - ds2[score]

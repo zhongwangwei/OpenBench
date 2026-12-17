@@ -13,6 +13,8 @@ from typing import Any
 
 import numpy as np
 
+from openbench.util._nc_paths import netcdf_write_path
+
 logger = logging.getLogger(__name__)
 
 # HDF5 (the default netCDF4 backend) is not thread-safe unless built with
@@ -335,17 +337,17 @@ def write_netcdf_atomic(
 
     def _locked_write(tmp_path: Path) -> None:
         # Serialize HDF5 writes across threads (netCDF4/HDF5 is not thread-safe).
-        with _NETCDF_WRITE_LOCK:
+        with netcdf_write_path(tmp_path) as safe_path, _NETCDF_WRITE_LOCK:
             if lazy:
                 # Even a scalar reduction may still read HDF5 source chunks.
                 payload = data.persist(scheduler="threads", num_workers=2) if precompute else data
                 logger.info("Writing lazy xarray data with a single-threaded NetCDF scheduler")
                 # ponytail: serial HDF5 store; use Zarr when parallel output bandwidth becomes the bottleneck.
-                payload.to_netcdf(tmp_path, compute=False, **nc_kwargs).compute(
+                payload.to_netcdf(safe_path, compute=False, **nc_kwargs).compute(
                     scheduler="threads",
                     num_workers=1,
                 )
             else:
-                data.to_netcdf(tmp_path, **nc_kwargs)
+                data.to_netcdf(safe_path, **nc_kwargs)
 
     write_file_atomic(output_path, _locked_write, suffix=".tmp.nc")

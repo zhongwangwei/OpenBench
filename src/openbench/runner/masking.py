@@ -9,6 +9,8 @@ from collections.abc import Sequence
 from contextlib import ExitStack
 from typing import Callable
 
+from openbench.util._nc_paths import open_nc_dataset
+
 logger = logging.getLogger(__name__)
 
 NetcdfWriter = Callable[..., None]
@@ -101,7 +103,7 @@ def apply_unified_mask(
     staged_path = None
     try:
         with ExitStack() as stack:
-            ref_ds = stack.enter_context(xr.open_dataset(ref_path, chunks="auto"))
+            ref_ds = stack.enter_context(open_nc_dataset(xr.open_dataset, ref_path, chunks="auto"))
             ref_data = select_data_array(ref_ds, ref_varname, var_name)
 
             try:
@@ -114,7 +116,7 @@ def apply_unified_mask(
             if len(sim_sources) == 1:
                 o = ref_data
                 for (source, source_varname), sim_path in zip(sim_sources, sim_paths, strict=True):
-                    sim_ds = stack.enter_context(xr.open_dataset(sim_path, chunks="auto"))
+                    sim_ds = stack.enter_context(open_nc_dataset(xr.open_dataset, sim_path, chunks="auto"))
                     s = select_data_array(sim_ds, source_varname, var_name)
                     try:
                         from openbench.util.converttype import Convert_Type
@@ -148,7 +150,7 @@ def apply_unified_mask(
                 # ponytail: one open handle per sibling avoids repeat reads/writes;
                 # batch/reopen only if real model counts approach OS handle limits.
                 for (source, source_varname), sim_path in zip(sim_sources, sim_paths, strict=True):
-                    sim_ds = stack.enter_context(xr.open_dataset(sim_path, chunks="auto"))
+                    sim_ds = stack.enter_context(open_nc_dataset(xr.open_dataset, sim_path, chunks="auto"))
                     sim_data = select_data_array(sim_ds, source_varname, var_name)
                     try:
                         from openbench.util.converttype import Convert_Type

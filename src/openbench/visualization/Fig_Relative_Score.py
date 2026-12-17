@@ -24,6 +24,8 @@ from ._downsample import downsample_for_plot, lat_lon_plot_args
 from ._geo_axes import add_rivers, configure_geo_axis
 from ._validation import finite_values
 
+from openbench.util._nc_paths import open_nc_dataset
+
 logger = logging.getLogger(__name__)
 
 
@@ -378,7 +380,7 @@ def prepare_geo(output_dir, evaluation_item, ref_source, sim_source, scores, mai
         filename = _relative_grid_score_path(output_dir, evaluation_item, ref_source, sim_source, score)
         if os.path.exists(filename):
             logger.info(filename)
-            with xr.open_dataset(filename) as ds:
+            with open_nc_dataset(xr.open_dataset, filename) as ds:
                 ds = Convert_Type.convert_nc(ds)
                 data = ds[f"relative_{score}"]
                 ilat = ds.lat.values

@@ -11,6 +11,8 @@ from openbench.util.filenames import station_file_path
 from openbench.util.netcdf import write_file_atomic
 from openbench.util.netcdf import write_netcdf_atomic
 
+from openbench.util._nc_paths import open_nc_dataset
+
 
 def process_site(station_idx, dataset, info, varname, duplicate_station_ids=None):
     """Extract metadata for a single station and persist its series as NetCDF."""
@@ -91,7 +93,7 @@ def filter_GEBA(info, ds=None):
     if not dataset_path.exists():
         raise FileNotFoundError(f"GEBA dataset not found: {dataset_path}")
 
-    with xr.open_dataset(dataset_path) as ds_file:
+    with open_nc_dataset(xr.open_dataset, dataset_path) as ds_file:
         station_rows = []
         station_ids = [str(value) for value in ds_file["station"].values]
         duplicate_station_ids = {station_id for station_id, count in Counter(station_ids).items() if count > 1}

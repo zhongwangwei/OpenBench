@@ -23,6 +23,8 @@ from openbench.core.metrics import metrics
 from openbench.core.registry import metrics_for_variable
 from openbench.core.scores import scores
 
+from openbench.util._nc_paths import open_nc_dataset
+
 
 make_LC_based_heat_map = visualization_callable("make_LC_based_heat_map")
 
@@ -30,12 +32,12 @@ make_LC_based_heat_map = visualization_callable("make_LC_based_heat_map")
 def _open_dataset_safe(path: str, **kwargs) -> xr.Dataset:
     """Open dataset with fallback to decode_times=False if initial open fails."""
     try:
-        return xr.open_dataset(path, **kwargs)
+        return open_nc_dataset(xr.open_dataset, path, **kwargs)
     except Exception as e:
         if kwargs.get("decode_times", True) is not False:
             logging.warning(f"Failed to open {path}: {e}. Retrying with decode_times=False")
             retry_kwargs = {k: v for k, v in kwargs.items() if k != "decode_times"}
-            return xr.open_dataset(path, decode_times=False, **retry_kwargs)
+            return open_nc_dataset(xr.open_dataset, path, decode_times=False, **retry_kwargs)
         raise
 
 

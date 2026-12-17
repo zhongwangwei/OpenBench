@@ -16,6 +16,8 @@ from openbench.util.converttype import Convert_Type
 from openbench.util.filenames import groupby_class_netcdf_stem
 from .Fig_toolbox import get_index
 
+from openbench.util._nc_paths import open_nc_dataset
+
 logger = logging.getLogger(__name__)
 
 
@@ -112,7 +114,7 @@ def _open_groupby_class_distribution(option, statistic):
     """
     files = _require_groupby_class_netcdf_files(option, statistic)
     if len(files) == 1:
-        with xr.open_dataset(files[0]) as dataset:
+        with open_nc_dataset(xr.open_dataset, files[0]) as dataset:
             ds = dataset.load()
         if "class" in ds.dims:
             return ds.rename({"class": "time"})
@@ -125,7 +127,7 @@ def _open_groupby_class_distribution(option, statistic):
 
     datasets = []
     for path in files:
-        with xr.open_dataset(path) as dataset:
+        with open_nc_dataset(xr.open_dataset, path) as dataset:
             datasets.append(dataset.load())
     for idx, ds in enumerate(datasets):
         datasets[idx] = ds.expand_dims(dim={"time": [idx]})

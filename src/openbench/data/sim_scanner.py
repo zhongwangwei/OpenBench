@@ -26,6 +26,8 @@ from openbench.data.registry.scanner import (
     most_specific_date_matches,
 )
 
+from openbench.util._nc_paths import open_nc_dataset, open_nc_header
+
 if TYPE_CHECKING:
     from openbench.data._station_header import StationIndex, StationMetadata
 
@@ -1366,7 +1368,7 @@ def _quick_header(file_path: Path, *, sample_spacing: bool = False) -> dict:
         if not sample_spacing or header.get("detected_data_type") != "grid" or "detected_grid_res" in header:
             return header
     try:
-        with netCDF4.Dataset(str(file_path), "r") as nc:
+        with open_nc_header(netCDF4.Dataset, str(file_path), "r") as nc:
             dims = {name.lower(): dim.size for name, dim in nc.dimensions.items()}
             spatial = any(dims.get(name.lower(), 0) > 1 for name in (*LAT_NAMES, *LON_NAMES))
             unstructured = any(dims.get(name, 0) > 1 for name in ("grid_index", "grid_cell", "cell", "ncol"))
@@ -1506,7 +1508,7 @@ def _stream_header(file_path: Path) -> dict:
         return cache[key]
     details: dict[str, Any] = {}
     try:
-        with netCDF4.Dataset(str(file_path), "r") as nc:
+        with open_nc_header(netCDF4.Dataset, str(file_path), "r") as nc:
             details["all_data_vars"] = _data_var_metadata(nc)
             details["calendar"] = getattr(nc.variables.get("time"), "calendar", "standard")
             details["detected_data_type"] = detect_open_data_type(nc)
@@ -1659,7 +1661,7 @@ def _time_info_from_file(file_path: Path) -> dict:
         from openbench.data._grid_time import grid_time_info
 
         try:
-            with netCDF4.Dataset(str(file_path), "r") as nc:
+            with open_nc_header(netCDF4.Dataset, str(file_path), "r") as nc:
                 cache[key] = grid_time_info(nc)
         except (OSError, RuntimeError, ValueError):
             pass
@@ -1673,7 +1675,7 @@ def _read_time_info(file_path: Path, *, station: bool = False) -> dict:
     import xarray as xr
 
     try:
-        with xr.open_dataset(file_path, decode_times=False, decode_timedelta=False) as ds:
+        with open_nc_dataset(xr.open_dataset, file_path, decode_times=False, decode_timedelta=False) as ds:
             if station and detect_open_data_type(ds, xarray=True) == "grid":
                 from openbench.data._station_header import MixedStationLayout
 
@@ -2518,7 +2520,7 @@ def _station_nc_dir_has_time(nc_dir: Path) -> bool:
     import numpy as np
 
     try:
-        with netCDF4.Dataset(str(files[0]), "r") as nc:
+        with open_nc_header(netCDF4.Dataset, str(files[0]), "r") as nc:
             has_time = _has_time_axis(nc)
             if has_time and "time" in nc.variables:
                 axis = nc.variables["time"]
@@ -2591,7 +2593,7 @@ def _station_identity_from_nc(file_path: Path) -> str | None:
     try:
         import xarray as xr
 
-        with xr.open_dataset(file_path, decode_times=False) as ds:
+        with open_nc_dataset(xr.open_dataset, file_path, decode_times=False) as ds:
             for key in ("station_id", "site_id", "station", "site"):
                 value = ds.attrs.get(key)
                 if value:

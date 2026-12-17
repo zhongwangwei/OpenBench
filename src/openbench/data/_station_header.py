@@ -13,6 +13,8 @@ from pathlib import Path
 from openbench.data._grid_time import CF_UNITS
 from openbench.data.coordinates import valid_station_location
 
+from openbench.util._nc_paths import open_nc_header
+
 logger = logging.getLogger(__name__)
 
 
@@ -116,7 +118,7 @@ def fast_station_header(path: Path) -> tuple[StationMetadata, dict] | None:
     import numpy as np
 
     try:
-        with netCDF4.Dataset(str(path), "r") as nc:
+        with open_nc_header(netCDF4.Dataset, str(path), "r") as nc:
             axis = nc.variables["time"]
             if axis.dimensions != ("time",) or not len(axis):
                 return None

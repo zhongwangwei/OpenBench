@@ -32,6 +32,8 @@ from openbench.data.coordinates import glob_nc as _glob_nc, valid_station_locati
 from openbench.util.netcdf import write_netcdf_atomic as _write_netcdf_atomic
 from openbench.util.station_ids import read_station_csv, station_id_key
 
+from openbench.util._nc_paths import open_nc_dataset
+
 if TYPE_CHECKING:
     import xarray as xr
 
@@ -82,7 +84,7 @@ def _read_metadata(path: Path) -> StationMetadata:
 
     from openbench.data.registry.scanner import detect_open_data_type
 
-    with xr.open_dataset(path, decode_timedelta=False) as ds:
+    with open_nc_dataset(xr.open_dataset, path, decode_timedelta=False) as ds:
         if detect_open_data_type(ds, xarray=True) == "grid":
             raise MixedStationLayout(f"Found a grid among station files: {path}")
         return station_metadata(ds)
@@ -439,7 +441,7 @@ def _is_static_nc(nc_path: Path) -> bool:
     import xarray as xr
 
     try:
-        with xr.open_dataset(str(nc_path), decode_times=False) as ds:
+        with open_nc_dataset(xr.open_dataset, str(nc_path), decode_times=False) as ds:
             return "time" not in ds.dims and "time" not in ds.coords
     except Exception:
         return False
@@ -570,7 +572,7 @@ def _merged_file_is_current(merged_file: Path, signature: str, years: tuple[int,
     if not merged_file.is_file():
         return False
     try:
-        with xr.open_dataset(merged_file, decode_timedelta=False) as ds:
+        with open_nc_dataset(xr.open_dataset, merged_file, decode_timedelta=False) as ds:
             return ds.attrs.get(_SOURCE_SIGNATURE) == signature and _dataset_year_range(ds) == years
     except Exception as exc:
         logger.debug("Ignoring unreadable merged station file %s: %s", merged_file, exc)

@@ -25,6 +25,8 @@ from openbench.util.names import select_data_array
 from openbench.util.converttype import Convert_Type
 from openbench.util.netcdf import write_file_atomic as _write_file_atomic
 
+from openbench.util._nc_paths import open_nc_dataset
+
 
 _STATION_STATISTIC_COLUMNS = {
     "Standard_Deviation": ("ref_value", "sim_value"),
@@ -165,7 +167,7 @@ def _load_station_pair(
         )
         if not path.exists() and path.with_suffix(".skip.txt").exists():
             raise StationDataUnavailable(path.with_suffix(".skip.txt").read_text(encoding="utf-8"))
-        with xr.open_dataset(path) as ds:
+        with open_nc_dataset(xr.open_dataset, path) as ds:
             data = select_data_array(ds, varname).load()
         data = data.squeeze([dim for dim in data.dims if dim != "time" and data.sizes[dim] == 1])
         arrays.append(Convert_Type.convert_nc(data))
@@ -204,7 +206,7 @@ def _grid_score_mean(
 ):
     """Return a gridded score mean, failing loudly when required NC output is absent or malformed."""
     score_path = f"{casedir}/scores/{evaluation_item}_ref_{ref_source}_sim_{sim_source}_{score}.nc"
-    with xr.open_dataset(score_path) as ds_file:
+    with open_nc_dataset(xr.open_dataset, score_path) as ds_file:
         ds = Convert_Type.convert_nc(ds_file.load())
 
     weight = getattr(handler, "weight", "none").lower()
@@ -213,7 +215,7 @@ def _grid_score_mean(
         return ds[score].weighted(weights).mean(skipna=True).values
     if weight == "mass":
         ref_path = handler._ref_data_path(casedir, evaluation_item, ref_source, ref_varname, sim_source)
-        with xr.open_dataset(ref_path) as o_file:
+        with open_nc_dataset(xr.open_dataset, ref_path) as o_file:
             o = Convert_Type.convert_nc(select_data_array(o_file, ref_varname, evaluation_item).load())
 
         area_weights = np.cos(np.deg2rad(ds.lat))

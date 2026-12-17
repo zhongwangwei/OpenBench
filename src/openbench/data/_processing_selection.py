@@ -23,6 +23,8 @@ from openbench.data.compute import (
     ComputeIntegrityError,
 )
 
+from openbench.util._nc_paths import open_nc_dataset, open_nc_mfdataset
+
 try:
     from openbench.util.dataset_loader import (
         cached_glob,
@@ -34,7 +36,7 @@ except ImportError:  # pragma: no cover - mirrors processing.py fallback
     open_dataset_chunked = xr.open_dataset
 
     def open_mfdataset_chunked(paths, *args, **kwargs):
-        return xr.open_mfdataset(paths, *args, **kwargs)
+        return open_nc_mfdataset(xr.open_mfdataset, paths, *args, **kwargs)
 
 
 def _processing_attr(name, fallback):
@@ -104,13 +106,13 @@ class SelectionMixin:
             else:
                 try:
                     src_ds = (
-                        _xr().open_dataset(VarFile, decode_timedelta=False)
+                        open_nc_dataset(_xr().open_dataset, VarFile, decode_timedelta=False)
                         if load
                         else open_dataset_chunked(VarFile, decode_timedelta=False)
                     )
                 except (ValueError, OSError):
                     src_ds = (
-                        _xr().open_dataset(VarFile, decode_times=False, decode_timedelta=False)
+                        open_nc_dataset(_xr().open_dataset, VarFile, decode_times=False, decode_timedelta=False)
                         if load
                         else open_dataset_chunked(VarFile, decode_times=False, decode_timedelta=False)
                     )
