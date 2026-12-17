@@ -109,3 +109,79 @@ def test_native_windows_or_posix_path_round_trip(tmp_path):
     with paths.open_nc_header(netCDF4.Dataset, path) as nc:
         assert list(nc.variables["q"][:]) == [2, 5]
     assert list(path.parent.iterdir()) == [path]
+
+
+def test_station_registry_and_reader_use_safe_store_paths(tmp_path, no_short_names, monkeypatch):
+    from openbench.data._processing_station_core import _station_source
+    from openbench.data.registry.scanner import _parse_merged_station_file
+
+    source = tmp_path / "站点合并.nc"
+    ds = xr.Dataset(
+        {"q": (("station", "time"), [[5.0]]), "station_id": ("station", ["001"])},
+        coords={"lat": ("station", [20.0]), "lon": ("station", [120.0]), "time": [0]},
+    )
+    write_netcdf_atomic(ds, source)
+    opened = []
+    original = xr.backends.NetCDF4DataStore.open
+
+    def ascii_only(path, *args, **kwargs):
+        assert str(path).isascii()
+        opened.append(Path(path))
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(xr.backends.NetCDF4DataStore, "open", ascii_only)
+    with _station_source(source) as raw:
+        assert raw.q.values.item() == 5.0
+        assert raw.encoding["source"] == str(source)
+    rows = _parse_merged_station_file(source, source.parent, strict=True)
+    assert rows[0][0] == "001" and rows[0][-1] == str(source)
+    assert len(opened) == 2 and all(not p.exists() for p in opened)
+
+
+def test_lazy_time_fallback_survives_file_cache_eviction(tmp_path, no_short_names):
+    from openbench.util.dataset_loader import open_dataset
+
+    source = tmp_path / "月份.nc"
+    dataset = xr.Dataset({"rain": ("time", [1, 2])}, coords={"time": [0, 1]})
+    dataset.time.attrs["units"] = "calendar months since 2000-01-01"
+    write_netcdf_atomic(dataset, source)
+    other = tmp_path / "other.nc"
+    write_netcdf_atomic(dataset, other)
+    with xr.set_options(file_cache_maxsize=1), open_dataset(source) as daily:
+        alias = Path(daily.rain.encoding["source"])
+        with xr.open_dataset(other, decode_times=False):
+            assert daily.rain.values.tolist() == [1, 2]
+            assert daily.time.dt.month.values.tolist() == [1, 2]
+    assert not alias.exists()
+
+
+def test_invalid_time_fallback_closes_backend(monkeypatch):
+    from openbench.util.dataset_loader import _open_dataset_with_fallback
+
+    raw = xr.Dataset(coords={"time": [0.0, 1.5]})
+    raw.time.attrs["units"] = "calendar months since 2000-01-01"
+    closed = []
+    raw.set_close(lambda: closed.append(True))
+
+    def open_raw(path, **kwargs):
+        if kwargs.get("decode_times", True):
+            raise ValueError("not CF")
+        return raw
+
+    monkeypatch.setattr(xr, "open_dataset", open_raw)
+    with pytest.raises(ValueError, match="Non-integer"):
+        _open_dataset_with_fallback("input.nc")
+    assert closed == [True]
+
+
+def test_ascii_glob_can_match_unicode_filenames(tmp_path, no_short_names, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    source = tmp_path / "月降雨.nc"
+    write_netcdf_atomic(xr.Dataset({"rain": ("time", [1])}, coords={"time": [1]}), source)
+
+    def ascii_only(files, **kwargs):
+        assert isinstance(files, list) and all(str(f).isascii() for f in files)
+        return xr.open_mfdataset(files, **kwargs)
+
+    with paths.open_nc_mfdataset(ascii_only, "*.nc") as ds:
+        assert ds.rain.values.tolist() == [1]

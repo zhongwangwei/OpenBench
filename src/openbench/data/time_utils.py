@@ -23,6 +23,15 @@ _CFTIME_CALENDARS = {
 }
 
 
+def _with_time(ds, time):
+    # assign_coords drops the backend close callback. Keep the original
+    # handle (and any temporary Windows name) alive through lazy reads.
+    decoded = ds.assign_coords(time=time)
+    if ds._close is not None:
+        decoded.set_close(ds.close)
+    return decoded
+
+
 def normalize_cftime_axis(
     ds: xr.Dataset,
     *,
@@ -80,7 +89,7 @@ def normalize_cftime_axis(
         dims=time_var.dims,
         attrs={**time_var.attrs, "original_calendar": calendar},
     )
-    ds = ds.assign_coords(time=new_time)
+    ds = _with_time(ds, new_time)
 
     if calendar in _CFTIME_CALENDARS:
         logging.info(
@@ -160,19 +169,19 @@ def decode_nonstandard_time(ds: xr.Dataset | xr.DataArray, source_path: str | No
         days = offsets.astype(np.int64)
         dates = pd.to_datetime(days.astype(str), format="%Y%m%d")
         dates += pd.to_timedelta(offsets - days, unit="D")
-        return ds.assign_coords(time=dates.to_numpy(dtype="datetime64[ns]"))
+        return _with_time(ds, dates.to_numpy(dtype="datetime64[ns]"))
 
     if units_str == CDO_ABSOLUTE_YEAR_UNITS:
         if not np.isfinite(offsets).all() or not np.equal(offsets, np.trunc(offsets)).all():
             raise ValueError("CDO absolute years must contain only finite, whole years")
         dates = pd.to_datetime(offsets.astype(np.int64).astype(str), format="%Y")
-        return ds.assign_coords(time=dates.to_numpy(dtype="datetime64[ns]"))
+        return _with_time(ds, dates.to_numpy(dtype="datetime64[ns]"))
 
     # ── Strategy 1: "<unit> since <ref_date>" patterns ───────────────────
     if units_str:
         new_time = _decode_unit_since(units_str, offsets, source_path=source_path)
         if new_time is not None:
-            ds = ds.assign_coords(time=new_time)
+            ds = _with_time(ds, new_time)
             logging.info(
                 "Decoded non-standard time: '%s' → %d datetime steps",
                 units_str,
@@ -184,7 +193,7 @@ def decode_nonstandard_time(ds: xr.Dataset | xr.DataArray, source_path: str | No
     if not units_str:
         new_time = _decode_numeric_time(offsets)
         if new_time is not None:
-            ds = ds.assign_coords(time=new_time)
+            ds = _with_time(ds, new_time)
             logging.info(
                 "Decoded numeric time values → %d datetime steps",
                 len(new_time),

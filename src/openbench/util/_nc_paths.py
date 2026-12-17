@@ -121,9 +121,16 @@ def open_nc_mfdataset(opener, paths, *args, **kwargs):
     if not _WINDOWS:
         return opener(paths, *args, **kwargs)
     if isinstance(paths, (str, os.PathLike)):
-        if not _needs_alias(paths):
+        # An ASCII glob may match a non-ASCII filename.
+        name = os.fspath(paths)
+        if not isinstance(name, str) or "://" in name:
             return opener(paths, *args, **kwargs)
-        paths = sorted(glob.glob(os.fspath(paths)))
+        if glob.has_magic(name):
+            paths = sorted(glob.glob(name))
+        elif _needs_alias(paths):
+            paths = [paths]
+        else:
+            return opener(paths, *args, **kwargs)
     if not isinstance(paths, (list, tuple)) or not any(_needs_alias(p) for p in paths):
         return opener(paths, *args, **kwargs)
     with ExitStack() as stack:

@@ -21,6 +21,7 @@ from joblib import Parallel, delayed
 
 from openbench.data.compute import ComputeError, MissingComputeVariable, convert_fallback, fallback_inputs
 from openbench.data.station_missing import StationDataUnavailable, mask_station_missing, record_station_skip
+from openbench.util._nc_paths import open_nc_header
 from openbench.util.converttype import Convert_Type
 from openbench.util.names import get_xarray_key_case_insensitive
 from openbench.util.netcdf import batch_directory_sync, dataset_to_dataarray
@@ -129,7 +130,7 @@ def _station_identity(path):
 def _station_source(path):
     # Keep raw VLEN metadata unexpanded until the station has been selected.
     identity = _station_identity(path)
-    with xr.backends.NetCDF4DataStore.open(path) as store:
+    with open_nc_header(xr.backends.NetCDF4DataStore.open, path) as store:
         raw = xr.Dataset.load_store(store)
         raw.encoding["source"] = str(path)
         # Only the full, untransformed dataset can share an index. Never

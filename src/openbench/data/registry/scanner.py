@@ -3815,7 +3815,7 @@ def _parse_merged_station_file(nc_file: Path, dataset_dir: Path, *, strict: bool
         # Use a with-block so the file handle is released even if any of
         # the per-station unpacking below raises (previously the outer
         # except swallowed the error and leaked the open NC file).
-        with xr.backends.NetCDF4DataStore.open(nc_file) as store:
+        with open_nc_header(xr.backends.NetCDF4DataStore.open, nc_file) as store:
             ds = xr.Dataset.load_store(store)
             from openbench.data.coordinates import LAT_NAMES, LON_NAMES
 
