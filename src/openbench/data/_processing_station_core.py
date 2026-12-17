@@ -472,12 +472,12 @@ class StationProcessingCoreMixin:
         logging.warning("Using standard item-named variable '%s' already present in the station file", actual)
         return actual
 
-    def _station_conversion_subset(self, data, datasource):
-        """Prune before downcasting or masking, but never guess custom filter inputs."""
+    def _decode_station_data(self, data, datasource):
+        """Select direct inputs before downcasting and masking unrelated fields."""
         source = getattr(self, f"{datasource}_source", "")
         primary = getattr(self, f"{datasource}_varname", None)
         if not primary:
-            return data
+            return xr.decode_cf(data)
         target = get_xarray_key_case_insensitive(data, primary[0] if isinstance(primary, list) else primary)
         expression = getattr(self, f"_fb_convert_{datasource}", None)
         if target is None:
@@ -488,14 +488,28 @@ class StationProcessingCoreMixin:
                     conversion = fb.get("convert") if isinstance(fb, dict) else getattr(fb, "convert", None)
                     expression = conversion or expression
                     break
-        if target is None or not expression or self._compute_expressions_for_file_lookup(datasource):
-            return data
+            if not expression:
+                return xr.decode_cf(data)
+        # A catalog compute can override even a same-named raw variable.
+        if target is None or self._compute_expressions_for_file_lookup(datasource):
+            return xr.decode_cf(data)
+        if not expression:
+            # Keep CF coordinates and static station metadata, including
+            # provenance selected from a merged multi-station file.
+            decoded = xr.decode_cf(data)
+            if target in decoded.data_vars:
+                unused = [k for k, v in decoded.data_vars.items() if k != target and "time" in v.dims]
+                if unused:
+                    decoded = decoded.drop_vars(unused)
+                # load_store does not cache reads across sentinel checks.
+                decoded[target].load()
+            return decoded
         try:
             keep = fallback_inputs(expression, data, exclude=target)
         except ComputeError as exc:
             raise RuntimeError(f"Station fallback conversion {expression!r} failed") from exc
         keep.update((target, "time", "lat", "lon", "latitude", "longitude"))
-        return data.drop_vars([v for v in data.data_vars if v not in keep])
+        return xr.decode_cf(data.drop_vars([v for v in data.data_vars if v not in keep]))
 
     def _make_stn_parallel(self, station_list: pd.DataFrame, datasource: str, index: int, *, raw=None) -> dict:
         station = None
@@ -506,8 +520,7 @@ class StationProcessingCoreMixin:
             file_path = station["sim_dir"] if datasource == "sim" else station["ref_dir"]
             with _station_source(file_path) if raw is None else nullcontext(raw) as source:
                 stn_data = self._select_merged_station_data(source, station, datasource)
-                stn_data = self._station_conversion_subset(stn_data, datasource)
-                stn_data = Convert_Type.convert_nc(xr.decode_cf(stn_data))
+                stn_data = Convert_Type.convert_nc(self._decode_station_data(stn_data, datasource))
                 processed_data = self.process_single_station_data(stn_data, start_year, end_year, datasource)
                 if processed_data is None:
                     raise RuntimeError("Station processing unexpectedly returned None")

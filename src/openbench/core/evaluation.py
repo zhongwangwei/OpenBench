@@ -377,6 +377,26 @@ class Evaluation_grid(_TaskMetrics):
         for metric in self.metrics:
             self._calculate_metric(s, o, metric, shared_ds)
 
+    def _process_chunked_metrics(self, s, o, shared, workers):
+        """Share Dask input reads and finish each batch before opening output files."""
+        import dask
+
+        for start in range(0, len(self.metrics), workers):
+            batch = self.metrics[start : start + workers]
+            fields = {}
+            for name in batch:
+                if name in shared:
+                    fields[name] = shared[name]
+                elif hasattr(self, name):
+                    fields[name] = _grid_output_array(getattr(self, name)(s, o), o, name)
+            # Separate threaded reductions from serialized NetCDF writes. Writing
+            # from a metric worker can otherwise block another worker's HDF5 read.
+            (ready,) = dask.compute(fields, num_workers=workers)
+            for name in batch:
+                self._calculate_metric(s, o, name, ready)
+                if name == "Inundation_CSI" and name in ready:
+                    self._save_inundation_spatial_csi(s, o)
+
     def _process_scores(self, s, o):
         shared = {}
         if "Overall_Score" in self.scores and set(NAMES).intersection(self.scores):
@@ -551,7 +571,9 @@ class Evaluation_grid(_TaskMetrics):
             if len(self.metrics) + len(self.scores) > 1 or "Overall_Score" in self.scores:
                 s, o = self._prepared_pair = _apply_pairwise_valid_mask(s, o)
             shared_metrics = self._prepare_shared_metrics(s, o)
-            if _HAS_PARALLEL_ENGINE and metric_workers > 1:
+            if metric_workers > 1 and (s.chunks is not None or o.chunks is not None):
+                self._process_chunked_metrics(s, o, shared_metrics, metric_workers)
+            elif _HAS_PARALLEL_ENGINE and metric_workers > 1:
                 logging.info("Processing %d metrics in parallel with %d worker(s)", len(self.metrics), metric_workers)
                 from functools import partial
 

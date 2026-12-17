@@ -79,6 +79,7 @@ COMMON_ALGORITHM_SOURCE_MODULES = (
     "openbench.core.statistics.stat_variance",
     "openbench.core.statistics.stat_z_score",
     "openbench.runner.masking",
+    "openbench.runner.preprocessing",
     "openbench.data.climatology",
     "openbench.data.compute",
     "openbench.data.file_lookup",
@@ -620,7 +621,11 @@ def task_hash_payload(
             # Preprocessing code alone: ``--resume`` reuses preprocessed inputs
             # across evaluation-code changes, but not across changes to this.
             "preprocessing_fingerprint": algorithm_source_fingerprint(
-                tuple(module for module in source_modules if module.startswith("openbench.data."))
+                tuple(
+                    module
+                    for module in source_modules
+                    if module.startswith("openbench.data.") or module == "openbench.runner.preprocessing"
+                )
             ),
             "source_modules": source_modules,
             "numeric_stack": numeric_stack_signature(),

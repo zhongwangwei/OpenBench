@@ -51,12 +51,22 @@ def _relabel_single_value_periods(data: xr.Dataset | xr.DataArray, freq: str, ho
         return None
     if any(name != "time" and "time" in coord.dims for name, coord in data.coords.items()):
         return None
+    # xarray groups DatetimeIndex values with pandas. Count the bins there
+    # instead of reducing one xarray object per day for every station.
+    counts = None
+    if isinstance(index, pd.DatetimeIndex):
+        try:
+            counts = pd.Series(1, index=index, dtype="int8").resample(freq).size()
+        except ValueError:
+            # Older pandas versions need xarray's frequency alias translation.
+            pass
     with without_flox():
-        counts = data["time"].resample(time=freq).count()
-        if counts.sizes["time"] != data.sizes["time"] or not bool((counts == 1).all()):
+        if counts is None:
+            counts = data["time"].resample(time=freq).count().to_series()
+        if len(counts) != len(index) or not (counts == 1).all():
             return None
         probe = getattr(data.isel(time=slice(0, 2)).resample(time=freq), how)()
-    result = data.assign_coords(time=counts["time"])
+    result = data.assign_coords(time=counts.index)
     result["time"].attrs = dict(probe["time"].attrs)
     result["time"].encoding = dict(probe["time"].encoding)
     if how == "sum":

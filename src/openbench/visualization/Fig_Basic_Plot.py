@@ -132,6 +132,12 @@ def determine_display_unit(self):
     return display_unit
 
 
+def _load_grid_field(renderer, section, name):
+    filename = f"{renderer.item}_ref_{renderer.ref_source}_sim_{renderer.sim_source}_{name}.nc"
+    with xr.open_dataset(os.path.join(renderer.casedir, section, filename)) as dataset:
+        return Convert_Type.convert_nc(dataset[name].load())
+
+
 def make_plot_index_grid(self):
     key = self.ref_varname
 
@@ -148,15 +154,10 @@ def make_plot_index_grid(self):
         try:
             import math
 
-            with xr.open_dataset(
-                f"{self.casedir}/metrics/{self.item}_ref_{self.ref_source}_sim_{self.sim_source}_{metric}.nc"
-            ) as _ds:
-                ds = _ds[metric].load()
-            ds = Convert_Type.convert_nc(ds)
-            quantiles = ds.quantile([0.05, 0.95], dim=["lat", "lon"])
-            del ds
+            field = _load_grid_field(self, "metrics", metric)
             if not option["vmin_max_on"]:
                 if metric in ["bias", "percent_bias", "rSD", "PBIAS_HF", "PBIAS_LF"]:
+                    quantiles = field.quantile([0.05, 0.95], dim=["lat", "lon"])
                     option["vmin"], option["vmax"] = rounded_limits(
                         float(quantiles[0].values), float(quantiles[1].values)
                     )
@@ -179,7 +180,8 @@ def make_plot_index_grid(self):
                 ]:
                     option["vmin"], option["vmax"] = -1, 1
                 elif metric in ["LNSE", "ubNSE", "rNSE", "wNSE", "wsNSE"]:
-                    option["vmin"], option["vmax"] = math.floor(quantiles[0].values), 1
+                    low = field.quantile(0.05, dim=["lat", "lon"])
+                    option["vmin"], option["vmax"] = math.floor(low.values), 1
                 elif metric in [
                     "RMSE",
                     "CRMSD",
@@ -191,7 +193,8 @@ def make_plot_index_grid(self):
                     "ve",
                     "absolute_percent_bias",
                 ]:
-                    option["vmin"], option["vmax"] = 0, rounded_limits(0, float(quantiles[1].values))[1]
+                    high = field.quantile(0.95, dim=["lat", "lon"])
+                    option["vmin"], option["vmax"] = 0, rounded_limits(0, float(high.values))[1]
                 else:
                     option["vmin"], option["vmax"] = 0, 1
 
@@ -213,10 +216,12 @@ def make_plot_index_grid(self):
                 )
                 continue
             option["extend"] = extend
-            plot_map_grid(self, cmap, norm, bnd, metric, "metrics", mticks, option)
+            plot_map_grid(self, cmap, norm, bnd, metric, "metrics", mticks, option, field)
         except Exception:
             logger.exception(f"ERROR: {key} {metric} plotting error, please check!")
             raise
+        finally:
+            field = None
     for score in self.scores:
         # Skip global map plotting for nSpatialScore since it's constant globally
         if score == "nSpatialScore":
@@ -251,11 +256,10 @@ def make_plot_index_grid(self):
 
 
 @with_isolated_rc
-def plot_map_grid(self, colormap, normalize, levels, xitem, k, mticks, option):
+def plot_map_grid(self, colormap, normalize, levels, xitem, k, mticks, option, field=None):
     option = option.copy()
     import cartopy.crs as ccrs
     import cartopy.feature as cfeature
-    import xarray as xr
     from matplotlib import rcParams
 
     font = {"family": option["font"]}
@@ -275,13 +279,9 @@ def plot_map_grid(self, colormap, normalize, levels, xitem, k, mticks, option):
     }
     rcParams.update(params)
 
-    with xr.open_dataset(
-        f"{self.casedir}/{k}/{self.item}_ref_{self.ref_source}_sim_{self.sim_source}_{xitem}.nc"
-    ) as _ds:
-        ds = _ds.load()
-    ds = Convert_Type.convert_nc(ds)
-
-    data = downsample_for_plot(ds[xitem], option)
+    if field is None:
+        field = _load_grid_field(self, k, xitem)
+    data = downsample_for_plot(field, option)
     data, ilat, ilon, lon, lat, extent, origin = lat_lon_plot_args(data)
 
     var = data.values

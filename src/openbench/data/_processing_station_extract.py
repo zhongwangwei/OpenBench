@@ -134,6 +134,18 @@ class StationExtractionMixin:
         lon_coord = find_lon_name(all_names) or "lon"
 
         tolerance = self._station_snap_tolerance()
+        # Paired extraction has already located each cell. Check the snap
+        # distance without rebuilding two nearest-neighbor indexers per site.
+        # Leave seam crossings to the cyclic fallback below.
+        if dataset.sizes.get(lat_coord) == dataset.sizes.get(lon_coord) == 1:
+            indexes = dataset.indexes
+            if (
+                lat_coord in indexes
+                and lon_coord in indexes
+                and abs(float(indexes[lat_coord][0]) - target_lat) <= tolerance
+                and abs(float(indexes[lon_coord][0]) - target_lon) <= tolerance
+            ):
+                return dataset
         try:
             # A wide tolerance may accept a farther point on this side of the seam.
             if lon_coord in dataset.indexes and dataset.sizes[lon_coord] > 1:

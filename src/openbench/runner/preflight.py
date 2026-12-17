@@ -14,6 +14,7 @@ import json
 import logging
 from itertools import product
 from pathlib import Path
+from stat import S_ISREG
 from typing import Any, Callable
 
 from openbench.runner.pair_ref import pair_ref_path
@@ -183,33 +184,67 @@ def station_preprocessed_inputs_ready(
     except Exception as exc:
         return False, f"station list is unreadable: {station_list_path} ({exc})"
 
+    return station_artifacts_ready(marker_path.parent, var_name, station_list)
+
+
+def _artifact_identity(stat) -> tuple[int, int, int, int, int]:
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+
+def station_artifact_snapshot(data_dir: Path, var_name: str) -> dict[str, tuple[int, int, int, int, int]]:
+    """Remember old outputs without opening NetCDF files or scanning other pairs."""
+    if not data_dir.is_dir():
+        return {}
+    prefixes = (f"{var_name}_ref_", f"{var_name}_sim_")
+    previous = {}
+    for path in data_dir.iterdir():
+        if path.name.startswith(prefixes) and path.name.endswith((".nc", ".skip.txt")):
+            try:
+                previous[path.name] = _artifact_identity(path.stat())
+            except FileNotFoundError:
+                continue
+    return previous
+
+
+def station_artifacts_ready(data_dir: Path, var_name: str, station_list, *, previous=None) -> tuple[bool, str]:
+    """Check both sides of each row, rejecting leftovers on a fresh run."""
     required_columns = {"ID", "use_syear", "use_eyear"}
     missing_columns = sorted(required_columns.difference(station_list.columns))
     if missing_columns:
         return False, f"station list is missing columns: {', '.join(missing_columns)}"
     if station_list.empty:
-        return False, f"station list is empty: {station_list_path}"
-
-    data_dir = output_dir / "data" / f"stn_{ref_source}_{sim_source}"
+        return False, "station list is empty"
     if not data_dir.is_dir():
         return False, f"station preprocessing directory is missing: {data_dir}"
 
     missing_count = 0
     examples: list[str] = []
-    for record in station_list[["ID", "use_syear", "use_eyear"]].to_dict("records"):
-        station_id = str(record["ID"]).strip()
+    rows = station_list[["ID", "use_syear", "use_eyear"]].itertuples(index=False, name=None)
+    for station_id, start_year, end_year in rows:
+        # The writers and evaluator interpolate the original labels, including
+        # ID whitespace and years such as 2001.0. Validate without renaming.
         try:
-            start_year = int(float(record["use_syear"]))
-            end_year = int(float(record["use_eyear"]))
-        except (TypeError, ValueError):
+            valid_years = float(start_year).is_integer() and float(end_year).is_integer()
+        except (TypeError, ValueError, OverflowError):
+            valid_years = False
+        if not valid_years:
             return False, f"invalid station year bounds for {station_id!r}"
 
         for side in ("ref", "sim"):
             data_path = data_dir / f"{var_name}_{side}_{station_id}_{start_year}_{end_year}.nc"
             skip_path = data_path.with_suffix(".skip.txt")
-            data_ready = data_path.is_file() and data_path.stat().st_size > 0
-            skip_ready = skip_path.is_file() and skip_path.stat().st_size > 0
-            if data_ready or skip_ready:
+            # Evaluation uses a .nc first and consults .skip.txt only if absent.
+            for path in (data_path, skip_path):
+                try:
+                    stat = path.stat()
+                except FileNotFoundError:
+                    continue
+                if previous is not None and previous.get(path.name) == _artifact_identity(stat):
+                    return False, f"station preprocessing left an unchanged artifact: {path}"
+                break
+            else:
+                stat = None
+            if stat is not None and S_ISREG(stat.st_mode) and stat.st_size > 0:
                 continue
             missing_count += 1
             if len(examples) < 4:

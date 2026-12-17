@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from copy import copy
+from functools import partial
 import gc
 import logging
 import os
 import sys
 import time
-from typing import Any, Dict, List
+from typing import Any, Callable, Dict, List
 
 import numpy as np
 import pandas as pd
@@ -104,7 +106,19 @@ def _regrid_worker_budget(
 class GridProcessingCoreMixin:
     """Split grid processing helpers."""
 
+    # The runner can keep shared flat outputs in place while process_grid_data
+    # extracts stations from this pair's yearly files.
+    station_extraction_uses_yearly_files = True
+
+    # Additional fields and operations provided by the assembled processor.
+    casedir: str
+    create_target_grid: Callable[[], xr.Dataset]
+    _grids_match: Callable[[xr.Dataset, xr.Dataset], bool]
+    preprocess_yearly_files: Callable[..., int | None]
     station_list: pd.DataFrame
+    ref_data_type: str
+    sim_data_type: str
+    num_cores: int
 
     def process_grid_data(self, data_params: Dict[str, Any]) -> None:
         # A compute replaces ``{source}_varname`` with the item name in whichever
@@ -113,7 +127,9 @@ class GridProcessingCoreMixin:
         scratch_name = f"_{data_params['datasource']}_scratch_varname"
         setattr(self, scratch_name, data_params["varname"][0])
         try:
-            self.prepare_grid_data(data_params)
+            finished = self.prepare_grid_data(data_params)
+            if finished:
+                data_params = dict(data_params, finished_years=finished)
             yearly_files = self.remap_and_combine_data(data_params)
             self.extract_station_data_if_needed(data_params, yearly_files)
         finally:
@@ -159,13 +175,14 @@ class GridProcessingCoreMixin:
             )
         return os.path.join(self.casedir, "scratch", f"{data_source}_{varname}_remap_{year}.nc")
 
-    def prepare_grid_data(self, data_params: Dict[str, Any]) -> None:
+    def prepare_grid_data(self, data_params: Dict[str, Any]) -> set[int] | None:
         if data_params["data_groupby"] == "single":
             self.process_single_file(data_params)
         elif data_params["data_groupby"] != "year":
             self.process_non_yearly_files(data_params)
         else:
-            self.process_yearly_files(data_params)
+            return self.process_yearly_files(data_params)
+        return None
 
     def process_single_file(self, data_params: Dict[str, Any]) -> None:
         self.check_all(
@@ -203,24 +220,100 @@ class GridProcessingCoreMixin:
             for year in years
         )
 
-    def process_yearly_files(self, data_params: Dict[str, Any]) -> None:
+    def _prepare_matching_year(self, data, source, year, workers):
+        """Avoid a NetCDF round trip for small annual fields on the target grid."""
+        if data.nbytes > 16 * 1024**2 or set(data.coords) != {"time", "lat", "lon"}:
+            return None
+        if isinstance(data, xr.DataArray):
+            if not data.name or data.name in data.coords:
+                return None
+            data = data.to_dataset()
+        if len(data.data_vars) != 1 or data.time.dtype.kind != "M" or set(data.dims) != set(data.coords):
+            return None
+        if data.time.encoding.get("units") or "units" in data.time.attrs:
+            return None
+        target = self.create_target_grid()
+        # Match the coordinate precision used by _make_grid_parallel without
+        # converting or reading the field. A match avoids remapping entirely.
+        grid = Convert_Type.convert_nc(data[["lat", "lon"]])
+        if not self._grids_match(grid, target):
+            # A reversed latitude axis still needs the conservative remapper.
+            # Only skip the intermediate file, never reorder the source here.
+            if (
+                data.lat.dims != ("lat",)
+                or data.lon.dims != ("lon",)
+                or not self._grids_match(data, target.isel(lat=slice(None, None, -1)))
+            ):
+                return None
+            shape = (data.sizes["lat"], data.sizes["lon"])
+            budget, _ = _regrid_worker_budget(
+                requested=workers,
+                year_count=workers,
+                available_memory_gb=float(getattr(self, "system_resources", {}).get("available_memory_gb", 4.0)),
+                source_shape=shape,
+                target_shape=shape,
+                time_length=data.sizes["time"],
+                data_bytes=data.nbytes,
+                backend="openbench_conservative",
+            )
+            if budget < workers:
+                return None
+        # A scratch round trip can change packed data or turn a converted
+        # value into a missing one. Fall back if that could affect the result.
+        fills = {}
+        for name, var in data.variables.items():
+            if name == "time":
+                continue
+            enc = var.encoding
+            if var.dtype.kind != "f" or enc.get("dtype", var.dtype) != var.dtype:
+                return None
+            if any(k in enc or k in var.attrs for k in ("scale_factor", "add_offset", "least_significant_digit")):
+                return None
+            fill = enc.get("_FillValue")
+            if "_FillValue" in var.attrs or "missing_value" in var.attrs:
+                return None
+            if fill is not None and not isinstance(fill, (int, float, np.number)):
+                return None
+            if "missing_value" in enc:
+                missing = enc["missing_value"]
+                if not isinstance(missing, (int, float, np.number)) or missing != fill:
+                    return None
+            if fill is not None and not np.isnan(fill):
+                fills[name] = fill
+        prepared = data.compute(scheduler="synchronous")
+        if any((prepared[name].values == missing).any() for name, missing in fills.items()):
+            return None
+        return partial(self._make_grid_parallel, source, "", "", self.casedir, year, workers, prepared=prepared)
+
+    def process_yearly_files(self, data_params: Dict[str, Any]) -> set[int]:
         years = range(self.minyear, self.maxyear + 1)
-        _parallel()(n_jobs=self.num_cores)(
-            _delayed()(self.check_all)(
+        workers = self.num_cores
+        pure_grid = self.ref_data_type == self.sim_data_type == "grid"
+        backend = getattr(self, "regrid_backend", "openbench_conservative") or "openbench_conservative"
+        prepare_remap = None
+        if pure_grid and backend == "openbench_conservative" and workers > 0:
+            # Preprocessing can use the full pool. Years needing more expensive
+            # remapping defer to the separately budgeted second pass.
+            workers = min(workers, max(1, len(years)))
+            prepare_remap = self._prepare_matching_year
+        finished = _parallel()(n_jobs=workers)(
+            _delayed()(self.preprocess_yearly_files)(
                 data_params["data_dir"],
                 year,
                 year,
                 data_params["tim_res"],
                 data_params["varunit"],
                 data_params["varname"],
-                data_params["data_groupby"],
                 self.casedir,
                 data_params["suffix"],
                 data_params["prefix"],
                 data_params["datasource"],
+                prepare_remap=prepare_remap,
+                regrid_workers=workers,
             )
             for year in years
         )
+        return {year for year in finished if year is not None}
 
     def remap_and_combine_data(self, data_params: Dict[str, Any]) -> List[str]:
         data_dir = os.path.join(self.casedir, "scratch")
@@ -232,30 +325,34 @@ class GridProcessingCoreMixin:
             raise ValueError(f"Invalid data_source: {data_source}. Expected 'ref' or 'sim'.")
 
         if self.ref_data_type != "stn" and self.sim_data_type != "stn":
-            regrid_workers, worker_reason = self._get_regrid_worker_count(
-                years,
-                data_source=data_source,
-                prefix=data_params["prefix"],
-                suffix=data_params["suffix"],
-                data_dir=data_dir,
-            )
-            logging.info(
-                "[REGRID_PERF] yearly workers=%d requested=%d reason=%s",
-                regrid_workers,
-                self.num_cores,
-                worker_reason,
-            )
-            _parallel()(n_jobs=regrid_workers)(
-                _delayed()(self._make_grid_parallel)(
-                    data_source,
-                    data_params["suffix"],
-                    data_params["prefix"],
-                    data_dir,
-                    year,
-                    regrid_workers,
+            # Use this run's worker results, never the presence of old scratch files.
+            finished = data_params.get("finished_years", ())
+            pending = [year for year in years if year not in finished]
+            if pending:
+                regrid_workers, worker_reason = self._get_regrid_worker_count(
+                    pending,
+                    data_source=data_source,
+                    prefix=data_params["prefix"],
+                    suffix=data_params["suffix"],
+                    data_dir=data_dir,
                 )
-                for year in years
-            )
+                logging.info(
+                    "[REGRID_PERF] yearly workers=%d requested=%d reason=%s",
+                    regrid_workers,
+                    self.num_cores,
+                    worker_reason,
+                )
+                _parallel()(n_jobs=regrid_workers)(
+                    _delayed()(self._make_grid_parallel)(
+                        data_source,
+                        data_params["suffix"],
+                        data_params["prefix"],
+                        data_dir,
+                        year,
+                        regrid_workers,
+                    )
+                    for year in pending
+                )
             var_files = [self._remap_scratch_file(data_source, year, data_params["varname"][0]) for year in years]
         else:
             prefix = data_params.get("prefix") or ""
@@ -326,30 +423,19 @@ class GridProcessingCoreMixin:
     def combine_and_save_data(self, var_files: List[str], data_params: Dict[str, Any]) -> None:
         output_file = self.get_output_filename(data_params)
         batch_dir = os.path.join(self.casedir, "scratch", "mfdataset_batches")
-        # Try to use ProgressBar, but fall back to silent mode if it fails (e.g., non-interactive environment)
-        try:
-            with ProgressBar():
-                write_mfdataset_chunked_atomic(
-                    var_files,
-                    output_file,
-                    combine="by_coords",
-                    sortby="time",
-                    batch_dir=batch_dir,
-                    # None defers to OPENBENCH_NETCDF_COMPRESSION so the flat
-                    # sim/ref NetCDF can be compressed (f_discharge is ~47 GB
-                    # uncompressed and dominates run time).
-                    compression=None,
-                )
-        except (OSError, IOError, BrokenPipeError):
+        # Avoid progress polling for redirected output. A failed file write
+        # must propagate, including on a full disk.
+        interactive = getattr(sys.stdout, "isatty", lambda: False)()
+        with ProgressBar() if interactive else nullcontext():
             write_mfdataset_chunked_atomic(
                 var_files,
                 output_file,
                 combine="by_coords",
                 sortby="time",
+                decode_timedelta=False,
                 batch_dir=batch_dir,
                 compression=None,
             )
-        gc.collect()  # Add garbage collection after saving combined data
 
         # Only cleanup temp files if we created them (i.e., when processing grid data)
         if self.ref_data_type != "stn" and self.sim_data_type != "stn":
@@ -397,11 +483,19 @@ class GridProcessingCoreMixin:
             if source_files:
                 dataset_context = open_mfdataset_chunked(source_files, combine="by_coords")
             else:
-                # Keep point indexing lazy. The NetCDF backend alone can expand
-                # two vector indexers into the full Cartesian product.
-                dataset_context = xr.open_dataset(output_file, chunks="auto")
+                dataset_context = xr.open_dataset(output_file, cache=False)
 
             with dataset_context as ds:
+                if not source_files:
+                    from dask import config
+                    from dask.utils import parse_bytes
+
+                    from openbench.util.dataset_loader import _merged_native_time_chunks
+
+                    # Keep native tiles so paired indexing skips empty regions.
+                    # For contiguous or ambiguous layouts, retain Dask's size limit.
+                    limit = parse_bytes(config.get("array.chunk-size"))
+                    ds = ds.chunk(_merged_native_time_chunks(ds, max_bytes=limit) or "auto")
                 datasource = data_params["datasource"]
                 ds = Convert_Type.convert_nc(ds)
                 ds, axes = self._subset_grid_for_station_extraction(ds, datasource)
@@ -409,29 +503,7 @@ class GridProcessingCoreMixin:
                     ds = ds.sortby("time")
                 ds.load()
 
-                # A bound method would otherwise serialize self.station_list
-                # with every job, even when supplied a single input row.
-                worker = copy(self)
-                worker.station_list = pd.DataFrame()
-                positions = ds.indexes.get("_station_point")
-
-                def station_grid(i):
-                    if axes is None:
-                        return ds
-                    if positions is not None:
-                        if i not in positions:
-                            return xr.Dataset()
-                        i = positions.get_loc(i)
-                    point = ds.isel(_station_point=i)
-                    return point.expand_dims(list(axes)).transpose(..., *axes)
-
-                _parallel()(n_jobs=self.num_cores)(
-                    _delayed()(worker._extract_stn_parallel)(
-                        datasource, station_grid(i), self.station_list.iloc[[i]], 0
-                    )
-                    for i in range(len(self.station_list))
-                )
-                gc.collect()  # Add garbage collection after extracting station data
+                _parallel()(n_jobs=self.num_cores)(self._station_extraction_jobs(datasource, ds, axes))
         finally:
             if not source_files:
                 # Remove the consumed flat NC even if station extraction raised mid-loop.
@@ -441,6 +513,42 @@ class GridProcessingCoreMixin:
                         os.remove(output_file)
                 except OSError as e:
                     logging.debug("Could not remove flat NC %s: %s", output_file, e)
+
+    def _station_extraction_jobs(self, datasource, ds, axes):
+        from math import ceil
+
+        from joblib import effective_n_jobs
+
+        count = len(self.station_list)
+        size = max(1, min(64, ceil(count / effective_n_jobs(self.num_cores))))
+        positions = ds.indexes.get("_station_point")
+        for start in range(0, count, size):
+            stop = min(start + size, count)
+            # The bound method should only carry its own rows and grid cells.
+            worker = copy(self)
+            worker.station_list = self.station_list.iloc[start:stop].copy()
+            grid = ds
+            if axes is not None and size < count:
+                # Missing locations were omitted from the paired grid. Its
+                # explicit index, when present, holds sorted source positions.
+                lo, hi = (start, stop) if positions is None else positions.searchsorted([start, stop])
+                grid = ds.isel(_station_point=slice(lo, hi))
+            yield _delayed()(worker._extract_station_batch)(datasource, grid, axes, start)
+
+    def _extract_station_batch(self, datasource, grid, axes, start):
+        from openbench.util.netcdf import batch_directory_sync
+
+        positions = grid.indexes.get("_station_point")
+        with batch_directory_sync():
+            for i in range(len(self.station_list)):
+                point = grid
+                if axes is not None:
+                    if positions is not None and start + i not in positions:
+                        point = xr.Dataset()
+                    else:
+                        j = i if positions is None else positions.get_loc(start + i)
+                        point = grid.isel(_station_point=j).expand_dims(list(axes), axis=[-2, -1])
+                self._extract_stn_parallel(datasource, point, self.station_list.iloc[i : i + 1], 0)
 
     def _subset_grid_for_station_extraction(
         self, dataset: xr.Dataset, datasource: str
@@ -514,6 +622,8 @@ class GridProcessingCoreMixin:
         dirx: str,
         year: int,
         regrid_workers: int | None = None,
+        *,
+        prepared: xr.Dataset | None = None,
     ) -> None:
         total_start = time.perf_counter()
         if data_source not in ["ref", "sim"]:
@@ -522,10 +632,13 @@ class GridProcessingCoreMixin:
 
         var_file = os.path.join(dirx, f"{data_source}_{prefix or ''}{year}{suffix or ''}.nc")
         if self.debug_mode:
-            logging.debug(f"Processing {var_file} for year {year}")
+            logging.debug("Processing %s for year %s", var_file if prepared is None else "in-memory grid", year)
             logging.debug(f"Processing {data_source} data for year {year}")
 
-        with xr.open_dataset(var_file) as data:
+        # Match select_var: days/hours can be numeric quantities, while the
+        # time coordinate still needs CF timestamp decoding.
+        source = xr.open_dataset(var_file, decode_timedelta=False) if prepared is None else nullcontext(prepared)
+        with source as data:
             data = Convert_Type.convert_nc(data)
             data = self.preprocess_grid_data(data)
             read_seconds = time.perf_counter() - total_start

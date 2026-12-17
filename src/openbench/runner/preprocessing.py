@@ -8,7 +8,11 @@ import os
 import shutil
 from typing import Any
 
-from openbench.runner.preflight import station_preprocess_marker_path
+from openbench.runner.preflight import (
+    station_artifact_snapshot,
+    station_artifacts_ready,
+    station_preprocess_marker_path,
+)
 from openbench.runner.progress_events import emit_gui_preprocessing_completion, emit_gui_preprocessing_started
 from openbench.util.netcdf import write_file_atomic
 
@@ -29,13 +33,9 @@ def preprocess_variable(
 ) -> list[dict[str, Any]]:
     """Preprocess all tasks for one variable (serial within variable).
 
-    Multi-reference + mixed data-type support: ref preprocessing dedupes
-    on (ref_source, output_signature). The signature distinguishes pure
-    grid×grid (which produces a shareable flat NC) from stn-involved
-    runs (which write per-pair ``stn_<ref>_<sim>/`` and DELETE the flat
-    as part of station extraction). Without this distinction, a sequence
-    like grid×grid → stn×ref-grid → grid×grid would skip the third
-    task's prep but find the flat NC already gone.
+    Only pure grid tasks share flat files by source. Station artifacts
+    belong to a specific pair, even when both sources have the same name.
+    A verified resume is handled before any output is touched.
 
     For intersection/strict: unified_mask accumulates across sims for
     that ref_source (tracked separately).
@@ -43,28 +43,14 @@ def preprocess_variable(
     """
     from openbench.data.processing import DatasetProcessing
 
-    # Dedupe by (ref_source, signature):
-    #   - "_grid": pure grid×grid prep produces a flat NC reusable across
-    #     multiple grid sims with the same ref
-    #   - sim_source string: stn-involved prep writes a per-pair output
-    #     dir (stn_<ref>_<sim>) and deletes the flat NC; cannot be shared
-    preproc_done: set[tuple[str, str]] = set()
-    sim_preproc_done: set[tuple[str, str]] = set()
-    # For stn×stn symlink optimization: first stn dir per ref_source
-    ref_stn_data_dirs: dict[str, str] = {}
-    # ref_source -> flat ref NC path (only valid while a grid-only path lives there)
+    # A path in either mapping means the grid-only preparation succeeded.
     ref_flat_paths: dict[str, str] = {}
     sim_flat_paths: dict[str, str] = {}
-    # Temporary copies let mixed station/grid preprocessing restore flat files
-    # consumed by station extraction before the final shared mask is written.
+    # The standard processor extracts directly from yearly files. Protect
+    # flat outputs for legacy processors that consume them during extraction.
     ref_flat_backups: dict[str, str] = {}
     sim_flat_backups: dict[str, str] = {}
     temp_backup_paths: set[str] = set()
-    # Track refs whose flat NC may need restoration because a stn-involved
-    # prep deleted it but the variable also has grid×grid tasks pending.
-    # extract_station_data_if_needed (processing.py) deletes the shared flat
-    # at data/<var>_ref_<ref>_<varname>.nc as part of its cleanup; subsequent
-    # grid evaluation reads exactly that path and would fail mid-run.
     refs_with_stn_prep: set[str] = set()
     refs_with_grid_tasks: set[str] = set()
     sims_with_stn_prep: set[str] = set()
@@ -175,7 +161,6 @@ def preprocess_variable(
                 task["ref_data_type"] = ref_dtype
                 task["sim_data_type"] = sim_dtype
                 is_stn_path = (ref_dtype == "stn") or (sim_dtype == "stn")
-                prep_key = (ref_source, sim_source if is_stn_path else "_grid")
 
                 # Track whether this ref ever sees stn-involved or grid-only paths
                 # for end-of-loop flat-NC restoration when both kinds coexist.
@@ -191,6 +176,7 @@ def preprocess_variable(
                         first_grid_task_per_sim.setdefault(sim_source, task)
 
                 marker_path = None
+                station_list = None
                 if is_stn_path:
                     # Invalidate before touching artifacts so an interrupted run can
                     # never leave a marker describing partially rewritten outputs.
@@ -199,78 +185,41 @@ def preprocess_variable(
 
                 processor = DatasetProcessing(info)
 
-                # Ref: dedupe by (ref_source, signature). Mixed-type configs
-                # (same ref reused across grid and stn sims) correctly run
-                # separate prep for the stn-side without skipping.
-                if prep_key not in preproc_done:
-                    logger.info(
-                        "Preprocessing ref: %s (%s) [%s]",
-                        var_name,
-                        ref_source,
-                        "stn-pair" if is_stn_path else "grid",
+                if is_stn_path:
+                    assert marker_path is not None
+                    station_list = getattr(processor, "station_list", None)
+                    previous = (
+                        station_artifact_snapshot(marker_path.parent, var_name) if station_list is not None else {}
                     )
-                    if is_stn_path:
-                        _backup_flat_ref(ref_source)
-                    processor.prepare_source("ref")
-                    preproc_done.add(prep_key)
-                    if is_stn_path:
-                        # Remember first stn dir per ref for stn×stn symlink branch below
-                        ref_stn_data_dirs.setdefault(
-                            ref_source,
-                            os.path.join(
-                                info["casedir"],
-                                "data",
-                                f"stn_{ref_source}_{sim_source}",
-                            ),
+                    preserve_flat = getattr(processor, "station_extraction_uses_yearly_files", False)
+                    for side, source, backup in (
+                        ("ref", ref_source, _backup_flat_ref),
+                        ("sim", sim_source, _backup_flat_sim),
+                    ):
+                        if not preserve_flat:
+                            backup(source)
+                        processor.prepare_source(side)
+                    if station_list is not None:
+                        ready, reason = station_artifacts_ready(
+                            marker_path.parent, var_name, station_list, previous=previous
+                        )
+                        if not ready:
+                            raise ValueError(reason)
+                else:
+                    if ref_source not in ref_flat_paths:
+                        logger.info("Preprocessing ref: %s (%s)", var_name, ref_source)
+                        processor.prepare_source("ref")
+                        ref_flat_paths[ref_source] = os.path.join(
+                            info["casedir"], "data", f"{var_name}_ref_{ref_source}_{info.get('ref_varname', '')}.nc"
                         )
                     else:
-                        ref_varname = info.get("ref_varname", "")
-                        ref_flat_paths[ref_source] = os.path.join(
-                            info["casedir"],
-                            "data",
-                            f"{var_name}_ref_{ref_source}_{ref_varname}.nc",
-                        )
-                        _backup_flat_ref(ref_source)
-                elif is_stn_path and ref_source in ref_stn_data_dirs:
-                    # stn×stn (same ref, second sim): symlink ref files from
-                    # the first stn dir to this sim's dir so we don't re-extract
-                    # ref stations. Same-ref-same-stn-different-sim case.
-                    this_data_dir = os.path.join(
-                        info["casedir"],
-                        "data",
-                        f"stn_{ref_source}_{sim_source}",
-                    )
-                    src_data_dir = ref_stn_data_dirs[ref_source]
-                    if src_data_dir and os.path.isdir(src_data_dir) and this_data_dir != src_data_dir:
-                        os.makedirs(this_data_dir, exist_ok=True)
-                        for ref_file in os.listdir(src_data_dir):
-                            if "_ref_" in ref_file and ref_file.endswith(".nc"):
-                                src = os.path.abspath(os.path.join(src_data_dir, ref_file))
-                                dst = os.path.join(this_data_dir, ref_file)
-                                if not os.path.exists(dst):
-                                    clone_or_link_ref_for_pair_fn(src, dst)
-                elif not is_stn_path:
-                    _restore_flat_ref_if_missing(ref_source)
-
-                # Pure grid simulation preprocessing is independent of the
-                # reference source and writes the same flat NC. Station-involved
-                # paths remain pair-specific because they write stn_<ref>_<sim>.
-                sim_prep_key = (sim_source, sim_source if not is_stn_path else ref_source)
-                if sim_prep_key not in sim_preproc_done:
-                    logger.info("Preprocessing sim: %s (%s)", var_name, sim_source)
-                    if sim_dtype != "stn":
-                        sim_varname = info.get("sim_varname", "")
+                        _restore_flat_ref_if_missing(ref_source)
+                    if sim_source not in sim_flat_paths:
+                        logger.info("Preprocessing sim: %s (%s)", var_name, sim_source)
+                        processor.prepare_source("sim")
                         sim_flat_paths[sim_source] = os.path.join(
-                            info["casedir"],
-                            "data",
-                            f"{var_name}_sim_{sim_source}_{sim_varname}.nc",
+                            info["casedir"], "data", f"{var_name}_sim_{sim_source}_{info.get('sim_varname', '')}.nc"
                         )
-                        if is_stn_path:
-                            _backup_flat_sim(sim_source)
-                    processor.prepare_source("sim")
-                    sim_preproc_done.add(sim_prep_key)
-                    if sim_dtype != "stn" and not is_stn_path:
-                        _backup_flat_sim(sim_source)
 
                 # Grid intersection must persist one shared timestamp axis
                 # even when the optional spatial unified mask is disabled.
@@ -305,7 +254,6 @@ def preprocess_variable(
                                 pair_ref,
                             )
                             apply_unified_mask_fn(info, var_name, ref_source, sim_source, ref_override=pair_ref)
-                            _backup_flat_ref(ref_source)
                             task["ref_file_override"] = pair_ref
                         elif time_alignment != "per_pair":
                             # intersection/strict: apply once per shared ref after all sibling sims are ready.
@@ -317,7 +265,7 @@ def preprocess_variable(
 
                 task["ref_preprocessed"] = True
                 signature = task.get("preprocess_signature")
-                if marker_path is not None and signature:
+                if marker_path is not None and signature and station_list is not None:
                     marker = {"signature": signature, "variable": var_name, "ref": ref_source, "sim": sim_source}
                     write_file_atomic(
                         marker_path,
@@ -358,13 +306,8 @@ def preprocess_variable(
                 if not defer_completion:
                     emit_gui_preprocessing_completion(task)
 
-        # End-of-loop flat-NC restoration:
-        # If a ref had any stn-involved prep AND any grid×grid task in this
-        # variable, the stn prep's extract_station_data_if_needed deleted
-        # the shared flat NC at data/<var>_ref_<ref>_<varname>.nc. The
-        # downstream grid evaluation reads that exact path and would crash
-        # with FileNotFoundError. Prefer restoring the last backed-up flat
-        # ref; fall back to re-running grid prep only if no backup is available.
+        # Restore grids consumed by a legacy station processor before applying
+        # shared masks. The standard yearly path leaves both flat files intact.
         refs_needing_restore = refs_with_stn_prep & refs_with_grid_tasks
         for ref_to_restore in sorted(refs_needing_restore):
             if _restore_flat_ref_if_missing(ref_to_restore):
@@ -398,11 +341,6 @@ def preprocess_variable(
                     ref_to_restore,
                 )
 
-        # Same restoration rule for grid simulation files. A grid sim can be
-        # paired with both grid refs and station refs in the same variable.
-        # The station-ref path extracts the grid sim to station files and
-        # consumes/deletes data/<var>_sim_<sim>_<varname>.nc, but later grid
-        # evaluation still needs the flat sim NC.
         sims_needing_restore = sims_with_stn_prep & sims_with_grid_tasks
         for sim_to_restore in sorted(sims_needing_restore):
             if _restore_flat_sim_if_missing(sim_to_restore):

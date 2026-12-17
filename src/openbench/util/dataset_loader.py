@@ -9,6 +9,7 @@ It also provides cached glob operations to avoid repeated directory scans.
 
 import glob as _glob
 import logging
+import math
 import os
 import tempfile
 import threading
@@ -275,10 +276,13 @@ def open_dataset(
     if not os.path.exists(path):
         raise FileNotFoundError(f"Dataset file not found: {path}")
 
+    if not use_chunking:
+        return _open_dataset_with_fallback(path, **kwargs)
+
     # Determine whether to use chunking based on file size
     file_size = os.path.getsize(path)
 
-    if not use_chunking or file_size < size_threshold:
+    if file_size < size_threshold:
         logging.debug(f"Loading small file directly: {path} ({file_size / 1024 / 1024:.1f} MB)")
         return _open_dataset_with_fallback(path, **kwargs)
 
@@ -288,7 +292,7 @@ def open_dataset(
     return _open_dataset_with_fallback(path, chunks=chunks, **kwargs)
 
 
-def _merged_native_time_chunks(ds: xr.Dataset) -> Dict[str, int]:
+def _merged_native_time_chunks(ds: xr.Dataset, *, max_bytes: Optional[int] = None) -> Dict[str, int]:
     """Merge small native time chunks into larger Dask blocks.
 
     Reference files are commonly stored one time step per chunk (ERA5-Land,
@@ -297,7 +301,8 @@ def _merged_native_time_chunks(ds: xr.Dataset) -> Dict[str, int]:
     multiples of the native time chunk and every other dimension keeps its
     native size, so each stored chunk is still decompressed exactly once.
     Returns ``{}`` (plain native chunks) when the layout is ambiguous or
-    already coarse enough.
+    already coarse enough. Callers setting a smaller byte limit should use
+    automatic chunking if the native layout cannot fit.
     """
     time_dims = [dim for dim in ds.dims if str(dim).lower() in ("time", "t")]
     if len(time_dims) != 1:
@@ -325,10 +330,22 @@ def _merged_native_time_chunks(ds: xr.Dataset) -> Dict[str, int]:
     native_time = native.get(time_dim)
     if not native_time or step_bytes <= 0:
         return {}
-    factor = NATIVE_TIME_CHUNK_TARGET_BYTES // (step_bytes * native_time)
+    limit = NATIVE_TIME_CHUNK_TARGET_BYTES
+    if max_bytes is not None:
+        limit = min(limit, max_bytes)
+    factor = limit // (step_bytes * native_time)
     if factor <= 1:
         return {}
     native[time_dim] = min(int(ds.sizes[time_dim]), native_time * int(factor))
+    if max_bytes is not None:
+        # Dataset.chunk also chunks auxiliary coordinates. Dimension indexes
+        # stay in memory and do not form Dask blocks.
+        for var in ds.variables.values():
+            if isinstance(var, xr.IndexVariable):
+                continue
+            block_items = math.prod(native.get(dim, size) for dim, size in var.sizes.items())
+            if block_items * var.dtype.itemsize > limit:
+                return {}
     return native
 
 

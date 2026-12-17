@@ -7,7 +7,7 @@ import logging
 import os
 import sys
 import time
-from typing import List
+from typing import Callable, List
 
 import xarray as xr
 from joblib import Parallel, delayed
@@ -215,7 +215,10 @@ class YearlyPreprocessingMixin:
         suffix: str,
         prefix: str,
         datasource: str,
-    ) -> None:
+        *,
+        prepare_remap: Callable | None = None,
+        regrid_workers: int = 1,
+    ) -> int | None:
         total_start = time.perf_counter()
         # Use fallback-aware file search (supports prefix_fallback for CaMa etc.)
         found_files = self._find_data_files(dirx, prefix, syear, suffix, datasource, varname=varname)
@@ -251,13 +254,18 @@ class YearlyPreprocessingMixin:
                 if source_rank is not None and target_rank is not None and source_rank < target_rank:
                     ds = self._resample_to_compare_resolution(ds, f"{datasource} yearly grid data")
             resample_seconds = time.perf_counter() - resample_start
-            write_start = time.perf_counter()
-            _write_netcdf_atomic(
-                ds,
-                os.path.join(casedir, "scratch", f"{datasource}_{prefix or ''}{syear}{suffix or ''}.nc"),
-                compression=None,
-            )
-            write_seconds = time.perf_counter() - write_start
+            finish = prepare_remap(ds, datasource, syear, regrid_workers) if prepare_remap else None
+            if finish is not None:
+                read_seconds = time.perf_counter() - total_start - resample_seconds
+                write_seconds = 0.0
+            else:
+                write_start = time.perf_counter()
+                _write_netcdf_atomic(
+                    ds,
+                    os.path.join(casedir, "scratch", f"{datasource}_{prefix or ''}{syear}{suffix or ''}.nc"),
+                    compression=None,
+                )
+                write_seconds = time.perf_counter() - write_start
             if getattr(self, f"{datasource}_data_type", "grid") != "stn":
                 try:
                     target = self.create_target_grid()
@@ -268,7 +276,7 @@ class YearlyPreprocessingMixin:
                     "[REGRID_PERF] source=%s year=%d stage=preprocess backend=%s "
                     "read=%.3fs crop=0.000s resample=%.3fs regrid=0.000s write=%.3fs total=%.3fs "
                     "source_grid=%dx%d target_grid=%dx%d time=%d num_cores=%d "
-                    "regrid_workers=0 same_grid_bypass=false weight_cache=n/a",
+                    "regrid_workers=0 same_grid_bypass=false weight_cache=n/a in_memory=%s",
                     datasource,
                     syear,
                     str(getattr(self, "regrid_backend", "openbench_conservative")),
@@ -282,10 +290,15 @@ class YearlyPreprocessingMixin:
                     target_shape[1],
                     int(ds.sizes.get("time", 0)),
                     int(getattr(self, "num_cores", 1)),
+                    finish is not None,
                 )
+            if finish is not None:
+                finish()
+                return syear
         finally:
             if source_ds is not None:
                 try:
                     source_ds.close()
                 except Exception:
                     pass
+        return None

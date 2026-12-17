@@ -9469,6 +9469,8 @@ def test_station_resume_preflight_rejects_artifacts_from_other_config(tmp_path, 
 def test_station_preprocessing_replaces_completion_marker_only_after_success(tmp_path, monkeypatch):
     import json
 
+    import pandas as pd
+
     import openbench.data.processing as processing
     import openbench.runner.local as local_runner
 
@@ -9485,12 +9487,13 @@ def test_station_preprocessing_replaces_completion_marker_only_after_success(tmp
 
     class Processor:
         def __init__(self, _info):
-            pass
+            self.station_list = pd.DataFrame([{"ID": "001", "use_syear": 2000, "use_eyear": 2001}])
 
         def prepare_source(self, datasource):
             seen_marker_during_prep.append(marker.exists())
             if fail:
                 raise ValueError("interrupted")
+            (marker.parent / f"Runoff_{datasource}_001_2000_2001.nc").write_bytes(b"prepared")
 
     monkeypatch.setattr(processing, "DatasetProcessing", Processor)
 

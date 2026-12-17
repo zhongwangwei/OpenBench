@@ -43,18 +43,6 @@ except ImportError:
     delayed = None
 
 try:
-    import dask
-    from dask import delayed as dask_delayed
-    from dask.distributed import Client
-    from dask.distributed import as_completed as dask_as_completed
-
-    _HAS_DASK = True
-except ImportError:
-    _HAS_DASK = False
-    dask = None
-    Client = None
-
-try:
     from openbench.util.exceptions import ParallelProcessingError, error_handler
     from openbench.util.logging_system import (  # noqa: F401  feature detection
         get_logging_manager,
@@ -235,18 +223,16 @@ class ParallelEngine:
     def _select_backend(self, backend: str) -> str:
         """Select appropriate backend based on availability."""
         if backend == "auto":
-            # Prefer joblib over dask due to compatibility issues
-            if _HAS_JOBLIB:
-                return "joblib"
-            elif _HAS_DASK:
-                return "dask"
-            else:
-                return "concurrent"
+            backend = "joblib" if _HAS_JOBLIB else "dask"
 
-        # Validate requested backend
-        if backend == "dask" and not _HAS_DASK:
-            logging.warning("Dask not available, falling back to joblib")
-            return "joblib" if _HAS_JOBLIB else "concurrent"
+        if backend == "dask":
+            # Local station workers never need a distributed client.
+            try:
+                from dask.distributed import Client  # noqa: F401
+            except ImportError:
+                fallback = "joblib" if _HAS_JOBLIB else "concurrent"
+                logging.warning("Dask not available, falling back to %s", fallback)
+                return fallback
 
         if backend == "joblib" and not _HAS_JOBLIB:
             logging.warning("Joblib not available, falling back to concurrent")
@@ -257,7 +243,8 @@ class ParallelEngine:
     def _initialize_backend(self):
         """Initialize the selected backend."""
         if self.backend == "dask":
-            # Initialize Dask client
+            from dask.distributed import Client
+
             self.dask_client = Client(
                 n_workers=self.max_workers or self.resource_monitor.get_optimal_workers(),
                 threads_per_worker=1,
@@ -321,6 +308,9 @@ class ParallelEngine:
 
     def _map_dask(self, func: Callable, items: List[Any], n_workers: int, task_name: str) -> List[Any]:
         """Map using Dask backend."""
+        from dask import delayed as dask_delayed
+        from dask.distributed import as_completed as dask_as_completed
+
         # Create delayed tasks
         tasks = [dask_delayed(func)(item) for item in items]
 

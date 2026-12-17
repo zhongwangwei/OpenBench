@@ -491,6 +491,26 @@ def align_station_times(
     s: xr.DataArray, o: xr.DataArray, station_id, compare_tim_res=""
 ) -> tuple[xr.DataArray, xr.DataArray]:
     """Align station series exactly first; normalize only as a fallback."""
+
+    def already_aligned(left, right):
+        a, b = left.indexes.get("time"), right.indexes.get("time")
+        # Equal indexes need no selection or sorting only if every label
+        # can be selected exactly once and the order is already canonical.
+        return (
+            type(a) is pd.DatetimeIndex
+            and type(b) is pd.DatetimeIndex
+            and a.tz is None
+            and a.dtype == b.dtype
+            and len(a) > 0
+            and not a.hasnans
+            and a.is_monotonic_increasing
+            and a.is_unique
+            and a.equals(b)
+        )
+
+    if already_aligned(s, o):
+        return s, o
+
     # Keep CF calendars intact; pandas cannot represent e.g. 360-day dates.
     common_times = np.intersect1d(s["time"].values, o["time"].values)
     if common_times.size:
@@ -498,6 +518,9 @@ def align_station_times(
 
     s_norm = normalize_station_time(s, compare_tim_res)
     o_norm = normalize_station_time(o, compare_tim_res)
+    if already_aligned(s_norm, o_norm):
+        return s_norm, o_norm
+
     common_times = np.intersect1d(s_norm["time"].values, o_norm["time"].values)
     if common_times.size:
         crowded = [

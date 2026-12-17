@@ -39,6 +39,23 @@ class scores:
     @staticmethod
     def _monthly_anomaly_rms(data):
         """Accumulate anomalies a month at a time, including months with no samples."""
+        if data.dims == ("time",) and data.size and data.chunks is None and data.dtype.kind == "f":
+            # Per-station groupby.map builds up to 12 xarray reductions for
+            # each short series. Keep xarray's calendar and month ordering,
+            # and reduce only the underlying one-dimensional samples here.
+            values = data.values
+            sums = []
+            for indices in data.groupby("time.month").groups.values():
+                group = values[indices]
+                valid = group[~np.isnan(group)]
+                if not valid.size or valid.max() == valid.min():
+                    sums.append(0.0)
+                    continue
+                mean = np.nanmean(group, dtype=np.float64)
+                residual = np.subtract(group, mean, dtype=np.float64)
+                sums.append(np.nansum(residual**2))
+            total = data.count("time")
+            return np.sqrt(np.sum(sums) / total.where(total > 0))
 
         def squared_anomalies(group):
             mean = group.mean("time", dtype=np.float64)

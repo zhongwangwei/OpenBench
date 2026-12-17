@@ -89,9 +89,14 @@ class TimeIntegrityWorkflowMixin:
                 return ds
             elif time_unit.lower() in ["d", "day", "1d", "1day"]:
                 # Normalize to daily resolution (set to 12:00), and fill missing days by reindexing.
-                day_noon = pd.to_datetime(pd.Series(time_index).dt.strftime("%Y-%m-%dT12:00:00"))
+                noon = pd.Timedelta(hours=12)
+                day_noon = time_index + noon
                 try:
-                    ds["time"] = pd.to_datetime(ds["time"].dt.floor("D").dt.strftime("%Y-%m-%dT12:00:00"))
+                    dates = ds.indexes.get("time")
+                    if isinstance(dates, pd.DatetimeIndex) and dates.tz is None:
+                        ds["time"] = (dates.normalize() + noon).astype(day_noon.dtype)
+                    else:
+                        ds["time"] = pd.to_datetime(ds["time"].dt.floor("D").dt.strftime("%Y-%m-%dT12:00:00"))
                 except (ValueError, AttributeError, TypeError):
                     try:
                         ds["time"] = pd.to_datetime(ds["time"].values)

@@ -357,11 +357,15 @@ class OverlayAudit:
         return sum(len(c.duplicates) for c in self.catalogs)
 
 
-def _load_yaml(path: Path) -> dict:
+def _load_yaml(path: Path, *, bundled: bool = False) -> dict:
     try:
         if not path.exists():
             return {}
-        with open(path, encoding="utf-8-sig") as f:
+        with path.open("r", encoding="utf-8-sig") as f:
+            if bundled:
+                from openbench.data.registry.manager import _CATALOG_LOADER
+
+                return yaml.load(f, Loader=_CATALOG_LOADER) or {}
             return yaml.safe_load(f) or {}
     except Exception as e:  # pragma: no cover - corrupted file is surfaced elsewhere
         logger.debug("overlay_audit: could not read %s: %s", path, e)
@@ -421,9 +425,9 @@ def _audit_entry(label: str, bundled_ci: dict, name: str, data: dict, path: Opti
 
 
 def _audit_catalog(label: str, bundled_path: Path, overlay_path: Path) -> CatalogAudit:
-    bundled = _load_yaml(bundled_path)
     overlay, error = _read_overlay(overlay_path)
-    bundled_ci = _bundled_lookup(bundled)
+    separate = _per_file_entries(overlay_path.parent, label)
+    bundled_ci = _bundled_lookup(_load_yaml(bundled_path, bundled=True)) if overlay or separate else {}
     duplicates = _duplicate_names(overlay)
     entries: list[EntryAudit] = []
     for name, data in overlay.items():
@@ -434,10 +438,7 @@ def _audit_catalog(label: str, bundled_path: Path, overlay_path: Path) -> Catalo
             entries.append(EntryAudit(name=name, kind=DUPLICATE, minimal=copy.deepcopy(data)))
             continue
         entries.append(_audit_entry(label, bundled_ci, name, data))
-    per_file = [
-        _audit_entry(label, bundled_ci, name, data, path)
-        for name, data, path in _per_file_entries(overlay_path.parent, label)
-    ]
+    per_file = [_audit_entry(label, bundled_ci, name, data, path) for name, data, path in separate]
     return CatalogAudit(
         label=label,
         overlay_path=overlay_path,
@@ -779,7 +780,9 @@ def _bundled_catalog(kind: str) -> dict:
     """Parsed bundled catalog (read-only: package files do not change at runtime)."""
     from openbench.data.registry.manager import REGISTRY_DIR
 
-    return _load_yaml(REGISTRY_DIR / ("model_catalog.yaml" if kind == "models" else "reference_catalog.yaml"))
+    return _load_yaml(
+        REGISTRY_DIR / ("model_catalog.yaml" if kind == "models" else "reference_catalog.yaml"), bundled=True
+    )
 
 
 def sparsify_overlay_catalog(kind: str, catalog: dict) -> dict:
@@ -826,7 +829,8 @@ def _sync_catalog(label: str, bundled_path: Path, overlay_path: Path) -> SyncRes
 
     result = SyncResult(label=label, overlay_path=overlay_path)
     overlay = _safe_load_catalog(overlay_path)
-    bundled_ci = _bundled_lookup(_load_yaml(bundled_path))
+    if not overlay:
+        return result
     duplicates = _duplicate_names(overlay)
     # A matching seed hash is direct provenance: the user never edited this
     # copy. Inspect it before compaction changes the file's hash.
@@ -838,6 +842,7 @@ def _sync_catalog(label: str, bundled_path: Path, overlay_path: Path) -> SyncRes
         and seed.get("kind") != "empty-overlay"
         and seed.get("sha256") == hashlib.sha256(overlay_path.read_bytes()).hexdigest()
     )
+    bundled_ci = {} if untouched_seed else _bundled_lookup(_load_yaml(bundled_path, bundled=True))
     synced: dict = {}
     for name, entry in () if untouched_seed else overlay.items():
         match = bundled_ci.get(normalize_name(name))

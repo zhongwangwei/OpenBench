@@ -13,6 +13,7 @@ logger = logging.getLogger(__name__)
 
 NetcdfWriter = Callable[..., None]
 SimMaskSource = str | tuple[str, str]
+_MASK_CACHE_BYTES = 32 * 1024**2
 
 
 def _mask_sources(sim_source: SimMaskSource | Sequence[SimMaskSource], default_varname: str) -> list[tuple[str, str]]:
@@ -42,6 +43,23 @@ def _check_time_alignment(var_name: str, reference, simulation, time_alignment: 
             raise ValueError(message)
         logger.warning("%s, using overlapping timestamps", message)
     return same_values
+
+
+def _mask_intersection(reference, finite, var_name):
+    """Reuse a bounded boolean mask for both time selection and output."""
+    if "time" in finite.dims:
+        # Computing just the validity flags keeps the source fields lazy.
+        if finite.chunks is not None and finite.nbytes <= _MASK_CACHE_BYTES:
+            finite = finite.copy(data=finite.data.compute())
+        spatial = [dim for dim in finite.dims if dim != "time"]
+        valid = finite.any(dim=spatial) if spatial else finite
+        keep = valid.values
+        if not keep.any():
+            raise ValueError(f"Unified mask: no overlapping finite timestamps for {var_name}")
+        if not keep.all():
+            reference = reference.isel(time=keep)
+            finite = finite.isel(time=keep)
+    return reference.where(finite)
 
 
 def apply_unified_mask(
@@ -115,27 +133,15 @@ def apply_unified_mask(
                             raise ValueError(f"Unified mask: no overlapping timestamps for {var_name}")
 
                     finite_pairs = np.isfinite(s_aligned) & np.isfinite(o_aligned) if apply_spatial_mask else None
-                    if finite_pairs is not None and time_alignment == "intersection" and "time" in finite_pairs.dims:
-                        non_time_dims = [dim for dim in finite_pairs.dims if dim != "time"]
-                        valid_times = finite_pairs.any(dim=non_time_dims) if non_time_dims else finite_pairs
-                        if hasattr(valid_times, "compute"):
-                            valid_times = valid_times.compute()
-                        if not bool(valid_times.any().item()):
-                            raise ValueError(f"Unified mask: no overlapping finite timestamps for {var_name}")
-                        o_aligned = o_aligned.where(valid_times, drop=True)
-                        s_aligned = s_aligned.where(valid_times, drop=True)
-                        finite_pairs = np.isfinite(s_aligned) & np.isfinite(o_aligned)
-
-                    invalid_overlap = ~finite_pairs if finite_pairs is not None else None
-                    if time_alignment == "intersection":
-                        o = o_aligned.where(~invalid_overlap) if invalid_overlap is not None else o_aligned
+                    if finite_pairs is None:
+                        o = o_aligned if time_alignment == "intersection" else o
+                    elif time_alignment == "intersection":
+                        o = _mask_intersection(o_aligned, finite_pairs, var_name)
                     elif same_values:
-                        o = o.where(~invalid_overlap) if invalid_overlap is not None else o
+                        o = o.where(finite_pairs)
                     else:
-                        invalid_full = (
-                            invalid_overlap.reindex_like(o, fill_value=False) if invalid_overlap is not None else None
-                        )
-                        o = o.where(~invalid_full) if invalid_full is not None else o
+                        invalid_full = (~finite_pairs).reindex_like(o, fill_value=False)
+                        o = o.where(~invalid_full)
             else:
                 aligned_ref = ref_data
                 global_finite = None
@@ -175,16 +181,10 @@ def apply_unified_mask(
                 if apply_spatial_mask:
                     assert global_finite is not None
                     global_finite = global_finite & np.isfinite(aligned_ref)
-                    if time_alignment == "intersection" and "time" in global_finite.dims:
-                        non_time_dims = [dim for dim in global_finite.dims if dim != "time"]
-                        valid_times = global_finite.any(dim=non_time_dims) if non_time_dims else global_finite
-                        if hasattr(valid_times, "compute"):
-                            valid_times = valid_times.compute()
-                        if not bool(valid_times.any().item()):
-                            raise ValueError(f"Unified mask: no overlapping finite timestamps for {var_name}")
-                        global_finite = global_finite.where(valid_times, drop=True)
-                        aligned_ref = aligned_ref.where(valid_times, drop=True)
-                    o = aligned_ref.where(global_finite)
+                    if time_alignment == "intersection":
+                        o = _mask_intersection(aligned_ref, global_finite, var_name)
+                    else:
+                        o = aligned_ref.where(global_finite)
                 else:
                     o = aligned_ref
 
