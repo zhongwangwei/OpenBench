@@ -69,6 +69,7 @@ test_lu_stn.yaml
 openbench_full_options.yaml
 outputs/
 openbench_init_*.yaml
+openbench_sim_scan_report_*.yaml
 /test_*.yaml
 
 docs/superpowers/

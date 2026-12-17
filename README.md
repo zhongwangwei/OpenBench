@@ -72,10 +72,10 @@ file changes. OpenBench turns that into one declarative config:
 
 - **Unified configuration** — a single `openbench.yaml` replaces the 4–6 file
   setup of earlier versions, with `_defaults` merging and `!include` splitting.
-- **Reference data registry** — **101** built-in reference datasets (grid and
-  station) you can list, inspect, scan, and register.
-- **Model profiles** — **28** built-in profiles (CoLM2024, CLM5, ECLand, LM4, NoahMP5,
-  JULES7, VIC5, ERA5-Land, GLDAS2, MATSIRO, CaMa-Flood, WRF, …) supplying
+- **Reference data registry** — **191** built-in reference datasets
+  (115 gridded and 76 station datasets). You can list, inspect, scan, and register data sources.
+- **Model profiles** — **27** built-in profiles (CoLM2024, CLM5, ECLand, LM4, NoahMP5,
+  JULES7, VIC5, ERA5-Land, GLDAS2, MATSIRO, CaMaFlood, WRF, …) supplying
   variable name mappings and unit conversions automatically.
 - **Rich science suite** — 25+ point-wise metrics, 8 normalized skill scores, and
   17 statistical analysis modules.
@@ -268,7 +268,11 @@ headers and simulation time coordinates. For multi-file Year and Single
 calculations, the deep check and evaluation compare the timestamps of
 required inputs within the requested years. Files can split the same
 dates differently. Static fields can be shared across all dates. The
-quick check only compares the sampled time ranges.
+quick check only compares the sampled time ranges. It warns if files
+use incompatible calendars or mix decoded dates with raw time values.
+Deep checks and evaluation reject those combinations before merging.
+CF timestamps can use different units or origins when they describe
+the same dates. Raw offsets must use matching units.
 
 Deep checks read pinned and OpenBench-managed Zenodo files to verify
 SHA-256 checksums. Large files can take time to verify. Deep checks also
@@ -671,7 +675,7 @@ Per-class results appear under
 ## Reference Data Management
 
 ```bash
-# Browse all 101 reference datasets
+# Browse built-in and locally registered reference datasets
 openbench ref list
 
 # Inspect a single dataset (a base name resolves to its resolution family)
@@ -685,14 +689,16 @@ Example `openbench ref list` output:
 
 ```
 Name                           Category     Type   Res      Years          Variables
-────────────────────────────────────────────────────────────────────────────────────
+────────────────────────────────────────────────────────────────────────────────────────────────────
 AH4GUC_LowRes                  Urban        grid   0.5°     2010-2010      1
-CERES_EBAF_Ed4.2_LowRes        Energy       grid   1.0°     ...            7
-CLARA_3_LowRes                 Energy       grid   0.25°     1979-2024      8
-CN05.1_MidRes                  Meteorology  grid   0.25°    1961-2021      2
-Caravan_Daily                  Water        stn    stn      1950-2023      1
-...                            ...          ...    ...      ...            ...
-Total: 101 datasets
+BRSC_Monthly                   Water        stn    stn      2000-2020      1
+Beck_2017_Daily                Water        stn    stn      1990-2025      1
+CAMELSH_Hourly                 Water        stn    stn      1980-2024      1
+CARE_LowRes                    Energy       grid   0.25°    2000-2020      1
+CARE_MidRes                    Energy       grid   0.25°    2000-2020      1
+CERES_EBAF_Ed4.2_LowRes        Energy       grid   1.0°     ?              7
+...
+Total: 191 datasets
 ```
 
 Many datasets come in multiple resolutions (`_LowRes`, `_MidRes`); a base name
@@ -1399,7 +1405,7 @@ OpenBench processing and any further changes.
 ## Model Profiles
 
 ```bash
-openbench model list            # list built-in profiles
+openbench model list            # list built-in and locally registered profiles
 openbench model show CoLM2024   # variable mappings for a profile
 ```
 
@@ -1407,14 +1413,16 @@ Example `openbench model list` output:
 
 ```
 Name                 Type   Res      Variables Complete
-────────────────────────────────────────────────────────────
-CoLM2024             grid   0.5°     52        ✓
-CLM5                 grid   1.25°    69        ⚠ 16
-ERA5-Land            grid   0.1°     12        ✓
-GLDAS                grid   0.25°    11        ✓
-NoahMP5              grid   ...      70        ⚠ 34
+────────────────────────────────────────────────────────────────────
+BCC_AVIM             grid   ?        69        ⚠ 40
+CABLE                grid   ?        38        ✓
+CLM5                 grid   1.25°    75        ⚠ 14
+CaMa                 grid   0.25°    9         ✓
+CaMaFlood            grid   ?        9         ✓
+CoLM                 grid   0.5°     73        ✓
+CoLM2024             grid   0.5°     73        ✓
 ...
-Total: 28 model profiles
+Total: 27 model profiles
 ```
 
 When `simulation.<name>.model` matches a known profile, variable file-name
