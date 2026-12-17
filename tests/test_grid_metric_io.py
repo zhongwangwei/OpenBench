@@ -10,6 +10,39 @@ import xarray as xr
 from openbench.core import evaluation
 
 
+@pytest.mark.parametrize("keep_attrs", [True, False])
+@pytest.mark.parametrize("lazy", [True, False])
+def test_grid_output_units_do_not_depend_on_xarray_attribute_defaults(tmp_path, keep_attrs, lazy):
+    ev = evaluation.Evaluation_grid.__new__(evaluation.Evaluation_grid)
+    ev.item, ev.ref_source, ev.sim_source = "Latent_Heat", "Ref", "Sim"
+    ev.casedir, ev.output_manager = str(tmp_path), None
+    ev.metrics = ["bias", "RMSE", "correlation"]
+    ref = xr.DataArray(
+        np.arange(12.0).reshape(3, 2, 2),
+        coords={"time": pd.date_range("2001", periods=3), "lat": [1, 2], "lon": [3, 4]},
+        dims=("time", "lat", "lon"),
+    )
+    ref.lat.attrs["units"] = "degrees_north"
+    ref.lon.attrs["units"] = "degrees_east"
+    sim = (ref + 1).assign_attrs(units="W m-2", long_name="latent heat flux")
+    if lazy:
+        ref, sim = ref.chunk(time=1), sim.chunk(time=1)
+    with xr.set_options(keep_attrs=keep_attrs):
+        if lazy:
+            ev._process_chunked_metrics(sim, ref, {}, 2)
+        else:
+            ev._process_metrics_in_order(sim, ref)
+    for metric, units in [("bias", "W m-2"), ("RMSE", "W m-2"), ("correlation", "1")]:
+        with xr.open_dataset(next((tmp_path / "metrics").glob(f"*_{metric}.nc"))) as result:
+            assert result[metric].attrs["units"] == units
+            assert result[metric].attrs.get("long_name") != "latent heat flux"
+            assert result.lat.attrs["units"] == "degrees_north"
+            assert result.lon.attrs["units"] == "degrees_east"
+            np.testing.assert_allclose(result[metric], 1.0)
+    assert sim.attrs == {"units": "W m-2", "long_name": "latent heat flux"}
+    assert not ref.attrs
+
+
 def test_lazy_grid_metrics_share_reads_and_write_after_computing(monkeypatch, tmp_path, caplog):
     reads = []
     saved = {}

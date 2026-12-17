@@ -79,6 +79,7 @@ def _grid_case(tmp_path):
 
 def test_grid_integration_preserves_score_and_only_requested_diagnostics(tmp_path):
     evaluator, sim, ref = _grid_case(tmp_path)
+    sim.attrs = ref.attrs = {"units": "m3 s-1", "long_name": "discharge"}
     evaluator.process_score("nBiasScore", sim, ref)
     assert not (tmp_path / "diagnostics").exists()
     components = scores()._overall_nonspatial_components(sim, ref)
@@ -88,6 +89,11 @@ def test_grid_integration_preserves_score_and_only_requested_diagnostics(tmp_pat
     evaluator.process_score("Overall_Score", sim, ref)
     with xr.open_dataset(next((tmp_path / "scores").glob("*Overall_Score.nc"))) as ds:
         np.testing.assert_array_equal(ds.Overall_Score, before)
+        assert ds.Overall_Score.attrs["units"] == "1"
+    with xr.open_dataset(next((tmp_path / "diagnostics").rglob("component_validity.nc"))) as ds:
+        for field in ds.data_vars.values():
+            assert field.attrs["units"] == "1"
+            assert field.attrs.get("long_name") != "discharge"
     assert list((tmp_path / "diagnostics").rglob("summary.json"))
 
 

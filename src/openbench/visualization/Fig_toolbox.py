@@ -6,101 +6,25 @@ from openbench.visualization import cmaps
 import matplotlib
 import numpy as np
 from matplotlib import colors
-from openbench.core.registry import IMPLEMENTED_SCORE_NAMES
+from openbench.core.registry import IMPLEMENTED_SCORE_NAMES, result_unit_kind
 
 logger = logging.getLogger(__name__)
 
 
 def process_unit(ref_unit, sim_unit, metric):
-    all_metrics_units = {
-        "percent_bias": "%",  # Percent Bias
-        "absolute_percent_bias": "%",  # Absolute Percent Bias
-        "bias": "Same as input data",  # Bias
-        "mean_absolute_error": "Same as input data",  # Mean Absolute Error
-        "RMSE": "Same as input data",  # Root Mean Squared Error
-        "MSE": "Square of input data unit",  # Mean Squared Error
-        "ubRMSE": "Same as input data",  # Unbiased Root Mean Squared Error
-        "CRMSD": "Same as input data",  # Centered Root Mean Square Difference
-        "NRMSE": "Unitless",  # Normalized Root Mean Square Error
-        "NMAE": "Unitless",  # Normalized Mean Absolute Error
-        "RSR": "Unitless",  # RMSE-observation standard deviation ratio
-        "RSS": "Square of input data unit",  # Residual sum of squares
-        "L": "Unitless",  # Likelihood
-        "correlation": "Unitless",  # correlation coefficient
-        "correlation_R2": "Unitless",  # correlation coefficient R2
-        "NSE": "Unitless",  # Nash Sutcliffe efficiency coefficient
-        "LNSE": "Unitless",  # natural logarithm of NSE coefficient
-        "KGE": "Unitless",  # Kling-Gupta Efficiency
-        "KGESS": "Unitless",  # Normalized Kling-Gupta Efficiency
-        "kappa_coeff": "Unitless",  # Kappa coefficient
-        "rv": "Unitless",  # Relative variability (amplitude ratio)
-        "ubNSE": "Unitless",  # Unbiased Nash Sutcliffe efficiency coefficient
-        "ubKGE": "Unitless",  # Unbiased Kling-Gupta Efficiency
-        "ubcorrelation": "Unitless",  # Unbiased correlation
-        "ubcorrelation_R2": "Unitless",  # correlation coefficient R2
-        "pc_max": "%",  # the bias of the maximum value
-        "pc_min": "%",  # the bias of the minimum value
-        "pc_ampli": "%",  # the bias of the amplitude value
-        "rSD": "Unitless",  # Ratio of standard deviations
-        "Q95_Bias": "%",
-        "Q99_Bias": "%",
-        "PeakTimingError": "days",
-        "PeakTimingMatchRate": "Unitless",
-        "Inundation_CSI": "Unitless",
-        "PBIAS_HF": "%",  # Percent bias of flows ≥ Q98 (Yilmaz et al., 2008)
-        "PBIAS_LF": "%",  # Percent bias of flows ≤ Q30(Yilmaz et al., 2008)
-        "SMPI": "Unitless",  # https://docs.esmvaltool.org/en/latest/recipes/recipe_smpi.html
-        "ggof": "Unitless",  # Graphical Goodness of Fit
-        "gof": "Unitless",  # Numerical Goodness-of-fit measures
-        "KGEkm": "Unitless",  # Kling-Gupta Efficiency with knowable-moments
-        "KGElf": "Unitless",  # Kling-Gupta Efficiency for low values
-        "KGEln": "Unitless",  # Kling-Gupta Efficiency with log ratios
-        "KGEnp": "Unitless",  # Non-parametric version of the Kling-Gupta Efficiency
-        "md": "Unitless",  # Modified Index of Agreement
-        "mNSE": "Unitless",  # Modified Nash-Sutcliffe efficiency
-        "mKGE": "Unitless",  # Modified Kling-Gupta efficiency
-        "pbiasfdc": "%",  # Percent Bias in the Slope of the Midsegment of the Flow Duration Curve
-        "pfactor": "%",  # the percent of observations that are within the given uncertainty bounds.
-        "rd": "Unitless",  # Relative Index of Agreement
-        "MIA": "Unitless",  # Modified Index of Agreement
-        "RIA": "Unitless",  # Relative Index of Agreement
-        "rfactor": "Unitless",
-        # the average width of the given uncertainty bounds divided by the standard deviation of the observations.
-        "rNSE": "Unitless",  # Relative Nash-Sutcliffe efficiency
-        "rSpearman": "Unitless",  # Spearman's rank correlation coefficient
-        "rsr": "Unitless",  # Legacy spelling for RSR
-        "sKGE": "Unitless",  # Split Kling-Gupta Efficiency
-        "ssq": "Square of input data unit",  # Legacy spelling for RSS
-        "valindex": "Unitless",  # Valid Indexes
-        "ve": "Unitless",  # Volumetric Efficiency
-        "wNSE": "Unitless",  # Weighted Nash-Sutcliffe efficiency
-        "wsNSE": "Unitless",  # Weighted seasonal Nash-Sutcliffe Efficiency
-        "index_agreement": "Unitless",  # Index of agreement
-        "MFM": "Unitless",  # Model Fidelity Metric
-        "MFM_omega": "Unitless",  # MFM phase component
-        "MFM_varphi": "Unitless",  # MFM variability component
-        "MFM_eta": "Unitless",  # MFM distribution component
-        "APFB": "Unitless",  # Annual Peak Flow Bias (fraction of the observed peak)
-        "br2": "Unitless",  # R2 weighted by the regression slope
-        "cp": "Unitless",  # Coefficient of Persistence
-        "dr": "Unitless",  # Refined Index of Agreement
-    }
-
-    unit = all_metrics_units.get(metric)
-    if unit is None:
-        unit = {key.lower(): value for key, value in all_metrics_units.items()}.get(str(metric).lower())
+    unit = result_unit_kind(metric)
     if unit is None:
         logger.warning("Unknown metric unit for %s; treating as unitless for plotting", metric)
-        unit = "Unitless"
-    if unit == "Unitless":
+        return "(-)"
+    if unit == "1":
         return "(-)"
     elif unit == "%":
         return "(%)"
-    elif unit == "days":
+    elif unit == "d":
         return "(days)"
-    elif unit == "Same as input data":
+    elif unit == "input":
         return f"({ref_unit})"
-    elif unit == "Square of input data unit":
+    elif unit == "squared":
         return rf"($({ref_unit})^{{2}}$)"
     else:
         logger.warning("Warning: Missing metric unit!")

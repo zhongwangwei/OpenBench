@@ -73,7 +73,7 @@ from openbench.core._hydrology_extreme_metrics import (
     validate_time_pair,
 )
 from openbench.core.metrics import metrics
-from openbench.core.registry import metrics_for_variable
+from openbench.core.registry import metrics_for_variable, result_unit_kind
 from openbench.core.scores import scores
 
 
@@ -191,7 +191,7 @@ def _station_scalar_value(value, *, label: str, station_id: object) -> float:
     return float(array.reshape(-1)[0])
 
 
-def _grid_output_array(value, template: xr.DataArray, name: str) -> xr.DataArray:
+def _grid_output_array(value, template: xr.DataArray, name: str, *, sim=None) -> xr.DataArray:
     """Return a named grid output without squeezing singleton lat/lon axes."""
     if isinstance(value, xr.DataArray):
         da = value.rename(name)
@@ -211,6 +211,19 @@ def _grid_output_array(value, template: xr.DataArray, name: str) -> xr.DataArray
         da = da.squeeze(squeeze_dims, drop=True)
     if "lat" in da.dims and "lon" in da.dims:
         da = da.transpose("lat", "lon", ...)
+    # xarray reductions may drop the units or copy the original physical
+    # variable's attributes onto an unrelated statistic, depending on version.
+    unit = result_unit_kind(name)
+    if unit is not None:
+        da.attrs = {"long_name": name}
+        if unit in {"input", "squared"}:
+            source = template.attrs.get("units") or (sim.attrs.get("units") if sim is not None else None)
+            unit = f"({source})^2" if source and unit == "squared" else source
+        if unit:
+            da.attrs["units"] = unit
+    for axis in ("lat", "lon"):
+        if axis in da.coords and axis in template.coords and template[axis].attrs:
+            da[axis].attrs = template[axis].attrs.copy()
     return da
 
 
@@ -371,7 +384,7 @@ class Evaluation_grid(_TaskMetrics):
 
     def process_metric(self, metric, s, o, vkey=""):
         pb = getattr(self, metric)(s, o)
-        self._save_metric_array(metric, _grid_output_array(pb, o, metric), vkey)
+        self._save_metric_array(metric, _grid_output_array(pb, o, metric, sim=s), vkey)
         if metric == "Inundation_CSI":
             self._save_inundation_spatial_csi(s, o, vkey)
 
@@ -397,7 +410,7 @@ class Evaluation_grid(_TaskMetrics):
                 if name in shared:
                     fields[name] = shared[name]
                 elif hasattr(self, name):
-                    fields[name] = _grid_output_array(getattr(self, name)(s, o), o, name)
+                    fields[name] = _grid_output_array(getattr(self, name)(s, o), o, name, sim=s)
             # Separate threaded reductions from serialized NetCDF writes. Writing
             # from a metric worker can otherwise block another worker's HDF5 read.
             (ready,) = dask.compute(fields, num_workers=workers)

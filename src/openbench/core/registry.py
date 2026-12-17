@@ -53,6 +53,54 @@ IMPLEMENTED_SCORE_NAMES = tuple(_public_callable_names(scores, exclude=_SCORE_EX
 IMPLEMENTED_METRICS = set(IMPLEMENTED_METRIC_NAMES)
 IMPLEMENTED_SCORES = set(IMPLEMENTED_SCORE_NAMES)
 
+# The pc_* methods return fractions. Only the percentage metrics below
+# multiply their results by 100. Keep the legacy plotting aliases as well.
+_RESULT_UNITS = dict.fromkeys((name.casefold() for name in IMPLEMENTED_METRICS | IMPLEMENTED_SCORES), "1")
+_RESULT_UNITS.update(
+    dict.fromkeys(
+        (
+            "kappa_coeff",
+            "ubkge",
+            "smpi",
+            "ggof",
+            "gof",
+            "kgenp",
+            "md",
+            "rd",
+            "rfactor",
+            "skge",
+            "valindex",
+            "wnse",
+            "wsnse",
+        ),
+        "1",
+    )
+)
+_RESULT_UNITS.update(dict.fromkeys(("bias", "mean_absolute_error", "rmse", "ubrmse", "crmsd"), "input"))
+_RESULT_UNITS.update(dict.fromkeys(("mse", "rss", "ssq"), "squared"))
+_RESULT_UNITS.update(
+    dict.fromkeys(
+        (
+            "percent_bias",
+            "absolute_percent_bias",
+            "q95_bias",
+            "q99_bias",
+            "pbias_hf",
+            "pbias_lf",
+            "pbiasfdc",
+            "pfactor",
+        ),
+        "%",
+    )
+)
+_RESULT_UNITS["peaktimingerror"] = "d"
+
+
+def result_unit_kind(name: str) -> str | None:
+    """Return a fixed unit, input or squared for a derived grid field."""
+    return _RESULT_UNITS.get(str(name).casefold())
+
+
 FLOW_METRICS = frozenset({"Q95_Bias", "Q99_Bias", "PeakTimingError", "PeakTimingMatchRate"})
 _METRIC_VARIABLES = {**dict.fromkeys(FLOW_METRICS, "Streamflow"), "Inundation_CSI": "Inundation_Fraction"}
 

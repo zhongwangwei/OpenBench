@@ -72,6 +72,7 @@ def write_diagnostics(evaluator, data, *, stations=None, vkey=""):
     dataset["valid_weight_sum"] = sum(mask * weight for mask, weight in zip(valid, WEIGHTS))
     dataset["all_five_valid_mask"] = (counts == len(NAMES)).astype("int8")
     for name in dataset:
+        dataset[name].attrs = {"units": "1", "long_name": name}
         if name.endswith("mask"):
             dataset[name].attrs.update(
                 flag_values=np.array([-1, 0, 1], dtype="int8"),

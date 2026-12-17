@@ -3,6 +3,7 @@
 ## [3.2.4] - 2026-12-17
 
 ### Fixed
+- Write grid statistics with their own units across xarray versions. Keep physical units on bias and RMSE, and mark correlations, scores and validity masks as dimensionless.
 - Keep numeric variables with units such as days or hours numeric when extracting station data from grids. Rerun affected evaluations with --force. Accept case variants of the same raw time unit.
 - Resolve a relative simulation station list from the case root in check, run, year selection and cache validation. A variable-specific list takes precedence. Ignore stale station lists for grid variables.
 - Keep generated station lists outside simulation inputs even when running openbench init --sim-root . and choose a new directory if the name is taken.

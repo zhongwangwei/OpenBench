@@ -19,3 +19,23 @@ def test_process_unit_knows_every_implemented_metric(caplog):
             process_unit("mm", "mm", metric)
 
     assert "Unknown metric unit" not in caplog.text
+
+
+def test_grid_and_plot_units_match_the_computed_quantity():
+    import xarray as xr
+
+    from openbench.core.evaluation import _grid_output_array
+
+    source = xr.DataArray([[1.0]], dims=("lat", "lon"), attrs={"units": "mm"})
+    for metric, unit, label in (
+        ("MSE", "(mm)^2", "($(mm)^{2}$)"),
+        ("RMSE", "mm", "(mm)"),
+        ("pc_max", "1", "(-)"),
+        ("pc_min", "1", "(-)"),
+        ("pc_ampli", "1", "(-)"),
+        ("percent_bias", "%", "(%)"),
+        ("PeakTimingError", "d", "(days)"),
+        ("Overall_Score", "1", "(-)"),
+    ):
+        assert _grid_output_array(source, source, metric).attrs["units"] == unit
+        assert process_unit("mm", "mm", metric) == label
