@@ -809,8 +809,9 @@ def test_station_merge_reuses_probes_and_reports_progress_in_parent(tmp_path, mo
             known[path] = scanner.StationMetadata((-100.0, 40.0), (year, year))
 
     class SynchronousPool:
-        def __init__(self, max_workers):
+        def __init__(self, max_workers, *, mp_context):
             assert max_workers == 2
+            assert mp_context.get_start_method() == "spawn"
 
         def __enter__(self):
             return self

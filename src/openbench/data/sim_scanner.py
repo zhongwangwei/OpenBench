@@ -2117,6 +2117,21 @@ def _single_station_reader(index: StationIndex, snapshots: dict[Path, _StationFi
     return read
 
 
+def station_case_labels(cases):
+    """Use the same collision-safe names for creating and reusing station tables."""
+    artifact_names: set[str] = set()
+    for case in cases:
+        if not case.station_layout:
+            continue
+        base = case_label = _safe_path_label(case.label)
+        suffix = 1
+        while case_label.casefold() in artifact_names:
+            suffix += 1
+            case_label = f"{base}_{suffix}"
+        artifact_names.add(case_label.casefold())
+        yield case, case_label
+
+
 def materialize_station_cases(
     result: SimulationScanResult,
     output_dir: str | Path,
@@ -2139,16 +2154,9 @@ def materialize_station_cases(
     from openbench.data.station_scanner import scan_station_sim_dir
     from openbench.util.netcdf import write_file_atomic
 
-    artifact_names: set[str] = set()
-    for case in station_cases:
+    for case, case_label in station_case_labels(station_cases):
         if progress:
             progress(f"Preparing station list for {case.label}")
-        base = case_label = _safe_path_label(case.label)
-        suffix = 1
-        while case_label.casefold() in artifact_names:
-            suffix += 1
-            case_label = f"{base}_{suffix}"
-        artifact_names.add(case_label.casefold())
         case_output_dir = output_root / case_label
         case_output_dir.mkdir(parents=True, exist_ok=True)
 

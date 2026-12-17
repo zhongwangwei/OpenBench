@@ -5721,7 +5721,7 @@ def test_scan_simulation_config_prompts_for_model_when_auto_inference_is_unresol
 
 @pytest.mark.parametrize("interactive", [True, False])
 @pytest.mark.parametrize("provide_csv", [True, False])
-def test_scan_simulation_config_requires_station_fulllist(tmp_path, monkeypatch, capsys, interactive, provide_csv):
+def test_manual_station_lists_require_station_fulllist(tmp_path, monkeypatch, capsys, interactive, provide_csv):
     import openbench.cli.init_cmd as init_module
     import openbench.data.sim_scanner as sim_scanner
     from openbench.data.sim_scanner import SimulationCase, SimulationScanResult
@@ -5744,6 +5744,7 @@ def test_scan_simulation_config_requires_station_fulllist(tmp_path, monkeypatch,
             [str(tmp_path)],
             model_name="CoLM",
             output_path=tmp_path / "openbench.yaml",
+            manual_station_lists=True,
             case_depth=5,
             case_pattern=None,
             exclude=(),

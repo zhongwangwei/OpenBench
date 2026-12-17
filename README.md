@@ -248,11 +248,25 @@ It reads at most three time coordinates per sampled grid file to infer
 the time interval, without loading model fields. An absent variable in a partial
 sample is **Unknown**. If the sample cannot confirm the file layouts of
 the selected variables, run openbench sim scan DIR --deep for a detailed inspection.
-For a station case, provide the existing station CSV when prompted. If you
-need to create one, run openbench sim scan on the case directory first.
-The CLI wizard (openbench init) shows the command for your model and
-leaves station files untouched. If a station cannot be prepared, fix its
-inputs or choose --allow-partial-stations when generating the list.
+
+After you select station cases, **openbench init** prepares their station
+CSVs and fills in **fulllist** in the YAML. The station workflow takes
+three commands.
+
+    openbench init -o openbench_station.yaml
+    openbench check openbench_station.yaml
+    openbench run openbench_station.yaml
+
+The first setup reads station coordinates and dates and merges multi-file
+sites when needed. Generated files go beside the YAML in
+**openbench_station_sim_station_lists** for this example. Repeating init
+with the same output and unchanged inputs reuses the generated lists.
+If the directory contains user edits or belongs to another config, init
+chooses a separate numbered directory. To supply your own CSV, start
+**openbench init --manual-station-lists** and give the full path to the file.
+If any station cannot be prepared, fix its inputs before retrying. To
+explicitly accept a subset, use **openbench sim scan --allow-partial-stations**
+and pass the resulting CSV through the manual option.
 
 ### Checking data before a run
 

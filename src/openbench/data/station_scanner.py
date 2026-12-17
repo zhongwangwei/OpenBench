@@ -20,6 +20,7 @@ import logging
 import re
 from collections.abc import Callable
 from concurrent.futures import ProcessPoolExecutor, as_completed
+from multiprocessing import get_context
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -324,7 +325,11 @@ def _scan_nested(
             for site_id, files in sites
         ]
         if num_workers > 1 and len(sites) > 1:
-            with ProcessPoolExecutor(max_workers=num_workers) as executor:
+            # Forking can inherit locks from active Dask/HDF5 threads. Use the
+            # same fresh process context as the parallel grid header reader.
+            with ProcessPoolExecutor(
+                max_workers=min(num_workers, len(sites)), mp_context=get_context("spawn")
+            ) as executor:
                 futures = {executor.submit(_merge_site, *a): a[0] for a in args_list}
                 for future in as_completed(futures):
                     site_id = futures[future]
@@ -581,14 +586,19 @@ def _extract_scalar(ds: xr.Dataset, names: list[str]) -> float | None:
     return None
 
 
-def _load_station_metadata(root: Path) -> pd.DataFrame | None:
-    """Load sidecar station metadata near a station simulation directory."""
+def station_metadata_paths(root: Path) -> list[Path]:
+    """List possible sidecar tables in the same order as station discovery."""
     names = ("station_case.csv", "stations.csv", "station_list.csv", "station_list.txt")
     candidates = [*(root / name for name in names), *(root.parent / name for name in names)]
     candidates.extend(sorted(root.glob("*_stations.csv")))
     candidates.extend(sorted(root.glob("*_list.csv")))
     candidates.extend(sorted(root.glob("*_list.txt")))
-    for path in candidates:
+    return candidates
+
+
+def _load_station_metadata(root: Path) -> pd.DataFrame | None:
+    """Load sidecar station metadata near a station simulation directory."""
+    for path in station_metadata_paths(root):
         if not path.exists():
             continue
         try:

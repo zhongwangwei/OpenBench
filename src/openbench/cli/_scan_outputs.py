@@ -17,6 +17,10 @@ import click
 _INVENTORY = ".openbench-station-files.json"
 
 
+class UnmanagedStationDirectory(click.ClickException):
+    """An existing output contains files that the scanner must preserve."""
+
+
 def _path_key(path: Path) -> Path:
     resolved = path.resolve()
     if sys.platform == "darwin":
@@ -37,17 +41,18 @@ def _is_link(path: Path) -> bool:
     )
 
 
-def validate_destinations(sim: Path, report: Path, station: Path | None, inputs) -> None:
+def validate_destinations(sim: Path, report: Path | None, station: Path | None, inputs) -> None:
     """Run before creating any directory, including parents of staging areas."""
     from openbench.data.registry.manager import get_writable_model_catalog_path, get_writable_reference_catalog_path
 
-    config_key, report_key = _path_key(sim), _path_key(report)
-    if _overlap(config_key, report_key) or (sim.exists() and report.exists() and sim.samefile(report)):
+    outputs = [sim] if report is None else [sim, report]
+    output_keys = [_path_key(path) for path in outputs]
+    if report is not None and (_overlap(*output_keys) or (sim.exists() and report.exists() and sim.samefile(report))):
         raise click.ClickException("--output and --report must be different files.")
-    for path in (sim, report):
+    for path in outputs:
         if _is_link(path) or (path.exists() and (not path.is_file() or path.suffix.lower() in {".nc", ".nc4"})):
             raise click.ClickException(f"Refusing to overwrite a link, directory or NetCDF file: {path}")
-    destinations = [config_key, report_key]
+    destinations = output_keys.copy()
     if station is not None:
         destinations.append(_path_key(station))
     for catalog in (get_writable_model_catalog_path(), get_writable_reference_catalog_path()):
@@ -64,7 +69,7 @@ def validate_destinations(sim: Path, report: Path, station: Path | None, inputs)
         raise click.ClickException("--station-output cannot replace the working directory or its parents.")
     if any(_overlap(key, _path_key(root)) for root in inputs):
         raise click.ClickException(f"--station-output must be separate from simulation input directories: {station}")
-    if _overlap(key, config_key) or _overlap(key, report_key):
+    if any(_overlap(key, output_key) for output_key in output_keys):
         raise click.ClickException("--station-output must be separate from --output and --report.")
     _check_station_directory(station)
 
@@ -109,7 +114,7 @@ def _check_station_directory(root: Path) -> None:
             saved = None
         if saved == {"version": 1, "files": _inventory(root)}:
             return
-    raise click.ClickException(
+    raise UnmanagedStationDirectory(
         f"Refusing to replace an unmanaged or changed directory: {root}. Choose a new --station-output directory."
     )
 

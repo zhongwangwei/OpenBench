@@ -816,7 +816,7 @@ def _show_simulation_availability(cases, variables):
 
 
 def _station_list_for_init(case, output_path) -> Path:
-    """Require an explicit station list without reading or merging station data."""
+    """Use a user-supplied table for custom station lists or unrecognized layouts."""
     import shlex
 
     from openbench.cli._options import expand_path
@@ -874,9 +874,11 @@ def _scan_simulation_config(
     case_pattern: str | None,
     exclude: tuple[str, ...],
     climatology: str,
+    station_lists=None,
+    manual_station_lists=False,
 ) -> dict | None:
     from openbench.cli.sim import _handle_climatology_candidates, _simulation_yaml, _with_scan_progress
-    from openbench.data.sim_scanner import scan_simulation_roots
+    from openbench.data.sim_scanner import SimulationScanResult, scan_simulation_roots
 
     def _run_scan(current_model_name: str, retry_cases=()):
         result = _with_scan_progress(
@@ -960,9 +962,30 @@ def _scan_simulation_config(
     if variables:
         _show_simulation_availability(result.cases, variables)
 
+    automatic = []
     for case in result.cases:
-        if case.station_layout or case.data_type == "stn":
+        if case.station_layout and not case.fulllist and not manual_station_lists:
+            # CSV entries are resolved relative to the list, not the wizard cwd.
+            case.root_dir = Path(case.root_dir).absolute()
+            automatic.append(case)
+        elif case.station_layout or case.data_type == "stn":
             case.fulllist = _station_list_for_init(case, output_path)
+    if automatic:
+        from openbench.cli._init_stations import InitStationLists
+
+        selected = SimulationScanResult(result.roots, automatic, _exclude=result._exclude)
+        inputs = [*result.roots, *(case.root_dir for case in result.cases)]
+        lists = station_lists or InitStationLists(output_path)
+        try:
+            lists.prepare(selected, inputs)
+            if station_lists is None:
+                with lists.publish():
+                    pass
+        except (OSError, ValueError) as exc:
+            raise click.ClickException(f"Could not prepare station lists: {exc}") from exc
+        finally:
+            if station_lists is None:
+                lists.close()
     if project_years is not None:
         _warn_simulation_case_year_coverage(result.cases, project_years)
     return _simulation_yaml(result)["simulation"]
@@ -2060,6 +2083,7 @@ def _render_init_config_template(config: dict, *, all_refs: list, all_vars: list
     help="Cases directory, single case or history folder. Quick scan samples headers. Repeat for multiple roots.",
 )
 @click.option("--sim-model", default="auto", show_default=True, help="Simulation model profile name, or 'auto'.")
+@click.option("--manual-station-lists", is_flag=True, help="Prompt for existing station CSVs instead of creating them.")
 @click.option("--sim-case-depth", type=click.IntRange(0, 10), default=5, show_default=True)
 @click.option("--sim-case-pattern", default=None, help="Only include simulation case labels matching this glob.")
 @click.option("--sim-exclude", multiple=True, help="Simulation directory name or glob to exclude. Repeatable.")
@@ -2084,6 +2108,7 @@ def init_cmd(
     no_ref_check,
     sim_roots,
     sim_model,
+    manual_station_lists,
     sim_case_depth,
     sim_case_pattern,
     sim_exclude,
@@ -2091,6 +2116,7 @@ def init_cmd(
     no_interactive,
 ):
     """Interactively generate an openbench.yaml config file."""
+    from openbench.cli._init_stations import InitStationLists
     from openbench.config.loader import load_zenodo_catalog
     from openbench.config.user_settings import resolve_reference_root
     from openbench.data.registry import RegistryManager
@@ -2142,6 +2168,8 @@ def init_cmd(
     }
     domain_state = {}
     analysis_state = {}
+    station_lists = InitStationLists(output)
+    click.get_current_context().call_on_close(station_lists.close)
     while step <= 6:
         try:
             if step == 1:
@@ -2368,8 +2396,11 @@ def init_cmd(
                     "  Quick scan samples up to 3 headers per case, with up to 9 latitudes and 3 time values per grid."
                 )
                 click.echo("  Use openbench sim scan for detailed inspection.")
+                if not manual_station_lists:
+                    click.echo("  Station CSVs are prepared or reused only for selected station cases.")
                 roots = _parse_simulation_root_values(list(sim_roots))
                 while True:
+                    station_lists.close()
                     if not roots:
                         root_input = _wizard_prompt(
                             "  Simulation data root(s) to scan (comma-separated, empty for manual entry)",
@@ -2396,6 +2427,8 @@ def init_cmd(
                                 case_pattern=sim_case_pattern,
                                 exclude=tuple(sim_exclude),
                                 climatology=sim_climatology,
+                                station_lists=station_lists,
+                                manual_station_lists=manual_station_lists,
                             )
                         except BackRequested:
                             simulation = None
@@ -2477,7 +2510,8 @@ def init_cmd(
         if label != "_defaults":
             click.echo(f"  Simulation {label}: {case.get('root_dir', '')}")
     click.echo(f"  Evaluation output: {output_dir}")
-    _atomic_text_write(output, rendered)
+    with station_lists.publish():
+        _atomic_text_write(output, rendered)
 
     click.echo()
     click.secho(f"Generated {output}", fg="green", bold=True)
