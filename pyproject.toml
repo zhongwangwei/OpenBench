@@ -1,5 +1,5 @@
 [build-system]
-requires = ["hatchling>=1.27.0"]
+requires = ["hatchling==1.29.0"]
 build-backend = "hatchling.build"
 
 [tool.hatch.version]
@@ -164,6 +164,7 @@ Repository = "https://github.com/CoLM-SYSU/OpenBench"
 Issues = "https://github.com/CoLM-SYSU/OpenBench/issues"
 
 [tool.ruff]
+required-version = "==0.17.5"
 target-version = "py310"
 line-length = 120
 src = ["src", "tests"]

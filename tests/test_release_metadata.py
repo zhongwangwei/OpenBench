@@ -1,5 +1,12 @@
-"""Keep PyPI and Conda release metadata aligned."""
+"""Keep PyPI and Conda release metadata aligned.
 
+Set OPENBENCH_CONDA_SDIST to the archive downloaded from the recipe URL to
+verify its bytes. Local development builds can differ from the published sdist.
+"""
+
+import hashlib
+import os
+import re
 import sys
 from pathlib import Path
 
@@ -35,8 +42,29 @@ def test_pypi_and_conda_versions_and_release_status_agree(metadata):
     assert recipe["package"] == {"name": project["name"], "version": __version__}
     status = "4 - Beta" if Version(__version__).is_prerelease else "5 - Production/Stable"
     assert f"Development Status :: {status}" in project["classifiers"]
-    assert recipe["source"]["url"].endswith(f"/colm_openbench-{__version__}.tar.gz")
-    assert len(recipe["source"]["sha256"]) == 64
+    name = project["name"]
+    filename = f"{name.replace('-', '_')}-{__version__}.tar.gz"
+    source = recipe["source"]
+    assert source["url"] == f"https://files.pythonhosted.org/packages/source/{name[0]}/{name}/{filename}"
+    assert re.fullmatch(r"[0-9a-f]{64}", source["sha256"])
+    if "OPENBENCH_CONDA_SDIST" in os.environ:
+        archive = Path(os.environ["OPENBENCH_CONDA_SDIST"])
+        assert archive.name == filename and archive.is_file()
+        digest = hashlib.sha256()
+        with archive.open("rb") as stream:
+            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(chunk)
+        assert digest.hexdigest() == source["sha256"]
+
+
+def test_build_and_lint_pins_agree(metadata):
+    project, recipe = metadata
+    config = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    (backend,) = config["build-system"]["requires"]
+    assert re.fullmatch(r"hatchling==\d+\.\d+\.\d+", backend)
+    assert backend.replace("==", " ==") in recipe["requirements"]["host"]
+    (ruff,) = [item for item in project["optional-dependencies"]["dev"] if item.startswith("ruff==")]
+    assert ruff == "ruff" + config["tool"]["ruff"]["required-version"]
 
 
 def test_conda_installs_the_declared_runtime_without_pip_dependency_resolution(metadata):

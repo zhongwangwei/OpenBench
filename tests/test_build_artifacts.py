@@ -267,4 +267,6 @@ def test_workflows_use_shared_artifact_gate(name) -> None:
     assert "OPENBENCH_DIST_DIR: dist" in workflow
     assert "import tarfile" not in workflow  # The archive rules have one owner.
     if name == "publish.yml":
-        assert gate_at < workflow.index("uses: actions/upload-artifact")
+        digest_at = workflow.index("OPENBENCH_CONDA_SDIST")
+        release_tests = workflow.index("python -m pytest tests/test_release_metadata.py -q")
+        assert gate_at < digest_at < release_tests < workflow.index("uses: actions/upload-artifact")
