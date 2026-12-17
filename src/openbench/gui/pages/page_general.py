@@ -23,7 +23,7 @@ from openbench.remote.ssh import expand_remote_home
 from openbench.gui.widgets._ssh_worker import execute_responsive
 from openbench.gui.widgets.no_scroll_widgets import NoScrollSpinBox, NoScrollDoubleSpinBox, NoScrollComboBox
 
-from openbench.config.schema import DEFAULT_NUM_CORES
+from openbench.config.schema import DEFAULT_NUM_CORES, is_simple_project_name
 from openbench.gui.pages.base_page import BasePage
 from openbench.gui.path_utils import browse_directory, get_remote_ssh_manager, is_windows_absolute_path
 from openbench.gui.widgets import PathSelector
@@ -439,55 +439,19 @@ class PageGeneral(BasePage):
     def _on_confirm_project(self):
         """Handle confirm project button click."""
         import os
-        import re
 
-        basename = self.basename_input.text().strip()
+        basename = self.basename_input.text()
         if not basename:
             QMessageBox.warning(self, "Error", "Please enter a project name.")
             return
 
-        # Validate filesystem-safe characters
-        # Allow letters, numbers, underscores, hyphens, and dots
-        if not re.match(r"^[a-zA-Z0-9_.-]+$", basename):
+        if not is_simple_project_name(basename):
             QMessageBox.warning(
                 self,
                 "Invalid Name",
-                "Project name can only contain:\n"
-                "• Letters (a-z, A-Z)\n"
-                "• Numbers (0-9)\n"
-                "• Underscores (_)\n"
-                "• Hyphens (-)\n"
-                "• Dots (.)",
+                "Use letters, numbers, underscores, hyphens or dots. "
+                "Avoid trailing dots and reserved Windows device names.",
             )
-            return
-
-        # Check for reserved names on Windows
-        reserved_names = {
-            "CON",
-            "PRN",
-            "AUX",
-            "NUL",
-            "COM1",
-            "COM2",
-            "COM3",
-            "COM4",
-            "COM5",
-            "COM6",
-            "COM7",
-            "COM8",
-            "COM9",
-            "LPT1",
-            "LPT2",
-            "LPT3",
-            "LPT4",
-            "LPT5",
-            "LPT6",
-            "LPT7",
-            "LPT8",
-            "LPT9",
-        }
-        if basename.upper() in reserved_names:
-            QMessageBox.warning(self, "Invalid Name", f"'{basename}' is a reserved system name.")
             return
 
         basedir = self.basedir_input.path().strip()
@@ -819,7 +783,7 @@ class PageGeneral(BasePage):
         """
         import os
 
-        new_basename = self.basename_input.text().strip()
+        new_basename = self.basename_input.text()
         new_basedir = self.basedir_input.path().strip()
 
         # If basedir ends with basename, use the parent directory as basedir
@@ -892,11 +856,11 @@ class PageGeneral(BasePage):
 
         self._save_to_config_no_sync()
 
-        new_basename = self.basename_input.text().strip()
+        new_basename = self.basename_input.text()
         new_basedir = self.basedir_input.path().strip()
 
         # Trigger namelist sync if output location changed
-        if new_basename != old_basename or new_basedir != old_basedir:
+        if is_simple_project_name(new_basename) and (new_basename != old_basename or new_basedir != old_basedir):
             self.controller.sync_namelists()
 
     def validate(self) -> bool:
@@ -907,7 +871,7 @@ class PageGeneral(BasePage):
         manager = ValidationManager(self)
 
         error = FieldValidator.required(
-            self.basename_input.text().strip(),
+            self.basename_input.text(),
             "basename",
             "Project name is required",
             page_id=self.PAGE_ID,
@@ -928,7 +892,7 @@ class PageGeneral(BasePage):
             manager.show_error_and_focus(error, allow_skip=False)
             return False
 
-        project = (self.basedir_input.path().strip(), self.basename_input.text().strip())
+        project = (self.basedir_input.path().strip(), self.basename_input.text())
         if self._confirmed_project != project:
             manager.show_error_and_focus(
                 ValidationError(

@@ -5,6 +5,8 @@ import numpy as np
 import xarray as xr
 from joblib import Parallel, delayed
 
+from openbench.util.netcdf import dataset_to_dataarray
+
 
 def stat_partial_least_squares_regression(self, *variables):
     """
@@ -47,7 +49,7 @@ def stat_partial_least_squares_regression(self, *variables):
                     "stat_partial_least_squares_regression expects a single-variable "
                     f"Dataset, got {len(data.data_vars)}: {list(data.data_vars)}"
                 )
-            return data.to_array().squeeze("variable")  # Dataset → 转多变量DataArray再取值
+            return dataset_to_dataarray(data).squeeze("variable")
         elif isinstance(data, xr.DataArray):
             return data  # DataArray → 直接取值
         else:

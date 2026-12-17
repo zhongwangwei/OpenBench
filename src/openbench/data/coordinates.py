@@ -4,6 +4,9 @@ All modules that need to identify or rename lat/lon/time coordinates
 should import from here instead of maintaining their own mapping.
 """
 
+import os
+from pathlib import Path
+
 # Maps non-standard coordinate names → canonical names.
 # Used by processing, evaluation, visualization, scanner, etc.
 COORDINATE_MAP: dict[str, str] = {
@@ -119,6 +122,11 @@ STN_DIM_NAMES: frozenset[str] = frozenset(
 )
 
 
+def valid_station_location(lon: float | None, lat: float | None) -> bool:
+    """Accept signed and unsigned longitudes, excluding finite sentinels such as -9999."""
+    return lon is not None and lat is not None and -360 <= lon <= 360 and -90 <= lat <= 90
+
+
 def find_lat_name(names) -> str | None:
     """Find the latitude coordinate name in a collection of names."""
     name_set = set(names)
@@ -142,6 +150,21 @@ NC_SUFFIXES: tuple[str, ...] = (".nc", ".nc4", ".NC", ".NC4")
 NC_EXTENSIONS: tuple[str, ...] = tuple(f"*{suffix}" for suffix in NC_SUFFIXES)
 
 
+def list_nc_directory(directory: Path) -> tuple[list[Path], list[str]]:
+    """List subdirectories and NetCDF names once, without stat-ing each regular file."""
+    children, names = [], []
+    try:
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                if entry.is_dir():
+                    children.append(directory / entry.name)
+                elif entry.name.endswith(NC_SUFFIXES) and entry.name not in NC_SUFFIXES and entry.is_file():
+                    names.append(entry.name)
+    except (FileNotFoundError, NotADirectoryError):
+        return [], []
+    return sorted(children), sorted(names, key=os.path.normcase if os.name == "nt" else None)
+
+
 def glob_nc(directory, recursive: bool = False) -> list:
     """Glob for NetCDF files (both .nc and .nc4) in a directory.
 
@@ -152,8 +175,6 @@ def glob_nc(directory, recursive: bool = False) -> list:
     Returns:
         Sorted list of Path objects.
     """
-    from pathlib import Path
-
     d = Path(directory)
     if not d.is_dir():
         return []

@@ -379,6 +379,26 @@ def test_remote_folder_download_preserves_filename_whitespace(tmp_path, qapp):
     ]
 
 
+def test_remote_folder_failed_install_restores_previous_snapshot(tmp_path, monkeypatch):
+    from openbench.gui.pages import page_run_monitor as monitor
+
+    target, staged = tmp_path / "output", tmp_path / "download"
+    target.mkdir()
+    staged.mkdir()
+    (target / "old.nc").write_bytes(b"old")
+    replace = monitor.os.replace
+
+    def deny_install(source, destination):
+        if source == staged:
+            raise PermissionError("locked")
+        replace(source, destination)
+
+    monkeypatch.setattr(monitor.os, "replace", deny_install)
+    with pytest.raises(PermissionError):
+        monitor._install_download(staged, target)
+    assert (target / "old.nc").read_bytes() == b"old"
+
+
 def test_remote_folder_download_failure_preserves_existing_snapshot(tmp_path, qapp):
     target = tmp_path / "output"
     target.mkdir()

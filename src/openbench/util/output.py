@@ -193,7 +193,7 @@ class JSONFormatter(OutputFormatter):
             json_data = {"data": convert_numpy(data), "metadata": convert_numpy(metadata) if metadata else {}}
 
         def write_json(tmp_path):
-            with open(tmp_path, "w") as f:
+            with open(tmp_path, "w", encoding="utf-8") as f:
                 json.dump(json_data, f, indent=2, default=str)
 
         write_file_atomic(output_path, write_json, suffix=".tmp.json")

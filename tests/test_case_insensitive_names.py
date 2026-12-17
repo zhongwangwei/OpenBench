@@ -187,30 +187,10 @@ def test_station_matcher_missing_field_raises_openbench_error(tmp_path):
         _require_dataset_field(ds, "lon", "lon_var", tmp_path / "stations.nc")
 
 
-def test_ref_scan_raises_on_ambiguous_casefold_root_dirs():
-    class FakeChild:
-        def __init__(self, name: str):
-            self.name = name
+def test_ref_scan_raises_on_ambiguous_casefold_root_dirs(tmp_path, monkeypatch):
+    from openbench.data.registry import scanner
 
-        def is_dir(self):
-            return True
-
-        def __str__(self):
-            return f"/fake/{self.name}"
-
-    class FakeExact(FakeChild):
-        def exists(self):
-            return False
-
-    class FakeParent:
-        def __truediv__(self, name: str):
-            return FakeExact(name)
-
-        def iterdir(self):
-            return [FakeChild("grid"), FakeChild("GRID")]
-
-        def __str__(self):
-            return "/fake"
-
+    # Model Linux directory entries even when the test volume is case-insensitive.
+    monkeypatch.setattr(scanner, "_directory_contents", lambda root: ([root / "grid", root / "GRID"], []))
     with pytest.raises(AmbiguousNameError, match="Grid"):
-        _child_dir_case_insensitive(FakeParent(), "Grid")
+        _child_dir_case_insensitive(tmp_path, "Grid")

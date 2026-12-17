@@ -17,6 +17,10 @@ def _isolated_user_config(monkeypatch, tmp_path):
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("USERPROFILE", str(home))
     monkeypatch.delenv("OPENBENCH_HOME", raising=False)
+    # Remote scan tests execute scripts that assign directly to os.environ.
+    # Record even an initially absent key so teardown undoes those assignments.
+    monkeypatch.setenv("OPENBENCH_REF_ROOT", "")
+    monkeypatch.delenv("OPENBENCH_REF_ROOT")
     _clear_loaded_registry_cache()
     yield
     _clear_loaded_registry_cache()

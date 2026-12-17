@@ -118,15 +118,15 @@ def _read_seed_manifest(base_dir: Path) -> dict:
     if not path.exists():
         return {}
     try:
-        data = yaml.safe_load(path.read_text()) or {}
-    except yaml.YAMLError:
+        data = yaml.safe_load(path.read_text(encoding="utf-8-sig")) or {}
+    except (UnicodeError, yaml.YAMLError):
         return {}
     return data if isinstance(data, dict) else {}
 
 
 def _write_seed_manifest(base_dir: Path, manifest: dict) -> None:
     if manifest:
-        (base_dir / _SEED_MANIFEST_NAME).write_text(yaml.safe_dump(manifest, sort_keys=True))
+        (base_dir / _SEED_MANIFEST_NAME).write_text(yaml.safe_dump(manifest, sort_keys=True), encoding="utf-8")
 
 
 def _copy_default_file_if_missing(
@@ -166,14 +166,14 @@ def _ensure_empty_yaml_overlay(target: Path, base_dir: Path, manifest: dict) -> 
 
     if target.exists():
         if seed_kind != "empty-overlay" and seeded_hash and _file_sha256(target) == seeded_hash:
-            target.write_text("{}\n")
+            target.write_text("{}\n", encoding="utf-8")
             manifest[relative_target] = {
                 "sha256": _file_sha256(target),
                 "kind": "empty-overlay",
             }
         return
 
-    target.write_text("{}\n")
+    target.write_text("{}\n", encoding="utf-8")
     manifest[relative_target] = {
         "sha256": _file_sha256(target),
         "kind": "empty-overlay",
@@ -242,8 +242,14 @@ def _expand_output_file_path(value: str | Path) -> Path:
     return path
 
 
+def _pasted_path(value: str) -> str:
+    """Windows Explorer's Copy as path includes literal double quotes at prompts."""
+    text = value.strip()
+    return text[1:-1] if len(text) >= 2 and text[0] == text[-1] == '"' else text
+
+
 def _expand_project_output_dir(value: str | Path) -> str:
-    expanded = os.path.expandvars(os.path.expanduser(str(value)))
+    expanded = os.path.expandvars(os.path.expanduser(_pasted_path(str(value))))
     if _UNRESOLVED_ENV_RE.search(expanded):
         raise click.ClickException(f"project.output_dir contains unresolved environment variable: {value}")
     return expanded
@@ -354,8 +360,8 @@ def _reference_catalog_status(user_dir: str | Path | None = None) -> ReferenceCa
         return ReferenceCatalogStatus(catalog_path=catalog_path, exists=False, empty=True)
 
     try:
-        content = yaml.safe_load(catalog_path.read_text()) or {}
-    except yaml.YAMLError:
+        content = yaml.safe_load(catalog_path.read_text(encoding="utf-8-sig")) or {}
+    except (UnicodeError, yaml.YAMLError):
         return ReferenceCatalogStatus(
             catalog_path=catalog_path,
             exists=True,
@@ -394,7 +400,7 @@ def _resolve_reference_root(ref_root: str | Path | None = None) -> Path:
             default = str(local_reference)
 
     value = _wizard_prompt("  Reference data root", default=default)
-    return _expand_existing_directory(value, "Reference data root")
+    return _expand_existing_directory(_pasted_path(value), "Reference data root")
 
 
 def _scan_reference_variants(ref_root: Path) -> list:
@@ -608,7 +614,10 @@ def _init_reference_registry_preflight(
         )
 
     root = _choose_reference_root(ref_root)
-    settings_path = remember_reference_root(root)
+    try:
+        settings_path = remember_reference_root(root)
+    except OSError as exc:
+        raise click.ClickException(f"Could not save reference root: {exc}") from exc
     click.echo(f"Saved reference root: {root} ({settings_path})")
     counts = reference_overview(root)
     click.echo("  Candidate folders: " + ", ".join(f"{k} {v}" for k, v in counts.items()))
@@ -722,8 +731,10 @@ def _validate_selected_reference_data(
 
 
 def _parse_simulation_roots(value: str) -> list[str]:
+    import csv
+
     roots: list[str] = []
-    for item in value.split(","):
+    for item in next(csv.reader([value], skipinitialspace=True), []):
         text = item.strip()
         if not text:
             continue
@@ -743,6 +754,8 @@ def _parse_simulation_root_values(values: tuple[str, ...] | list[str]) -> list[s
 
 def _choose_simulation_cases(cases):
     """Select a subset before resolving models or creating station lists."""
+    from openbench.cli.sim import _show_station_preview_note
+
     click.echo(f"  Found {len(cases)} simulation case(s): {', '.join(case.label for case in cases)}")
     for index, case in enumerate(cases, 1):
         span = _coerce_year_span(case.years)
@@ -752,6 +765,7 @@ def _choose_simulation_cases(cases):
             f"    [{index}] {case.label}  {case.model}  {case.data_type or '?'}  {grid}  "
             f"{case.tim_res or '?'}  {years}  {Path(case.root_dir).resolve()}"
         )
+        _show_station_preview_note(case)
     click.echo("  Answer 'no' to enter different roots or add simulations manually.")
     if len(cases) == 1:
         return cases if _wizard_confirm("  Use these scanned simulation cases?", default=True) else []
@@ -819,13 +833,28 @@ def _station_list_for_init(case, output_path) -> Path:
     candidate = output.with_name(f"{output.stem}_sim_station_lists") / label / f"{label}_stations.csv"
     if candidate.is_file():
         click.echo(f"  Existing station list candidate: {candidate}")
-    command = shlex.join(["openbench", "sim", "scan", str(case.root_dir), "--model", case.model])
+    args = ["openbench", "sim", "scan", str(case.root_dir), "--model", case.model]
+    if sys.platform == "win32":
+        import subprocess
+
+        def cmd_arg(value: str) -> str:
+            quoted = subprocess.list2cmdline([value])
+            if not quoted.startswith('"') and any(c in value for c in "&|<>()^"):
+                # list2cmdline handles argv quoting, but cmd.exe also parses shell
+                # metacharacters. Double trailing backslashes before the closing quote.
+                trailing = value[len(value.rstrip("\\")) :]
+                return f'"{quoted}{trailing}"'
+            return quoted
+
+        command = " ".join(cmd_arg(value) for value in args)
+    else:
+        command = shlex.join(args)
     click.echo(f"  To generate a station CSV separately, run {command}")
     while True:
         value = _wizard_prompt(f"  Existing station CSV for {case.label} (required)", default="", show_default=False)
         if not value.strip():
             raise click.ClickException(f"Station CSV required for {case.label}. Supply a list or choose another case.")
-        path = expand_path(value.strip())
+        path = expand_path(_pasted_path(value))
         if path.is_file() and os.access(path, os.R_OK):
             return path.resolve()
         message = f"Station list file not found or not readable: {path}"
@@ -846,11 +875,12 @@ def _scan_simulation_config(
     exclude: tuple[str, ...],
     climatology: str,
 ) -> dict | None:
-    from openbench.cli.sim import _handle_climatology_candidates, _simulation_yaml
+    from openbench.cli.sim import _handle_climatology_candidates, _simulation_yaml, _with_scan_progress
     from openbench.data.sim_scanner import scan_simulation_roots
 
     def _run_scan(current_model_name: str, retry_cases=()):
-        result = scan_simulation_roots(
+        result = _with_scan_progress(
+            scan_simulation_roots,
             [case.root_dir for case in retry_cases] if retry_cases else roots,
             model_name=current_model_name,
             case_depth=0 if retry_cases else case_depth,
@@ -995,7 +1025,7 @@ def _prompt_manual_simulations(mgr) -> dict:
         except BackRequested:
             model_default = model_input
             continue
-        root_dir = values["root_dir"]
+        root_dir = _pasted_path(values["root_dir"])
         if known_model_names and model_name.lower() not in known_model_names:
             click.secho(
                 f"  Warning: model is not registered: {model_name}",
@@ -1695,6 +1725,8 @@ def _yaml_inline(value) -> str:
         default_flow_style=True,
         sort_keys=False,
         allow_unicode=True,
+        # Folding a long scalar here would turn YAML indentation into path characters.
+        width=sys.maxsize,
     )
     lines = [line for line in text.strip().splitlines() if line != "..."]
     return " ".join(lines) if lines else "null"

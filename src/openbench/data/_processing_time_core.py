@@ -9,7 +9,12 @@ import numpy as np
 import pandas as pd
 import xarray as xr
 
-from openbench.data.time_utils import CDO_ABSOLUTE_DAY_UNITS, CDO_ABSOLUTE_YEAR_UNITS, decode_nonstandard_time
+from openbench.data.time_utils import (
+    CDO_ABSOLUTE_DAY_UNITS,
+    CDO_ABSOLUTE_YEAR_UNITS,
+    decode_nonstandard_time,
+    normalize_cftime_axis,
+)
 from openbench.util.groupby import without_flox
 
 
@@ -322,13 +327,14 @@ class TimeCoreMixin:
             return ds
         # Apply model-specific time adjustments before strict coverage validation;
         # strict must still run before make_time_integrity fills missing steps.
-        if datasource == "stat":
+        if datasource != "stat" and getattr(self, f"{datasource}_data_type", "") != "stn":
+            ds = self.apply_model_specific_time_adjustment(
+                ds, datasource, syear, eyear, tim_res, source_files=source_files
+            )
+        if isinstance(ds.indexes.get("time"), xr.CFTimeIndex):
+            ds = normalize_cftime_axis(ds, source_path=datasource)
+        elif datasource == "stat":
             ds["time"] = pd.DatetimeIndex(ds["time"].values)
-        else:
-            if getattr(self, f"{datasource}_data_type", "") != "stn":
-                ds = self.apply_model_specific_time_adjustment(
-                    ds, datasource, syear, eyear, tim_res, source_files=source_files
-                )
         self._validate_strict_time_coverage(ds, syear, eyear, tim_res)
         ds = self.make_time_integrity(ds, syear, eyear, tim_res, datasource)
         return ds

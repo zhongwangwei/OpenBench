@@ -19,6 +19,8 @@ from openbench.core._comparison_helpers import (
     _station_evaluation_frame,
     _write_csv_atomic,
 )
+from openbench.core._smpi_bootstrap import bootstrap_means
+from openbench.core._smpi_bootstrap import normalized_difference as _smpi_normalized_diff
 from openbench.data.station_missing import StationDataUnavailable
 from openbench.util.converttype import Convert_Type
 from openbench.util.names import select_data_array
@@ -47,14 +49,6 @@ def _comparison_callable(name: str):
     if comparison is not None and hasattr(comparison, name):
         return getattr(comparison, name)
     raise AttributeError(f"openbench.core.comparison.{name} is not available")
-
-
-def _smpi_normalized_diff(s, o):
-    obs_var = o.var(dim="time", ddof=1)
-    s_climate = s.mean(dim="time")
-    o_climate = o.mean(dim="time")
-    diff_squared = (s_climate - o_climate) ** 2
-    return diff_squared / obs_var.where(obs_var != 0)
 
 
 def _smpi_scalar(value) -> float:
@@ -110,19 +104,7 @@ def _smpi_grid_summary(s, o, *, weight: str, n_bootstrap: int = 1000):
     if n_bootstrap <= 0 or s.sizes.get("time", 0) == 0:
         return smpi, np.nan, np.nan, normalized_diff
 
-    bootstrap_smpi = []
-    n_time = len(s["time"])
-    for _ in range(n_bootstrap):
-        idx = np.random.choice(n_time, size=n_time, replace=True)
-        s_boot = s.isel(time=idx)
-        o_boot = o.isel(time=idx)
-        smpi_boot = _smpi_weighted_mean(_smpi_normalized_diff(s_boot, o_boot), weights)
-        if np.isfinite(smpi_boot):
-            bootstrap_smpi.append(smpi_boot)
-
-    if not bootstrap_smpi:
-        return smpi, np.nan, np.nan, normalized_diff
-
+    bootstrap_smpi = bootstrap_means(s, o, n_bootstrap, np.random.choice, weights)
     smpi_lower, smpi_upper = _smpi_percentile_interval(bootstrap_smpi)
     return smpi, smpi_lower, smpi_upper, normalized_diff
 
@@ -139,17 +121,7 @@ class SingleModelPerformanceIndexComparisonMixin:
             normalized_diff = _smpi_normalized_diff(s, o)
             smpi = float(normalized_diff.mean(skipna=True))
 
-            # Bootstrap on time dimension for uncertainty estimation
-            n_bootstrap = 100
-            n_time = len(s["time"])
-            bootstrap_smpi = []
-            for _ in range(n_bootstrap):
-                idx = np.random.choice(n_time, size=n_time, replace=True)
-                s_boot = s.isel(time=idx)
-                o_boot = o.isel(time=idx)
-                smpi_boot = float(_smpi_normalized_diff(s_boot, o_boot).mean(skipna=True))
-                bootstrap_smpi.append(smpi_boot)
-
+            bootstrap_smpi = bootstrap_means(s, o, 100, np.random.choice)
             smpi_lower, smpi_upper = _smpi_percentile_interval(bootstrap_smpi)
 
             return smpi, smpi_lower, smpi_upper

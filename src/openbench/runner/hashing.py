@@ -16,7 +16,8 @@ import json
 import logging
 import os
 import shutil
-from dataclasses import asdict, is_dataclass
+import stat
+from dataclasses import asdict, dataclass, field, is_dataclass
 from functools import lru_cache
 from importlib import metadata as importlib_metadata
 from pathlib import Path
@@ -48,10 +49,12 @@ COMMON_ALGORITHM_SOURCE_MODULES = (
     "openbench.core._comparison_portrait_seasonal",
     "openbench.core._comparison_relative",
     "openbench.core._comparison_smpi",
+    "openbench.core._smpi_bootstrap",
     "openbench.core._comparison_tail",
     "openbench.core._comparison_target",
     "openbench.core._comparison_taylor",
     "openbench.core.metrics",
+    "openbench.core._metric_blocks",
     "openbench.core._hydrology_extreme_metrics",
     "openbench.core.registry",
     "openbench.core.scores",
@@ -306,8 +309,56 @@ def _station_fulllist_files(list_path: Path, root_path: Path) -> set[Path]:
     return files
 
 
-def input_file_signature(section: dict[str, Any], source: str) -> dict[str, Any]:
-    """Return a current file signature for raw inputs referenced by one source."""
+@dataclass
+class InputSnapshot:
+    """Reuse input discovery and sample reads only while constructing one task plan."""
+
+    selections: dict[tuple[str, ...], dict[str, Any]] = field(default_factory=dict)
+    directories: dict[tuple[Path, Path], list[Path]] = field(default_factory=dict)
+    station_lists: dict[tuple[Path, Path], set[Path]] = field(default_factory=dict)
+    signatures: dict[Path, dict[str, Any]] = field(default_factory=dict)
+
+    def netcdf_files(self, root: Path, subdir: Path = Path(".")) -> list[Path]:
+        key = (root, subdir)
+        if key not in self.directories:
+            if subdir.parts:
+                # Configured subdirectories can explicitly refer to symlinks.
+                files = root.rglob(str(subdir / "*"))
+                self.directories[key] = [p for p in files if p.name.lower().endswith((".nc", ".nc4"))]
+            else:
+                # Walk ordinary year/region folders without following symlinks.
+                self.directories[key] = [
+                    Path(parent) / name
+                    for parent, _, names in os.walk(root)
+                    for name in names
+                    if name.lower().endswith((".nc", ".nc4"))
+                ]
+        return self.directories[key]
+
+    def signature(self, path: Path) -> dict[str, Any] | None:
+        if path not in self.signatures:
+            try:
+                info = path.stat()
+            except OSError:
+                return None
+            if not stat.S_ISREG(info.st_mode):
+                return None
+            self.signatures[path] = {
+                "path": str(path.resolve()),
+                "size": info.st_size,
+                "mtime_ns": info.st_mtime_ns,
+                "ctime_ns": info.st_ctime_ns,
+                "sample_sha256": file_sample_sha256(path),
+            }
+        return self.signatures[path]
+
+
+def input_file_signature(
+    section: dict[str, Any], source: str, *, snapshot: InputSnapshot | None = None
+) -> dict[str, Any]:
+    """Return a current signature. Standalone calls always rediscover files."""
+    if snapshot is None:
+        snapshot = InputSnapshot()
     root = str(legacy_source_value(section, source, "dir") or "")
     fulllist = str(legacy_source_value(section, source, "fulllist") or "")
     prefix = str(legacy_source_value(section, source, "prefix", "") or "")
@@ -317,6 +368,11 @@ def input_file_signature(section: dict[str, Any], source: str) -> dict[str, Any]
     if not root and not datum:
         return {"files": []}
 
+    # Different variables or source names can refer to exactly the same inputs.
+    selection = (root, fulllist, prefix, suffix, varname, repr(datum))
+    if selection in snapshot.selections:
+        return snapshot.selections[selection]
+
     root_path = Path(os.path.expanduser(os.path.expandvars(str(root))))
     candidates: set[Path] = set()
 
@@ -325,33 +381,21 @@ def input_file_signature(section: dict[str, Any], source: str) -> dict[str, Any]
         if not list_path.is_absolute():
             list_path = root_path / list_path
         candidates.add(list_path)
-        candidates.update(_station_fulllist_files(list_path, root_path))
+        list_key = (list_path, root_path)
+        if list_key not in snapshot.station_lists:
+            snapshot.station_lists[list_key] = _station_fulllist_files(list_path, root_path)
+        candidates.update(snapshot.station_lists[list_key])
 
-    if root and root_path.exists():
-        escaped_prefix = glob.escape(prefix)
-        escaped_varname = glob.escape(varname)
-        escaped_suffix = glob.escape(suffix)
-        patterns = [
-            f"{escaped_prefix}*{escaped_varname}*{escaped_suffix}*.nc",
-            f"{escaped_prefix}*{escaped_varname}*{escaped_suffix}*.nc4",
-            f"{escaped_prefix}*{escaped_varname}*{escaped_suffix}*.NC",
-            f"{escaped_prefix}*{escaped_varname}*{escaped_suffix}*.NC4",
-        ]
-        try:
-            for pattern in patterns:
-                while "**" in pattern:
-                    pattern = pattern.replace("**", "*")
-                candidates.update(root_path.glob(pattern))
-                candidates.update(root_path.rglob(pattern))
-            if not candidates:
-                # If registry metadata cannot express the on-disk layout
-                # (year/region subdirectories, variable-free filenames, etc.),
-                # hash all NetCDF inputs under the source root rather than
-                # returning an empty signature that can falsely hit old cache.
-                for pattern in ("*.nc", "*.nc4", "*.NC", "*.NC4"):
-                    candidates.update(root_path.rglob(pattern))
-        except OSError as exc:
-            logger.debug("Could not stat input directory %s for cache signature: %s", root_path, exc)
+    if root:
+        pattern = "*".join(glob.escape(part) for part in (prefix, varname, suffix, ""))
+        while "**" in pattern:
+            pattern = pattern.replace("**", "*")
+        matcher = Path(pattern)
+        inventory = snapshot.netcdf_files(root_path, matcher.parent)
+        candidates.update(path for path in inventory if path.match(matcher.name + path.suffix))
+        if not candidates:
+            # Fall back to every NetCDF when the filename omits the configured variable.
+            candidates.update(snapshot.netcdf_files(root_path))
 
     if datum:
         from openbench.data.vertical_datum import normalize_vertical_datum_spec
@@ -362,24 +406,9 @@ def input_file_signature(section: dict[str, Any], source: str) -> dict[str, Any]
                 path = Path(os.path.expanduser(os.path.expandvars(spec[key])))
                 candidates.add(path if path.is_absolute() else root_path / path)
 
-    files: list[dict[str, Any]] = []
-    for path in sorted(candidates, key=lambda item: str(item)):
-        try:
-            stat = path.stat()
-        except OSError:
-            continue
-        if not path.is_file():
-            continue
-        files.append(
-            {
-                "path": str(path.resolve()),
-                "size": stat.st_size,
-                "mtime_ns": stat.st_mtime_ns,
-                "ctime_ns": stat.st_ctime_ns,
-                "sample_sha256": file_sample_sha256(path),
-            }
-        )
-    return {"files": files}
+    files = [entry for path in sorted(candidates, key=str) if (entry := snapshot.signature(path)) is not None]
+    snapshot.selections[selection] = {"files": files}
+    return snapshot.selections[selection]
 
 
 def single_file_signature(path_value: str | None) -> dict[str, Any]:

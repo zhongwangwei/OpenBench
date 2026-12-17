@@ -325,7 +325,6 @@ class ProcessingConfigMixin:
 
     @staticmethod
     def _normalize_station_fulllist(df: pd.DataFrame, side: str) -> pd.DataFrame:
-        df = df.copy()
         rename = {
             "DIR": f"{side}_dir",
             "LON": f"{side}_lon",
@@ -335,9 +334,9 @@ class ProcessingConfigMixin:
             "lon": f"{side}_lon",
             "lat": f"{side}_lat",
         }
-        df.rename(columns={k: v for k, v in rename.items() if k in df.columns and v not in df.columns}, inplace=True)
+        df = df.rename(columns={k: v for k, v in rename.items() if k in df.columns and v not in df.columns})
         if f"{side}_dir" not in df.columns and "dir" in df.columns:
-            df.rename(columns={"dir": f"{side}_dir"}, inplace=True)
+            df = df.rename(columns={"dir": f"{side}_dir"})
         if f"{side}_syear" not in df.columns and "use_syear" in df.columns:
             df[f"{side}_syear"] = df["use_syear"]
         if f"{side}_eyear" not in df.columns and "use_eyear" in df.columns:

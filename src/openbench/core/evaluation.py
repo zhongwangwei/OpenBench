@@ -60,11 +60,16 @@ except ImportError:
     )
 
 from openbench.util.converttype import Convert_Type
+from openbench.util.netcdf import dataset_to_dataarray
 from openbench.util.netcdf import write_file_atomic as _write_file_atomic
 from openbench.util.netcdf import write_netcdf_atomic as _write_netcdf_atomic
 from openbench.util.station_ids import read_station_csv
 from openbench.core._visualization_bridge import visualization_callable
-from openbench.core._hydrology_extreme_metrics import inundation_spatial_csi
+from openbench.core._hydrology_extreme_metrics import (
+    inundation_spatial_csi,
+    validate_inundation_grid,
+    validate_time_pair,
+)
 from openbench.core.metrics import metrics
 from openbench.core.registry import metrics_for_variable
 from openbench.core.scores import scores
@@ -131,8 +136,9 @@ def _metric_worker_count(num_cores, metric_count: int, pair_nbytes: int = 0) -> 
 
 def _apply_pairwise_valid_mask(s: xr.DataArray, o: xr.DataArray) -> tuple[xr.DataArray, xr.DataArray]:
     """Mask sim/ref arrays to their shared finite support without eager loads."""
-    valid = np.isfinite(s) & np.isfinite(o)
-    return s.where(valid), o.where(valid)
+    from openbench.core.metrics import validated_pair
+
+    return validated_pair(s, o)
 
 
 def _has_any_valid_pair(s: xr.DataArray, o: xr.DataArray) -> bool:
@@ -206,11 +212,37 @@ def _grid_output_array(value, template: xr.DataArray, name: str) -> xr.DataArray
     return da
 
 
-class Evaluation_grid(metrics, scores):
+class _TaskMetrics(metrics, scores):
+    """Share read-only inputs and composite calculations only inside one evaluation."""
+
+    def _validate_inputs(self, s, o):
+        pair = getattr(self, "_prepared_pair", None)
+        if pair is not None and s is pair[0] and o is pair[1]:
+            return pair
+        return super()._validate_inputs(s, o)
+
+    def _shared_metrics(self, s, o):
+        shared = {}
+        names = _mfm_shared_metric_names(self.metrics)
+        if names:
+            components = self._MFM_shared_components(s, o)
+            shared.update((name, components[name]) for name in names)
+        if "rSpearman" in self.metrics and "KGEnp" in self.metrics:
+            shared["rSpearman"], shared["KGEnp"] = self._rank_metrics(s, o)
+        peaks = ("PeakTimingError", "PeakTimingMatchRate")
+        if all(name in self.metrics for name in peaks):
+            from openbench.core._hydrology_extreme_metrics import peak_timing_stats
+
+            shared.update(zip(peaks, peak_timing_stats(s, o), strict=True))
+        return shared
+
+
+class Evaluation_grid(_TaskMetrics):
     def _calculate_metric(self, s, o, metric, shared_metrics=None):
         """Helper method for parallel metric calculation."""
         if not hasattr(self, metric):
-            raise ValueError(f"No such metric: {metric}")
+            logging.error("No such metric: %s; skipping", metric)
+            return None
         if shared_metrics is not None and metric in shared_metrics:
             self._save_metric_array(metric, shared_metrics[metric])
         else:
@@ -334,38 +366,51 @@ class Evaluation_grid(metrics, scores):
         if metric == "Inundation_CSI":
             self._save_inundation_spatial_csi(s, o, vkey)
 
-    def _prepare_mfm_shared_metrics(self, s, o):
-        shared_names = _mfm_shared_metric_names(self.metrics)
-        if not shared_names:
-            return None
-        shared = self._MFM_shared_components(s, o)
-        return xr.Dataset({name: _grid_output_array(shared[name], o, name) for name in shared_names}).load()
+    def _prepare_shared_metrics(self, s, o):
+        shared = self._shared_metrics(s, o)
+        return xr.Dataset({name: _grid_output_array(value, o, name) for name, value in shared.items()}).load()
 
     def _process_metrics_in_order(self, s, o, shared_ds=None):
         if shared_ds is None:
-            shared_ds = self._prepare_mfm_shared_metrics(s, o)
+            shared_ds = self._prepare_shared_metrics(s, o)
 
         for metric in self.metrics:
-            if hasattr(self, metric):
-                logging.info(f"Calculating metric: {metric}")
-                if shared_ds is not None and metric in shared_ds:
-                    self._save_metric_array(metric, shared_ds[metric])
-                else:
-                    self.process_metric(metric, s, o)
-            else:
-                logging.error(f"No such metric: {metric}; skipping")
+            self._calculate_metric(s, o, metric, shared_ds)
 
-    def process_score(self, score, s, o, vkey=""):
+    def _process_scores(self, s, o):
+        shared = {}
+        if "Overall_Score" in self.scores and set(NAMES).intersection(self.scores):
+            total, components = self._overall_score_details(s, o)
+            # Compute the reduced fields together so Dask shares the upstream graph.
+            fields = xr.Dataset({name: field for name, (field, _) in zip(NAMES, components, strict=True)})
+            fields["Overall_Score"] = total
+            fields.load()
+            shared = {name: fields[name] for name in NAMES}
+            shared["Overall_Score"] = (
+                fields["Overall_Score"],
+                [(fields[name], weight) for name, (_, weight) in zip(NAMES, components, strict=True)],
+            )
+        for score in self.scores:
+            if not hasattr(self, score):
+                logging.error("No such score: %s; skipping", score)
+                continue
+            logging.info("Calculating score: %s", score)
+            if score in shared:
+                self.process_score(score, s, o, prepared=shared[score])
+            else:
+                self.process_score(score, s, o)
+
+    def process_score(self, score, s, o, vkey="", *, prepared=None):
         diagnostics = None
         if score == "Overall_Score":
-            pb, components = self._overall_score_details(s, o)
+            pb, components = prepared if prepared is not None else self._overall_score_details(s, o)
             with optional_diagnostics(self):
                 paired_s, paired_o = xr.align(s, o, join="inner")
                 paired = (np.isfinite(paired_s) & np.isfinite(paired_o)).any("time")
                 diagnostics = prepare_diagnostics([a for a, _ in components], pb, paired)
                 pb = diagnostics.Overall_Score
         else:
-            pb = getattr(self, score)(s, o)
+            pb = prepared if prepared is not None else getattr(self, score)(s, o)
         pb_da = _grid_output_array(pb, o, score)
         # ponytail: compute before HDF5 write; lazy source reads inside to_netcdf can hang on Windows/netCDF4.
         pb_da = pb_da.load()
@@ -411,6 +456,12 @@ class Evaluation_grid(metrics, scores):
 
             o = select_data_array(ref_ds, self.ref_varname, self.item)
             s = select_data_array(sim_ds, self.sim_varname, self.item)
+            # Check original axes before float32 rounding or inner joins can
+            # hide a grid mismatch or copy the other input's time index.
+            if "PeakTimingError" in self.metrics or "PeakTimingMatchRate" in self.metrics:
+                validate_time_pair(s, o, require_dates=True)
+            if "Inundation_CSI" in self.metrics:
+                validate_inundation_grid(s, o)
             o = Convert_Type.convert_nc(o)
             s = Convert_Type.convert_nc(s)
 
@@ -497,7 +548,9 @@ class Evaluation_grid(metrics, scores):
                 len(self.metrics),
                 int(s.nbytes + o.nbytes),
             )
-            shared_metrics = self._prepare_mfm_shared_metrics(s, o)
+            if len(self.metrics) + len(self.scores) > 1 or "Overall_Score" in self.scores:
+                s, o = self._prepared_pair = _apply_pairwise_valid_mask(s, o)
+            shared_metrics = self._prepare_shared_metrics(s, o)
             if _HAS_PARALLEL_ENGINE and metric_workers > 1:
                 logging.info("Processing %d metrics in parallel with %d worker(s)", len(self.metrics), metric_workers)
                 from functools import partial
@@ -520,17 +573,12 @@ class Evaluation_grid(metrics, scores):
                 # in one metric name should not abort an entire run.
                 self._process_metrics_in_order(s, o, shared_metrics)
 
-            # Process scores (usually fewer, so sequential is fine)
-            for score in self.scores:
-                if hasattr(self, score):
-                    logging.info(f"Calculating score: {score}")
-                    self.process_score(score, s, o)
-                else:
-                    logging.error(f"No such score: {score}; skipping")
+            self._process_scores(s, o)
 
             logging.info("=" * 80)
             make_plot_index_grid(self)
         finally:
+            self._prepared_pair = None
             if ref_ds is not None:
                 ref_ds.close()
             if sim_ds is not None:
@@ -538,7 +586,7 @@ class Evaluation_grid(metrics, scores):
             gc.collect()  # Final cleanup
 
 
-class Evaluation_stn(metrics, scores):
+class Evaluation_stn(_TaskMetrics):
     def __init__(self, info, fig_nml):
         self.name = "Evaluation_point"
         self.version = "0.1"
@@ -740,8 +788,8 @@ class Evaluation_stn(metrics, scores):
                     station=station,
                     item=self.item,
                 )
-            s = s_ds.to_array()
-            o = o_ds.to_array()
+            s = dataset_to_dataarray(s_ds)
+            o = dataset_to_dataarray(o_ds)
             # Keep even a single time step indexed so data-gap checks still apply.
             s = s.squeeze([dim for dim in s.dims if dim != "time" and s.sizes[dim] == 1])
             o = o.squeeze([dim for dim in o.dims if dim != "time" and o.sizes[dim] == 1])
@@ -753,36 +801,37 @@ class Evaluation_stn(metrics, scores):
             s, o = self._align_station_times(s, o, station_id)
             if not _has_any_valid_pair(s, o):
                 raise StationDataUnavailable("no shared finite sim/ref pairs")
-            s, o = _apply_pairwise_valid_mask(s, o)
+            s, o = self._prepared_pair = _apply_pairwise_valid_mask(s, o)
 
             row = {}
             score_names = getattr(self, "scores", []) or []
             needs_station_network = "nSpatialScore" in score_names or "Overall_Score" in score_names
             if needs_station_network:
                 row["_station_sim_mean"] = _station_scalar_value(
-                    s.mean(dim="time").values,
+                    self._spatial_time_mean(s).values,
                     label="simulation mean",
                     station_id=station_id,
                 )
                 row["_station_ref_mean"] = _station_scalar_value(
-                    o.mean(dim="time").values,
+                    self._spatial_time_mean(o).values,
                     label="reference mean",
                     station_id=station_id,
                 )
-            shared_mfm_names = _mfm_shared_metric_names(self.metrics)
-            shared_mfm = self._MFM_shared_components(s, o) if shared_mfm_names else {}
+            shared = self._shared_metrics(s, o)
             for name in ("KGESS", "RMSE", "correlation"):
                 value = getattr(self, name)(s, o)
                 row[name] = value.values if hasattr(value, "values") else value
 
             for metric in self.metrics:
+                if metric in row:
+                    continue
                 if hasattr(self, metric):
                     # Defensive: a custom or partially-failing metric may
                     # return a plain scalar / None instead of an xr.DataArray.
                     # Take .values when available, otherwise the result
                     # itself; fall back to NaN for None so the row stays
                     # numeric and downstream pd.concat / mean works.
-                    pb = shared_mfm[metric] if metric in shared_mfm_names else getattr(self, metric)(s, o)
+                    pb = shared[metric] if metric in shared else getattr(self, metric)(s, o)
                     if pb is None:
                         row[f"{metric}"] = np.nan
                     elif hasattr(pb, "values"):
@@ -792,6 +841,8 @@ class Evaluation_stn(metrics, scores):
                 else:
                     raise ValueError(f"No such metric: {metric}")
 
+            components = self._overall_nonspatial_components(s, o) if "Overall_Score" in score_names else []
+            by_name = {name: component for name, (component, _) in zip(NAMES, components)}
             for score in score_names:
                 if hasattr(self, score):
                     if score == "nSpatialScore":
@@ -800,7 +851,6 @@ class Evaluation_stn(metrics, scores):
                         row[score] = np.nan
                         continue
                     if score == "Overall_Score":
-                        components = self._overall_nonspatial_components(s, o)
                         row["_overall_components"] = [
                             _station_scalar_value(component.values, label=name, station_id=station_id)
                             for name, (component, _) in zip(NAMES, components)
@@ -817,7 +867,7 @@ class Evaluation_stn(metrics, scores):
                             station_id=station_id,
                         )
                     else:
-                        pb = getattr(self, score)(s, o)
+                        pb = by_name[score] if score in by_name else getattr(self, score)(s, o)
                     if pb is None:
                         row[f"{score}"] = np.nan
                     elif hasattr(pb, "values"):
@@ -849,10 +899,15 @@ class Evaluation_stn(metrics, scores):
         except StationDataUnavailable as exc:
             return {"_skip_reason": str(exc)}
         finally:
+            self._prepared_pair = None
             if sim_ds is not None:
                 sim_ds.close()
             if ref_ds is not None:
                 ref_ds.close()
+
+    def _evaluate_station_row(self, row):
+        # Same column lookup contract as a full station list, with a single row per task.
+        return self.make_evaluation_parallel({key: [value] for key, value in row.items()}, 0)
 
     def make_evaluation_P(self):
         try:
@@ -869,15 +924,11 @@ class Evaluation_stn(metrics, scores):
             elif _HAS_PARALLEL_ENGINE:
                 logging.info("Using enhanced parallel engine for station evaluation")
 
-                from functools import partial
-
-                eval_func = partial(self.make_evaluation_parallel, station_list)
-
                 try:
                     max_workers = n_jobs if isinstance(n_jobs, int) and n_jobs > 0 else None
                     results = parallel_map(
-                        eval_func,
-                        station_indices,
+                        self._evaluate_station_row,
+                        station_list.to_dict("records"),
                         max_workers=max_workers,
                         backend="concurrent",
                         task_name="Evaluating stations",
@@ -892,7 +943,7 @@ class Evaluation_stn(metrics, scores):
                 # Fallback to joblib — respect user core config if available
                 try:
                     results = Parallel(n_jobs=n_jobs)(
-                        delayed(self.make_evaluation_parallel)(station_list, iik) for iik in station_indices
+                        delayed(self._evaluate_station_row)(row) for row in station_list.to_dict("records")
                     )
                 except (PermissionError, OSError) as exc:
                     logging.warning(

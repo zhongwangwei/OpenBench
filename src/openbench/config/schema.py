@@ -6,31 +6,26 @@ and sensible defaults. The top-level OpenBenchConfig holds everything.
 
 from __future__ import annotations
 
+import re
+import unicodedata
 from dataclasses import dataclass, field
-from pathlib import PurePosixPath, PureWindowsPath
 from typing import Any, ClassVar, Optional, TypedDict
 
 DEFAULT_NUM_CORES = 6
 
 
 def is_simple_project_name(name: object) -> bool:
-    """Return True when *name* is a directory name, not a path."""
-    raw = str(name)
-    text = raw.strip()
-    if not text or text in {".", ".."}:
+    """Accept a portable directory component, preserving the original Unicode spelling."""
+    if name is None:
         return False
-    if raw != text or any(ch.isspace() for ch in text):
+    text = str(name)
+    if not text or text.endswith("."):
         return False
-    posix = PurePosixPath(text)
-    windows = PureWindowsPath(text)
-    return (
-        not posix.is_absolute()
-        and not windows.is_absolute()
-        and len(posix.parts) == 1
-        and len(windows.parts) == 1
-        and posix.name == text
-        and windows.name == text
-    )
+    # Windows reserves device names even before an extension on any drive.
+    if re.fullmatch(r"CON|PRN|AUX|NUL|(?:COM|LPT)[1-9¹²³]", text.partition(".")[0].upper()):
+        return False
+    # Combining marks are needed for decomposed accents and many non-Latin scripts.
+    return all(ch.isalnum() or ch in "_.-" or unicodedata.category(ch).startswith("M") for ch in text)
 
 
 @dataclass

@@ -3,9 +3,9 @@ import logging
 from collections.abc import Mapping
 
 import numpy as np
-import pandas as pd
 import xarray as xr
 
+from openbench.core import _metric_blocks as blocks
 from openbench.core._hydrology_extreme_metrics import (
     inundation_temporal_csi,
     peak_timing_stats,
@@ -39,16 +39,57 @@ def varies_along(x, dim="time"):
     return x.max(dim=dim) > x.min(dim=dim)
 
 
+def _variance(data, dim="time"):
+    """Population variance with a float64 accumulator and an explicit empty-cell mask."""
+    present = data.notnull().any(dim)
+    if data.chunks is None and bool(present.all()):
+        return data.var(dim, dtype=np.float64)
+    # Empty ocean cells would otherwise trigger a warning for every reduction.
+    # Fill only entirely missing series, then restore their mask.
+    return data.where(present, 0).var(dim, dtype=np.float64).where(present)
+
+
+def _std(data, dim="time"):
+    return np.sqrt(_variance(data, dim))
+
+
+def _error_variance(s, o):
+    """Preserve small fluctuations when a large mean bias dominates float32 errors."""
+    if np.result_type(s.dtype, o.dtype).itemsize >= 8:
+        return _variance(s - o)
+    if s.chunks is not None or o.chunks is not None:
+        if s.chunks is not None:
+            return _variance(s.astype(np.float64) - o)
+        return _variance(s - o.astype(np.float64))
+
+    def variance(a, b):
+        return np.subtract(a, b, dtype=np.float64).var(axis=1)
+
+    return blocks.paired_blocks(s, o, variance, minimum=1)
+
+
+def _paired_correlation(s, o, dim):
+    """Accumulate covariances in double precision without promoting a whole eager grid."""
+    if min(s.dtype.itemsize, o.dtype.itemsize) < 8 and s.chunks is None and o.chunks is None and isinstance(dim, str):
+        return blocks.paired_blocks(s, o, blocks.pearson, dim=dim)
+    # Keep reductions over multiple Dask time chunks lazy and avoid rechunking.
+    corr = xr.corr(s.astype(np.float64, copy=False), o.astype(np.float64, copy=False), dim=dim)
+    return xr.where(varies_along(s, dim) & varies_along(o, dim), corr, np.nan)
+
+
+def _aligned_pair(s, o):
+    if not isinstance(s, xr.DataArray) or not isinstance(o, xr.DataArray):
+        logging.error("Inputs must be xarray DataArrays")
+        raise TypeError("Inputs must be xarray DataArrays")
+    return xr.align(s, o, join="inner", copy=False)
+
+
 def validated_pair(s, o):
     """Align and mask inputs afresh so mutations between metric calls are respected.
 
     Returned NumPy-backed data are read-only; the inputs remain unchanged.
     """
-    if not isinstance(s, xr.DataArray) or not isinstance(o, xr.DataArray):
-        logging.error("Inputs must be xarray DataArrays")
-        raise TypeError("Inputs must be xarray DataArrays")
-
-    s_aligned, o_aligned = xr.align(s, o, join="inner")
+    s_aligned, o_aligned = _aligned_pair(s, o)
     mask = np.isfinite(s_aligned) & np.isfinite(o_aligned)
     result = (s_aligned.where(mask), o_aligned.where(mask))
     for array in result:
@@ -176,14 +217,14 @@ class metrics:
     def NRMSE(self, s, o, dim="time"):
         """RMSE normalized by ``abs(mean(o))`` (appendix NRMSE_mu)."""
         s, o = self._validate_inputs(s, o)
-        o_mean = o.mean(dim=dim)
+        o_mean = o.mean(dim=dim, dtype=np.float64)
         return xr.where(o_mean != 0, np.sqrt(((s - o) ** 2).mean(dim=dim)) / np.abs(o_mean), np.nan)
 
     def RSR(self, s, o, dim="time"):
         """RMSE-observations standard deviation ratio."""
         s, o = self._validate_inputs(s, o)
-        denom = np.sqrt(((o - o.mean(dim=dim)) ** 2).sum(dim=dim))
-        numer = np.sqrt(((s - o) ** 2).sum(dim=dim))
+        denom = _std(o, dim)
+        numer = np.sqrt(((s - o) ** 2).mean(dim=dim, dtype=np.float64))
         return xr.where(varies_along(o, dim) & (denom != 0), numer / denom, np.nan)
 
     def RSS(self, s, o, dim="time"):
@@ -210,9 +251,7 @@ class metrics:
         """
         s, o = self._validate_inputs(s, o)
 
-        # Calculate unbiased RMSE
-        ubrmse = np.sqrt((((s - s.mean(dim="time")) - (o - o.mean(dim="time"))) ** 2).mean(dim="time"))
-        return ubrmse
+        return np.sqrt(_error_variance(s, o))
 
     def CRMSD(self, s, o=None):
         """
@@ -233,16 +272,16 @@ class metrics:
             if "time" not in s.dims:
                 raise ValueError("CRMSD requires a 'time' dimension")
             s = s.where(np.isfinite(s))
-            return np.sqrt(((s - s.mean(dim="time")) ** 2).mean(dim="time"))
+            return _std(s)
 
         s, o = self._validate_inputs(s, o)
 
         # Calculate standard deviations
-        std_s = s.std(dim="time")
-        std_o = o.std(dim="time")
+        std_s = _std(s)
+        std_o = _std(o)
 
         # Calculate correlations
-        correlations = xr.corr(s, o, dim="time")
+        correlations = _paired_correlation(s, o, "time")
 
         # Apply the CRMSD formula. Clamp the radicand to ≥ 0 — floating-point
         # error can make std_s² + std_o² − 2·std_s·std_o·r slightly negative
@@ -291,8 +330,8 @@ class metrics:
         """
         s, o = self._validate_inputs(s, o)
         # np.exp(-N*sum((self.s-self.o)**2)/sum((self.o-np.mean(self.o))**2))
-        tmp1 = ((o - o.mean(dim="time")) ** 2).sum(dim="time")
-        tmp2 = -N * (((s - o) ** 2).sum(dim="time"))
+        tmp1 = _variance(o)
+        tmp2 = -N * ((s - o) ** 2).mean(dim="time", dtype=np.float64)
         # Guard against constant-observation series (tmp1 == 0)
         var = xr.where(varies_along(o) & (tmp1 != 0), np.exp(tmp2 / tmp1), np.nan)
         return var
@@ -307,9 +346,7 @@ class metrics:
             correlation: correlation coefficient
         """
         s, o = self._validate_inputs(s, o)
-        corr = xr.corr(s, o, dim=["time"])
-        # Undefined when either series is constant in time.
-        return xr.where(varies_along(s) & varies_along(o), corr, np.nan)
+        return _paired_correlation(s, o, "time")
 
     def correlation_R2(self, s, o):
         """
@@ -333,8 +370,8 @@ class metrics:
         """
         s, o = self._validate_inputs(s, o)
         # 1 - sum((s-o)**2)/sum((o-np.mean(o))**2)
-        _tmp1 = ((o - o.mean(dim="time")) ** 2).sum(dim="time")
-        _tmp2 = ((s - o) ** 2).sum(dim="time")
+        _tmp1 = _variance(o)
+        _tmp2 = ((s - o) ** 2).mean(dim="time", dtype=np.float64)
         var = xr.where(varies_along(o) & (_tmp1 != 0), 1 - _tmp2 / _tmp1, np.nan)
         return var
 
@@ -350,15 +387,7 @@ class metrics:
             alpha: ratio of the standard deviation
             beta: ratio of the mean
         """
-        s, o = self._validate_inputs(s, o)
-        cc = self.correlation(s, o)
-        # Guard against constant observation (std=0) and zero-mean observation
-        # (e.g. precipitation in a dry month). Without these guards alpha/beta
-        # become inf and kge becomes -inf, silently polluting downstream output.
-        o_std = o.std(dim="time")
-        o_mean = o.mean(dim="time")
-        alpha = xr.where(varies_along(o) & (o_std != 0), s.std(dim="time") / o_std, np.nan)
-        beta = xr.where(o_mean != 0, s.mean(dim="time") / o_mean, np.nan)
+        cc, alpha, beta, _ = self._kge_components(s, o)
         kge = 1 - ((cc - 1) ** 2 + (alpha - 1) ** 2 + (beta - 1) ** 2) ** 0.5
         return kge  # , cc, alpha, beta
 
@@ -459,9 +488,9 @@ class metrics:
         ****
         """
         s, o = self._validate_inputs(s, o)
-        o_std = o.std(dim="time")
+        o_std = _std(o)
         # Protect against division by zero when observed std is 0 or very small.
-        return xr.where(varies_along(o) & (o_std != 0), s.std(dim="time") / o_std - 1.0, np.nan)
+        return xr.where(varies_along(o) & (o_std != 0), _std(s) / o_std - 1.0, np.nan)
 
     def ubNSE(self, s, o):
         """
@@ -473,8 +502,8 @@ class metrics:
             ubnse: Unbiased Nash Sutcliffe efficient coefficient
         """
         s, o = self._validate_inputs(s, o)
-        _tmp1 = ((o - o.mean(dim="time")) ** 2).sum(dim="time")
-        _tmp2 = (((s - s.mean(dim="time")) - (o - o.mean(dim="time"))) ** 2).sum(dim="time")
+        _tmp1 = _variance(o)
+        _tmp2 = _error_variance(s, o)
         # Mirror the NSE guard above — constant observations would otherwise
         # produce ±inf instead of NaN.
         var = xr.where(varies_along(o) & (_tmp1 != 0), 1 - _tmp2 / _tmp1, np.nan)
@@ -492,8 +521,8 @@ class metrics:
         """
         s, o = self.rm_mean(s, o)
         cc = self.correlation(s, o)
-        o_std = o.std(dim="time")
-        alpha = xr.where(varies_along(o) & (o_std != 0), s.std(dim="time") / o_std, np.nan)
+        o_std = _std(o)
+        alpha = xr.where(varies_along(o) & (o_std != 0), _std(s) / o_std, np.nan)
         # With mean-zero inputs beta is undefined (0/0), so ubKGE uses the
         # two-component unbiased form rather than delegating to KGE.
         return 1 - ((cc - 1) ** 2 + (alpha - 1) ** 2) ** 0.5
@@ -536,7 +565,7 @@ class metrics:
         #     becomes 0/0, so ubKGE uses an explicit 2-component
         #     (cc, alpha) reformulation.
         s, o = self._validate_inputs(s, o)
-        return s - s.mean(dim="time"), o - o.mean(dim="time")
+        return s - s.mean(dim="time", dtype=np.float64), o - o.mean(dim="time", dtype=np.float64)
 
     def pc_max(self, s, o):
         s, o = self._validate_inputs(s, o)
@@ -576,11 +605,11 @@ class metrics:
     def _kge_components(self, s, o, dim="time"):
         s, o = self._validate_inputs(s, o)
         o_varies = varies_along(o, dim)
-        r = xr.where(varies_along(s, dim) & o_varies, xr.corr(s, o, dim=dim), np.nan)
-        s_mean = s.mean(dim=dim)
-        o_mean = o.mean(dim=dim)
-        s_std = s.std(dim=dim)
-        o_std = o.std(dim=dim)
+        r = _paired_correlation(s, o, dim)
+        s_mean = s.mean(dim=dim, dtype=np.float64)
+        o_mean = o.mean(dim=dim, dtype=np.float64)
+        s_std = _std(s, dim)
+        o_std = _std(o, dim)
         alpha = xr.where(o_varies & (o_std != 0), s_std / o_std, np.nan)
         beta = xr.where(o_mean != 0, s_mean / o_mean, np.nan)
         cv_s = xr.where(s_mean != 0, s_std / s_mean, np.nan)
@@ -591,8 +620,8 @@ class metrics:
     def rSD(self, s, o, dim="time"):
         """Ratio of simulated to observed standard deviation."""
         s, o = self._validate_inputs(s, o)
-        o_std = o.std(dim=dim)
-        return xr.where(varies_along(o, dim) & (o_std != 0), s.std(dim=dim) / o_std, np.nan)
+        o_std = _std(o, dim)
+        return xr.where(varies_along(o, dim) & (o_std != 0), _std(s, dim) / o_std, np.nan)
 
     def PBIAS_HF(self, s, o, quantile=0.98, dim="time"):
         """Percent bias over observed high-flow samples; default threshold is Q98."""
@@ -622,44 +651,26 @@ class metrics:
         """Percent bias in the slope of the midsegment of the flow-duration curve."""
         s, o = self._validate_inputs(s, o)
         s, o = self._chunk_core_dim(s, o, dim=dim)
-        qs_h = s.quantile(high_quantile, dim=dim, skipna=True)
-        qs_l = s.quantile(low_quantile, dim=dim, skipna=True)
-        qo_h = o.quantile(high_quantile, dim=dim, skipna=True)
-        qo_l = o.quantile(low_quantile, dim=dim, skipna=True)
-        valid = (qs_h > 0) & (qs_l > 0) & (qo_h > 0) & (qo_l > 0)
-        sim_slope = np.log(qs_h) - np.log(qs_l)
-        obs_slope = np.log(qo_h) - np.log(qo_l)
-        return xr.where(valid & (obs_slope != 0), 100.0 * (sim_slope - obs_slope) / obs_slope, np.nan)
+        return blocks.paired_blocks(s, o, blocks.fdc_bias, dim=dim, high=high_quantile, low=low_quantile)
+
+    @staticmethod
+    def _rank_inputs(s, o, dim="time"):
+        # paired_blocks masks non-finite pairs inside each bounded tile.
+        # Avoid allocating two full masked grids before this reduction.
+        s, o = _aligned_pair(s, o)
+        if s.chunks is not None or o.chunks is not None:
+            return xr.unify_chunks(s.chunk({dim: -1}), o.chunk({dim: -1}))
+        return s, o
 
     def rSpearman(self, s, o, dim="time"):
         """Spearman rank correlation using average ranks for ties."""
-        s, o = self._validate_inputs(s, o)
-        s, o = self._chunk_core_dim(s, o, dim=dim)
-
-        def _spearman_1d(sim, obs):
-            mask = np.isfinite(sim) & np.isfinite(obs)
-            if mask.sum() < 2:
-                return np.nan
-            sim_rank = pd.Series(sim[mask]).rank(method="average").to_numpy()
-            obs_rank = pd.Series(obs[mask]).rank(method="average").to_numpy()
-            if np.std(sim_rank) == 0 or np.std(obs_rank) == 0:
-                return np.nan
-            return float(np.corrcoef(sim_rank, obs_rank)[0, 1])
-
-        return xr.apply_ufunc(
-            _spearman_1d,
-            s,
-            o,
-            input_core_dims=[[dim], [dim]],
-            vectorize=True,
-            dask="parallelized",
-            output_dtypes=[float],
-        )
+        s, o = self._rank_inputs(s, o, dim)
+        return blocks.paired_blocks(s, o, blocks.spearman, dim=dim)
 
     def MIA(self, s, o, dim="time"):
         """Modified index of agreement."""
         s, o = self._validate_inputs(s, o)
-        o_mean = o.mean(dim=dim)
+        o_mean = o.mean(dim=dim, dtype=np.float64)
         denom = (np.abs(s - o_mean) + np.abs(o - o_mean)).sum(dim=dim)
         return xr.where(denom != 0, 1 - np.abs(s - o).sum(dim=dim) / denom, np.nan)
 
@@ -667,7 +678,7 @@ class metrics:
         """Relative index of agreement for positive observations."""
         s, o = self._validate_inputs(s, o)
         valid_pair = np.isfinite(s) & np.isfinite(o)
-        o_mean = o.mean(dim=dim)
+        o_mean = o.mean(dim=dim, dtype=np.float64)
         positive = ((o > 0) | ~valid_pair).all(dim=dim) & (valid_pair.sum(dim=dim) > 0) & (o_mean > 0)
         numer = (np.abs(s - o) / o.where(o > 0)).sum(dim=dim)
         denom = ((np.abs(s - o_mean) + np.abs(o - o_mean)) / o_mean).sum(dim=dim)
@@ -696,21 +707,21 @@ class metrics:
         valid_domain = (positive_pair | ~valid_pair).all(dim=dim) & (valid_pair.sum(dim=dim) > 0)
         log_s = np.log(s.where(positive_pair))
         log_o = np.log(o.where(positive_pair))
-        denom = ((log_o - log_o.mean(dim=dim)) ** 2).sum(dim=dim)
+        denom = ((log_o - log_o.mean(dim=dim, dtype=np.float64)) ** 2).sum(dim=dim)
         numer = ((log_s - log_o) ** 2).sum(dim=dim)
         return xr.where(valid_domain & varies_along(log_o, dim) & (denom != 0), 1 - numer / denom, np.nan)
 
     def mNSE(self, s, o, dim="time"):
         """Modified NSE using absolute errors and absolute observed deviations."""
         s, o = self._validate_inputs(s, o)
-        denom = np.abs(o - o.mean(dim=dim)).sum(dim=dim)
+        denom = np.abs(o - o.mean(dim=dim, dtype=np.float64)).sum(dim=dim)
         return xr.where(varies_along(o, dim) & (denom != 0), 1 - np.abs(s - o).sum(dim=dim) / denom, np.nan)
 
     def rNSE(self, s, o, dim="time"):
         """Relative NSE; only defined for non-zero observations and observed mean."""
         s, o = self._validate_inputs(s, o)
         valid_pair = np.isfinite(s) & np.isfinite(o)
-        o_mean = o.mean(dim=dim)
+        o_mean = o.mean(dim=dim, dtype=np.float64)
         nonzero = ((o != 0) | ~valid_pair).all(dim=dim) & (valid_pair.sum(dim=dim) > 0) & (o_mean != 0)
         numer = (((s - o) / o.where(o != 0)) ** 2).sum(dim=dim)
         denom = (((o - o_mean) / o_mean) ** 2).sum(dim=dim)
@@ -722,10 +733,10 @@ class metrics:
         s, o, weights = xr.align(s, o, weights, join="inner")
         valid_weight_domain = ((weights >= 0) | ~np.isfinite(weights)).all(dim=dim)
         weights = weights.where(np.isfinite(s) & np.isfinite(o) & np.isfinite(weights) & (weights >= 0))
-        wsum = weights.sum(dim=dim)
-        o_mean = (weights * o).sum(dim=dim) / wsum.where(wsum != 0)
+        wsum = weights.sum(dim=dim, dtype=np.float64)
+        o_mean = (weights * o).sum(dim=dim, dtype=np.float64) / wsum.where(wsum != 0)
         denom = (weights * (o - o_mean) ** 2).sum(dim=dim)
-        numer = (weights * (s - o) ** 2).sum(dim=dim)
+        numer = (weights * (s - o) ** 2).sum(dim=dim, dtype=np.float64)
         o_varies = varies_along(o.where(weights > 0), dim)
         return xr.where(valid_weight_domain & (wsum > 0) & o_varies & (denom != 0), 1 - numer / denom, np.nan)
 
@@ -755,10 +766,10 @@ class metrics:
             dims=[dim],
         )
         with without_flox():
-            season_mean = o.groupby(seasons).mean(dim=dim)
+            season_mean = o.groupby(seasons).mean(dim=dim, dtype=np.float64)
             centered = o.groupby(seasons) - season_mean
         denom = (weights * centered**2).sum(dim=dim)
-        numer = (weights * (s - o) ** 2).sum(dim=dim)
+        numer = (weights * (s - o) ** 2).sum(dim=dim, dtype=np.float64)
         o_varies = varies_along(o.where(weights > 0), dim)
         return xr.where((weights.sum(dim=dim) > 0) & o_varies & (denom != 0), 1 - numer / denom, np.nan)
 
@@ -799,33 +810,13 @@ class metrics:
 
     def KGEnp(self, s, o, dim="time"):
         """Pool et al. non-parametric KGE using normalized flow-duration curves."""
-        s, o = self._validate_inputs(s, o)
-        s, o = self._chunk_core_dim(s, o, dim=dim)
-        rho = self.rSpearman(s, o, dim=dim)
+        s, o = self._rank_inputs(s, o, dim)
+        return blocks.paired_blocks(s, o, blocks.kge_np, dim=dim)
 
-        def _fdc_variability(sim, obs):
-            mask = np.isfinite(sim) & np.isfinite(obs)
-            sim = sim[mask]
-            obs = obs[mask]
-            if sim.size < 2 or sim.mean() == 0 or obs.mean() == 0:
-                return np.nan
-            n = sim.size
-            sim_fdc = np.sort(sim)[::-1] / (n * sim.mean())
-            obs_fdc = np.sort(obs)[::-1] / (n * obs.mean())
-            return 1.0 - 0.5 * np.abs(sim_fdc - obs_fdc).sum()
-
-        alpha_np = xr.apply_ufunc(
-            _fdc_variability,
-            s,
-            o,
-            input_core_dims=[[dim], [dim]],
-            vectorize=True,
-            dask="parallelized",
-            output_dtypes=[float],
-        )
-        o_mean = o.mean(dim=dim)
-        beta = xr.where(o_mean != 0, s.mean(dim=dim) / o_mean, np.nan)
-        return 1 - ((rho - 1) ** 2 + (alpha_np - 1) ** 2 + (beta - 1) ** 2) ** 0.5
+    def _rank_metrics(self, s, o):
+        """Keep the Spearman coefficient already computed for non-parametric KGE."""
+        s, o = self._rank_inputs(s, o)
+        return blocks.paired_blocks(s, o, blocks.kge_np, outputs=2, include_rho=True)
 
     def APFB(
         self,
@@ -860,62 +851,57 @@ class metrics:
         if data_array.sizes.get("time", 0) == 0:
             return {"APFB_value": np.nan, "APFB_per_year": np.nan} if out_per_year else np.nan
 
-        if not out_per_year and "time" in data_array.dims and data_array.ndim > 1:
-            if hasattr(data_array, "chunks") and data_array.chunks is not None:
-                data_array = data_array.chunk({"time": -1})
-            if hasattr(obs_array, "chunks") and obs_array.chunks is not None:
-                obs_array = obs_array.chunk({"time": -1})
-            time_values = xr.DataArray(
-                data_array["time"].values,
-                coords={"time": data_array["time"]},
-                dims=("time",),
-            )
+        if "time" in data_array.dims and data_array.ndim > 1:
+            # Decode the calendar once per time axis, including CFTimeIndex.
+            clock = data_array.get_index("time")
+            if not hasattr(clock, "year"):
+                import pandas as pd
 
-            def _apfb_1d(sim_values, obs_values, times):
-                mask = np.isfinite(sim_values) & np.isfinite(obs_values)
-                sim_values = sim_values[mask]
-                obs_values = obs_values[mask]
-                times = times[mask]
-                if sim_values.size == 0 or obs_values.size == 0:
-                    return np.nan
-                if fun is not None:
+                try:
+                    clock = pd.DatetimeIndex(clock)
+                except (ValueError, TypeError, OverflowError):
+                    return xr.full_like(data_array.isel(time=0, drop=True), np.nan, dtype=float)
+            labels = clock.year
+            if start_month != 1:
+                labels = labels + (clock.month >= start_month).astype(int)
+            years = xr.DataArray(np.asarray(labels), coords={"time": data_array["time"]}, dims="time", name="year")
+            if fun is not None:
+                # Preserve the original 1-D finite-only inputs for custom functions.
+                def transform(sim, obs):
+                    mask = np.isfinite(sim) & np.isfinite(obs)
+                    a = np.full(sim.shape, np.nan)
+                    b = np.full(obs.shape, np.nan)
+                    if not mask.any():
+                        return a, b
                     if epsilon_type == "Pushpalatha2012":
-                        epsilon = np.nanmean(obs_values) / 100
+                        epsilon = obs[mask].mean() / 100
                     elif epsilon_type == "otherFactor":
-                        epsilon = np.nanmean(obs_values) * epsilon_value
+                        epsilon = obs[mask].mean() * epsilon_value
                     elif epsilon_type == "otherValue":
                         epsilon = epsilon_value
                     else:
                         epsilon = 0
-                    sim_values = fun(sim_values + epsilon)
-                    obs_values = fun(obs_values + epsilon)
-                try:
-                    index = pd.DatetimeIndex(times)
-                except Exception:
-                    return np.nan
-                years = index.year
-                if start_month != 1:
-                    years = years + (index.month >= start_month).astype(int)
-                values = []
-                for year in np.intersect1d(np.unique(years), np.unique(years)):
-                    year_mask = years == year
-                    obs_peak = np.nanmax(obs_values[year_mask])
-                    if obs_peak == 0 or np.isnan(obs_peak):
-                        continue
-                    sim_peak = np.nanmax(sim_values[year_mask])
-                    values.append((sim_peak - obs_peak) / obs_peak)
-                return float(np.nanmean(values)) if values else np.nan
+                    a[mask] = fun(sim[mask] + epsilon)
+                    b[mask] = fun(obs[mask] + epsilon)
+                    return a, b
 
-            return xr.apply_ufunc(
-                _apfb_1d,
-                data_array,
-                obs_array,
-                time_values,
-                input_core_dims=[["time"], ["time"], ["time"]],
-                vectorize=True,
-                dask="parallelized",
-                output_dtypes=[float],
-            )
+                data_array, obs_array = xr.apply_ufunc(
+                    transform,
+                    *self._chunk_core_dim(data_array, obs_array),
+                    input_core_dims=[["time"], ["time"]],
+                    output_core_dims=[["time"], ["time"]],
+                    vectorize=True,
+                    dask="parallelized",
+                    output_dtypes=[float, float],
+                )
+            with without_flox():
+                sim_peak = data_array.groupby(years).max(dim="time", skipna=True)
+                obs_peak = obs_array.groupby(years).max(dim="time", skipna=True)
+            yearly = (sim_peak - obs_peak) / obs_peak.where(obs_peak != 0)
+            value = yearly.mean(dim="year", skipna=True)
+            if out_per_year:
+                return {"APFB_value": value, "APFB_per_year": yearly}
+            return value
 
         # Convert to pandas for easier time grouping
         df_sim = data_array.to_pandas().to_frame(name="simulated")
@@ -976,8 +962,6 @@ class metrics:
         Returns:
             xr.DataArray: An array containing the br2 values for each time step.
         """
-        from scipy.stats import linregress
-
         # Align and handle missing values. Do not require identical time
         # axes; compute over the overlap and let the vectorized kernel drop
         # pairwise NaNs.
@@ -996,46 +980,8 @@ class metrics:
             data_array = fun(data_array + epsilon)
             obs_array = fun(obs_array + epsilon)
 
-        def calculate_for_single_time(sim, obs):
-            mask = np.isfinite(sim) & np.isfinite(obs)
-            sim = sim[mask]
-            obs = obs[mask]
-            if len(sim) < 2 or len(obs) < 2:
-                return np.nan
-            if np.nanstd(sim) == 0 or np.nanstd(obs) == 0:
-                return np.nan
-            r_squared = np.corrcoef(sim, obs)[0, 1] ** 2
-            try:
-                slope, _, _, _, _ = linregress(obs, sim)  # Force intercept to zero
-            except ValueError:
-                return np.nan
-            # scipy ≥ 1.13 returns NaN (rather than raising) for degenerate
-            # inputs; the std==0 guards above should catch most cases, but
-            # keep an explicit NaN check before any comparison/arithmetic.
-            if np.isnan(slope):
-                return np.nan
-            if use_abs:
-                slope = abs(slope)
-            br2_value = r_squared * slope if slope <= 1 else r_squared / slope
-            return br2_value
-
-        # Rechunk time dimension to single chunk for apply_ufunc with dask
-        if hasattr(data_array, "chunks") and data_array.chunks is not None:
-            data_array = data_array.chunk({"time": -1})
-        if hasattr(obs_array, "chunks") and obs_array.chunks is not None:
-            obs_array = obs_array.chunk({"time": -1})
-
-        br2_values = xr.apply_ufunc(
-            calculate_for_single_time,
-            data_array,
-            obs_array,
-            input_core_dims=[["time"], ["time"]],
-            vectorize=True,
-            dask="parallelized",
-            output_dtypes=[float],
-        )
-
-        return br2_values
+        data_array, obs_array = self._chunk_core_dim(data_array, obs_array)
+        return blocks.paired_blocks(data_array, obs_array, blocks.weighted_r2, use_abs=use_abs)
 
     def cp(self, data_array, obs_array, fun=None, epsilon_type="none", epsilon_value=None):
         """
@@ -1121,11 +1067,11 @@ class metrics:
             data_array = fun(data_array + epsilon)
             obs_array = fun(obs_array + epsilon)
 
-        diff = np.abs(data_array - obs_array)
-        obs_mean = obs_array.mean(dim="time")
-
-        A = diff.sum(dim="time")
-        B = 2 * np.abs(obs_array - obs_mean).sum(dim="time")
+        # The true spread can be just one float32 step. Accumulate the mean
+        # and deviations in double precision before applying the zero-spread guard.
+        obs_mean = obs_array.mean(dim="time", dtype=np.float64)
+        A = np.abs(data_array - obs_array).sum(dim="time", dtype=np.float64)
+        B = 2 * np.abs(obs_array - obs_mean).sum(dim="time", dtype=np.float64)
 
         # Calculate dr. A constant observed series makes B=0, so the
         # agreement ratio is undefined; returning 1.0 would falsely mark
@@ -1133,7 +1079,7 @@ class metrics:
         with np.errstate(divide="ignore", invalid="ignore"):
             dr = 1 - (A / B)
             dr = xr.where(A > B, (B / A) - 1, dr)  # Handle cases where A > B
-        dr = xr.where(B != 0, dr, np.nan)
+        dr = xr.where(varies_along(obs_array) & (B != 0), dr, np.nan)
 
         return dr
 
@@ -1145,38 +1091,21 @@ class metrics:
         # instantaneous per-time-step differences.
         # `seed` makes the bootstrap reproducible; pass an int (or pre-seeded
         # Generator) for regression tests. Default None keeps prior behavior.
-        s, o = self._validate_inputs(s, o)
-        obs_var = o.var(dim="time", ddof=1)
-        s_climate = s.mean(dim="time")
-        o_climate = o.mean(dim="time")
+        from openbench.core._smpi_bootstrap import bootstrap_means, normalized_difference
 
-        diff_squared = (s_climate - o_climate) ** 2
-        normalized_diff = diff_squared / obs_var.where(varies_along(o) & (obs_var != 0))
+        s, o = self._validate_inputs(s, o)
+        normalized_diff = normalized_difference(s, o)
 
         smpi_dims = list(normalized_diff.dims)
         smpi = normalized_diff.mean(dim=smpi_dims, skipna=True) if smpi_dims else normalized_diff
 
         rng = seed if isinstance(seed, np.random.Generator) else np.random.default_rng(seed)
-        bootstrap_smpi = []
-        n_times = s.sizes["time"]
-        dask_backed = getattr(s, "chunks", None) is not None or getattr(o, "chunks", None) is not None
-        for _ in range(n_bootstrap):
-            bootstrap_indices = rng.choice(n_times, size=n_times, replace=True)
-            s_boot = s.isel(time=bootstrap_indices)
-            o_boot = o.isel(time=bootstrap_indices)
-            obs_var_boot = o_boot.var(dim="time", ddof=1)
-            diff_boot = (s_boot.mean(dim="time") - o_boot.mean(dim="time")) ** 2
-            normalized_boot = diff_boot / obs_var_boot.where(varies_along(o_boot) & (obs_var_boot != 0))
-            boot_dims = list(normalized_boot.dims)
-            boot_mean = normalized_boot.mean(dim=boot_dims, skipna=True) if boot_dims else normalized_boot
-            bootstrap_smpi.append(boot_mean if dask_backed else float(boot_mean))
-
-        if dask_backed:
-            bootstrap_da = xr.concat(bootstrap_smpi, dim="bootstrap").chunk({"bootstrap": -1})
+        bootstrap_array = bootstrap_means(s, o, n_bootstrap, rng.choice)
+        if hasattr(bootstrap_array, "chunks"):
+            bootstrap_da = xr.DataArray(bootstrap_array, dims="bootstrap").chunk({"bootstrap": -1})
             smpi_lower = bootstrap_da.quantile(0.05, dim="bootstrap", skipna=True)
             smpi_upper = bootstrap_da.quantile(0.95, dim="bootstrap", skipna=True)
         else:
-            bootstrap_array = np.array(bootstrap_smpi)
             finite_bootstrap = bootstrap_array[np.isfinite(bootstrap_array)]
             if finite_bootstrap.size:
                 smpi_lower, smpi_upper = np.percentile(finite_bootstrap, [5, 95])
@@ -1202,222 +1131,26 @@ class metrics:
         """
         s, o = self._validate_inputs(s, o)
 
-        def FFT_component(sim, obs):
-            """Calculate phase difference using Fast Fourier Transform"""
-            N = len(obs)
-            if N != len(sim) or N < 4:
-                return 0.0
-
-            fft_obs = np.fft.rfft(obs)
-            fft_sim = np.fft.rfft(sim)
-
-            # Selects the strongest observed Fourier component representing at least two cycles across the record
-            dominant_freq_idx = np.argmax(np.abs(fft_obs[2:])) + 2
-
-            phase_obs = np.angle(fft_obs)
-            phase_sim = np.angle(fft_sim)
-            phase_difference_rad = phase_sim[dominant_freq_idx] - phase_obs[dominant_freq_idx]
-            phase_difference_rad = (phase_difference_rad + np.pi) % (2 * np.pi) - np.pi
-
-            return phase_difference_rad
-
-        def calculate_mfm_omega_1d(sim, obs):
-            mask = np.isfinite(sim) & np.isfinite(obs)
-            sim_clean = sim[mask]
-            obs_clean = obs[mask]
-
-            if len(sim_clean) < 3 or len(obs_clean) < 3:
-                return np.nan
-
-            if np.mean(obs_clean) == 0:
-                return np.nan
-
-            # Normalized error with phase penalty
-            nmaep = np.power(np.mean(np.power(np.abs(sim_clean - obs_clean), p)), 1 / p) / abs(np.mean(obs_clean))
-
-            if phase:
-                phase_difference_rad = FFT_component(sim_clean, obs_clean)
-                phase_penalty = np.cos(phase_difference_rad / phase_penalty_scaling)
-                mfm_omega = phase_penalty * np.e ** (-nmaep)
-            else:
-                mfm_omega = np.e ** (-nmaep)
-
-            return mfm_omega
-
-        if "time" in s.dims:
-            # Rechunk time dimension to single chunk for apply_ufunc with dask
-            # This is required because time is a core dimension
-            if hasattr(s, "chunks") and s.chunks is not None:
-                s = s.chunk({"time": -1})
-            if hasattr(o, "chunks") and o.chunks is not None:
-                o = o.chunk({"time": -1})
-
-            # Stack spatial dimensions for easier iteration
-            mfm_omega_values = xr.apply_ufunc(
-                calculate_mfm_omega_1d,
-                s,
-                o,
-                input_core_dims=[["time"], ["time"]],
-                vectorize=True,
-                dask="parallelized",
-                output_dtypes=[float],
-            )
-        else:
-            # No time dimension, return NaN
-            mfm_omega_values = xr.full_like(s.isel(time=0) if "time" in s.dims else s, np.nan)
-
-        return mfm_omega_values
+        if "time" not in s.dims:
+            return xr.full_like(s, np.nan)
+        s, o = self._chunk_core_dim(s, o)
+        return blocks.paired_blocks(s, o, blocks.omega, minimum=3, p=p, phase=phase, scaling=phase_penalty_scaling)
 
     def MFM_varphi(self, s, o, bins_suse=10):
         """Return MFM's variability capture component (varphi)."""
         s, o = self._validate_inputs(s, o)
-
-        def SUSE_component(sim, obs, bins_suse):
-            """Calculate Scaled and Unscaled Entropy difference"""
-            if len(sim) == 0 or len(obs) == 0:
-                return np.nan
-
-            # Scaled case
-            min_val = min(sim.min(), obs.min())
-            max_val = max(sim.max(), obs.max())
-            if min_val == max_val:
-                return 0.0  # No entropy difference if all values are the same
-            bin_edges_scaled = np.linspace(min_val, max_val, bins_suse + 1)
-
-            hist_sim_s, _ = np.histogram(sim, bins=bin_edges_scaled, density=False)
-            hist_obs_s, _ = np.histogram(obs, bins=bin_edges_scaled, density=False)
-
-            total_s_sim = np.sum(hist_sim_s)
-            total_s_obs = np.sum(hist_obs_s)
-
-            p_sim_s = hist_sim_s / total_s_sim if total_s_sim > 0 else np.zeros_like(hist_sim_s)
-            p_obs_s = hist_obs_s / total_s_obs if total_s_obs > 0 else np.zeros_like(hist_obs_s)
-
-            def entropy(p):
-                p = p[p > 0]
-                return -np.sum(p * np.log(p)) if len(p) > 0 else 0.0
-
-            Hs = abs(entropy(p_sim_s) - entropy(p_obs_s))
-
-            # Unscaled case
-            if sim.min() == sim.max():
-                Hu_sim = 0.0
-            else:
-                bin_edges_u_sim = np.linspace(sim.min(), sim.max(), bins_suse + 1)
-                hist_sim_u, _ = np.histogram(sim, bins=bin_edges_u_sim, density=False)
-                p_sim_u = hist_sim_u / np.sum(hist_sim_u) if np.sum(hist_sim_u) > 0 else np.zeros_like(hist_sim_u)
-                Hu_sim = entropy(p_sim_u)
-
-            if obs.min() == obs.max():
-                Hu_obs = 0.0
-            else:
-                bin_edges_u_obs = np.linspace(obs.min(), obs.max(), bins_suse + 1)
-                hist_obs_u, _ = np.histogram(obs, bins=bin_edges_u_obs, density=False)
-                p_obs_u = hist_obs_u / np.sum(hist_obs_u) if np.sum(hist_obs_u) > 0 else np.zeros_like(hist_obs_u)
-                Hu_obs = entropy(p_obs_u)
-
-            Hu = abs(Hu_sim - Hu_obs)
-
-            return max(Hs, Hu)
-
-        def calculate_mfm_varphi_1d(sim, obs):
-            mask = np.isfinite(sim) & np.isfinite(obs)
-            sim_clean = sim[mask]
-            obs_clean = obs[mask]
-
-            if len(sim_clean) < 3 or len(obs_clean) < 3:
-                return np.nan
-
-            # Variability capture
-            suse = SUSE_component(sim_clean, obs_clean, bins_suse)
-            if np.isnan(suse):
-                return np.nan
-            mfm_varphi = np.e ** (-suse)
-
-            return mfm_varphi
-
-        if "time" in s.dims:
-            # Rechunk time dimension to single chunk for apply_ufunc with dask
-            # This is required because time is a core dimension
-            if hasattr(s, "chunks") and s.chunks is not None:
-                s = s.chunk({"time": -1})
-            if hasattr(o, "chunks") and o.chunks is not None:
-                o = o.chunk({"time": -1})
-
-            # Stack spatial dimensions for easier iteration
-            mfm_varphi_values = xr.apply_ufunc(
-                calculate_mfm_varphi_1d,
-                s,
-                o,
-                input_core_dims=[["time"], ["time"]],
-                vectorize=True,
-                dask="parallelized",
-                output_dtypes=[float],
-            )
-        else:
-            # No time dimension, return NaN
-            mfm_varphi_values = xr.full_like(s.isel(time=0) if "time" in s.dims else s, np.nan)
-
-        return mfm_varphi_values
+        if "time" not in s.dims:
+            return xr.full_like(s, np.nan)
+        s, o = self._chunk_core_dim(s, o)
+        return blocks.paired_blocks(s, o, blocks.histogram_score, minimum=3, bins=bins_suse, intersection=False)
 
     def MFM_eta(self, s, o, bins_phi=10):
         """Return MFM's distribution similarity component (eta)."""
         s, o = self._validate_inputs(s, o)
-
-        def PHI_component(sim, obs, bins_phi):
-            """Calculate Percentage of Histogram Intersection"""
-            if len(sim) == 0 or len(obs) == 0:
-                return np.nan
-            bin_min = min(np.min(sim), np.min(obs))
-            bin_max = max(np.max(sim), np.max(obs))
-            if bin_min == bin_max:
-                return 1.0  # Perfect match if all values are the same
-            bin_edges = np.linspace(bin_min, bin_max, bins_phi + 1)
-            hist_sim, _ = np.histogram(sim, bins=bin_edges, density=False)
-            hist_obs, _ = np.histogram(obs, bins=bin_edges, density=False)
-            min_sum = np.sum(np.minimum(hist_sim, hist_obs))
-            obs_total = np.sum(hist_obs)
-            if obs_total == 0:
-                return np.nan
-            return min_sum / obs_total
-
-        def calculate_mfm_eta_1d(sim, obs):
-            mask = np.isfinite(sim) & np.isfinite(obs)
-            sim_clean = sim[mask]
-            obs_clean = obs[mask]
-
-            if len(sim_clean) < 3 or len(obs_clean) < 3:
-                return np.nan
-
-            mfm_eta = PHI_component(sim_clean, obs_clean, bins_phi)
-            if np.isnan(mfm_eta):
-                return np.nan
-
-            return mfm_eta
-
-        if "time" in s.dims:
-            # Rechunk time dimension to single chunk for apply_ufunc with dask
-            # This is required because time is a core dimension
-            if hasattr(s, "chunks") and s.chunks is not None:
-                s = s.chunk({"time": -1})
-            if hasattr(o, "chunks") and o.chunks is not None:
-                o = o.chunk({"time": -1})
-
-            # Stack spatial dimensions for easier iteration
-            mfm_eta_values = xr.apply_ufunc(
-                calculate_mfm_eta_1d,
-                s,
-                o,
-                input_core_dims=[["time"], ["time"]],
-                vectorize=True,
-                dask="parallelized",
-                output_dtypes=[float],
-            )
-        else:
-            # No time dimension, return NaN
-            mfm_eta_values = xr.full_like(s.isel(time=0) if "time" in s.dims else s, np.nan)
-
-        return mfm_eta_values
+        if "time" not in s.dims:
+            return xr.full_like(s, np.nan)
+        s, o = self._chunk_core_dim(s, o)
+        return blocks.paired_blocks(s, o, blocks.histogram_score, minimum=3, bins=bins_phi, intersection=True)
 
     def MFM(self, s, o, p=1, bins_suse=10, bins_phi=10, phase_penalty_scaling=4, phase=True):
         """
@@ -1443,151 +1176,7 @@ class metrics:
             xr.DataArray: Model Fidelity Metric value (lat, lon)
         """
 
-        s, o = self._validate_inputs(s, o)
-
-        def PHI_component(sim, obs, bins_phi):
-            """Calculate Percentage of Histogram Intersection"""
-            if len(sim) == 0 or len(obs) == 0:
-                return np.nan
-            bin_min = min(np.min(sim), np.min(obs))
-            bin_max = max(np.max(sim), np.max(obs))
-            if bin_min == bin_max:
-                return 1.0  # Perfect match if all values are the same
-            bin_edges = np.linspace(bin_min, bin_max, bins_phi + 1)
-            hist_sim, _ = np.histogram(sim, bins=bin_edges, density=False)
-            hist_obs, _ = np.histogram(obs, bins=bin_edges, density=False)
-            min_sum = np.sum(np.minimum(hist_sim, hist_obs))
-            obs_total = np.sum(hist_obs)
-            if obs_total == 0:
-                return np.nan
-            return min_sum / obs_total
-
-        def SUSE_component(sim, obs, bins_suse):
-            """Calculate Scaled and Unscaled Entropy difference"""
-            if len(sim) == 0 or len(obs) == 0:
-                return np.nan
-
-            # Scaled case
-            min_val = min(sim.min(), obs.min())
-            max_val = max(sim.max(), obs.max())
-            if min_val == max_val:
-                return 0.0  # No entropy difference if all values are the same
-            bin_edges_scaled = np.linspace(min_val, max_val, bins_suse + 1)
-
-            hist_sim_s, _ = np.histogram(sim, bins=bin_edges_scaled, density=False)
-            hist_obs_s, _ = np.histogram(obs, bins=bin_edges_scaled, density=False)
-
-            total_s_sim = np.sum(hist_sim_s)
-            total_s_obs = np.sum(hist_obs_s)
-
-            p_sim_s = hist_sim_s / total_s_sim if total_s_sim > 0 else np.zeros_like(hist_sim_s)
-            p_obs_s = hist_obs_s / total_s_obs if total_s_obs > 0 else np.zeros_like(hist_obs_s)
-
-            def entropy(p):
-                p = p[p > 0]
-                return -np.sum(p * np.log(p)) if len(p) > 0 else 0.0
-
-            Hs = abs(entropy(p_sim_s) - entropy(p_obs_s))
-
-            # Unscaled case
-            if sim.min() == sim.max():
-                Hu_sim = 0.0
-            else:
-                bin_edges_u_sim = np.linspace(sim.min(), sim.max(), bins_suse + 1)
-                hist_sim_u, _ = np.histogram(sim, bins=bin_edges_u_sim, density=False)
-                p_sim_u = hist_sim_u / np.sum(hist_sim_u) if np.sum(hist_sim_u) > 0 else np.zeros_like(hist_sim_u)
-                Hu_sim = entropy(p_sim_u)
-
-            if obs.min() == obs.max():
-                Hu_obs = 0.0
-            else:
-                bin_edges_u_obs = np.linspace(obs.min(), obs.max(), bins_suse + 1)
-                hist_obs_u, _ = np.histogram(obs, bins=bin_edges_u_obs, density=False)
-                p_obs_u = hist_obs_u / np.sum(hist_obs_u) if np.sum(hist_obs_u) > 0 else np.zeros_like(hist_obs_u)
-                Hu_obs = entropy(p_obs_u)
-
-            Hu = abs(Hu_sim - Hu_obs)
-
-            return max(Hs, Hu)
-
-        def FFT_component(sim, obs):
-            """Calculate phase difference using Fast Fourier Transform"""
-            N = len(obs)
-            if N != len(sim) or N < 4:
-                return 0.0
-
-            fft_obs = np.fft.rfft(obs)
-            fft_sim = np.fft.rfft(sim)
-
-            # Selects the strongest observed Fourier component representing at least two cycles across the record
-            dominant_freq_idx = np.argmax(np.abs(fft_obs[2:])) + 2
-
-            phase_obs = np.angle(fft_obs)
-            phase_sim = np.angle(fft_sim)
-            phase_difference_rad = phase_sim[dominant_freq_idx] - phase_obs[dominant_freq_idx]
-            phase_difference_rad = (phase_difference_rad + np.pi) % (2 * np.pi) - np.pi
-
-            return phase_difference_rad
-
-        def calculate_mfm_1d(sim, obs):
-            """Calculate MFM for a single time series"""
-            mask = np.isfinite(sim) & np.isfinite(obs)
-            sim_clean = sim[mask]
-            obs_clean = obs[mask]
-
-            if len(sim_clean) < 3 or len(obs_clean) < 3:
-                return np.nan
-
-            if np.mean(obs_clean) == 0:
-                return np.nan
-
-            # 1. Normalized error with phase penalty
-            nmaep = np.power(np.mean(np.power(np.abs(sim_clean - obs_clean), p)), 1 / p) / abs(np.mean(obs_clean))
-
-            if phase:
-                phase_difference_rad = FFT_component(sim_clean, obs_clean)
-                phase_penalty = np.cos(phase_difference_rad / phase_penalty_scaling)
-                normalized_error = phase_penalty * np.e ** (-nmaep)
-            else:
-                normalized_error = np.e ** (-nmaep)
-
-            # 2. Variability capture
-            suse = SUSE_component(sim_clean, obs_clean, bins_suse)
-            if np.isnan(suse):
-                return np.nan
-            variability_capture = np.e ** (-suse)
-
-            # 3. Distribution similarity
-            distribution_similarity = PHI_component(sim_clean, obs_clean, bins_phi)
-            if np.isnan(distribution_similarity):
-                return np.nan
-
-            mfm_value = 1 - np.sqrt(
-                ((1 - normalized_error) ** 2 + (1 - variability_capture) ** 2 + (1 - distribution_similarity) ** 2) / 3
-            )
-
-            return mfm_value
-
-        if "time" in s.dims:
-            # Rechunk time dimension to single chunk for apply_ufunc with dask
-            # This is required because time is a core dimension
-            if hasattr(s, "chunks") and s.chunks is not None:
-                s = s.chunk({"time": -1})
-            if hasattr(o, "chunks") and o.chunks is not None:
-                o = o.chunk({"time": -1})
-
-            # Stack spatial dimensions for easier iteration
-            result = xr.apply_ufunc(
-                calculate_mfm_1d,
-                s,
-                o,
-                input_core_dims=[["time"], ["time"]],
-                vectorize=True,
-                dask="parallelized",
-                output_dtypes=[float],
-            )
-        else:
-            # No time dimension, return NaN
-            result = xr.full_like(s.isel(time=0) if "time" in s.dims else s, np.nan)
-
-        return result
+        omega = self.MFM_omega(s, o, p, phase_penalty_scaling, phase)
+        varphi = self.MFM_varphi(s, o, bins_suse)
+        eta = self.MFM_eta(s, o, bins_phi)
+        return 1 - np.sqrt(((1 - omega) ** 2 + (1 - varphi) ** 2 + (1 - eta) ** 2) / 3)

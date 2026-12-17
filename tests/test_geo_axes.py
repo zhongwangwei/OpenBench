@@ -19,6 +19,31 @@ def test_adaptive_degree_ticks_preserve_global_spacing():
     np.testing.assert_array_equal(adaptive_degree_ticks(-90, 90), [-60, -30, 0, 30, 60])
 
 
+def test_global_longitude_extent_preserves_both_hemispheres_and_latitude_limits():
+    fig = plt.figure()
+    try:
+        ax = fig.add_subplot(1, 1, 1, projection=ccrs.PlateCarree())
+        _, ticks, _ = configure_geo_axis(ax, {"set_lat_lon": False}, (0, 360, -60, 75))
+        np.testing.assert_allclose(ax.get_extent(), [-180, 180, -60, 75])
+        np.testing.assert_array_equal(ticks, [-120, -60, 0, 60, 120])
+    finally:
+        plt.close(fig)
+
+
+def test_single_longitude_near_dateline_keeps_local_view():
+    for lon, center in ((179, 179), (-179, -179), (181, -179), (180, 180), (-180, -180)):
+        fig = plt.figure()
+        try:
+            ax = fig.add_subplot(1, 1, 1, projection=ccrs.PlateCarree())
+            _, ticks, _ = configure_geo_axis(ax, {"set_lat_lon": False}, (lon, lon, 20, 40))
+            west, east, south, north = ax.get_extent()
+            assert west <= center <= east and 0 < east - west < 20
+            assert ticks.size == 0
+            np.testing.assert_allclose([south, north], [20, 40])
+        finally:
+            plt.close(fig)
+
+
 def test_adaptive_degree_ticks_support_small_and_positive_extents():
     for bounds in ((100, 101), (-1, 1), (0.001, 0.009)):
         ticks = adaptive_degree_ticks(*bounds)

@@ -73,6 +73,88 @@ def _comparison_callable(name: str):
     raise AttributeError(f"openbench.core.comparison.{name} is not available")
 
 
+def _station_portrait_values(
+    handler, basedir, item, ref_source, sim_source, ref_nml, sim_nml, metrics, selected_metrics, scores
+):
+    """Load each station once and retain the original statistic-major table order."""
+    ref_varname = ref_nml[item][f"{ref_source}_varname"] or item
+    sim_varname = sim_nml[item][f"{sim_source}_varname"] or item
+    stations = _station_evaluation_frame(
+        basedir, item, ref_source, sim_source, kind="metrics" if selected_metrics else "scores"
+    )
+    seasons = ("DJF", "MAM", "JJA", "SON")
+    columns = [(name, process_portrait_metric if name in selected_metrics else None) for name in metrics]
+    columns.extend((name, process_portrait_score) for name in scores)
+    for name, calculate in columns:
+        if calculate is not None and not hasattr(handler, name):
+            kind = "metric" if calculate is process_portrait_metric else "score"
+            raise ValueError(f"No such {kind}: {name}")
+
+    def process_station(row):
+        try:
+            s, o = _load_station_pair(
+                handler,
+                basedir,
+                item,
+                ref_source,
+                sim_source,
+                row,
+                ref_varname,
+                sim_varname,
+                ref_nml=ref_nml,
+                sim_nml=sim_nml,
+            )
+        except StationDataUnavailable as exc:
+            logging.debug("Station %s has no seasonal data: %s", row["ID"], exc)
+            return np.nan
+
+        values = np.full((len(columns), len(seasons)), np.nan)
+        for j, season in enumerate(seasons):
+            try:
+                sim, obs = _select_season_pair(s, o, season)
+            except StationDataUnavailable as exc:
+                logging.debug("Station %s has no %s data: %s", row["ID"], season, exc)
+                continue
+            for i, (name, calculate) in enumerate(columns):
+                if calculate is None:
+                    continue
+                try:
+                    values[i, j] = calculate(
+                        handler, basedir, item, ref_source, sim_source, name, sim, obs, allow_empty=True
+                    )
+                except StationDataUnavailable as exc:
+                    logging.debug("Station %s has no %s/%s value: %s", row["ID"], name, season, exc)
+        return values
+
+    results = handler._run_parallel_or_serial(delayed(process_station)(row) for _, row in stations.iterrows())
+    table = np.empty((len(results), len(columns), len(seasons)))
+    for index, result in enumerate(results):
+        # One missing station marks every statistic and season unavailable.
+        table[index] = result
+    for i, (name, calculate) in enumerate(columns):
+        if calculate is None:
+            yield from ("N/A",) * len(seasons)
+            continue
+        is_metric = calculate is process_portrait_metric
+        for j, season in enumerate(seasons):
+            values = table[:, i, j]
+            if is_metric:
+                finite = values[np.isfinite(values)]
+                if finite.size > 2:
+                    low, high = np.percentile(finite, [5, 95])
+                    values = np.where((values >= low) & (values <= high), values, np.nan)
+            value = _nan_or_reduced(
+                values,
+                reducer="median" if is_metric else "mean",
+                plot="Portrait Plot seasonal",
+                item=item,
+                ref_source=ref_source,
+                sim_source=sim_source,
+                variable=f"{name}_{season}",
+            )
+            yield _format_portrait_value(value)
+
+
 class PortraitSeasonalComparisonMixin:
     def scenarios_Portrait_Plot_seasonal_comparison(
         self, basedir, sim_nml, ref_nml, evaluation_items, scores, metrics, option
@@ -131,153 +213,19 @@ class PortraitSeasonalComparisonMixin:
                                 sim_data_type = sim_nml[f"{evaluation_item}"][f"{sim_source}_data_type"]
 
                                 if ref_data_type == "stn" or sim_data_type == "stn":
-                                    ref_varname = ref_nml[f"{evaluation_item}"][f"{ref_source}_varname"]
-                                    sim_varname = sim_nml[f"{evaluation_item}"][f"{sim_source}_varname"]
-                                    if sim_varname is None or sim_varname == "":
-                                        sim_varname = evaluation_item
-                                    if ref_varname is None or ref_varname == "":
-                                        ref_varname = evaluation_item
-
-                                    station_list = _station_evaluation_frame(
+                                    for value in _station_portrait_values(
+                                        self,
                                         basedir,
                                         evaluation_item,
                                         ref_source,
                                         sim_source,
-                                        kind="metrics" if selected_metrics else "scores",
-                                    )
-
-                                    def _process_station_data_parallel(
-                                        casedir,
-                                        ref_source,
-                                        sim_source,
-                                        item,
-                                        sim_varname,
-                                        ref_varname,
-                                        station_row,
-                                        metric_or_score,
-                                        season,
-                                        metric=None,
-                                        score=None,
+                                        ref_nml,
+                                        sim_nml,
+                                        metrics,
+                                        selected_metrics,
+                                        scores,
                                     ):
-                                        try:
-                                            s, o = _load_station_pair(
-                                                self,
-                                                casedir,
-                                                item,
-                                                ref_source,
-                                                sim_source,
-                                                station_row,
-                                                ref_varname,
-                                                sim_varname,
-                                                ref_nml=ref_nml,
-                                                sim_nml=sim_nml,
-                                            )
-                                            s_season, o_season = _select_season_pair(s, o, season)
-                                            if metric_or_score == "metric":
-                                                return process_portrait_metric(
-                                                    self,
-                                                    casedir,
-                                                    item,
-                                                    ref_source,
-                                                    sim_source,
-                                                    metric,
-                                                    s_season,
-                                                    o_season,
-                                                    allow_empty=True,
-                                                )
-                                            if metric_or_score == "score":
-                                                return process_portrait_score(
-                                                    self,
-                                                    casedir,
-                                                    item,
-                                                    ref_source,
-                                                    sim_source,
-                                                    score,
-                                                    s_season,
-                                                    o_season,
-                                                    allow_empty=True,
-                                                )
-                                            raise ValueError(f"Unsupported portrait statistic kind: {metric_or_score}")
-                                        except StationDataUnavailable as e:
-                                            logging.debug(
-                                                "Station %s has no Portrait seasonal value for %s/%s: %s",
-                                                station_row.get("ID", "<unknown>"),
-                                                metric or score,
-                                                season,
-                                                e,
-                                            )
-                                            return np.nan
-
-                                    station_rows = [row for _, row in station_list.iterrows()]
-                                    seasons = ["DJF", "MAM", "JJA", "SON"]
-                                    for metric in metrics:
-                                        if metric not in selected_metrics:
-                                            output_file.write("N/A\t" * 4)
-                                            continue
-                                        if not hasattr(self, metric):
-                                            raise ValueError(f"No such metric: {metric}")
-                                        for season in seasons:
-                                            results = self._run_parallel_or_serial(
-                                                delayed(_process_station_data_parallel)(
-                                                    basedir,
-                                                    ref_source,
-                                                    sim_source,
-                                                    evaluation_item,
-                                                    sim_varname,
-                                                    ref_varname,
-                                                    station_row,
-                                                    "metric",
-                                                    season,
-                                                    metric=metric,
-                                                )
-                                                for station_row in station_rows
-                                            )
-                                            results = np.asarray(results, dtype=float)
-                                            finite = results[np.isfinite(results)]
-                                            if finite.size > 2:
-                                                q1, q3 = np.percentile(finite, [5, 95])
-                                                results = np.where((results >= q1) & (results <= q3), results, np.nan)
-
-                                            mean_value = _nan_or_reduced(
-                                                results,
-                                                reducer="median",
-                                                plot="Portrait Plot seasonal",
-                                                item=evaluation_item,
-                                                ref_source=ref_source,
-                                                sim_source=sim_source,
-                                                variable=f"{metric}_{season}",
-                                            )
-                                            output_file.write(f"{_format_portrait_value(mean_value)}\t")
-
-                                    for score in scores:
-                                        if not hasattr(self, score):
-                                            raise ValueError(f"No such score: {score}")
-                                        for season in seasons:
-                                            results = self._run_parallel_or_serial(
-                                                delayed(_process_station_data_parallel)(
-                                                    basedir,
-                                                    ref_source,
-                                                    sim_source,
-                                                    evaluation_item,
-                                                    sim_varname,
-                                                    ref_varname,
-                                                    station_row,
-                                                    "score",
-                                                    season,
-                                                    score=score,
-                                                )
-                                                for station_row in station_rows
-                                            )
-                                            mean_value = _nan_or_reduced(
-                                                results,
-                                                reducer="mean",
-                                                plot="Portrait Plot seasonal",
-                                                item=evaluation_item,
-                                                ref_source=ref_source,
-                                                sim_source=sim_source,
-                                                variable=f"{score}_{season}",
-                                            )
-                                            output_file.write(f"{_format_portrait_value(mean_value)}\t")
+                                        output_file.write(f"{value}\t")
                                 else:
                                     ref_varname = ref_nml[f"{evaluation_item}"][f"{ref_source}_varname"]
                                     sim_varname = sim_nml[f"{evaluation_item}"][f"{sim_source}_varname"]

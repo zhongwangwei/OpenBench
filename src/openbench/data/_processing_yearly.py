@@ -32,9 +32,9 @@ class YearlyPreprocessingMixin:
         def save_year(casedir: str, suffix: str, prefix: str, ds: xr.Dataset, year: int) -> None:
             ds_year = None
             try:
-                ds_year = ds.sel(time=slice(f"{year}-01-01T00:00:00", f"{year}-12-31T23:59:59"))
+                ds_year = ds.sel(time=slice(str(year), str(year)))
                 ds_year.attrs = {}
-                output_file = os.path.join(casedir, "scratch", f"{datasource}_{prefix}{year}{suffix}.nc")
+                output_file = os.path.join(casedir, "scratch", f"{datasource}_{prefix or ''}{year}{suffix or ''}.nc")
                 _write_netcdf_atomic(ds_year, output_file, compression=None)
                 logging.debug(f"Saved {output_file}")
             finally:
@@ -196,7 +196,7 @@ class YearlyPreprocessingMixin:
         ds = self.select_timerange(ds, syear, eyear)
         _write_netcdf_atomic(
             ds,
-            os.path.join(casedir, "scratch", f"{datasource}_{prefix}{syear}{suffix}.nc"),
+            os.path.join(casedir, "scratch", f"{datasource}_{prefix or ''}{syear}{suffix or ''}.nc"),
             # None defers to OPENBENCH_NETCDF_COMPRESSION; yearly scratch files
             # are the bulk of the data and feed the final flat-NC combine.
             compression=None,
@@ -254,7 +254,7 @@ class YearlyPreprocessingMixin:
             write_start = time.perf_counter()
             _write_netcdf_atomic(
                 ds,
-                os.path.join(casedir, "scratch", f"{datasource}_{prefix}{syear}{suffix}.nc"),
+                os.path.join(casedir, "scratch", f"{datasource}_{prefix or ''}{syear}{suffix or ''}.nc"),
                 compression=None,
             )
             write_seconds = time.perf_counter() - write_start

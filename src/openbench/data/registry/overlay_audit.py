@@ -361,7 +361,7 @@ def _load_yaml(path: Path) -> dict:
     try:
         if not path.exists():
             return {}
-        with open(path) as f:
+        with open(path, encoding="utf-8-sig") as f:
             return yaml.safe_load(f) or {}
     except Exception as e:  # pragma: no cover - corrupted file is surfaced elsewhere
         logger.debug("overlay_audit: could not read %s: %s", path, e)
@@ -953,7 +953,7 @@ def sync_legacy_overlays(user_dir: Optional[Path] = None) -> list[SyncResult]:
                     "incomparable": result.incomparable,
                     "backup": str(result.backup) if result.backup else None,
                 }
-                marker.write_text(json.dumps(record, ensure_ascii=False) + "\n")
+                marker.write_text(json.dumps(record, ensure_ascii=False) + "\n", encoding="utf-8")
         except OSError as e:
             logger.debug("Could not sync %s with the bundled catalog: %s", overlay_path, e)
             continue
@@ -1020,7 +1020,7 @@ def _fingerprint(user_dir: Path, overlay_ref: Path, overlay_model: Path) -> str:
 
 def _read_state(state_path: Path) -> dict:
     try:
-        return json.loads(state_path.read_text()) if state_path.exists() else {}
+        return json.loads(state_path.read_text(encoding="utf-8-sig")) if state_path.exists() else {}
     except (OSError, ValueError):
         return {}
 
@@ -1028,7 +1028,7 @@ def _read_state(state_path: Path) -> dict:
 def _write_state(state_path: Path, fingerprint: str) -> None:
     try:
         state_path.parent.mkdir(parents=True, exist_ok=True)
-        state_path.write_text(json.dumps({"fingerprint": fingerprint}))
+        state_path.write_text(json.dumps({"fingerprint": fingerprint}), encoding="utf-8")
     except OSError:
         pass
 

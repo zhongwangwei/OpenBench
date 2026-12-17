@@ -274,9 +274,18 @@ def make_geo_plot_index(file, data, ilat, ilon, main_nml, option):
     fig = plt.figure(figsize=(option["x_wise"], option["y_wise"]))
     ax = fig.add_subplot(1, 1, 1, projection=ccrs.PlateCarree())
 
-    if option["show_method"] == "interpolate":
+    if option["show_method"] == "interpolate" and min(len(ilat), len(ilon)) > 1:
         cs = ax.contourf(lon, lat, data, levels=bnd, cmap=cmap, norm=norm, extend=extend)
     else:
+        # A single pixel still spans a cell. Equal bounds make imshow singular.
+        if len(ilat) == 1 or len(ilon) == 1:
+            half = float(main_nml.get("compare_grid_res") or 1) / 2
+            west, east, south, north = extent
+            if len(ilon) == 1:
+                west, east = west - half, east + half
+            if len(ilat) == 1:
+                south, north = max(-90, south - half), min(90, north + half)
+            extent = (west, east, south, north)
         cs = ax.imshow(
             data.values if hasattr(data, "values") else data,
             cmap=cmap,

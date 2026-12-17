@@ -59,8 +59,7 @@ def filter_ResOpsUS(info, ds=None):
     station_list_path = _resolve_station_list(info)
     info.ref_fulllist = str(station_list_path)
 
-    df = read_station_csv(station_list_path)
-    df.rename(
+    df = read_station_csv(station_list_path).rename(
         columns={
             "SYEAR": "ref_syear",
             "EYEAR": "ref_eyear",
@@ -68,7 +67,6 @@ def filter_ResOpsUS(info, ds=None):
             "LAT": "ref_lat",
             "DIR": "ref_dir",
         },
-        inplace=True,
     )
 
     df["ref_syear"] = pd.to_numeric(df["ref_syear"], errors="coerce")

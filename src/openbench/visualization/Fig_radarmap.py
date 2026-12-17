@@ -39,7 +39,7 @@ def _read_comparison_file(file):
     if not os.path.exists(file_to_read):
         raise FileNotFoundError(f"Neither {file} nor alternative extension found")
 
-    with open(file_to_read, "r") as f:
+    with open(file_to_read, "r", encoding="utf-8-sig") as f:
         first_line = f.readline()
 
     sep = "\t" if "\t" in first_line else ","
@@ -57,7 +57,7 @@ def make_scenarios_comparison_radar_map(file, score, option):
     list1 = df.iloc[:, 0].tolist()
     list2 = df.iloc[:, 1].tolist()
     ref_dataname = [f"{item1.replace('_', ' ')}\n({item2})" for item1, item2 in zip(list1, list2)]
-    df.set_index("Item", inplace=True)
+    df = df.set_index("Item")
     df = df.iloc[:, 1:].astype("float32")
     min_value, max_value = finite_min_max(df.values, label=f"{score} radar map")
     # fillna(0) keeps the polygon plottable, but a real "0 score" and an

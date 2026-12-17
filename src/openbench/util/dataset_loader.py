@@ -382,15 +382,18 @@ def _get_auto_chunks(path: str) -> Dict[str, int]:
 
 
 def open_mfdataset(
-    paths: list, chunks: Optional[Union[Dict[str, int], str]] = "auto", combine: str = "by_coords", **kwargs
+    paths: list | tuple | str,
+    chunks: Optional[Union[Dict[str, int], str]] = "auto",
+    combine: str = "by_coords",
+    **kwargs,
 ) -> xr.Dataset:
     """
     Open multiple NetCDF files as a single dataset with chunking.
 
     Parameters
     ----------
-    paths : list
-        List of file paths or glob pattern
+    paths : list, tuple or str
+        Sequence of file paths or glob pattern
     chunks : dict, str, or None
         Chunk sizes (same as open_dataset)
     combine : str
@@ -403,6 +406,10 @@ def open_mfdataset(
     xr.Dataset
         Combined dataset with Dask arrays
     """
+    if isinstance(paths, tuple):
+        paths = list(paths)
+    # Keep the established union of coordinates for complementary streams.
+    kwargs.setdefault("join", "outer")
     if chunks == "auto":
         if isinstance(paths, list) and len(paths) > 0:
             first_file = paths[0]

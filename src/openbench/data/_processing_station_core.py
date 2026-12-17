@@ -2,7 +2,12 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
+from contextlib import contextmanager, nullcontext
+from copy import copy
 import gc
+from math import ceil
+from threading import Lock
 import logging
 import os
 import sys
@@ -14,10 +19,11 @@ import pandas as pd
 import xarray as xr
 from joblib import Parallel, delayed
 
-from openbench.data.compute import ComputeError, MissingComputeVariable
+from openbench.data.compute import ComputeError, MissingComputeVariable, convert_fallback, fallback_inputs
 from openbench.data.station_missing import StationDataUnavailable, mask_station_missing, record_station_skip
 from openbench.util.converttype import Convert_Type
 from openbench.util.names import get_xarray_key_case_insensitive
+from openbench.util.netcdf import batch_directory_sync, dataset_to_dataarray
 from openbench.util.netcdf import write_netcdf_atomic as _write_netcdf_atomic
 from openbench.util.station_ids import station_id_key
 
@@ -87,6 +93,52 @@ def _station_value_to_string(value: Any) -> str:
     return _station_value_to_string(flat[0]) if flat.size else ""
 
 
+# Keep only labels and positions across batches in each joblib process.
+_ID_MAPS: OrderedDict[tuple, dict[str, int]] = OrderedDict()
+_ID_MAP_LOCK = Lock()
+
+
+def _station_positions(dataset, dim, name):
+    values = dataset[name]
+    identity = dataset.encoding.get("_station_identity")
+    key = None
+    if identity is not None:
+        key = (identity, dim, name, values.dims, values.shape)
+        with _ID_MAP_LOCK:
+            if key in _ID_MAPS:
+                _ID_MAPS.move_to_end(key)
+                return _ID_MAPS[key]
+    # One read per identifier column, regardless of station count or character order.
+    positions = {}
+    for index, value in enumerate(np.moveaxis(values.values, values.get_axis_num(dim), 0)):
+        positions.setdefault(station_id_key(_station_value_to_string(value)), index)
+    if key is not None:
+        with _ID_MAP_LOCK:
+            _ID_MAPS[key] = positions
+            if len(_ID_MAPS) > 12:
+                _ID_MAPS.popitem(last=False)
+    return positions
+
+
+def _station_identity(path):
+    stat = os.stat(path)
+    return (os.path.abspath(path), stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+
+
+@contextmanager
+def _station_source(path):
+    # Keep raw VLEN metadata unexpanded until the station has been selected.
+    identity = _station_identity(path)
+    with xr.backends.NetCDF4DataStore.open(path) as store:
+        raw = xr.Dataset.load_store(store)
+        raw.encoding["source"] = str(path)
+        # Only the full, untransformed dataset can share an index. Never
+        # associate an old open handle with a replacement at the same path.
+        if _station_identity(path) == identity:
+            raw.encoding["_station_identity"] = identity
+        yield raw
+
+
 class StationProcessingCoreMixin:
     """Split station processing helpers."""
 
@@ -99,10 +151,11 @@ class StationProcessingCoreMixin:
             indices = list(range(len(self.station_list["ID"])))
             self._remove_stale_station_temp_files(data_params["datasource"])
             try:
-                results = _parallel()(n_jobs=self.num_cores)(
-                    _delayed()(self._make_stn_parallel)(self.station_list, data_params["datasource"], i)
-                    for i in indices
+                datasource = data_params["datasource"]
+                groups = _parallel()(n_jobs=self.num_cores)(
+                    _delayed()(worker._station_batch)(datasource) for worker in self._station_workers()
                 )
+                results = [result for group in groups for result in group]
                 if len(results) != len(indices):
                     raise OSError("parallel station processing returned incomplete results")
             except ComputeError:
@@ -139,6 +192,36 @@ class StationProcessingCoreMixin:
                 )
         finally:
             gc.collect()
+
+    def _station_workers(self):
+        # Send each row once, including the table held by the bound method.
+        if self.num_cores == 1:
+            yield self
+            return
+        table = self.station_list
+        size = min(64, ceil(len(table) / max(1, self.num_cores)))
+        for start in range(0, len(table), size):
+            worker = copy(self)
+            worker.station_list = table.iloc[start : start + size].copy()
+            yield worker
+
+    @batch_directory_sync()
+    def _station_batch(self, datasource):
+        table = self.station_list
+        paths = table[f"{datasource}_dir"].values
+        start = 0
+        results = []
+        while start < len(table):
+            stop = start + 1
+            while stop < len(table) and paths[stop] == paths[start]:
+                stop += 1
+            if stop == start + 1:
+                results.append(self._make_stn_parallel(table, datasource, start))
+            else:
+                with _station_source(paths[start]) as raw:
+                    results.extend(self._make_stn_parallel(table, datasource, i, raw=raw) for i in range(start, stop))
+            start = stop
+        return results
 
     def _remove_stale_station_temp_files(self, datasource: str) -> None:
         """Delete this task's leftover atomic-write temp files (``.<output>.*.tmp.nc``)."""
@@ -307,15 +390,8 @@ class StationProcessingCoreMixin:
             fb_convert = getattr(self, f"_fb_convert_{datasource}", None)
             if fb_convert:
                 try:
-                    from openbench.data.compute import _validate_expression
-
-                    value = ds.values
-                    ns = {"value": value, "np": np}
-                    for vn in stn_data.data_vars:
-                        if vn != current_var_list[0] and vn not in ns:
-                            ns[vn] = stn_data[vn].values
-                    _validate_expression(fb_convert, allowed_names=ns.keys())
-                    ds = ds.copy(data=eval(fb_convert, {"__builtins__": {}}, ns))  # noqa: S307
+                    converted = convert_fallback(fb_convert, ds, stn_data, exclude=current_var_list[0])
+                    ds = ds.copy(data=converted)
                     logging.info("Applied station fallback conversion: %s", fb_convert)
                 except Exception as e:
                     raise RuntimeError(
@@ -334,7 +410,7 @@ class StationProcessingCoreMixin:
                     ds["time"] = pd.to_datetime(ds.time.values)
 
             # Select the time range before resampling
-            ds = ds.sel(time=slice(f"{start_year}-01-01", f"{end_year}-12-31"))
+            ds = ds.sel(time=slice(f"{start_year:04d}", f"{end_year:04d}"))
 
             if len(ds.time) == 0:
                 raise StationDataUnavailable(f"No data found for the specified time range {start_year}-{end_year}")
@@ -356,7 +432,7 @@ class StationProcessingCoreMixin:
                 )
 
             ds = self.select_timerange(ds, start_year, end_year)
-            values = ds.to_array() if isinstance(ds, xr.Dataset) else ds
+            values = dataset_to_dataarray(ds) if isinstance(ds, xr.Dataset) else ds
             if not bool(np.isfinite(values).any()):
                 raise StationDataUnavailable("No finite station data in the requested time range")
 
@@ -396,19 +472,41 @@ class StationProcessingCoreMixin:
         logging.warning("Using standard item-named variable '%s' already present in the station file", actual)
         return actual
 
-    def _make_stn_parallel(self, station_list: pd.DataFrame, datasource: str, index: int) -> dict:
+    def _station_conversion_subset(self, data, datasource):
+        """Prune before downcasting or masking, but never guess custom filter inputs."""
+        source = getattr(self, f"{datasource}_source", "")
+        primary = getattr(self, f"{datasource}_varname", None)
+        if not primary:
+            return data
+        target = get_xarray_key_case_insensitive(data, primary[0] if isinstance(primary, list) else primary)
+        expression = getattr(self, f"_fb_convert_{datasource}", None)
+        if target is None:
+            for fb in getattr(self, f"{source}_fallbacks", None) or []:
+                name = fb.get("varname") if isinstance(fb, dict) else getattr(fb, "varname", None)
+                target = get_xarray_key_case_insensitive(data, name) if name else None
+                if target is not None:
+                    conversion = fb.get("convert") if isinstance(fb, dict) else getattr(fb, "convert", None)
+                    expression = conversion or expression
+                    break
+        if target is None or not expression or self._compute_expressions_for_file_lookup(datasource):
+            return data
+        try:
+            keep = fallback_inputs(expression, data, exclude=target)
+        except ComputeError as exc:
+            raise RuntimeError(f"Station fallback conversion {expression!r} failed") from exc
+        keep.update((target, "time", "lat", "lon", "latitude", "longitude"))
+        return data.drop_vars([v for v in data.data_vars if v not in keep])
+
+    def _make_stn_parallel(self, station_list: pd.DataFrame, datasource: str, index: int, *, raw=None) -> dict:
         station = None
         try:
             station = station_list.iloc[index]
             start_year = int(station["use_syear"])
             end_year = int(station["use_eyear"])
             file_path = station["sim_dir"] if datasource == "sim" else station["ref_dir"]
-            # Select before CF decoding so VLEN metadata is not padded across every station.
-            with xr.backends.NetCDF4DataStore.open(file_path) as store:
-                stn_data = xr.Dataset.load_store(store)
-                # Keep the source path in encoding so error messages still name the file.
-                stn_data.encoding["source"] = str(file_path)
-                stn_data = self._select_merged_station_data(stn_data, station, datasource)
+            with _station_source(file_path) if raw is None else nullcontext(raw) as source:
+                stn_data = self._select_merged_station_data(source, station, datasource)
+                stn_data = self._station_conversion_subset(stn_data, datasource)
                 stn_data = Convert_Type.convert_nc(xr.decode_cf(stn_data))
                 processed_data = self.process_single_station_data(stn_data, start_year, end_year, datasource)
                 if processed_data is None:
@@ -476,15 +574,12 @@ class StationProcessingCoreMixin:
             values = stn_data[actual_name]
             if station_dim not in values.dims:
                 continue
-            for index in range(stn_data.sizes[station_dim]):
-                station_value = values.isel({station_dim: index}).values
-                if station_id_key(_station_value_to_string(station_value)) == wanted:
-                    return index
+            index = _station_positions(stn_data, station_dim, actual_name).get(wanted)
+            if index is not None:
+                return index
 
         if station_dim in stn_data.coords:
-            for index, value in enumerate(stn_data[station_dim].values):
-                if station_id_key(_station_value_to_string(value)) == wanted:
-                    return index
+            return _station_positions(stn_data, station_dim, station_dim).get(wanted)
         return None
 
     def save_station_data(self, data: xr.Dataset, station: pd.Series, datasource: str) -> None:

@@ -12,6 +12,7 @@ import pandas as pd
 import xarray as xr
 from joblib import Parallel, delayed
 
+from openbench.data.coordinates import valid_station_location
 from openbench.data.station_missing import StationDataUnavailable, mask_station_missing, record_station_skip
 from openbench.util.netcdf import write_netcdf_atomic as _write_netcdf_atomic
 
@@ -32,6 +33,55 @@ def _delayed():
 def _cyclic_lon_delta(lon_values, target_lon: float):
     """Shortest absolute distance between longitudes, accounting for wrap."""
     return np.abs((np.asarray(lon_values, dtype=float) - float(target_lon) + 180.0) % 360.0 - 180.0)
+
+
+def _nearest_longitudes(index, targets):
+    """Preserve pandas nearest-neighbor ties unless crossing the seam is closer."""
+    cols = index.get_indexer(targets, method="nearest")
+    if (cols < 0).any():
+        raise ValueError("Grid index has unmatched longitudes")
+    values = index.to_numpy()
+    for i in np.flatnonzero((targets < values.min()) | (targets > values.max())):
+        distances = _cyclic_lon_delta(values, targets[i])
+        candidate = int(np.argmin(distances))
+        if distances[candidate] < distances[cols[i]]:
+            cols[i] = candidate
+    return cols
+
+
+def _station_target(station: pd.Series, datasource: str) -> tuple[float, float]:
+    # This method receives the gridded side of a grid×station pair, so it
+    # samples that grid at the opposing station source's coordinates.
+    if datasource == "ref":
+        lat_key, lon_key = "sim_lat", "sim_lon"
+        fallback_lat_key, fallback_lon_key = "ref_lat", "ref_lon"
+    elif datasource == "sim":
+        lat_key, lon_key = "ref_lat", "ref_lon"
+        fallback_lat_key, fallback_lon_key = "sim_lat", "sim_lon"
+    else:
+        logging.error(f"Invalid datasource: {datasource}")
+        raise ValueError(f"Invalid datasource: {datasource}")
+
+    def coordinate(key: str) -> float:
+        value = station.get(key)
+        return np.nan if pd.isna(value) else float(value)
+
+    lat, lon = coordinate(lat_key), coordinate(lon_key)
+    if valid_station_location(lon, lat):
+        return lat, lon
+    # Prefer a complete fallback pair over combining different locations.
+    other_lat, other_lon = coordinate(fallback_lat_key), coordinate(fallback_lon_key)
+    if valid_station_location(other_lon, other_lat):
+        return other_lat, other_lon
+    for key, fallback in ((lat_key, fallback_lat_key), (lon_key, fallback_lon_key)):
+        if key not in station and fallback not in station:
+            raise KeyError(key)
+    # Legacy lists can provide only one of the two axes on each side.
+    lat = lat if -90 <= lat <= 90 else other_lat
+    lon = lon if -360 <= lon <= 360 else other_lon
+    if not valid_station_location(lon, lat):
+        raise StationDataUnavailable("Missing or invalid station coordinates")
+    return lat, lon
 
 
 class StationExtractionMixin:
@@ -75,25 +125,7 @@ class StationExtractionMixin:
             logging.error(f"Dataset is None for station {station['ID']} ({datasource})")
             raise ValueError("Dataset cannot be None when extracting station data")
 
-        # This method receives the gridded side of a grid×station pair, so it
-        # samples that grid at the opposing station source's coordinates.
-        if datasource == "ref":
-            lat_key, lon_key = "sim_lat", "sim_lon"
-            fallback_lat_key, fallback_lon_key = "ref_lat", "ref_lon"
-        elif datasource == "sim":
-            lat_key, lon_key = "ref_lat", "ref_lon"
-            fallback_lat_key, fallback_lon_key = "sim_lat", "sim_lon"
-        else:
-            logging.error(f"Invalid datasource: {datasource}")
-            raise ValueError(f"Invalid datasource: {datasource}")
-
-        if lat_key not in station or pd.isna(station.get(lat_key)):
-            lat_key = fallback_lat_key
-        if lon_key not in station or pd.isna(station.get(lon_key)):
-            lon_key = fallback_lon_key
-
-        target_lat = float(station[lat_key])
-        target_lon = float(station[lon_key])
+        target_lat, target_lon = _station_target(station, datasource)
 
         from openbench.data.coordinates import find_lat_name, find_lon_name
 
@@ -103,6 +135,13 @@ class StationExtractionMixin:
 
         tolerance = self._station_snap_tolerance()
         try:
+            # A wide tolerance may accept a farther point on this side of the seam.
+            if lon_coord in dataset.indexes and dataset.sizes[lon_coord] > 1:
+                index = dataset.indexes[lon_coord]
+                if target_lon < index.min() or target_lon > index.max():
+                    col = _nearest_longitudes(index, np.array([target_lon]))[0]
+                    if _cyclic_lon_delta(index[col], target_lon) <= tolerance:
+                        target_lon = float(index[col])
             return dataset.sel(
                 {lat_coord: [target_lat], lon_coord: [target_lon]}, method="nearest", tolerance=tolerance
             )
@@ -122,7 +161,7 @@ class StationExtractionMixin:
             lon_idx = int(np.argmin(lon_distances))
             lat_delta = abs(float(lat_values[lat_idx]) - target_lat)
             lon_delta = float(lon_distances[lon_idx])
-            if lat_delta > tolerance or lon_delta > tolerance:
+            if not (lat_delta <= tolerance and lon_delta <= tolerance):
                 raise StationDataUnavailable(
                     f"Nearest grid cell for station {station['ID']} is outside tolerance "
                     f"({lat_delta:.6g}°, {lon_delta:.6g}° > {tolerance:.6g}°)"
@@ -144,7 +183,7 @@ class StationExtractionMixin:
 
     def process_extracted_data(self, data: xr.Dataset, start_year: int, end_year: int) -> xr.Dataset:
         data = mask_station_missing(data)
-        data = data.sel(time=slice(f"{start_year}-01-01T00:00:00", f"{end_year}-12-31T23:59:59"))
+        data = data.sel(time=slice(str(start_year), str(end_year)))
 
         if len(data.time) == 0:
             logging.warning(f"No data available in time range {start_year}-{end_year}. Skipping this station.")

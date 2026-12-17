@@ -158,9 +158,7 @@ def plot_grid_map(basedir, filename, main_nml, metric, xitem, option):
     cmap, mticks, norm, bnd, extend = get_index(min_value, max_value, option["cmap"])
     if metric in _QUANTILE_BIAS_METRICS:
         extend = _data_colorbar_extend(valid_values, mticks[0], mticks[-1])
-    if hasattr(cmap, "copy"):
-        cmap = cmap.copy()
-    cmap.set_bad("#d9d9d9")
+    cmap = cmap.with_extremes(bad="#d9d9d9")
     option["vmin"], option["vmax"] = mticks[0], mticks[-1]
     # `get_index` already computed `extend` against the *original* min/max
     # (before we overwrote option["vmin"]/vmax with mticks bounds); reuse it
@@ -312,9 +310,7 @@ def plot_stn_map(basedir, filename, stn_lon, stn_lat, metric, main_nml, var, var
     cmap, mticks, norm, bnd, extend = get_index(min_value, max_value, option["cmap"])
     if var in _QUANTILE_BIAS_METRICS and has_valid_values:
         extend = _data_colorbar_extend(valid_values, mticks[0], mticks[-1])
-    if hasattr(cmap, "copy"):
-        cmap = cmap.copy()
-    cmap.set_bad("#d9d9d9")
+    cmap = cmap.with_extremes(bad="#d9d9d9")
     option["vmin"], option["vmax"] = mticks[0], mticks[-1]
     option["extend"] = extend
 

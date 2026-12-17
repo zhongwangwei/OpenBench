@@ -286,10 +286,10 @@ class LoggingManager:
 
         if self.config["rotation_enabled"]:
             handler = logging.handlers.RotatingFileHandler(
-                filename, maxBytes=self.config["max_bytes"], backupCount=self.config["backup_count"]
+                filename, maxBytes=self.config["max_bytes"], backupCount=self.config["backup_count"], encoding="utf-8"
             )
         else:
-            handler = logging.FileHandler(filename)
+            handler = logging.FileHandler(filename, encoding="utf-8")
 
         handler.setLevel(level or self.config["log_level"])
 

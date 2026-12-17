@@ -482,6 +482,7 @@ def test_register_scanned_builtin_identical_descriptor_does_not_shadow_user_over
     tmp_path: Path,
     monkeypatch,
 ):
+    from openbench.data.registry import overlay_audit
     from openbench.data.registry.scanner import register_scanned_datasets_batch
 
     package_registry = tmp_path / "package_registry"
@@ -517,6 +518,9 @@ def test_register_scanned_builtin_identical_descriptor_does_not_shadow_user_over
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("USERPROFILE", str(home))
     monkeypatch.setattr(registry_manager_module, "REGISTRY_DIR", package_registry)
+    # The process-wide catalog cache is keyed by kind. Keep the temporary
+    # registry isolated from both previous and subsequent catalog reads.
+    monkeypatch.setattr(overlay_audit, "_bundled_catalog", overlay_audit._bundled_catalog.__wrapped__)
 
     scanned = ScannedDataset(
         name="Demo",
@@ -2663,23 +2667,18 @@ def test_custom_filter_station_does_not_persist_generated_registry_fulllist(tmp_
     """Datasets with custom station filters should not get package-local
     generated fulllist paths persisted into the catalog.
     """
+    import netCDF4
+
     import openbench.data.registry.scanner as scanner
     from openbench.data.registry.scanner import _register_to_dict
 
     nc_dir = tmp_path / "dataset"
     nc_dir.mkdir()
-    placeholder = nc_dir / "placeholder.nc"
-    placeholder.write_text("not inspected in this test")
+    with netCDF4.Dataset(nc_dir / "sample.nc", "w") as nc:
+        nc.createDimension("time", 1)
+        nc.createVariable("FCH4", "f4", ("time",))[:] = [1.0]
 
-    def fake_glob_nc(path):
-        return [placeholder] if Path(path) == nc_dir else []
-
-    def fake_generate_station_list(_nc_dir, output_csv):
-        output_csv.parent.mkdir(parents=True, exist_ok=True)
-        output_csv.write_text("ID,SYEAR,EYEAR,LON,LAT,DIR\nx,2000,2001,0,0,\n")
-
-    monkeypatch.setattr(scanner, "_glob_nc", fake_glob_nc)
-    monkeypatch.setattr(scanner, "generate_station_list", fake_generate_station_list)
+    monkeypatch.setattr(scanner, "generate_station_list", lambda *_: pytest.fail("Custom filter owns station list"))
 
     scanned = ScannedDataset(
         name="CH4_FluxnetANN",

@@ -146,10 +146,8 @@ def _read_yaml_mapping(path: Path, *, label: str, missing_ok: bool = True) -> di
             return {}
         raise click.ClickException(f"{label} YAML not found: {path}")
     try:
-        raw = yaml.safe_load(path.read_text())
-    except OSError as exc:
-        raise click.ClickException(f"Failed to read {label} YAML at {path}: {exc}") from exc
-    except yaml.YAMLError as exc:
+        raw = yaml.safe_load(path.read_text(encoding="utf-8-sig"))
+    except (OSError, UnicodeError, yaml.YAMLError) as exc:
         raise click.ClickException(f"Failed to read {label} YAML at {path}: {exc}") from exc
     if raw is None:
         return {}
@@ -1082,7 +1080,7 @@ def export_model(name, output):
         path = Path(output).expanduser()
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(data)
+            path.write_text(data, encoding="utf-8")
         except OSError as exc:
             raise click.ClickException(f"Failed to export model profile to {path}: {exc}") from exc
         click.secho(f"✓ Exported {model_obj.name} to {path}", fg="green")

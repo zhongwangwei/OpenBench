@@ -1,7 +1,7 @@
 import numpy as np
 import xarray as xr
 
-from openbench.core.metrics import validated_pair, varies_along
+from openbench.core.metrics import _error_variance, _std, validated_pair, varies_along
 from openbench.util.groupby import without_flox
 
 
@@ -36,20 +36,19 @@ class scores:
         """
         return validated_pair(s, o)
 
-    def _calculate_mean_and_anomalies(self, data):
-        """
-        Calculate mean and anomalies for a given dataset.
+    @staticmethod
+    def _monthly_anomaly_rms(data):
+        """Accumulate anomalies a month at a time, including months with no samples."""
 
-        Args:
-            data (xarray.DataArray): Input data
+        def squared_anomalies(group):
+            mean = group.mean("time", dtype=np.float64)
+            residual = group - mean
+            return (residual**2).sum("time").where(varies_along(group), 0.0)
 
-        Returns:
-            tuple: (mean, anomalies)
-        """
-        mean = data.mean(dim="time")
         with without_flox():
-            anomalies = data.groupby("time.month") - data.groupby("time.month").mean("time")
-        return mean, anomalies
+            squares = data.groupby("time.month").map(squared_anomalies)
+        total = data.count("time")
+        return np.sqrt(squares.sum("month") / total.where(total > 0))
 
     def index_agreement(self, s, o):
         """
@@ -64,7 +63,8 @@ class scores:
         """
         s, o = self._validate_inputs(s, o)
         numerator = ((o - s) ** 2).sum(dim="time")
-        denominator = ((np.abs(s - o.mean(dim="time")) + np.abs(o - o.mean(dim="time"))) ** 2).sum(dim="time")
+        o_mean = o.mean(dim="time", dtype=np.float64)
+        denominator = ((np.abs(s - o_mean) + np.abs(o - o_mean)) ** 2).sum(dim="time")
         # Mirror the metrics.index_agreement guard — denominator is 0 when
         # observation is constant, which would otherwise produce inf.
         return xr.where(denominator != 0, 1 - numerator / denominator, np.nan)
@@ -81,11 +81,11 @@ class scores:
             xarray.DataArray: Normalized Bias Score (0 to 1, 1 being best)
         """
         s, o = self._validate_inputs(s, o)
-        bias = s.mean(dim="time") - o.mean(dim="time")
-        crms = np.sqrt(((o - o.mean(dim="time")) ** 2).mean(dim="time"))
+        bias = s.mean(dim="time", dtype=np.float64) - o.mean(dim="time", dtype=np.float64)
+        crms = _std(o)
         # Constant observations -> crms=0 -> inf. Return NaN instead so the
         # overall score correctly drops these grid cells.
-        return xr.where(varies_along(o) & (crms != 0), np.exp(-np.abs(bias) / crms), np.nan)
+        return np.exp(-np.abs(bias) / crms.where(varies_along(o) & (crms != 0)))
 
     def nRMSEScore(self, s, o):
         """
@@ -99,10 +99,18 @@ class scores:
             xarray.DataArray: Normalized RMSE Score (0 to 1, 1 being best)
         """
         s, o = self._validate_inputs(s, o)
-        s_mean, o_mean = s.mean(dim="time"), o.mean(dim="time")
-        crms = np.sqrt(((o - o_mean) ** 2).mean(dim="time"))
-        crmse = np.sqrt((((s - s_mean) - (o - o_mean)) ** 2).mean(dim="time"))
-        return xr.where(varies_along(o) & (crms != 0), np.exp(-crmse / crms), np.nan)
+        # RMS of the centered errors equals their population standard deviation.
+        crms = _std(o)
+        crmse = np.sqrt(_error_variance(s, o))
+        return np.exp(-crmse / crms.where(varies_along(o) & (crms != 0)))
+
+    @staticmethod
+    def _annual_cycle(data):
+        # Unequal month lengths can make rounded means of a constant differ.
+        with without_flox():
+            monthly = data.groupby("time.month").mean("time", dtype=np.float64)
+        amplitude = monthly.max("month") - monthly.min("month")
+        return monthly, xr.where(varies_along(data), amplitude, 0.0)
 
     def nPhaseScore(self, s, o):
         """
@@ -116,11 +124,8 @@ class scores:
             xarray.DataArray: Normalized Phase Score (0 to 1, 1 being best)
         """
         s, o = self._validate_inputs(s, o)
-        with without_flox():
-            ref_monthly = o.groupby("time.month").mean("time")
-            sim_monthly = s.groupby("time.month").mean("time")
-        ref_amplitude = ref_monthly.max("month") - ref_monthly.min("month")
-        sim_amplitude = sim_monthly.max("month") - sim_monthly.min("month")
+        ref_monthly, ref_amplitude = self._annual_cycle(o)
+        sim_monthly, sim_amplitude = self._annual_cycle(s)
         complete_cycle = (np.isfinite(ref_monthly) & np.isfinite(sim_monthly)).sum("month") == 12
         valid = complete_cycle & (ref_amplitude > 0) & (sim_amplitude > 0)
         ref_max_month = ref_monthly.idxmax("month")
@@ -140,21 +145,9 @@ class scores:
             xarray.DataArray: Normalized IAV Score (0 to 1, 1 being best)
         """
         s, o = self._validate_inputs(s, o)
-        _, s_anom = self._calculate_mean_and_anomalies(s)
-        _, o_anom = self._calculate_mean_and_anomalies(o)
-
-        s_iav = np.sqrt((s_anom**2).mean("time"))
-        o_iav = np.sqrt((o_anom**2).mean("time"))
-
-        # Tropical evergreen / arid grid cells can have no IAV (o_iav=0),
-        # which would otherwise yield inf. Such cells should be NaN — they
-        # also fail the np.isnan(...).all() check in Overall_Score and would
-        # silently pollute the aggregate. A repeated climatology has no IAV either:
-        # each calendar month then takes a single value over the years.
-        with without_flox():
-            month = o.groupby("time.month")
-            o_has_iav = (month.max("time") > month.min("time")).any("month")
-        return xr.where(o_has_iav & (o_iav != 0), np.exp(-np.abs(s_iav - o_iav) / o_iav), np.nan)
+        s_iav = self._monthly_anomaly_rms(s)
+        o_iav = self._monthly_anomaly_rms(o)
+        return np.exp(-np.abs(s_iav - o_iav) / o_iav.where(o_iav != 0))
 
     def nSpatialScore(self, s, o):
         """
@@ -168,13 +161,23 @@ class scores:
             xarray.DataArray: Normalized Spatial Score (0 to 1, 1 being best)
         """
         s, o = self._validate_inputs(s, o)
-        smean = s.mean(dim="time")
-        omean = o.mean(dim="time")
+        smean = self._spatial_time_mean(s)
+        omean = self._spatial_time_mean(o)
 
         spatial_score_0 = self._spatial_score_from_means(smean, omean)
         # Broadcast the network-wide score back to the spatial field.  This
         # preserves the existing grid output contract (lat/lon dimensions).
         return smean * 0.0 + spatial_score_0
+
+    @staticmethod
+    def _spatial_time_mean(data):
+        # Unequal valid counts must not give spatial variance to a constant
+        # field. Preserve the measured value for every constant time series.
+        mean = data.mean(dim="time", dtype=np.float64)
+        if not data.sizes["time"]:
+            return mean
+        lo = data.min("time")
+        return xr.where(lo == data.max("time"), lo, mean)
 
     @staticmethod
     def _spatial_score_from_means(smean, omean, dim=None):
@@ -195,23 +198,15 @@ class scores:
         else:
             corr_dim = dim
 
-        # Calculate the spatial correlation between reference and model
-        try:
-            spatial_corr = xr.corr(smean, omean, dim=corr_dim)
-        except (ValueError, KeyError):
-            # Bare `except:` was previously swallowing KeyboardInterrupt /
-            # SystemExit; narrow to the actual missing-dim cases (1D data
-            # or non-default coordinate names).
-            spatial_corr = xr.corr(smean, omean)
-
-        # Calculate the spatial standard deviation for reference and model
-        ref_std = omean.std(dim=corr_dim).squeeze()
-        sim_std = smean.std(dim=corr_dim).squeeze()
-        valid_count = valid.sum(dim=corr_dim) if corr_dim is not None else valid.sum()
-        # Guard zero standard deviations: ref_std == 0 would make
-        # sim_std/ref_std infinite, while sim_std == 0 would make 1/sigma
-        # infinite in the score formula below.
-        sigma = xr.where((valid_count >= 2) & (ref_std != 0) & (sim_std != 0), sim_std / ref_std, np.nan)
+        # Calculate covariance directly to avoid dividing by the spread of
+        # constant fields before masking them in lazy Dask evaluations.
+        ref_std = omean.std(dim=corr_dim, dtype=np.float64)
+        sim_std = smean.std(dim=corr_dim, dtype=np.float64)
+        defined = varies_along(omean, corr_dim) & varies_along(smean, corr_dim) & (ref_std > 0) & (sim_std > 0)
+        ref_delta = omean - omean.mean(dim=corr_dim, dtype=np.float64)
+        sim_delta = smean - smean.mean(dim=corr_dim, dtype=np.float64)
+        spatial_corr = (ref_delta * sim_delta).mean(dim=corr_dim) / (ref_std * sim_std).where(defined)
+        sigma = sim_std / ref_std.where(defined)
         # Calculate the spatial score
         return 2.0 * (1 + spatial_corr) / (sigma + 1 / sigma) ** 2
 
@@ -224,7 +219,7 @@ class scores:
             valid = np.isfinite(score)
             numerator = numerator + score.where(valid, 0.0) * weight
             denominator = denominator + xr.where(valid, weight, 0.0)
-        result = xr.where(denominator > 0, numerator / denominator, np.nan)
+        result = numerator / denominator.where(denominator > 0)
         return result, numerator, denominator
 
     def _overall_nonspatial_components(self, s, o):
@@ -274,13 +269,10 @@ class scores:
             xarray.DataArray: Normalized Seasonality Score (0 to 1, 1 being best)
         """
         s, o = self._validate_inputs(s, o)
-        with without_flox():
-            s_cycle = s.groupby("time.month").mean("time")
-            o_cycle = o.groupby("time.month").mean("time")
-        s_amp = s_cycle.max("month") - s_cycle.min("month")
-        o_amp = o_cycle.max("month") - o_cycle.min("month")
+        s_cycle, s_amp = self._annual_cycle(s)
+        o_cycle, o_amp = self._annual_cycle(o)
         complete_cycle = (np.isfinite(s_cycle) & np.isfinite(o_cycle)).sum("month") == 12
         # Use annual-cycle amplitude so this score returns one value per
         # spatial cell, consistent with the other normalized score fields.
-        relative_error = xr.where(o_amp != 0, (s_amp - o_amp) / o_amp, np.nan)
+        relative_error = (s_amp - o_amp) / o_amp.where(o_amp != 0)
         return xr.where(complete_cycle, np.exp(-np.abs(relative_error)), np.nan)

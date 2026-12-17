@@ -9,6 +9,8 @@ from typing import Any
 
 import yaml
 
+from openbench.config._legacy_text import read_legacy_text
+
 SETTINGS_FILE_NAME = "settings.yaml"
 USER_CONFIG_DIR_NAME = ".openbench"
 
@@ -33,24 +35,42 @@ def get_user_settings_path(user_dir: str | Path | None = None) -> Path:
     return get_user_config_dir(user_dir) / SETTINGS_FILE_NAME
 
 
-def load_user_settings(user_dir: str | Path | None = None) -> dict[str, Any]:
-    """Load user settings, treating missing or invalid files as empty."""
-    path = get_user_settings_path(user_dir)
-    if not path.exists():
-        return {}
+def _read_settings(path: Path) -> dict[str, Any]:
     try:
-        data = yaml.safe_load(path.read_text()) or {}
-    except (OSError, yaml.YAMLError):
+        data = yaml.safe_load(read_legacy_text(path))
+    except FileNotFoundError:
         return {}
-    return data if isinstance(data, dict) else {}
+    except (UnicodeError, yaml.YAMLError) as exc:
+        raise OSError(f"Cannot read {path}. Check the YAML and save it as UTF-8 before updating settings.") from exc
+    if data is None:
+        return {}
+    if not isinstance(data, dict):
+        raise OSError(f"Cannot read {path}. Expected a YAML mapping.")
+    return data
+
+
+def load_user_settings(user_dir: str | Path | None = None) -> dict[str, Any]:
+    """Read-only callers may use defaults when settings cannot be loaded."""
+    try:
+        return _read_settings(get_user_settings_path(user_dir))
+    except OSError:
+        return {}
 
 
 def save_user_settings(settings: dict[str, Any], user_dir: str | Path | None = None) -> Path:
     """Atomically save user settings."""
     path = get_user_settings_path(user_dir)
+    # A read failure must never turn a partial update into destructive replacement.
+    _read_settings(path)
+    return _write_settings(path, settings)
+
+
+def _write_settings(path: Path, settings: dict[str, Any]) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
-    text = yaml.safe_dump(settings, sort_keys=True)
-    with NamedTemporaryFile("w", delete=False, dir=path.parent, prefix=f".{path.name}.", suffix=".tmp") as tmp:
+    text = yaml.safe_dump(settings, sort_keys=True, allow_unicode=True)
+    with NamedTemporaryFile(
+        "w", encoding="utf-8", delete=False, dir=path.parent, prefix=f".{path.name}.", suffix=".tmp"
+    ) as tmp:
         tmp.write(text)
         tmp_path = Path(tmp.name)
     os.replace(tmp_path, path)
@@ -75,6 +95,7 @@ def resolve_reference_root(user_dir: str | Path | None = None) -> str | None:
 
 def remember_reference_root(ref_root: str | Path, user_dir: str | Path | None = None) -> Path:
     """Persist the default reference root for later commands."""
-    settings = load_user_settings(user_dir)
+    path = get_user_settings_path(user_dir)
+    settings = _read_settings(path)
     settings["reference_root"] = str(Path(ref_root).expanduser().resolve())
-    return save_user_settings(settings, user_dir)
+    return _write_settings(path, settings)

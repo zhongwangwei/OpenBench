@@ -21,7 +21,6 @@ from functools import lru_cache
 from typing import Any
 
 import numpy as np
-import xarray as xr
 
 from openbench.util.names import get_xarray_key_case_insensitive
 
@@ -55,6 +54,13 @@ def _string_constant(node: Any) -> bool:
     return isinstance(node, ast.Constant) and isinstance(node.value, str)
 
 
+def _dataset_attribute(name: str) -> bool:
+    # Header discovery usually only parses string subscripts, e.g. ds['rain'].
+    import xarray as xr
+
+    return hasattr(xr.Dataset, name)
+
+
 def _listed_dataset_use(node: ast.Name, parents: dict[int, ast.AST]) -> bool:
     """Whether this use of ``ds`` reads only what :func:`compute_dependency_names` lists."""
     parent = parents.get(id(node))
@@ -83,7 +89,7 @@ def _listed_dataset_use(node: ast.Name, parents: dict[int, ast.AST]) -> bool:
                 and count.value > 0
             )
         return False
-    return parent.attr in _METADATA_ATTRIBUTES or not hasattr(xr.Dataset, parent.attr)
+    return parent.attr in _METADATA_ATTRIBUTES or not _dataset_attribute(parent.attr)
 
 
 @lru_cache(maxsize=256)
@@ -166,7 +172,7 @@ def compute_dependency_names(expression: Any) -> list[str]:
         if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name) and node.value.id == "ds":
             key = node.slice
         elif isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == "ds":
-            if id(node) not in calls and not hasattr(xr.Dataset, node.attr):
+            if id(node) not in calls and not _dataset_attribute(node.attr):
                 names.append(node.attr)
         elif (
             isinstance(node, ast.Call)
@@ -383,7 +389,7 @@ def _validate_call(node: ast.Call, allowed_names: set[str]) -> None:
         raise ComputeError(f"Unsafe expression: method '{func.attr}' is not allowed.")
 
 
-def _validate_expression(expr: str, allowed_names: Iterable[str] | None = None) -> None:
+def _validate_expression(expr: str, allowed_names: Iterable[str] | None = None) -> ast.Expression:
     """Validate that expression only contains safe AST nodes.
 
     In addition to the node-type allowlist, this rejects private/dunder
@@ -418,6 +424,23 @@ def _validate_expression(expr: str, allowed_names: Iterable[str] | None = None) 
         if isinstance(node, ast.Name):
             if node.id not in allowed:
                 raise ComputeError(f"Unsafe expression: identifier '{node.id}' is not allowed.")
+
+    return tree
+
+
+def fallback_inputs(expression, dataset, *, exclude=None):
+    """Validate before accessing arrays and restrict reads to names used in the expression."""
+    available = set(getattr(dataset, "data_vars", ())) - {exclude, "value", "np"}
+    tree = _validate_expression(expression, allowed_names=available | {"value", "np"})
+    return {node.id for node in ast.walk(tree) if isinstance(node, ast.Name) and node.id in available}
+
+
+def convert_fallback(expression, value, dataset, *, load=True, exclude=None):
+    names = fallback_inputs(expression, dataset, exclude=exclude)
+    namespace = {"np": np, "value": value.values if load else value.data}
+    for name in names:
+        namespace[name] = dataset[name].values if load else dataset[name].data
+    return eval(expression, {"__builtins__": {}}, namespace)  # noqa: S307
 
 
 def _split_assignment(step: str) -> tuple[str, str] | None:
@@ -456,6 +479,8 @@ def execute_compute(ds: Any, expression: str, var_name: str = "") -> Any:
     Raises:
         ComputeError: If expression evaluation fails.
     """
+    import xarray as xr
+
     if not expression or not expression.strip():
         raise ComputeError(f"Empty compute expression for {var_name}")
 

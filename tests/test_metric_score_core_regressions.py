@@ -379,6 +379,7 @@ def test_station_evaluation_reuses_shared_mfm_components(tmp_path, monkeypatch):
     assert float(row["MFM"]) == pytest.approx(expected_mfm)
 
 
+@pytest.mark.filterwarnings("error:Dataset.to_array is deprecated:FutureWarning")
 @pytest.mark.parametrize("station_plots", [True, False])
 def test_station_plots_switch_skips_only_the_figure(tmp_path, monkeypatch, station_plots):
     plotted = []

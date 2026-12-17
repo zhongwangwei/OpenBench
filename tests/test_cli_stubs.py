@@ -4504,7 +4504,11 @@ def test_init_zenodo_is_opt_in_and_never_contacts_zenodo(tmp_path, monkeypatch, 
     answers = "\n\n2016\n2017\nSurface_Soil_Moisture\nSMAPL3_LowRes\n"
     if mode in ("prompt", "decline"):
         answers += "y\n" if mode == "prompt" else "n\n"
-    if mode != "decline":
+    if mode == "decline":
+        # Explicitly skip the variable after returning to reference selection.
+        # Click 8.1's CliRunner treats exhausted input as repeated Enter presses.
+        answers += "0\n"
+    else:
         answers += "\nCoLM2024\n" + str(tmp_path) + "\n\n\n" + _init_options_input()
     terminal = mode in ("prompt", "decline", "complete")
     result = runner.invoke(cli, args, input=_TerminalInput(answers) if terminal else answers)
@@ -4520,6 +4524,7 @@ def test_init_zenodo_is_opt_in_and_never_contacts_zenodo(tmp_path, monkeypatch, 
         if mode == "decline":
             assert "Downloads are off" in result.output
             assert result.output.count("3. Reference Data Sources") == 2
+            assert "No reference data selected" in result.output
         else:
             assert "Selected reference data is not ready" in result.output
         return

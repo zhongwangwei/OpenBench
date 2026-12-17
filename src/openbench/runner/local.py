@@ -168,13 +168,10 @@ def _build_evaluation_tasks(
 ) -> list[dict[str, Any]]:
     """Compatibility wrapper for task planning."""
     _runner_hashing.clear_hashing_caches()
-    signature_cache: dict[tuple[int, str], dict[str, Any]] = {}
+    snapshot = _runner_hashing.InputSnapshot()
 
     def cached_input_signature(section: dict[str, Any], source: str) -> dict[str, Any]:
-        key = (id(section), source)
-        if key not in signature_cache:
-            signature_cache[key] = _runner_hashing.input_file_signature(section, source)
-        return signature_cache[key]
+        return _runner_hashing.input_file_signature(section, source, snapshot=snapshot)
 
     def task_hash_payload(**kwargs) -> dict[str, Any]:
         return _task_hash_payload(**kwargs, input_file_signature_fn=cached_input_signature)

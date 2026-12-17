@@ -255,7 +255,7 @@ def _include_constructor(loader: _IncludeLoader, node: yaml.Node) -> Any:
                 # plain yaml.safe_load would raise ConstructorError on
                 # encountering !include in an included file.
                 _INCLUDE_STACK.append(resolved_match)
-                with open(resolved_match) as f:
+                with open(resolved_match, encoding="utf-8-sig") as f:
                     data = yaml.load(f, Loader=_IncludeLoader)
                     if isinstance(data, dict):
                         result.update(data)
@@ -278,7 +278,7 @@ def _include_constructor(loader: _IncludeLoader, node: yaml.Node) -> Any:
             raise ConfigError(f"Recursive !include detected: {chain}")
         try:
             _INCLUDE_STACK.append(resolved_target)
-            with open(resolved_target) as f:
+            with open(resolved_target, encoding="utf-8-sig") as f:
                 # Same recursive-include-aware loader as the multi-file branch.
                 return yaml.load(f, Loader=_IncludeLoader)
         except ConfigError:
@@ -734,9 +734,9 @@ def load_config(path: str | Path) -> OpenBenchConfig:
     try:
         _INCLUDE_STACK.append(resolved_path)
         _INCLUDE_ROOTS_STACK.append(include_roots)
-        with open(resolved_path) as f:
+        with open(resolved_path, encoding="utf-8-sig") as f:
             raw = yaml.load(f, Loader=_IncludeLoader)
-    except OSError as e:
+    except (OSError, UnicodeError) as e:
         raise ConfigError(f"Failed to read config file {path}: {e}") from e
     except yaml.YAMLError as e:
         raise ConfigError(f"YAML parse error in {path}: {e}") from e
@@ -775,9 +775,9 @@ def collect_include_files(path: str | Path) -> list[Path]:
         _INCLUDE_STACK.append(resolved_path)
         _INCLUDE_ROOTS_STACK.append(include_roots)
         _INCLUDE_COLLECTOR_STACK.append(included)
-        with open(resolved_path) as f:
+        with open(resolved_path, encoding="utf-8-sig") as f:
             yaml.load(f, Loader=_IncludeLoader)
-    except OSError as e:
+    except (OSError, UnicodeError) as e:
         raise ConfigError(f"Failed to read config file {path}: {e}") from e
     except yaml.YAMLError as e:
         raise ConfigError(f"YAML parse error in {path}: {e}") from e

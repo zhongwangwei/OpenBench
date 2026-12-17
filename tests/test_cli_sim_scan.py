@@ -4,6 +4,7 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+import pytest
 import xarray as xr
 import yaml
 from click.testing import CliRunner
@@ -291,6 +292,155 @@ def test_sim_scan_dry_run_does_not_write_outputs(tmp_path, monkeypatch):
     assert list(tmp_path.glob("openbench_sim_scan_report_*.yaml")) == []
 
 
+@pytest.mark.parametrize("preview", [True, False], ids=["dry-run", "interactive"])
+def test_sim_scan_preview_uses_bounded_headers_and_no_xarray(tmp_path, monkeypatch, preview):
+    import netCDF4
+
+    root = tmp_path / "ClimateData" / "simulations"
+    for i in range(6):
+        history = _write_case_nc(root, filename=f"hist.h{i}.2000.nc", var_name=f"var{i}")
+        # Forty years of file names per stream must still cost at most three opens per case.
+        for year in range(2001, 2040):
+            (history / f"hist.h{i}.{year}.nc").hardlink_to(history / f"hist.h{i}.2000.nc")
+    opened = []
+    original = netCDF4.Dataset
+
+    def record(path, *args, **kwargs):
+        opened.append(path)
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(netCDF4, "Dataset", record)
+    monkeypatch.setattr(xr, "open_dataset", lambda *a, **k: pytest.fail("Unexpected xarray open"))
+    args = ["sim", "scan", str(root), "--model", "CoLM2024"]
+    result = runner.invoke(cli, args + (["--dry-run"] if preview else []), input="n\n")
+    assert result.exit_code == 0, result.output
+    assert 1 <= len(opened) == len(set(opened)) <= 3
+    assert "Sampled" in result.output and "--dry-run --deep" in result.output
+
+
+@pytest.mark.parametrize("mode", ["--auto", "--dry-run"])
+def test_sim_scan_reports_unreadable_case_unless_excluded(tmp_path, monkeypatch, mode):
+    import os
+
+    monkeypatch.chdir(tmp_path)
+    root = tmp_path / "simulations"
+    _write_case_nc(root)
+    blocked = root / "Restricted"
+    blocked.mkdir()
+    scan = os.scandir
+
+    def deny_case(path):
+        if path == blocked or path == str(blocked):
+            raise PermissionError(13, "Permission denied", str(path))
+        return scan(path)
+
+    monkeypatch.setattr(os, "scandir", deny_case)
+    args = ["sim", "scan", str(root), "--model", "CoLM2024", mode]
+    result = runner.invoke(cli, args)
+    assert result.exit_code != 0 and "Permission denied" in result.output and blocked.name in result.output
+    assert not list(tmp_path.glob("*.yaml"))
+    result = runner.invoke(cli, [*args, "--exclude", blocked.name])
+    assert result.exit_code == 0, result.output
+    assert "CaseA" in result.output
+
+
+def test_sim_scan_confirmation_checks_streams_outside_the_sample(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    root = tmp_path / "模拟 数据"
+    for i in range(6):
+        _write_case_nc(root, label="方案", filename=f"hist.h{i}.2000.nc", var_name=f"var{i}")
+    args = ["sim", "scan", str(root), "--model", "CoLM2024", "--output", "配置.yaml", "--report", "报告.yaml"]
+    result = runner.invoke(cli, args, input="y\n")
+    assert result.exit_code == 0, (result.output, result.exception)
+    assert "Sampled" in result.output
+    assert result.output.count("case(s)?") == 1
+    report = yaml.safe_load(Path("报告.yaml").read_text(encoding="utf-8"))
+    assert set(report["cases"][0]["variables"]) == {f"var{i}" for i in range(6)}
+    cfg = yaml.safe_load(Path("配置.yaml").read_text(encoding="utf-8"))
+    assert Path(cfg["simulation"]["方案"]["root_dir"]) == root / "方案" / "history"
+
+
+def test_sim_scan_rechecks_before_writing_if_a_case_appears_during_confirmation(tmp_path, monkeypatch):
+    import openbench.cli.sim as sim_module
+
+    monkeypatch.chdir(tmp_path)
+    root = tmp_path / "simulations"
+    _write_case_nc(root)
+    prompts = []
+
+    def confirm(message, *, default):
+        prompts.append(message)
+        if len(prompts) == 1:
+            _write_case_nc(root, label="CaseB")
+            return True
+        return False
+
+    monkeypatch.setattr(sim_module, "wizard_confirm", confirm)
+    result = runner.invoke(cli, ["sim", "scan", str(root), "--model", "CoLM2024"])
+    assert result.exit_code == 0, result.output
+    assert len(prompts) == 2 and "1 case" in prompts[0] and "2 case" in prompts[1]
+    assert "CaseB" in result.output
+    assert not list(tmp_path.glob("*.yaml"))
+
+
+def test_sim_scan_inconclusive_preview_recommends_deep_instead_of_publishing(tmp_path):
+    (tmp_path / "invalid.nc").write_bytes(b"not NetCDF")
+    result = runner.invoke(cli, ["sim", "scan", str(tmp_path), "--model", "CoLM2024", "--dry-run"])
+    assert result.exit_code != 0
+    assert "--dry-run --deep" in result.output
+    assert "publish anyway" not in result.output
+    assert "unreadable" in result.output.lower()
+
+
+@pytest.mark.parametrize("options", [["--dry-run", "--deep"], ["--dry-run", "--register-model"], ["--auto"]])
+def test_sim_scan_detailed_modes_skip_quick_path(tmp_path, monkeypatch, options):
+    from openbench.data import sim_scanner
+
+    root = tmp_path / "simulations"
+    _write_case_nc(root)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sim_scanner, "_quick_header", lambda *a, **k: pytest.fail("Unexpected quick scan"))
+    result = runner.invoke(cli, ["sim", "scan", str(root), "--model", "CoLM2024", *options])
+    assert result.exit_code == 0, result.output
+    assert "Sampled" not in result.output
+    assert bool(list(tmp_path.glob("openbench_sim_scan_report_*.yaml"))) == ("--auto" in options)
+
+
+@pytest.mark.parametrize("abort", [False, True])
+def test_sim_scan_progress_is_interactive_throttled_and_cleared(monkeypatch, abort):
+    import io
+    import sys
+
+    from openbench.cli import sim as sim_module
+
+    def operation(*, progress=None):
+        if progress is not None:
+            progress("Scanning stations")
+            progress("Next file")
+            if abort:
+                raise KeyboardInterrupt
+        return 42
+
+    err = io.StringIO()
+    monkeypatch.setattr(sys, "stderr", err)
+    assert sim_module._with_scan_progress(operation) == 42
+    assert not err.getvalue()
+    monkeypatch.setattr(err, "isatty", lambda: True)
+    monkeypatch.setattr(sys, "stdout", io.StringIO())
+    assert sim_module._with_scan_progress(operation) == 42
+    assert not err.getvalue()
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
+    monkeypatch.setattr(sim_module, "monotonic", lambda: 1.0)
+    if abort:
+        with pytest.raises(KeyboardInterrupt):
+            sim_module._with_scan_progress(operation)
+    else:
+        assert sim_module._with_scan_progress(operation) == 42
+    assert "Scanning stations" in err.getvalue()
+    assert "Next file" not in err.getvalue()
+    assert err.getvalue().endswith("\r")
+
+
 def test_sim_scan_rejects_file_root(tmp_path):
     nc_path = tmp_path / "single_case.nc"
     ds = xr.Dataset(
@@ -427,7 +577,7 @@ def test_sim_scan_interactive_confirmation_applies_monthly_climatology_candidate
     result = runner.invoke(
         cli,
         ["sim", "scan", str(root), "--model", "CoLM2024"],
-        input="back\ny\nback\ny\ny\n",
+        input="y\nback\ny\nback\ny\ny\n",
     )
 
     assert result.exit_code == 0
@@ -756,7 +906,7 @@ def test_rebase_station_artifacts_updates_fulllist_and_case_paths(tmp_path):
 
 
 def test_replace_directory_preserving_old_on_failure_restores_existing_output(tmp_path, monkeypatch):
-    import openbench.cli.sim as sim_module
+    from openbench.cli import _scan_outputs as outputs
 
     source = tmp_path / "new"
     target = tmp_path / "station_output"
@@ -764,7 +914,8 @@ def test_replace_directory_preserving_old_on_failure_restores_existing_output(tm
     target.mkdir()
     (source / "new.txt").write_text("new", encoding="utf-8")
     (target / "old.txt").write_text("old", encoding="utf-8")
-    real_replace = sim_module.os.replace
+    outputs.mark_station_directory(target)
+    real_replace = outputs.os.replace
     calls = {"count": 0}
 
     def flaky_replace(src, dst):
@@ -773,12 +924,10 @@ def test_replace_directory_preserving_old_on_failure_restores_existing_output(tm
             raise OSError("disk full")
         return real_replace(src, dst)
 
-    monkeypatch.setattr(sim_module.os, "replace", flaky_replace)
+    monkeypatch.setattr(outputs.os, "replace", flaky_replace)
 
-    import pytest
-
-    with pytest.raises(OSError):
-        sim_module._replace_directory_preserving_old_on_failure(source, target)
+    with pytest.raises(OSError, match="disk full"), outputs.publish_artifact(source, target):
+        pytest.fail("Failed replacement should not reach the commit step")
 
     assert (target / "old.txt").read_text(encoding="utf-8") == "old"
     assert source.exists()

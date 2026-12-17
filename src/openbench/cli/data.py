@@ -266,6 +266,10 @@ def show(name, fmt):
 def scan(ref_root, auto, dry_run, rescan=False, only_pattern=None, allow_skip=False, pick_first=False):
     """Scan a directory for reference datasets and register new ones.
 
+    Preview uses directory and file names where possible. Unclear layouts
+    and grids without a resolution label may require sample headers.
+    Registration checks metadata after confirmation.
+
         REF_ROOT is the reference data root (e.g., /Volumes/work/Reference).
         Expected structures:
           Grid/{LowRes,MidRes,HigRes}/<category>/<variable>/<dataset>/

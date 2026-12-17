@@ -445,8 +445,8 @@ def test_scan_station_sim_dir_parses_compact_year_range(tmp_path: Path):
 
     path = tmp_path / "DE-Tha_20002010.nc"
     ds = xr.Dataset(
-        {"Q": (["time"], np.zeros(2, dtype=np.float32))},
-        coords={"time": pd.date_range("2000-01-01", periods=2, freq="YS"), "lat": 1.0, "lon": 2.0},
+        {"Q": (["time"], np.zeros(11, dtype=np.float32))},
+        coords={"time": pd.date_range("2000-01-01", periods=11, freq="YS"), "lat": 1.0, "lon": 2.0},
     )
     ds.to_netcdf(path)
 
@@ -472,8 +472,9 @@ def test_scan_station_sim_dir_loads_common_station_sidecar_names(tmp_path: Path)
 
     assert df.loc[0, "sim_lon"] == 10
     assert df.loc[0, "sim_lat"] == 20
-    assert df.loc[0, "use_syear"] == 1999
-    assert df.loc[0, "use_eyear"] == 2005
+    # The sidecar requests a wider range than this file contains.
+    assert df.loc[0, "use_syear"] == 2001
+    assert df.loc[0, "use_eyear"] == 2002
 
 
 def test_nested_multi_station_rescan_rebuilds_stale_merged_year_range(tmp_path: Path):
@@ -720,3 +721,122 @@ def test_runtime_auto_station_list_rejects_dropped_sites(tmp_path, monkeypatch):
     with pytest.raises(RuntimeError, match="site_bad"):
         proc.setup_output_directories()
     assert not (tmp_path / "case/stn_ref_sim_list.txt").exists()
+
+
+@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize("cached", [False, True])
+def test_station_metadata_reads_each_single_site_at_most_once(tmp_path, monkeypatch, nested, cached):
+    from openbench.data import station_scanner as scanner
+
+    files = {}
+    for name in ("US-AAA", "US-BBB"):
+        path = tmp_path / name / "history" / f"{name}.nc" if nested else tmp_path / f"{name}.nc"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        ds = xr.Dataset(coords={"time": pd.date_range("2001-01-01", periods=2, freq="YS"), "lon": 8.0, "lat": 42.0})
+        ds.to_netcdf(path)
+        if cached:
+            files[path] = scanner.station_metadata(ds)
+
+    opened = []
+    original = xr.open_dataset
+
+    def track(path, *args, **kwargs):
+        opened.append(Path(path))
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(xr, "open_dataset", track)
+    progress = []
+    df = scanner.scan_station_sim_dir(str(tmp_path), metadata_by_path=files, progress=progress.append)
+    assert list(df.ID) == ["US-AAA", "US-BBB"]
+    assert list(df.sim_lat) == [42, 42]
+    assert list(df.sim_lon) == [8, 8]
+    assert list(df.use_syear) == [2001, 2001]
+    assert list(df.use_eyear) == [2002, 2002]
+    assert opened == ([] if cached else list(map(Path, df.sim_dir)))
+    assert "1/2" in progress[0] and "2/2" in progress[-1]
+
+
+def test_station_metadata_preserves_year_priority_and_independent_fallbacks(tmp_path, monkeypatch):
+    from openbench.data import station_scanner as scanner
+
+    paths = [tmp_path / f for f in ("0003.nc", "US-ABC_2004-2005.nc", "US-DEF.nc", "US-XXX.nc")]
+    for path in paths:
+        path.touch()
+    no_coords = scanner.station_metadata(xr.Dataset(coords={"time": pd.date_range("2011", periods=2, freq="YS")}))
+    numeric = scanner.station_metadata(xr.Dataset(coords={"time": [1, 2], "lon": 51.0, "lat": 8.0}))
+    assert no_coords == scanner.StationMetadata(None, (2011, 2012))
+    assert numeric == scanner.StationMetadata((51.0, 8.0), None)
+    (tmp_path / "stations.csv").write_text(
+        "ID,LON,LAT,SYEAR,EYEAR\n3,9,7,1997,1999\n0003,2,5,1980,1981\nUS-ABC,2,5,1980,1981\nUS-DEF,4,9,1982,1983\n"
+    )
+    monkeypatch.setattr(xr, "open_dataset", lambda *a, **kw: pytest.fail("Unexpected reopen"))
+    cached = dict(zip(paths, (no_coords, no_coords, numeric, numeric)))
+    df, dropped = scanner.scan_station_sim_dir(str(tmp_path), metadata_by_path=cached, return_dropped=True)
+    # 3 and 0003 are ambiguous; never borrow the first alias's location.
+    # US-ABC has no overlap. US-DEF lacks measured years, so it uses the table.
+    assert list(df.ID) == ["0003", "US-DEF"]
+    assert list(df.use_syear) == [2011, 1982]
+    assert list(df.use_eyear) == [2012, 1983]
+    assert pd.isna(df.iloc[0].sim_lon)
+    assert df.iloc[1].sim_lon == 51
+    assert dropped == ["US-ABC_2004-2005", "US-XXX"]
+
+
+@pytest.mark.parametrize("shape", [(), (1, 2)])
+def test_station_year_bounds_require_one_dimensional_dates(shape):
+    from openbench.data.station_scanner import _year_bounds
+
+    with pytest.raises(ValueError, match="one-dimensional"):
+        _year_bounds(np.full(shape, np.datetime64("2003-02-01")))
+
+
+def test_station_merge_reuses_probes_and_reports_progress_in_parent(tmp_path, monkeypatch):
+    import pickle
+    from concurrent.futures import Future
+
+    import openbench.data.station_scanner as scanner
+
+    known = {}
+    for name in ("US-AAA", "US-BBB"):
+        site = tmp_path / name
+        site.mkdir()
+        for year in (2000, 2001):
+            path = site / f"{year}.nc"
+            xr.Dataset(
+                {"Q": ("time", [1.0])},
+                coords={"time": pd.to_datetime([f"{year}-01-01"]), "lat": 40.0, "lon": -100.0},
+            ).to_netcdf(path)
+            known[path] = scanner.StationMetadata((-100.0, 40.0), (year, year))
+
+    class SynchronousPool:
+        def __init__(self, max_workers):
+            assert max_workers == 2
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def submit(self, function, *args):
+            # Exercise the process boundary. The local callback cannot be pickled.
+            fn, payload = pickle.loads(pickle.dumps((function, args)))
+            future = Future()
+            future.set_result(fn(*payload))
+            return future
+
+    monkeypatch.setattr(scanner, "ProcessPoolExecutor", SynchronousPool)
+    monkeypatch.setattr(scanner, "_read_metadata", lambda *args: pytest.fail("Station probe repeated"))
+    progress = []
+    df = scanner.scan_station_sim_dir(
+        str(tmp_path),
+        output_dir=str(tmp_path / "merged"),
+        metadata_by_path=known,
+        num_workers=2,
+        progress=lambda msg: progress.append(msg),
+    )
+    assert sorted(df.ID) == ["US-AAA", "US-BBB"]
+    assert all(Path(path).is_file() for path in df.sim_dir)
+    assert list(df.use_syear) == [2000, 2000]
+    assert list(df.use_eyear) == [2001, 2001]
+    assert len(progress) == 2 and "2/2" in progress[-1]

@@ -25,7 +25,6 @@ from typing import Any, Optional
 import yaml
 
 from openbench.config.user_settings import get_user_config_dir, resolve_reference_root
-from openbench.core.evaluation_items import LEGACY_CORRECTED_WSE, WATER_SURFACE_ELEVATION, corrected_wse_source_name
 from openbench.data.registry.schema import (
     FallbackVar,
     ModelProfile,
@@ -34,7 +33,14 @@ from openbench.data.registry.schema import (
     VariableMapping,
     reference_grid_res,
 )
-from openbench.util.names import canonical_variable_name, get_mapping_key_case_insensitive, normalize_name
+from openbench.util.names import (
+    LEGACY_CORRECTED_WSE,
+    WATER_SURFACE_ELEVATION,
+    canonical_variable_name,
+    corrected_wse_source_name,
+    get_mapping_key_case_insensitive,
+    normalize_name,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -103,7 +109,6 @@ def get_writable_reference_profiles_path() -> Path:
     scanner profiles are always written to ~/.openbench/references/.
     """
     fallback = _get_user_dir() / "references"
-    fallback.mkdir(parents=True, exist_ok=True)
     return fallback / "reference_profiles.yaml"
 
 
@@ -400,7 +405,7 @@ class RegistryManager:
         if not path.exists():
             return
         try:
-            with open(path) as f:
+            with open(path, encoding="utf-8-sig") as f:
                 catalog = yaml.safe_load(f) or {}
             for name, data in catalog.items():
                 try:
@@ -430,7 +435,7 @@ class RegistryManager:
             if path.name in _RESERVED_REFERENCE_FILES:
                 continue
             try:
-                with open(path) as f:
+                with open(path, encoding="utf-8-sig") as f:
                     data = yaml.safe_load(f)
                 if not data:
                     continue
@@ -461,7 +466,7 @@ class RegistryManager:
         if not path.exists():
             return
         try:
-            with open(path) as f:
+            with open(path, encoding="utf-8-sig") as f:
                 catalog = yaml.safe_load(f) or {}
             for name, data in catalog.items():
                 try:
@@ -488,7 +493,7 @@ class RegistryManager:
         if not path.exists():
             return
         try:
-            with open(path) as f:
+            with open(path, encoding="utf-8-sig") as f:
                 aliases = yaml.safe_load(f) or {}
             if not isinstance(aliases, dict):
                 logger.warning("Model aliases file must be a mapping: %s", path)
@@ -509,7 +514,7 @@ class RegistryManager:
             if path.name in _RESERVED_MODEL_FILES:
                 continue
             try:
-                with open(path) as f:
+                with open(path, encoding="utf-8-sig") as f:
                     data = yaml.safe_load(f)
                 if not data:
                     continue
@@ -886,7 +891,7 @@ class RegistryManager:
     @staticmethod
     def _read_catalog(path: Path) -> dict:
         if path.exists():
-            with open(path) as f:
+            with open(path, encoding="utf-8-sig") as f:
                 return yaml.safe_load(f) or {}
         return {}
 

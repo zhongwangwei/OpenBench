@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Iterable, Sequence
 from concurrent.futures import ProcessPoolExecutor
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -10,20 +10,26 @@ from datetime import datetime
 from fnmatch import fnmatch
 from hashlib import blake2s
 from multiprocessing import get_context
-import os
+import logging
 from pathlib import Path
 import re
 import unicodedata
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from openbench.data.compute import compute_dependency_names
-from openbench.data.coordinates import NC_SUFFIXES, glob_nc
+from openbench.data.coordinates import LAT_NAMES, LON_NAMES, glob_nc, list_nc_directory
 from openbench.data.registry.scanner import (
+    detect_open_data_type,
     filename_split_match,
     inspect_nc_file,
     is_year_range_endpoint,
     most_specific_date_matches,
 )
+
+if TYPE_CHECKING:
+    from openbench.data._station_header import StationIndex, StationMetadata
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_CASE_DEPTH = 5
 _QUICK_HEADER_LIMIT = 3
@@ -37,8 +43,9 @@ def _quick_scan() -> bool:
 
 def _child_directories(directory: Path) -> list[Path]:
     cache = _SCAN_CACHE.get()
-    if not cache or not cache.get("quick"):
-        return sorted(child for child in directory.iterdir() if child.is_dir())
+    if not cache or not (cache.get("quick") or cache.get("sample_files")):
+        excluded = (cache or {}).get("exclude", ())
+        return sorted(child for child in directory.iterdir() if child.is_dir() and not _is_excluded(child, excluded))
     _glob_nc(directory)
     return cache[("children", directory)]
 
@@ -48,21 +55,12 @@ def _glob_nc(directory: Path) -> list[Path]:
     key = ("glob_nc", Path(directory))
     if cache is not None and key in cache:
         return cache[key]
-    if cache and cache.get("quick"):
-        # Reuse directory entries for both layout detection and filename inference.
-        # DirEntry avoids a separate stat for every file on most filesystems.
-        children, result = [], []
-        try:
-            with os.scandir(directory) as entries:
-                for entry in entries:
-                    if entry.is_dir():
-                        children.append(Path(entry.path))
-                    elif entry.name.endswith(NC_SUFFIXES) and entry.is_file():
-                        result.append(Path(entry.path))
-        except OSError:
-            children, result = [], []
-        cache[("children", directory)] = sorted(children)
-        result.sort()
+    if cache and (cache.get("quick") or cache.get("sample_files")):
+        children, filenames = list_nc_directory(directory)
+        # Apply exclusions before probing children for station layouts.
+        excluded = cache.get("exclude", ())
+        cache[("children", directory)] = [child for child in children if not _is_excluded(child, excluded)]
+        result = [directory / name for name in filenames]
     else:
         result = glob_nc(directory)
     if cache is not None:
@@ -88,11 +86,27 @@ def _scan_nc_info(directory: Path, *, probe_limit: int = _QUICK_HEADER_LIMIT) ->
         # A nested station probe may have only part of a case's budget left.
         if not result.get("_sample") and probe_limit < _QUICK_HEADER_LIMIT:
             return result
+    elif cache and cache.get("sample_files") and (files := _glob_nc(directory)):
+        result = _dated_grid_info(files[0]) or inspect_nc_file(directory)
     else:
         result = inspect_nc_file(directory)
     if cache is not None:
         cache[key] = dict(result)
     return result
+
+
+def _dated_grid_info(path: Path) -> dict:
+    """Use the first stream header directly for a single-step dated grid."""
+    if not (_is_date_dir_name(path.parent.name) or most_specific_date_matches(path.stem)):
+        return {}
+    header = _stream_header(path)
+    clock = (_SCAN_CACHE.get() or {}).get(("time", path))
+    if header.get("detected_data_type") != "grid" or not clock or clock["time_size"] != 1:
+        return {}
+    prefix, suffix = _filename_pattern_for_file(path)
+    # The registry scanner ignores one-dimensional auxiliaries in grid cases.
+    fields = [item for item in header["all_data_vars"] if len(item["dims"]) >= 2]
+    return dict(header, prefix=prefix, suffix=suffix, all_data_vars=fields)
 
 
 _DEFAULT_EXCLUDES = {
@@ -159,6 +173,23 @@ class SimulationCase:
     provenance: dict[str, str] = field(default_factory=dict)
 
 
+@dataclass(frozen=True)
+class _StationFile:
+    """Only compact metadata survives the gap between discovery and confirmation."""
+
+    stamp: tuple[int, ...]
+    metadata: StationMetadata
+    coverage: dict
+
+
+def _file_stamp(path: Path) -> tuple[int, ...] | None:
+    try:
+        stat = path.stat()
+    except OSError:
+        return None
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+
 @dataclass
 class SimulationScanResult:
     """Result of scanning one or more simulation roots."""
@@ -166,6 +197,9 @@ class SimulationScanResult:
     roots: list[Path]
     cases: list[SimulationCase]
     unresolved: list[SimulationCase] = field(default_factory=list)
+    _station_files: dict[Path, dict[Path, _StationFile]] = field(default_factory=dict, repr=False, compare=False)
+    _station_indexes: dict[Path, StationIndex] = field(default_factory=dict, repr=False, compare=False)
+    _exclude: tuple[str, ...] = field(default=(), repr=False, compare=False)
 
 
 def scan_simulation_roots(
@@ -178,6 +212,8 @@ def scan_simulation_roots(
     climatology: str = "auto",
     quick: bool = False,
     quick_variables: Sequence[str] = (),
+    sample_files: bool = False,
+    progress: Callable[[str], None] | None = None,
 ) -> SimulationScanResult:
     """Discover simulation cases below roots.
 
@@ -187,18 +223,35 @@ def scan_simulation_roots(
     Quick mode samples up to three headers per case, up to nine latitudes
     and up to three time coordinates per sampled grid. Prefer streams matching
     quick_variables. Never read a full time axis or model fields.
+    For configuration writes, sample_files keeps separate streams and defers
+    unsampled single-site metadata to station list generation.
     """
     root_paths = [Path(root).expanduser() for root in roots]
     exclude_patterns = tuple(_DEFAULT_EXCLUDES | {str(item) for item in exclude})
     cases: list[SimulationCase] = []
 
-    token = _SCAN_CACHE.set({"quick": quick})
+    station_files: dict[Path, dict[Path, _StationFile]] = {}
+    station_indexes: dict[Path, StationIndex] = {}
+    token = _SCAN_CACHE.set(
+        {
+            "quick": quick,
+            "progress": progress,
+            "station_files": station_files,
+            "station_indexes": station_indexes,
+            "sample_files": sample_files,
+            "exclude": exclude_patterns,
+        }
+    )
     try:
         for root in root_paths:
-            for case_dir, metadata_dir, depth, station_layout in _iter_case_dirs(root, case_depth, exclude_patterns):
+            if progress:
+                progress(f"Scanning {root}")
+            for case_dir, metadata_dir, depth, station_layout in _iter_case_dirs(root, case_depth):
                 label = _derive_case_label(root, case_dir)
                 if case_pattern and not fnmatch(label, case_pattern):
                     continue
+                if progress:
+                    progress(f"Inspecting case {len(cases) + 1}: {label}")
                 cases.append(
                     _build_case(
                         root,
@@ -218,7 +271,14 @@ def scan_simulation_roots(
     cases.sort(key=lambda case: (case.label, str(case.root_dir)))
     _deduplicate_case_labels(cases)
     unresolved = [case for case in cases if case.unresolved]
-    return SimulationScanResult(roots=root_paths, cases=cases, unresolved=unresolved)
+    return SimulationScanResult(
+        roots=root_paths,
+        cases=cases,
+        unresolved=unresolved,
+        _station_files=station_files,
+        _station_indexes=station_indexes,
+        _exclude=exclude_patterns,
+    )
 
 
 def _build_case(
@@ -292,21 +352,15 @@ def _build_case(
     elif station_layout:
         time_coverage = _infer_station_time_coverage(case_dir, metadata_dir, station_layout)
     else:
-        selected_files = _files_for_case_time_coverage(
-            metadata_dir,
-            info=info,
-        )
-        time_coverage = _infer_time_coverage(
-            case_dir if date_subdir_files else metadata_dir,
-            files=date_subdir_files or selected_files or None,
-            data_groupby=data_groupby,
-        )
+        time_coverage = _grid_stream_coverage(case_dir, metadata_dir, date_subdir_files, info, data_groupby, model)
     temporal_kind, temporal_kind_candidate, temporal_source = _infer_temporal_kind(
         metadata_dir,
         data_groupby=data_groupby,
         time_coverage=time_coverage,
         climatology=climatology,
     )
+    if "time_coordinate_mismatch" in time_coverage.get("issues", ()):
+        filename_years = None
     years = filename_years or time_coverage.get("years")
     tim_res, tim_res_source = _infer_tim_res(
         metadata_dir,
@@ -339,6 +393,13 @@ def _build_case(
         unresolved.append("multi_undated_files")
     if quick and not info.get("_sample"):
         unresolved.append("unreadable_headers")
+    if not quick and not station_layout:
+        issues = set(time_coverage.get("issues", ()))
+        if not case_data_type or not variable_metadata or info.get("unreadable_streams"):
+            issues.add("unreadable_headers")
+        unresolved.extend(sorted(issues))
+        if "grid_layout_inconsistent" in issues:
+            info["detected_grid_res"] = None
     inconsistent = streams.grid_mismatch or (
         not quick_variables
         and any(
@@ -379,6 +440,11 @@ def _build_case(
             or any(not cache.get(("header", path)) for path in files)
         )
         variable_source["variables"] = "sample" if sampled or not variable_metadata else "header"
+        if (
+            station_layout in {"nested_single", "nested_multi"}
+            and len(_child_directories(case_dir)) > _QUICK_HEADER_LIMIT
+        ):
+            variable_source["station_layout"] = "sample"
 
     if inconsistent:
         unresolved.append("variable_stream_inconsistent")
@@ -418,10 +484,46 @@ def _build_case(
             "data_groupby": "directory" if date_subdir_files else "filename",
             "temporal_kind": temporal_source,
             "years": "filename" if filename_years else ("nc" if time_coverage.get("years") else "unknown"),
-            "time_coverage": "nc" if time_coverage.get("time_start") else "unknown",
+            "time_coverage": time_coverage.get("source", "nc" if time_coverage.get("time_start") else "unknown"),
             "variable_overrides": "filename" if variable_overrides else "none",
         },
     )
+
+
+def _grid_stream_coverage(
+    case_dir: Path, metadata_dir: Path, date_subdir_files: list[Path], info: dict, grouping: str, model: str | None
+) -> dict:
+    """Check each stream independently, retaining counts only from the primary one."""
+    if date_subdir_files:
+        # The date may appear in both the directory and the filename.
+        # Keep run_2000-01.nc and run_2000-02.nc in the same stream.
+        subdirs: dict[tuple[str, str], list[Path]] = {}
+        for path in date_subdir_files:
+            subdirs.setdefault(_filename_pattern_for_file(path), []).append(path)
+        streams = list(subdirs.values())
+    else:
+        buckets = _stream_files(metadata_dir)
+        if len(buckets) <= 1 or _has_multiple_no_date_files(metadata_dir):
+            return _infer_time_coverage(metadata_dir, data_groupby=grouping, model=model)
+        primary = (info.get("prefix", ""), info.get("suffix", ""))
+        streams = [buckets[key] for key in sorted(buckets, key=lambda key: key != primary)]
+
+    coverage: dict = {}
+    issues: set[str] = set()
+    for index, files in enumerate(streams):
+        stream_grouping = grouping if date_subdir_files else _infer_file_grouping_for_files(files)[0]
+        measured = _infer_time_coverage(
+            case_dir if date_subdir_files else metadata_dir,
+            files=files,
+            model=model,
+            data_groupby=stream_grouping,
+        )
+        if index == 0:
+            coverage = measured
+        issues.update(measured.get("issues", ()))
+    if issues:
+        coverage["issues"] = sorted(issues)
+    return coverage
 
 
 def _infer_time_coverage(
@@ -430,21 +532,22 @@ def _infer_time_coverage(
     files: list[Path] | None = None,
     data_groupby: str | None = None,
     max_workers: int | None = None,
+    model: str | None = None,
 ) -> dict:
     files = files if files is not None else _glob_nc(nc_dir)
     if not files:
         return {}
 
+    issues: set[str] = set()
+    if data_groupby in ("Day", "Month", "Year"):
+        sampled = _sample_dated_grid(nc_dir, files, data_groupby, issues, model)
+        if sampled:
+            return sampled
+
     filename_values = _filename_time_values(files)
-    filename_value_count = len(filename_values)
-    sample_files = files if not filename_values else _select_time_sample_files(files)
-    values = []
-    time_sizes = []
-    time_units = []
-    raw_time_steps = []
-    raw_time_units = []
-    readable_count = 0
-    no_time_count = 0
+    dated = filename_values or issues or data_groupby in ("Day", "Month", "Year")
+    sample_files = _select_time_sample_files(files) if dated else files
+    time_infos: Iterable[dict]
     workers = max(1, int(max_workers or 1))
     if workers > 1 and len(sample_files) > 1:
         with ProcessPoolExecutor(
@@ -453,15 +556,165 @@ def _infer_time_coverage(
         ) as executor:
             time_infos = list(executor.map(_time_info_from_file, sample_files))
     else:
-        time_infos = [_time_info_from_file(file_path) for file_path in sample_files]
+        time_infos = (_time_info_from_file(file_path) for file_path in sample_files)
 
+    read_all = len(sample_files) == len(files)
+    if issues:
+        # Never replace a measured discrepancy with an estimate from filenames.
+        filename_values = []
+    coverage = _summarize_time_coverage(time_infos, filename_values, read_all, data_groupby)
+    if not read_all:
+        coverage["source"] = "filename" if filename_values else "sample"
+        if not filename_values:
+            coverage.pop("time_count", None)
+    if issues:
+        coverage["issues"] = sorted(issues.union(coverage.get("issues", ())))
+    return coverage
+
+
+def _matches_shifted_grid_date(stamp, expected, path: Path, grouping: str, model: str | None, header: dict) -> bool:
+    """Check a mismatched timestamp against the model clock for the actual file."""
+    profile = _model_profile(model) if model else None
+    if not profile or not profile.time_offset:
+        return False
+    from openbench.data._processing_time_adjustments import resolve_variable_time_offset, shift_calendar_time
+
+    native = header["all_data_vars"][0]["name"]
+    item = next(
+        (name for name, mapping in profile.variables.items() if native in _mapping_candidate_varnames(mapping)), ""
+    )
+    offset, _ = resolve_variable_time_offset(profile, grouping, native, item, source_files=path)
+    match = re.fullmatch(r"([+-]?\d+)\s*(hours?|days?|months?|years?)", offset.strip(), re.I)
+    if not match:
+        return False
+    if header.get("calendar") in {"noleap", "365_day"}:
+        from cftime import DatetimeNoLeap
+
+        stamp = DatetimeNoLeap(stamp.year, stamp.month, stamp.day, stamp.hour, stamp.minute, stamp.second)
+    amount, unit = int(match[1]), match[2].lower().rstrip("s")
+    shifted = shift_calendar_time(stamp, unit, amount)
+    return (shifted.year, shifted.month, shifted.day)[: len(expected)] == expected
+
+
+def _sample_dated_grid(
+    nc_dir: Path, files: list[Path], grouping: str, issues: set[str], model: str | None = None
+) -> dict | None:
+    """Use file counts only for an unambiguous single-step stream with matching dates."""
+    subdirs = files[0].parent != nc_dir
+    check_filename = subdirs and any(p.name != files[0].name for p in files[1:])
+
+    precision = {"Year": 1, "Month": 2, "Day": 3}[grouping]
+    dated = {}
+    for path in files:
+        matches = most_specific_date_matches(path.parent.name if subdirs else path.stem)
+        if len(matches) != 1:
+            return None
+        year, month, day = matches[0].group("year", "month", "day")
+        if (3 if day else 2 if month else 1) != precision:
+            return None
+        # A filename may legitimately contain February 30 on a 360-day grid.
+        date = (int(year), int(month or 1), int(day or 1))[:precision]
+        if check_filename:
+            token = filename_split_match(path.stem)
+            if token is not None:
+                named = tuple(int(token.group(part)) for part in ("year", "month", "day") if token.group(part))
+                if named[:precision] != date[: len(named)]:
+                    logger.warning("Date in filename conflicts with parent directory: %s", path)
+                    issues.add("time_coordinate_mismatch")
+                    return None
+        if date in dated:
+            return None
+        dated[date] = path
+
+    dates = sorted(dated)
+    infos = []
+    first_layout = None
+    shifted_clock = None
+    limit = 3 if (_SCAN_CACHE.get() or {}).get("sample_files") else 12
+    indexes = _time_sample_indexes(len(dates), limit)
+    for index in indexes:
+        date = dates[index]
+        path = dated[date]
+        header = _stream_header(path)
+        if not header.get("detected_data_type") or not header.get("all_data_vars"):
+            logger.warning("Cannot inspect grid sample %s", path)
+            issues.add("unreadable_headers")
+            continue
+        layout = (
+            header["detected_data_type"],
+            header.get("detected_grid_res"),
+            header.get("grid_shape"),
+            header.get("grid_axes"),
+        )
+        if first_layout is None:
+            first_layout = layout
+        elif layout != first_layout:
+            logger.warning("Grid layout differs between %s and %s", dated[dates[0]], path)
+            issues.add("grid_layout_inconsistent")
+        info = _time_info_from_file(path)
+        if info.get("invalid_cf_clock"):
+            issues.add("time_coordinate_mismatch")
+            continue
+        if info.get("time_size") != 1 or info.get("valid_count") != 1:
+            if info.get("bounds"):
+                # Multi-step files may cross period boundaries. Only reject a
+                # disjoint interval after accounting for allowed model offsets.
+                start, end = info["bounds"]
+                first = (start.year, start.month, start.day)[:precision]
+                last = (end.year, end.month, end.day)[:precision]
+                if not first <= date <= last and not any(
+                    _matches_shifted_grid_date(t, date, path, grouping, model, header) for t in (start, end)
+                ):
+                    logger.warning("Time range %s to %s conflicts with the date in %s", start, end, path)
+                    issues.add("time_coordinate_mismatch")
+            continue
+        stamp = info["bounds"][0]
+        shifted = (stamp.year, stamp.month, stamp.day)[:precision] != date
+        if shifted_clock is None:
+            shifted_clock = shifted
+        if shifted != shifted_clock or (
+            shifted and not _matches_shifted_grid_date(stamp, date, path, grouping, model, header)
+        ):
+            logger.warning("Time coordinate %s conflicts with the date in %s", stamp, path)
+            issues.add("time_coordinate_mismatch")
+        infos.append(info)
+
+    if issues or len(infos) != len(indexes):
+        return None
+
+    # Keep the sampled endpoints (e.g. mid-month timestamps) and count gaps correctly.
+    coverage = _summarize_time_coverage(infos, [], True, grouping)
+    coverage["time_count"] = len(files)
+    if precision >= 2:
+        coverage["months"] = sorted({date[1] for date in dates})
+    return coverage
+
+
+def _summarize_time_coverage(
+    time_infos: Iterable[dict], filename_values: list[datetime], read_all_files: bool, data_groupby: str | None
+) -> dict:
+    calendars = set()
+    filename_value_count = len(filename_values)
+    bounds = []
+    months = set()
+    valid_count = 0
+    time_sizes = []
+    time_units = []
+    raw_time_steps = []
+    raw_time_units = []
+    readable_count = 0
+    no_time_count = 0
     for info in time_infos:
+        if info.get("invalid_cf_clock") and data_groupby:
+            return {"issues": ["time_coordinate_mismatch"], "has_time": True}
         if not info.get("readable"):
             continue
         readable_count += 1
         if not info.get("has_time"):
             no_time_count += 1
             continue
+        if info.get("calendar"):
+            calendars.add(info["calendar"])
         if info.get("time_size") is not None:
             time_sizes.append(int(info["time_size"]))
         if info.get("time_units"):
@@ -470,12 +723,15 @@ def _infer_time_coverage(
             raw_time_steps.append(float(info["raw_time_step"]))
         if info.get("raw_time_units"):
             raw_time_units.append(str(info["raw_time_units"]))
-        values.extend(info.get("values", []))
-    read_all_files = len(sample_files) == len(files)
-    if not values and filename_values:
-        filename_values.sort()
-        start = filename_values[0]
-        end = filename_values[-1]
+        if info.get("valid_count"):
+            bounds.extend(info["bounds"])
+            valid_count += info["valid_count"]
+            months.update(info["months"])
+    if len(calendars) > 1:
+        logger.warning("Cannot combine time coordinates from different calendars")
+        return {"issues": ["time_coordinate_mismatch"], "has_time": True}
+    if filename_values and (not bounds or not read_all_files):
+        start, end = min(filename_values), max(filename_values)
         median_size = _median_positive_int(time_sizes) or 1
         end = _expand_filename_time_end(
             end,
@@ -483,61 +739,24 @@ def _infer_time_coverage(
             units=time_units + raw_time_units,
             data_groupby=data_groupby,
         )
-        time_count = filename_value_count if median_size == 1 else filename_value_count * median_size
+        time_count = filename_value_count * median_size
+    elif bounds:
+        start, end = min(bounds), max(bounds)
+        time_count = valid_count
+    elif readable_count and no_time_count == readable_count:
+        return {"has_time": False, "time_count": 0}
+    elif time_sizes:
+        # Without date tokens the scanner visits every file.
         return {
-            "time_start": _format_time(start),
-            "time_end": _format_time(end),
-            "time_count": time_count,
-            "time_span_days": int((end - start).days),
-            "time_span_seconds": int((end - start).total_seconds()),
-            "years": [start.year, end.year],
             "has_time": True,
-            "months": sorted({value.month for value in filename_values}),
+            "time_count": sum(time_sizes),
             "file_time_counts": time_sizes,
             "time_units": time_units,
             "raw_time_steps": raw_time_steps,
             "raw_time_units": raw_time_units,
         }
-
-    if not values:
-        if readable_count and no_time_count == readable_count:
-            return {"has_time": False, "time_count": 0}
-        if time_sizes:
-            if read_all_files:
-                time_count = sum(time_sizes)
-            else:
-                time_count = (_median_positive_int(time_sizes) or 1) * len(files)
-            return {
-                "has_time": True,
-                "time_count": time_count,
-                "file_time_counts": time_sizes,
-                "time_units": time_units,
-                "raw_time_steps": raw_time_steps,
-                "raw_time_units": raw_time_units,
-            }
+    else:
         return {}
-
-    values.sort()
-    if not read_all_files and filename_values:
-        filename_values.sort()
-        start = filename_values[0]
-        end = filename_values[-1]
-    else:
-        start = values[0]
-        end = values[-1]
-    if read_all_files:
-        time_count = len(values)
-    elif filename_value_count:
-        median_size = _median_positive_int(time_sizes) or 1
-        end = _expand_filename_time_end(
-            end,
-            median_size=median_size,
-            units=time_units + raw_time_units,
-            data_groupby=data_groupby,
-        )
-        time_count = filename_value_count if median_size == 1 else filename_value_count * median_size
-    else:
-        time_count = len(values)
     return {
         "time_start": _format_time(start),
         "time_end": _format_time(end),
@@ -546,7 +765,7 @@ def _infer_time_coverage(
         "time_span_seconds": int((end - start).total_seconds()),
         "years": [start.year, end.year],
         "has_time": True,
-        "months": sorted({value.month for value in (filename_values or values)}),
+        "months": sorted({value.month for value in filename_values} if filename_values else months),
         "file_time_counts": time_sizes,
         "time_units": time_units,
         "raw_time_steps": raw_time_steps,
@@ -555,31 +774,98 @@ def _infer_time_coverage(
 
 
 def _infer_station_time_coverage(case_dir: Path, metadata_dir: Path, station_layout: str) -> dict:
-    if station_layout == "flat":
-        coverages = [
-            _infer_time_coverage(metadata_dir, files=[file_path], data_groupby="Single")
-            for file_path in _glob_nc(metadata_dir)
-        ]
-    else:
-        coverages = [
-            _infer_time_coverage(nc_dir, files=_glob_nc(nc_dir), data_groupby="Single")
-            for nc_dir in _station_child_nc_dirs(case_dir)
-        ]
+    cache = _SCAN_CACHE.get() or {}
+    progress = cache.get("progress")
+    snapshots = cache.setdefault("station_files", {}).setdefault(case_dir, {})
+    flat = station_layout == "flat"
+    sites = _glob_nc(metadata_dir) if flat else _station_child_nc_dirs(case_dir)
+    sample = cache.get("sample_files")
+    climatology_hint = sample and _has_climatology_hint(metadata_dir)
+    simple = sample and not climatology_hint and _scan_nc_info(metadata_dir).get("detected_tim_res")
+    station_index = None
+    if sample:
+        from openbench.data._station_header import StationIndex
+
+        station_index = StationIndex(case_dir)
+        cache["station_indexes"][case_dir] = station_index
+    remaining = []
+    if sample and len(sites) > _QUICK_HEADER_LIMIT:
+        selected = [sites[0], sites[len(sites) // 2], sites[-1]]
+        remaining = [site for site in sites if site not in selected]
+        sites = selected
+
+    def inspect_site(site: Path) -> dict:
+        files = [site] if flat else _glob_nc(site)
+        if len(files) == 1:
+            return _read_station_snapshot(files[0], snapshots, index=station_index if simple else None)
+        if not sample:
+            return _infer_time_coverage(site, files=files, data_groupby="Single")
+        # Save measured metadata for the merge. The materializer verifies
+        # every other file and replaces provisional bounds from the merged data.
+        selected_files = _select_time_sample_files(files)
+        parts = [_read_station_snapshot(path, snapshots, index=station_index) for path in selected_files]
+        coverage = _combine_station_time_coverages(parts)
+        counts = [part.get("time_count", 0) for part in parts]
+        if len(files) == len(parts):
+            coverage["time_count"] = sum(counts)
+        elif counts and len(set(counts)) == 1:
+            coverage["time_count"] = counts[0] * len(files)
+        return coverage
+
+    coverages = []
+    for index, site in enumerate(sites, 1):
+        if progress:
+            progress(f"Reading stations {index}/{len(sites)} in {case_dir.name}")
+        coverages.append(inspect_site(site))
+    # A sparse sample must not turn a multi-year collection into a climatology.
+    if remaining and (climatology_hint or any(c.get("time_count", 0) <= 1 for c in coverages)):
+        for site in remaining:
+            coverages.append(inspect_site(site))
     return _combine_station_time_coverages(coverages)
+
+
+def _read_station_snapshot(
+    path: Path, snapshots: dict[Path, _StationFile], *, index: StationIndex | None = None
+) -> dict:
+    stamp = _file_stamp(path)
+    if index and stamp:
+        from openbench.data._station_header import fast_station_header
+
+        measured = index.lookup(path, stamp) or fast_station_header(path)
+        if measured is not None and stamp == _file_stamp(path):
+            metadata, coverage = measured
+            snapshots[path] = _StationFile(stamp, metadata, coverage)
+            return coverage
+    info = _read_time_info(path, station=True)
+    coverage = _summarize_time_coverage([info], _filename_time_values([path]), True, "Single")
+    if stamp and "station" in info and stamp == _file_stamp(path):
+        snapshots[path] = _StationFile(stamp, info["station"], coverage)
+    return coverage
 
 
 def _select_time_sample_files(files: list[Path], *, limit: int = 12) -> list[Path]:
     if len(files) <= limit:
         return files
     ordered = sorted(files, key=_filename_time_sort_key)
-    indexes = {round(index * (len(ordered) - 1) / (limit - 1)) for index in range(limit)}
-    return [ordered[index] for index in sorted(indexes)]
+    return [ordered[index] for index in _time_sample_indexes(len(ordered), limit)]
 
 
-def _filename_time_sort_key(file_path: Path) -> tuple[datetime, str]:
-    values = _filename_time_values([file_path])
-    value = values[0] if values else datetime.max
-    return value, file_path.name
+def _time_sample_indexes(size: int, limit: int) -> list[int]:
+    if size <= limit:
+        return list(range(size))
+    indexes = [round(index * (size - 1) / (limit - 1)) for index in range(limit)]
+    # Preserve the middle probe when widening an even-sized sample.
+    if limit >= 3:
+        indexes[limit // 2] = size // 2
+    return indexes
+
+
+def _filename_time_sort_key(file_path: Path) -> tuple[tuple[int, int, int], str]:
+    dates = most_specific_date_matches(file_path.stem)
+    if not dates:
+        return (9999, 12, 31), file_path.name
+    year, month, day = dates[0].group("year", "month", "day")
+    return (int(year), int(month or 1), int(day or 1)), file_path.name
 
 
 def _filename_time_values(files: list[Path]) -> list[datetime]:
@@ -589,7 +875,11 @@ def _filename_time_values(files: list[Path]) -> list[datetime]:
             year = int(match.group("year"))
             month = int(match.group("month") or 1)
             day = int(match.group("day") or 1)
-            values.append(datetime(year, month, day))
+            try:
+                values.append(datetime(year, month, day))
+            except ValueError:
+                # Never coerce non-Gregorian dates into a different day. Use the decoded clock.
+                return []
     return values
 
 
@@ -615,19 +905,21 @@ def _add_months(value: datetime, months: int) -> datetime:
 
 
 def _files_for_filename_pattern(nc_dir: Path, prefix: str, suffix: str) -> list[Path]:
-    files = []
-    for file_path in _glob_nc(nc_dir):
-        stem = file_path.stem
-        date_match = filename_split_match(stem)
-        if date_match:
-            file_prefix = stem[: date_match.start("token")]
-            file_suffix = stem[date_match.end("token") :]
-        else:
-            file_prefix = stem
-            file_suffix = ""
-        if file_prefix == prefix and file_suffix == suffix:
-            files.append(file_path)
-    return files
+    return _stream_files(nc_dir).get((prefix, suffix), [])
+
+
+def _stream_files(directory: Path) -> dict[tuple[str, str], list[Path]]:
+    """Group each filename once even when many variables share a history stream."""
+    cache = _SCAN_CACHE.get()
+    key = ("stream_files", directory)
+    if cache is not None and key in cache:
+        return cache[key]
+    groups: dict[tuple[str, str], list[Path]] = {}
+    for path in _glob_nc(directory):
+        groups.setdefault(_filename_pattern_for_file(path), []).append(path)
+    if cache is not None:
+        cache[key] = groups
+    return groups
 
 
 def _has_multiple_no_date_files(nc_dir: Path) -> bool:
@@ -651,27 +943,6 @@ def _common_stem_affixes(files: list[Path]) -> tuple[str, str]:
     if len(prefix) + len(suffix) >= max(len(stem) for stem in stems):
         suffix = ""
     return prefix, suffix
-
-
-def _files_for_case_time_coverage(nc_dir: Path, *, info: dict) -> list[Path]:
-    """Return files belonging to the inspected stream for time coverage.
-
-    Date-bearing files can be narrowed by prefix/suffix. If multiple files have
-    no date token, prefix/suffix cannot describe a time stream, so use all files
-    to avoid treating the first arbitrary filename as the whole case.
-    """
-    files = _glob_nc(nc_dir)
-    if len(files) <= 1:
-        return files
-
-    selected = _files_for_filename_pattern(
-        nc_dir,
-        info.get("prefix", ""),
-        info.get("suffix", ""),
-    )
-    if len(selected) == 1 and not most_specific_date_matches(selected[0].stem):
-        return files
-    return selected
 
 
 def _stream_metadata_known(primary: dict, header: dict, grouping: str) -> bool:
@@ -770,7 +1041,9 @@ def _infer_variable_file_overrides(
     if len(representatives) < 2:
         return result
     quick = _quick_scan()
-    files = representatives if quick else _glob_nc(nc_dir)
+    # All files in a bucket have the same prefix and suffix. Comparing every
+    # date against every model variable makes work grow with the time span.
+    files = representatives
     profile = _model_profile(model)
     if not profile:
         return result
@@ -834,24 +1107,21 @@ def _infer_variable_file_overrides(
             grid_res = time_info.get("detected_grid_res")
             file_data_type = time_info.get("detected_data_type")
         else:
-            grid_res = _grid_res_from_file(file_path)
-            try:
-                from openbench.data.registry.scanner import _detect_data_type_from_nc
-
-                file_data_type = _detect_data_type_from_nc(file_path)
-            except Exception:
-                file_data_type = None
+            details = _stream_header(file_path)
+            grid_res = details.get("detected_grid_res")
+            file_data_type = details.get("detected_data_type")
             bucket_files = _files_for_filename_pattern(nc_dir, prefix, suffix) or [file_path]
             bucket_groupby, _ = _infer_file_grouping_for_files(bucket_files)
-            sample = _select_time_sample_files(bucket_files)
-            time_info = next(
-                (
-                    info
-                    for info in (_time_info_from_file(path) for path in sample)
-                    if info.get("readable") and info.get("has_time")
-                ),
-                {},
-            )
+            time_info = _time_info_from_file(file_path)
+            if not time_info.get("has_time"):
+                time_info = next(
+                    (
+                        info
+                        for path in _select_time_sample_files(bucket_files)
+                        if (info := _time_info_from_file(path)).get("has_time")
+                    ),
+                    {},
+                )
         if grid_res is not None and (default_grid_res is None or abs(float(grid_res) - float(default_grid_res)) > 1e-6):
             override["grid_res"] = grid_res
         if file_data_type and default_data_type and file_data_type != default_data_type:
@@ -867,22 +1137,24 @@ def _infer_variable_file_overrides(
     return result
 
 
-def _infer_file_grouping_for_files(files: list[Path]) -> tuple[str, list[int] | None]:
-    token_lengths = []
+def _infer_file_grouping_for_files(
+    files: list[Path], *, include_range_grouping: bool = False
+) -> tuple[str, list[int] | None]:
+    """Derive the finest date token and year bounds in one pass."""
+    precision = 0
+    years = []
     for file_path in files:
-        for match in most_specific_date_matches(file_path.stem):
-            if is_year_range_endpoint(file_path.stem, match):
+        stem = file_path.stem
+        for match in most_specific_date_matches(stem):
+            if is_year_range_endpoint(stem, match):
+                # Preserve legacy case grouping without treating experiment
+                # ranges as data coverage or stream dates.
+                if include_range_grouping:
+                    precision = max(precision, 1)
                 continue
-            token = match.group("token")
-            token_lengths.append(len("".join(ch for ch in token if ch.isdigit())))
-    years = _years_from_files(files)
-    if not token_lengths:
-        return "Single", years
-    if max(token_lengths) >= 8:
-        return "Day", years
-    if max(token_lengths) >= 6:
-        return "Month", years
-    return "Year", years
+            precision = max(precision, 3 if match.group("day") else 2 if match.group("month") else 1)
+            years.append(int(match.group("year")))
+    return ("Single", "Year", "Month", "Day")[precision], [min(years), max(years)] if years else None
 
 
 def _tim_res_from_time_info(info: dict, *, data_groupby: str | None) -> str | None:
@@ -1055,6 +1327,9 @@ def _sample_grid_cadence(coord, size: int) -> str | None:
             return None
         if units.lower().startswith(("month", "calendar month")):
             return "Month" if np.allclose(np.diff(values), 1) else None
+        if units.strip().lower().rstrip("s") in {"second", "minute", "hour", "day"}:
+            # Relative units have no epoch. Only elapsed differences are meaningful.
+            units = units.strip() + " since 2000-01-01"
         dates = netCDF4.num2date(values, units=units, calendar=getattr(coord, "calendar", "standard"))
         resolutions = {
             _infer_tim_res_from_time_coverage({"time_count": 2, "time_span_seconds": (b - a).total_seconds()})
@@ -1063,6 +1338,16 @@ def _sample_grid_cadence(coord, size: int) -> str | None:
         return resolutions.pop() if len(resolutions) == 1 else None
     except (OSError, RuntimeError, TypeError, ValueError, IndexError, OverflowError):
         return None
+
+
+def _has_time_axis(nc) -> bool:
+    return any(
+        name.lower() in {"time", "t"}
+        and dim.size > 0
+        and name in nc.variables
+        and nc.variables[name].dimensions == (name,)
+        for name, dim in nc.dimensions.items()
+    )
 
 
 def _quick_header(file_path: Path, *, sample_spacing: bool = False) -> dict:
@@ -1097,7 +1382,7 @@ def _quick_header(file_path: Path, *, sample_spacing: bool = False) -> dict:
                 "all_data_vars": _data_var_metadata(nc),
                 "detected_data_type": data_type,
                 "time_size": dims.get("time", dims.get("t", 0)),
-                "has_time": "time" in dims or "t" in dims,
+                "has_time": _has_time_axis(nc),
                 "station_id": getattr(nc, "station_id", None) or getattr(nc, "site_id", None),
             }
             if sample_spacing and data_type == "grid":
@@ -1126,15 +1411,13 @@ def _stream_representatives(directory: Path) -> list[Path]:
     key = ("streams", directory)
     if cache is not None and key in cache:
         return cache[key]
-    buckets: dict[tuple[str, str], Path] = {}
-    for path in _glob_nc(directory):
-        pattern = _filename_pattern_for_file(path)
-        if cache and cache.get(("header", path)):
-            # A readable fallback may follow a broken first file in this stream.
-            buckets[pattern] = path
-        else:
-            buckets.setdefault(pattern, path)
-    result = list(buckets.values())
+    result = []
+    for paths in _stream_files(directory).values():
+        # A quick probe may skip an unreadable first file.
+        sample = paths[0]
+        if cache and cache.get("quick"):
+            sample = next((path for path in paths if cache.get(("header", path))), sample)
+        result.append(sample)
     if cache is not None:
         cache[key] = result
     return result
@@ -1210,20 +1493,42 @@ def _data_var_metadata(nc) -> list[dict[str, Any]]:
 def _data_var_metadata_from_file(file_path: Path) -> list[dict[str, Any]]:
     if _quick_scan():
         return _quick_header(file_path).get("all_data_vars", [])
+    return _stream_header(file_path).get("all_data_vars", [])
+
+
+def _stream_header(file_path: Path) -> dict:
+    """Keep variables, layout and spacing together for each detailed stream probe."""
+    import netCDF4
+
     cache = _SCAN_CACHE.get()
-    key = ("fields", file_path)
+    key = ("stream_header", file_path)
     if cache is not None and key in cache:
         return cache[key]
+    details: dict[str, Any] = {}
     try:
-        import netCDF4
-
         with netCDF4.Dataset(str(file_path), "r") as nc:
-            metadata = _data_var_metadata(nc)
-    except Exception:
-        metadata = []
+            details["all_data_vars"] = _data_var_metadata(nc)
+            details["calendar"] = getattr(nc.variables.get("time"), "calendar", "standard")
+            details["detected_data_type"] = detect_open_data_type(nc)
+            details["has_time"] = _has_time_axis(nc)
+            details["station_id"] = getattr(nc, "station_id", None) or getattr(nc, "site_id", None)
+            details["grid_shape"] = tuple(
+                (dim, nc.dimensions[dim].size) for dim in (*LAT_NAMES, *LON_NAMES) if dim in nc.dimensions
+            )
+            axes: dict[str, bytes] = {}
+            details["detected_grid_res"] = _grid_res_from_dataset(nc, axes)
+            details["grid_axes"] = axes
+            if cache and cache.get("sample_files") and details["detected_data_type"] == "grid":
+                from openbench.data._grid_time import grid_time_info
+
+                if ("time", file_path) not in cache:
+                    cache["time", file_path] = grid_time_info(nc)
+    except (OSError, RuntimeError, TypeError, ValueError, IndexError) as exc:
+        # A bad coordinate should not hide variables that were readable.
+        logger.debug("Incomplete stream header for %s: %s", file_path, exc)
     if cache is not None:
-        cache[key] = metadata
-    return metadata
+        cache[key] = details
+    return details
 
 
 def _per_bucket_variable_metadata(
@@ -1261,7 +1566,20 @@ def _per_bucket_variable_metadata(
         representatives = representatives[:remaining]
 
     seen: dict[str, dict[str, Any]] = {item["name"]: dict(item) for item in base_metadata}
-    for representative in representatives:
+    progress = (_SCAN_CACHE.get() or {}).get("progress")
+    for index, representative in enumerate(representatives, 1):
+        if progress:
+            progress(f"Inspecting streams {index}/{len(representatives)} in {metadata_dir.name}")
+        if not quick and not _stream_header(representative).get("all_data_vars"):
+            logger.warning("Cannot inspect stream header %s", representative)
+            info["unreadable_streams"] = True
+            paths = _stream_files(metadata_dir)[_filename_pattern_for_file(representative)]
+            # Keep the original diagnostic while recovering bindings from the same stream.
+            for candidate in _select_time_sample_files(paths[1:]):
+                if _stream_header(candidate).get("all_data_vars"):
+                    representative = candidate
+                    representatives[index - 1] = candidate
+                    break
         entries = (
             _quick_header(representative, sample_spacing=True).get("all_data_vars", [])
             if quick
@@ -1273,28 +1591,35 @@ def _per_bucket_variable_metadata(
     return list(seen.values()), fields
 
 
-def _grid_res_from_file(file_path: Path) -> float | None:
-    try:
-        import netCDF4
-        import numpy as np
-        import numpy.ma as ma
+def _grid_res_from_dataset(nc, axes: dict[str, bytes] | None = None) -> float | None:
+    import numpy as np
 
-        from openbench.data.coordinates import LAT_NAMES
-
-        with netCDF4.Dataset(str(file_path), "r") as nc:
-            for lat_name in LAT_NAMES:
-                if lat_name in nc.variables and lat_name in nc.dimensions and nc.dimensions[lat_name].size > 1:
-                    lat_vals = np.asarray(ma.filled(nc.variables[lat_name][:], np.nan), dtype=float)
-                    diffs = np.diff(lat_vals)
-                    diffs = diffs[np.isfinite(diffs)]
-                    if not diffs.size:
-                        return None
-                    grid_res = round(abs(float(np.median(diffs))), 4)
-                    if 0.001 < grid_res < 10:
-                        return grid_res
-    except Exception:
-        return None
-    return None
+    spacing = None
+    for name in (*LAT_NAMES, *LON_NAMES, "geolat", "geolon", "geolat_t", "geolon_t"):
+        var = nc.variables.get(name)
+        if var is None:
+            continue
+        if var.dimensions == (name,):
+            raw = var[:]
+        elif axes is not None and len(var.dimensions) == 2 and all(var.shape):
+            # Orthogonal indexing reads at most nine cells from a curvilinear grid.
+            rows, cols = (_time_sample_indexes(size, 3) for size in var.shape)
+            raw = var[rows, cols]
+        else:
+            continue
+        values = np.ma.asarray(raw, dtype=float).filled(np.nan)
+        if axes is not None:
+            # Normalize coordinate storage precision without keeping arrays in the cache.
+            axes[name] = blake2s(values.astype("f4").tobytes()).digest()
+        if spacing is not None or name not in LAT_NAMES or values.ndim != 1 or values.size < 2:
+            continue
+        diffs = np.diff(values)
+        diffs = diffs[np.isfinite(diffs)]
+        if diffs.size:
+            step = round(abs(float(np.median(diffs))), 4)
+            if 0.001 < step < 10:
+                spacing = step
+    return spacing
 
 
 def _ordered_variable_override(override: dict[str, Any]) -> dict[str, Any]:
@@ -1323,31 +1648,116 @@ def _median_positive_float(values: list[float]) -> float | None:
 
 
 def _time_info_from_file(file_path: Path) -> dict:
-    raw = _raw_time_metadata_from_file(file_path)
-    try:
-        import numpy as np
-        import xarray as xr
+    """Share a small time summary across case, stream and override checks."""
+    cache = _SCAN_CACHE.get()
+    if cache is None:
+        return _read_time_info(file_path)
+    key = ("time", file_path)
+    if key not in cache and cache.get("sample_files"):
+        import netCDF4
 
-        with xr.open_dataset(file_path, decode_times=True, decode_timedelta=False) as ds:
-            if "time" not in ds.coords and "time" not in ds.variables:
-                return {"readable": True, "has_time": False, "values": []}
-            time_var = ds["time"]
-            raw_values = ds["time"].values
-            units = raw.get("raw_time_units") or str(time_var.attrs.get("units", ""))
-            if np.issubdtype(np.asarray(raw_values).dtype, np.number) and not units.strip():
-                return _raw_time_info_from_file(file_path)
-            values = _datetime_values_from_time_values(raw_values)
-            return {
-                "readable": True,
-                "has_time": True,
-                "values": values,
-                "time_size": int(time_var.size),
-                "time_units": units,
-                "raw_time_step": raw.get("raw_time_step"),
-                "raw_time_units": raw.get("raw_time_units"),
-            }
-    except Exception:
-        return _raw_time_info_from_file(file_path)
+        from openbench.data._grid_time import grid_time_info
+
+        try:
+            with netCDF4.Dataset(str(file_path), "r") as nc:
+                cache[key] = grid_time_info(nc)
+        except (OSError, RuntimeError, ValueError):
+            pass
+    if cache.get(key) is None:
+        cache[key] = _read_time_info(file_path)
+    return cache[key]
+
+
+def _read_time_info(file_path: Path, *, station: bool = False) -> dict:
+    """Read the raw axis once and decode it in memory. Never retain an open dataset."""
+    import xarray as xr
+
+    try:
+        with xr.open_dataset(file_path, decode_times=False, decode_timedelta=False) as ds:
+            if station and detect_open_data_type(ds, xarray=True) == "grid":
+                from openbench.data._station_header import MixedStationLayout
+
+                raise MixedStationLayout(
+                    f"Found a grid among station files: {file_path}. "
+                    "Scan separate case directories or retry with --deep."
+                )
+            # Decode in memory after reading the raw coordinate. Station discovery
+            # validates CF metadata just like a standalone station scan.
+            if "time" not in ds.variables:
+                return {"readable": True, "has_time": False}
+            ds["time"].load()
+            try:
+                decoded = xr.decode_cf(
+                    ds if station else ds[["time"]],
+                    decode_timedelta=False,
+                    mask_and_scale=False,
+                    concat_characters=False,
+                )
+            except (ValueError, TypeError, OverflowError, KeyError, IndexError) as exc:
+                logger.debug("Using raw time metadata for %s: %s", file_path, exc)
+                info = _time_summary(ds, None)
+                units = info.get("time_units", "").strip().lower()
+                if not station and "since" in units:
+                    from openbench.data.time_utils import decode_nonstandard_time
+
+                    # Keep legacy cadence inference only for clocks the runtime
+                    # can actually decode (for example "calendar months since").
+                    if info["calendar"] in {"standard", "proleptic_gregorian"}:
+                        try:
+                            legacy = decode_nonstandard_time(ds["time"], source_path=str(file_path))
+                            if hasattr(legacy["time"], "dt") and not legacy["time"].isnull().any():
+                                return info
+                        except (ValueError, TypeError, OverflowError, IndexError):
+                            pass
+                    logger.warning("Cannot decode CF time in %s: %s", file_path, exc)
+                    info["invalid_cf_clock"] = True
+                return info
+            info = _time_summary(ds, decoded["time"].values, grid=not station)
+            if not station and "since" in info["time_units"].lower() and info.get("valid_count") != info["time_size"]:
+                logger.warning("Incomplete CF time coordinate in %s", file_path)
+                info["invalid_cf_clock"] = True
+            if station:
+                from openbench.data.station_scanner import station_metadata
+
+                info["station"] = station_metadata(decoded)
+            return info
+    except (OSError, RuntimeError, ValueError, OverflowError, IndexError) as exc:
+        logger.debug("Cannot read time metadata from %s: %s", file_path, exc)
+        return {"readable": False, "has_time": False}
+
+
+def _time_summary(ds, decoded, *, grid=False) -> dict:
+    import numpy as np
+
+    from openbench.data._grid_time import raw_time_summary
+
+    time_var = ds["time"]
+    raw = np.asarray(time_var.values).reshape(-1)
+    units = str(time_var.attrs.get("units", ""))
+    info = raw_time_summary(raw, units, str(time_var.attrs.get("calendar", "standard")))
+    if np.issubdtype(raw.dtype, np.number) and not units.strip():
+        return info
+    try:
+        if decoded is None or np.issubdtype(decoded.dtype, np.number):
+            return info
+        if np.issubdtype(decoded.dtype, np.datetime64):
+            # A multi-year hourly axis only needs two Python datetimes.
+            valid = decoded[~np.isnat(decoded)]
+            if valid.size:
+                start, end = _datetime_values_from_time_values(np.array([valid.min(), valid.max()]))
+                months = np.unique(valid.astype("datetime64[M]").astype("int64") % 12 + 1)
+                info.update(valid_count=int(valid.size), bounds=(start, end), months=set(months.tolist()))
+            return info
+        if grid and decoded.size and getattr(decoded.flat[0], "calendar", None) in {"360_day", "all_leap", "julian"}:
+            values = list(decoded.flat)
+        else:
+            values = _datetime_values_from_time_values(decoded)
+    except (ValueError, TypeError, OverflowError, KeyError, IndexError):
+        # Some valid model calendars have dates outside Python's date range.
+        return info
+    if values:
+        info.update(valid_count=len(values), bounds=(min(values), max(values)), months={v.month for v in values})
+    return info
 
 
 def _datetime_values_from_time_values(raw_values) -> list[datetime]:
@@ -1362,61 +1772,20 @@ def _datetime_values_from_time_values(raw_values) -> list[datetime]:
         if all(hasattr(value, attr) for attr in ("year", "month", "day")):
             year, month = int(value.year), int(value.month)
             day = min(int(value.day), calendar.monthrange(year, month)[1])
-            values.append(datetime(year, month, day))
+            values.append(
+                datetime(
+                    year,
+                    month,
+                    day,
+                    getattr(value, "hour", 0),
+                    getattr(value, "minute", 0),
+                    getattr(value, "second", 0),
+                    getattr(value, "microsecond", 0),
+                )
+            )
         else:
             values.append(pd.Timestamp(value).to_pydatetime().replace(tzinfo=None))
     return values
-
-
-def _raw_time_metadata_from_file(file_path: Path) -> dict:
-    try:
-        import numpy as np
-        import xarray as xr
-
-        with xr.open_dataset(file_path, decode_times=False, decode_timedelta=False) as ds:
-            if "time" not in ds.coords and "time" not in ds.variables:
-                return {}
-            time_var = ds["time"]
-            result: dict[str, Any] = {"raw_time_units": str(time_var.attrs.get("units", ""))}
-            values = np.asarray(time_var.values).reshape(-1)
-            if values.size >= 2 and np.issubdtype(values.dtype, np.number):
-                diffs = np.diff(values.astype(float))
-                positive = [float(diff) for diff in diffs if np.isfinite(diff) and diff > 0]
-                if positive:
-                    result["raw_time_step"] = _median_positive_float(positive)
-            return result
-    except Exception:
-        return {}
-
-
-def _raw_time_info_from_file(file_path: Path) -> dict:
-    try:
-        import numpy as np
-        import xarray as xr
-
-        with xr.open_dataset(file_path, decode_times=False, decode_timedelta=False) as ds:
-            if "time" not in ds.coords and "time" not in ds.variables:
-                return {"readable": True, "has_time": False, "values": []}
-            time_var = ds["time"]
-            values = np.asarray(time_var.values).reshape(-1)
-            raw_time_step = None
-            if values.size >= 2 and np.issubdtype(values.dtype, np.number):
-                diffs = np.diff(values.astype(float))
-                raw_time_step = _median_positive_float(
-                    [float(diff) for diff in diffs if np.isfinite(diff) and diff > 0]
-                )
-            raw_time_units = str(time_var.attrs.get("units", ""))
-            return {
-                "readable": True,
-                "has_time": True,
-                "values": [],
-                "time_size": int(time_var.size),
-                "time_units": raw_time_units,
-                "raw_time_step": raw_time_step,
-                "raw_time_units": raw_time_units,
-            }
-    except Exception:
-        return {"readable": False, "has_time": False, "values": []}
 
 
 def _format_time(value: datetime) -> str:
@@ -1593,24 +1962,7 @@ def _has_climatology_hint(nc_dir: Path) -> bool:
 
 
 def _infer_file_grouping(nc_dir: Path) -> tuple[str, list[int] | None]:
-    files = _glob_nc(nc_dir)
-    token_lengths = []
-    for file_path in files:
-        matches = most_specific_date_matches(file_path.stem)
-        if not matches:
-            continue
-        for match in matches:
-            token = match.group("token")
-            token_lengths.append(len("".join(ch for ch in token if ch.isdigit())))
-
-    years = _years_from_files(files)
-    if not token_lengths:
-        return "Single", years
-    if max(token_lengths) >= 8:
-        return "Day", years
-    if max(token_lengths) >= 6:
-        return "Month", years
-    return "Year", years
+    return _infer_file_grouping_for_files(_glob_nc(nc_dir), include_range_grouping=True)
 
 
 def _deduplicate_case_labels(cases: list[SimulationCase]) -> None:
@@ -1646,18 +1998,7 @@ def _deduplicate_case_labels(cases: list[SimulationCase]) -> None:
 
 
 def _years_from_files(files: list[Path]) -> list[int] | None:
-    years = []
-    for file_path in files:
-        stem = file_path.stem
-        for match in most_specific_date_matches(stem):
-            if is_year_range_endpoint(stem, match):
-                continue
-            year = int(match.group("year"))
-            if 1900 <= year <= 2100:
-                years.append(year)
-    if not years:
-        return None
-    return [min(years), max(years)]
+    return _infer_file_grouping_for_files(files)[1]
 
 
 def _years_from_station_collection(case_dir: Path) -> list[int] | None:
@@ -1765,12 +2106,24 @@ def _model_varnames(model) -> set[str]:
     return names
 
 
+def _single_station_reader(index: StationIndex, snapshots: dict[Path, _StationFile]):
+    """Fill the unsampled portion only after the user accepts the case."""
+
+    def read(path: Path) -> StationMetadata | None:
+        # A matching CSV cannot establish that this source is a station.
+        _read_station_snapshot(path, snapshots, index=index)
+        return snapshots[path].metadata if path in snapshots else None
+
+    return read
+
+
 def materialize_station_cases(
     result: SimulationScanResult,
     output_dir: str | Path,
     *,
     num_workers: int = 4,
     allow_partial: bool = False,
+    progress: Callable[[str], None] | None = None,
 ) -> None:
     """Generate station fulllist files and merged per-station NC files.
 
@@ -1786,17 +2139,41 @@ def materialize_station_cases(
     from openbench.data.station_scanner import scan_station_sim_dir
     from openbench.util.netcdf import write_file_atomic
 
+    artifact_names: set[str] = set()
     for case in station_cases:
-        case_label = _safe_path_label(case.label)
+        if progress:
+            progress(f"Preparing station list for {case.label}")
+        base = case_label = _safe_path_label(case.label)
+        suffix = 1
+        while case_label.casefold() in artifact_names:
+            suffix += 1
+            case_label = f"{base}_{suffix}"
+        artifact_names.add(case_label.casefold())
         case_output_dir = output_root / case_label
         case_output_dir.mkdir(parents=True, exist_ok=True)
 
         merged_dir = case_output_dir / "merged"
+        snapshots = {
+            path: entry
+            for path, entry in result._station_files.get(case.root_dir, {}).items()
+            if _file_stamp(path) == entry.stamp
+        }
+        options: dict[str, Any] = {}
+        if result._exclude and case.station_layout != "flat":
+            options["is_excluded"] = lambda path: _is_excluded(path, result._exclude)
+        index = result._station_indexes.get(case.root_dir)
+        if index:
+            options["read_single"] = _single_station_reader(index, snapshots)
+        if snapshots:
+            options["metadata_by_path"] = {path: entry.metadata for path, entry in snapshots.items()}
+        if progress:
+            options["progress"] = progress
         df, dropped = scan_station_sim_dir(
             str(case.root_dir),
             output_dir=str(merged_dir),
             num_workers=num_workers,
             return_dropped=True,
+            **options,
         )
         case.station_count = int(len(df))
         case.station_dropped_sites = list(dropped)
@@ -1811,7 +2188,7 @@ def materialize_station_cases(
                 result.unresolved.append(case)
             continue
 
-        time_coverage = _infer_station_dataframe_time_coverage(df)
+        time_coverage = _infer_station_dataframe_time_coverage(df, snapshots)
         fulllist = case_output_dir / f"{case_label}_stations.csv"
         write_file_atomic(fulllist, lambda path: df.to_csv(path, index=False))
         case.fulllist = fulllist
@@ -1824,6 +2201,10 @@ def materialize_station_cases(
         case.provenance["fulllist"] = "station-scan"
         if time_coverage:
             case.provenance["time_coverage"] = "station-materialized"
+        if index:
+            for path, entry in snapshots.items():
+                index.remember(path, entry.stamp, entry.metadata, entry.coverage)
+            index.save()
 
 
 def _safe_path_label(label: str) -> str:
@@ -1846,13 +2227,15 @@ def _safe_path_label(label: str) -> str:
     return f"case_{digest}"
 
 
-def _infer_station_dataframe_time_coverage(df) -> dict:
+def _infer_station_dataframe_time_coverage(df, snapshots: dict[Path, _StationFile]) -> dict:
     if df is None or "sim_dir" not in getattr(df, "columns", []):
         return {}
     coverages = []
     for value in df["sim_dir"].dropna().astype(str):
         path = Path(value).expanduser()
-        if path.is_file():
+        if path in snapshots:
+            coverages.append(snapshots[path].coverage)
+        elif path.is_file():
             coverages.append(_infer_time_coverage(path.parent, files=[path], data_groupby="Single"))
     return _combine_station_time_coverages(coverages)
 
@@ -1934,7 +2317,8 @@ def _date_subdir_files(case_dir: Path, metadata_dir: Path) -> list[Path]:
 def _infer_date_subdir_grouping(files: list[Path]) -> tuple[str, list[int]]:
     names = {file_path.parent.name for file_path in files}
     digit_counts = [len(re.sub(r"\D", "", name)) for name in names]
-    years = sorted({int(re.sub(r"\D", "", name)[:4]) for name in names})
+    year_numbers = [int(re.sub(r"\D", "", name)[:4]) for name in names]
+    years = [min(year_numbers), max(year_numbers)]
     if max(digit_counts) >= 8:
         return "Day", years
     if max(digit_counts) >= 6:
@@ -1945,7 +2329,6 @@ def _infer_date_subdir_grouping(files: list[Path]) -> tuple[str, list[int]]:
 def _iter_case_dirs(
     root: Path,
     max_depth: int,
-    exclude_patterns: tuple[str, ...],
 ):
     def _resolve_dir(path: Path) -> Path:
         try:
@@ -1967,15 +2350,7 @@ def _iter_case_dirs(
             yield current, station_metadata_dir, depth, station_layout
             continue
 
-        try:
-            children = _child_directories(current)
-        except OSError:
-            children = []
-        children = [
-            child
-            for child in children
-            if not _is_excluded(child, exclude_patterns) and _resolve_dir(child) not in visited
-        ]
+        children = [child for child in _child_directories(current) if _resolve_dir(child) not in visited]
         direct_nc = bool(_glob_nc(current))
 
         if not direct_nc and _children_are_date_subdir_layout(children):
@@ -2005,19 +2380,46 @@ def _station_collection_info(path: Path) -> tuple[str | None, Path | None]:
             return "flat", path
         return None, None
 
+    if not _quick_scan():
+        children = _child_directories(path)
+        if (
+            _children_are_date_subdir_layout(children)
+            and _scan_nc_info(children[0]).get("detected_data_type") == "grid"
+        ):
+            return None, None
+
     child_dirs = _station_child_nc_dirs(path)
     if not child_dirs:
         return None, None
 
+    named_sites = not _quick_scan() and all(
+        _looks_like_station_site_name(_station_site_name(path, d)) for d in child_dirs
+    )
     inspected = []
-    for nc_dir in child_dirs:
+    sampled_dirs = child_dirs
+    if (_SCAN_CACHE.get() or {}).get("sample_files") and len(child_dirs) > _QUICK_HEADER_LIMIT:
+        sampled_dirs = [child_dirs[0], child_dirs[len(child_dirs) // 2], child_dirs[-1]]
+        if named_sites and any(_scan_nc_info(d).get("detected_data_type") != "stn" for d in sampled_dirs):
+            # Recheck the layout using all readable sites when a sample fails.
+            sampled_dirs = child_dirs
+    grid_dir = None
+    for nc_dir in sampled_dirs:
         info = _scan_nc_info(nc_dir)
         if info.get("detected_data_type") != "stn":
-            return None, None
+            if not named_sites:
+                return None, None
+            # Unreadable sites are reported as dropped during materialization.
+            if info.get("detected_data_type") == "grid":
+                grid_dir = nc_dir
+            continue
         inspected.append((nc_dir, len(_glob_nc(nc_dir)), info))
 
     if not inspected:
         return None, None
+    if grid_dir is not None:
+        from openbench.data._station_header import MixedStationLayout
+
+        raise MixedStationLayout(f"Found a grid among station directories: {grid_dir}. Scan the cases separately.")
 
     site_names = [_station_site_name(path, nc_dir) for nc_dir, _count, _info in inspected]
     has_direct_history_layout = any(
@@ -2026,30 +2428,53 @@ def _station_collection_info(path: Path) -> tuple[str | None, Path | None]:
     )
     has_named_site = any(_looks_like_station_site_name(name) for name in site_names)
     has_direct_site_identity = (
-        len(inspected) >= 2
+        not has_direct_history_layout
+        and not has_named_site
+        and len(inspected) >= 2
         and _station_dirs_are_homogeneous(inspected)
         and all(_station_dir_matches_site_identity(path, nc_dir) for nc_dir, _count, _info in inspected)
     )
     if not has_direct_history_layout and not has_named_site and not has_direct_site_identity:
         return None, None
 
-    layout = "nested_multi" if any(count > 1 for _nc_dir, count, _info in inspected) else "nested_single"
+    layout = "nested_multi" if any(len(_glob_nc(d)) > 1 for d in child_dirs) else "nested_single"
     return layout, inspected[0][0]
 
 
 def _station_child_nc_dirs(path: Path) -> list[Path]:
-    try:
-        children = _child_directories(path)
-    except OSError:
-        return []
+    children = _child_directories(path)
 
     quick = _quick_scan()
     if quick and len(children) >= 2 and all(_is_date_dir_name(c.name) for c in children):
         return []
+    if quick and len(children) > _QUICK_HEADER_LIMIT:
+        # Spread probes across the tree, including the end after a block of
+        # similarly named sites or static auxiliaries. Skip empty directories.
+        first = children[0]
+        named = _looks_like_station_site_name(first.name)
+        other = next((child for child in children if _looks_like_station_site_name(child.name) != named), None)
+        priority = [first, children[-1], other or children[len(children) // 2]]
+        children = list(dict.fromkeys([*priority, *reversed(children)]))
 
     nc_dirs = []
     probes = 0
+    sample = (_SCAN_CACHE.get() or {}).get("sample_files")
     for child in children:
+        if sample:
+            history = child / "history"
+            candidate = history if history in _child_directories(child) and _glob_nc(history) else child
+            files = _glob_nc(candidate)
+            if not files:
+                continue
+            if probes < _QUICK_HEADER_LIMIT and not _looks_like_station_site_name(child.name):
+                header = _stream_header(files[0])
+                probes += 1
+                if header and not header.get("has_time"):
+                    continue
+                if header.get("detected_data_type") == "grid":
+                    return []
+            nc_dirs.append(candidate)
+            continue
         if quick:
             # Count static and unreadable candidates against the same budget.
             history = child / "history"
@@ -2073,11 +2498,33 @@ def _station_child_nc_dirs(path: Path) -> list[Path]:
 
 
 def _station_nc_dir_has_time(nc_dir: Path) -> bool:
+    """Validate the first file's clock during detailed directory discovery."""
     files = _glob_nc(nc_dir)
     if not files:
         return False
-    info = _time_info_from_file(files[0])
-    return bool(info.get("readable") and info.get("has_time"))
+    cache = _SCAN_CACHE.get()
+    key = ("has_time", files[0])
+    if cache is not None and key in cache:
+        return cache[key]
+    import netCDF4
+    import numpy as np
+
+    try:
+        with netCDF4.Dataset(str(files[0]), "r") as nc:
+            has_time = _has_time_axis(nc)
+            if has_time and "time" in nc.variables:
+                axis = nc.variables["time"]
+                units = str(getattr(axis, "units", ""))
+                if "since" in units.lower():
+                    raw = axis[:]
+                    has_time = not np.ma.is_masked(raw) and bool(np.isfinite(raw).all())
+                    if has_time:
+                        netCDF4.num2date([raw.min(), raw.max()], units, getattr(axis, "calendar", "standard"))
+    except (OSError, RuntimeError, ValueError, TypeError, OverflowError, IndexError):
+        has_time = False
+    if cache is not None:
+        cache[key] = has_time
+    return has_time
 
 
 def _station_site_name(collection_root: Path, nc_dir: Path) -> str:
@@ -2121,6 +2568,10 @@ def _station_dir_matches_site_identity(collection_root: Path, nc_dir: Path) -> b
     if _quick_scan():
         station_id = _scan_nc_info(nc_dir).get("station_id")
         return bool(station_id and _identity_token(str(station_id)) == normalized_site)
+    if (_SCAN_CACHE.get() or {}).get("sample_files"):
+        header = _stream_header(_glob_nc(nc_dir)[0])
+        if station_id := header.get("station_id"):
+            return _identity_token(str(station_id)) == normalized_site
     for file_path in _glob_nc(nc_dir):
         station_id = _station_identity_from_nc(file_path)
         if station_id and _identity_token(station_id) == normalized_site:

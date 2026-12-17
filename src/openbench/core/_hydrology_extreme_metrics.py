@@ -11,8 +11,8 @@ import pandas as pd
 import xarray as xr
 
 
-def _aligned_time_pair(sim, obs, *, require_dates=False):
-    """Align once, leaving each metric to handle missing values without copying the fields."""
+def validate_time_pair(sim, obs, *, require_dates=False):
+    """Check coordinates before alignment can supply missing labels from the other field."""
     if not isinstance(sim, xr.DataArray) or not isinstance(obs, xr.DataArray):
         raise TypeError("Inputs must be xarray DataArrays")
     if "time" not in sim.dims or "time" not in obs.dims:
@@ -23,6 +23,10 @@ def _aligned_time_pair(sim, obs, *, require_dates=False):
             raise ValueError("Peak timing requires a time coordinate on both inputs")
         if any(axis.dtype.kind in "biufcm" for axis in (sim.time, obs.time)):
             raise ValueError("Peak timing requires decoded datetime coordinates")
+
+
+def _aligned_time_pair(sim, obs, *, require_dates=False):
+    validate_time_pair(sim, obs, require_dates=require_dates)
     return xr.align(sim, obs, join="inner", copy=False)
 
 
@@ -107,6 +111,95 @@ def _peak_stats_1d(sim, obs, days, step, threshold_quantile, separation_days, wi
     return (float(np.mean(errors)) if errors else np.nan, len(errors) / count)
 
 
+def _tile_peaks(values, valid, gaps):
+    """Find all local crests, with NaN separators between sites and across time gaps."""
+    from scipy.signal import find_peaks
+
+    width = values.shape[1]
+    columns = np.arange(width) + gaps
+    padded = np.full((len(values), width + int(gaps[-1]) + 1), np.nan)
+    padded[:, columns] = np.where(valid, values, np.nan)
+    rows, indices = np.divmod(find_peaks(padded.ravel())[0], padded.shape[1])
+    if gaps[-1]:
+        indices = np.searchsorted(columns, indices)
+    return rows, indices
+
+
+def _peak_tile(sim, obs, days, gaps, threshold_quantile, suppress, window):
+    """Batch independent event windows. The strongest observed peak wins each conflict."""
+    valid = np.isfinite(sim) & np.isfinite(obs)
+    enough = valid.sum(axis=1) >= 30
+    error = np.full(len(obs), np.nan)
+    rate = np.full(len(obs), np.nan)
+    if not enough.any():
+        return error, rate
+    if valid.all():
+        threshold = np.quantile(obs, threshold_quantile, axis=1)
+    else:
+        paired = np.where(valid, obs, np.nan)
+        paired[~enough] = 0
+        threshold = np.nanquantile(paired, threshold_quantile, axis=1)
+
+    rows, cols = _tile_peaks(obs, valid, gaps)
+    heights = obs[rows, cols]
+    keep = enough[rows] & (heights > 0) & (heights >= threshold[rows])
+    rows, cols = rows[keep], cols[keep]
+    if not len(rows):
+        return error, rate
+
+    # Stable ordering breaks ties in favour of the earlier crest per cell.
+    order = np.argsort(-heights[keep].astype(float), kind="stable")
+    eligible = np.ones(obs.shape, dtype=bool)
+    selected = np.zeros(obs.shape, dtype=bool)
+    before, after = suppress
+    for r, c in zip(rows[order].tolist(), cols[order].tolist(), strict=True):
+        if eligible[r, c]:
+            selected[r, c] = True
+            eligible[r, before[c] : after[c]] = False
+    rows, cols = np.nonzero(selected)
+    count = np.bincount(rows, minlength=len(obs))
+    rate[count > 0] = 0.0
+
+    # Flatten the sorted model peaks. Windows cannot overlap here, so each
+    # model crest can be assigned to at most one observation.
+    mr, mc = _tile_peaks(sim, valid, gaps)
+    width = sim.shape[1]
+    positions = mr * width + mc
+    start, stop = window
+    left = np.searchsorted(positions, rows * width + start[cols])
+    right = np.searchsorted(positions, rows * width + stop[cols])
+    matched = right > left
+    if not matched.any():
+        return error, rate
+    rows, cols = rows[matched], cols[matched]
+    lengths = (right - left)[matched]
+    offsets = np.cumsum(lengths) - lengths
+    indices = np.arange(lengths.sum()) + np.repeat(left[matched] - offsets, lengths)
+    values = sim[mr[indices], mc[indices]].astype(float)
+    best = np.repeat(np.maximum.reduceat(values, offsets), lengths)
+    delta = np.abs(days[mc[indices]] - np.repeat(days[cols], lengths))
+    errors = np.minimum.reduceat(np.where(values == best, delta, np.inf), offsets)
+    hits = np.bincount(rows, minlength=len(obs))
+    np.divide(np.bincount(rows, errors, minlength=len(obs)), hits, out=error, where=hits > 0)
+    np.divide(hits, count, out=rate, where=count > 0)
+    return error, rate
+
+
+def _peak_blocks(sim, obs, days, *, step, threshold_quantile, separation_days, window_days):
+    sim, obs = np.broadcast_arrays(sim, obs)
+    shape, width = sim.shape[:-1], sim.shape[-1]
+    error, rate = np.empty(shape), np.empty(shape)
+    days = days.reshape(-1)
+    gaps = np.r_[0, np.cumsum(np.diff(days) > 1.5 * step)]
+    suppress = (days.searchsorted(days - separation_days, "right"), days.searchsorted(days + separation_days))
+    window = (days.searchsorted(days - window_days), days.searchsorted(days + window_days, "right"))
+    block = max(1, 262144 // width)
+    for start in range(0, error.size, block):
+        index = np.unravel_index(np.arange(start, min(start + block, error.size)), shape)
+        error[index], rate[index] = _peak_tile(sim[index], obs[index], days, gaps, threshold_quantile, suppress, window)
+    return error, rate
+
+
 def peak_timing_stats(
     sim: xr.DataArray,
     obs: xr.DataArray,
@@ -139,8 +232,10 @@ def peak_timing_stats(
     time_days = xr.DataArray(day_values, coords={"time": sim.time}, dims=["time"])
     if sim.chunks is not None or obs.chunks is not None:
         sim, obs = xr.unify_chunks(sim.chunk({"time": -1}), obs.chunk({"time": -1}))
+    # Overlapping windows need sequential removal of already matched model peaks.
+    sequential = sim.ndim == obs.ndim == 1 or 2 * window_days >= separation_days
     return xr.apply_ufunc(
-        _peak_stats_1d,
+        _peak_stats_1d if sequential else _peak_blocks,
         sim,
         obs,
         time_days,
@@ -152,7 +247,7 @@ def peak_timing_stats(
             "separation_days": separation_days,
             "window_days": window_days,
         },
-        vectorize=True,
+        vectorize=sequential,
         dask="parallelized",
         output_dtypes=[float, float],
     )
@@ -184,6 +279,15 @@ def inundation_temporal_csi(sim: xr.DataArray, obs: xr.DataArray, threshold: flo
     return hits / unions.where((unions > 0) & ~bad_pixel)
 
 
+def validate_inundation_grid(sim, obs):
+    """Require matching spatial domains before computing either CSI output."""
+    for axis in ("lat", "lon"):
+        if any(axis not in field.coords or field[axis].dims != (axis,) for field in (sim, obs)):
+            raise ValueError("Spatial inundation CSI requires a rectilinear lat/lon grid on both inputs")
+        if not sim.get_index(axis).equals(obs.get_index(axis)):
+            raise ValueError("Spatial inundation CSI requires matching lat/lon grids")
+
+
 def inundation_spatial_csi(sim: xr.DataArray, obs: xr.DataArray, threshold: float = 0.05):
     """Area-weighted spatial inundation CSI for each matched timestamp.
 
@@ -193,11 +297,7 @@ def inundation_spatial_csi(sim: xr.DataArray, obs: xr.DataArray, threshold: floa
     """
     if not 0.0 < threshold < 1.0:
         raise ValueError("Inundation CSI threshold must be strictly between 0 and 1")
-    for axis in ("lat", "lon"):
-        if any(axis not in field.coords or field[axis].dims != (axis,) for field in (sim, obs)):
-            raise ValueError("Spatial inundation CSI requires a rectilinear lat/lon grid on both inputs")
-        if not sim.get_index(axis).equals(obs.get_index(axis)):
-            raise ValueError("Spatial inundation CSI requires matching lat/lon grids")
+    validate_inundation_grid(sim, obs)
     sim, obs, finite, domain = _valid_fraction_pairs(sim, obs)
     weights = xr.DataArray(
         np.maximum(np.cos(np.deg2rad(sim.lat.values)), 0.0),

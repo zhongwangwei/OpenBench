@@ -133,10 +133,23 @@ def configure_geo_axis(
         extent = tuple(float(value) for value in default_extent)
 
     min_lon, max_lon, min_lat, max_lat = extent
+    if math.isclose(max_lon - min_lon, 360.0):
+        # PlateCarree maps 0 and 360 onto the same meridian.
+        min_lon, max_lon = -180.0, 180.0
     lon_ticks = _ticks_or_empty(min_lon, max_lon)
     lat_ticks = _ticks_or_empty(min_lat, max_lat)
     projection = ccrs.PlateCarree()
 
+    # Match Matplotlib's single-point expansion before Cartopy sets limits.
+    if min_lon == max_lon:
+        # Expanding past the dateline makes Cartopy wrap to a global view.
+        center = math.remainder(min_lon, 360.0)
+        min_lon, max_lon = ax.xaxis.get_major_locator().nonsingular(center, center)
+        min_lon, max_lon = max(-180.0, min_lon), min(180.0, max_lon)
+    if min_lat == max_lat:
+        min_lat, max_lat = ax.yaxis.get_major_locator().nonsingular(min_lat, max_lat)
+        min_lat, max_lat = max(-90.0, min_lat), min(90.0, max_lat)
+    extent = (min_lon, max_lon, min_lat, max_lat)
     ax.set_extent(extent, crs=projection)
     if basin_mask:
         _draw_basin_mask_boundary(ax, basin_mask, projection)

@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import logging
 import re
+from datetime import timedelta
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-import pandas as pd
-import xarray as xr
+if TYPE_CHECKING:
+    import xarray as xr
 
 from openbench.data._processing_utils import parse_time_offset as _parse_time_offset
 
@@ -69,8 +71,15 @@ def _group_offset(group, resolution, native_name, item_name):
 
 def resolve_time_offset(profile, resolution, ds, item, source_files=None, file_context=None):
     """Return (offset, rule) without losing the actual NetCDF provenance."""
-    offsets = profile.time_offset or {}
+    import xarray as xr
+
     native_name = ds.name if isinstance(ds, xr.DataArray) else next(iter(ds.data_vars), "")
+    return resolve_variable_time_offset(profile, resolution, native_name, item, source_files, file_context)
+
+
+def resolve_variable_time_offset(profile, resolution, native_name, item, source_files=None, file_context=None):
+    """Resolve a clock rule from names alone, also usable during lightweight discovery."""
+    offsets = profile.time_offset or {}
     native = str(native_name or "").strip().casefold()
     logical = str(item or "").strip().casefold()
     generic = offsets.get(resolution)
@@ -121,6 +130,20 @@ def resolve_time_offset(profile, resolution, ds, item, source_files=None, file_c
     return (fallback if fallback is not None else "0"), "default"
 
 
+def shift_calendar_time(stamp, unit: str, amount: int):
+    """Use the input's own month lengths for both CF and ordinary datetimes."""
+    if unit in ("hour", "day"):
+        return stamp + timedelta(**{unit + "s": amount})
+    if unit not in ("month", "year"):
+        raise ValueError(f"Unsupported time offset unit: {unit}")
+    years, month = divmod(stamp.month - 1 + amount * (12 if unit == "year" else 1), 12)
+    shifted = stamp.replace(year=stamp.year + years, month=month + 1, day=1)
+    from calendar import monthrange
+
+    last = shifted.daysinmonth if hasattr(shifted, "daysinmonth") else monthrange(shifted.year, shifted.month)[1]
+    return shifted.replace(day=min(last, stamp.day))
+
+
 class TimeAdjustmentMixin:
     """Shift timestamps according to the source model and actual input file."""
 
@@ -134,13 +157,17 @@ class TimeAdjustmentMixin:
         *,
         source_files=None,
     ) -> xr.Dataset:
+        import pandas as pd
+        import xarray as xr
+
         source = self.sim_source if datasource == "sim" else self.ref_source
         model = getattr(self, f"{source}_model", source)
 
         from openbench.data.registry.manager import get_registry
 
         profile = get_registry().get_model(model)
-        if source_files is None:
+        cf_clock = isinstance(ds.indexes.get("time"), xr.CFTimeIndex)
+        if source_files is None and not cf_clock:
             # Retain the historical no-provenance normalization for other
             # models and legacy direct callers. Actual-file CoLM data is
             # never rewritten to an artificial HH:30 before offset resolution.
@@ -179,7 +206,15 @@ class TimeAdjustmentMixin:
             return ds
 
         offset = _parse_time_offset(offset_str)
-        ds = ds.assign_coords(time=pd.DatetimeIndex(ds["time"].values) + offset)
+        if cf_clock:
+            # Converting first would move March 1 back to the wrong day in
+            # leap years and lose valid non-Gregorian dates such as Feb 30.
+            unit, amount = next(iter(offset.kwds.items()))
+            times = [shift_calendar_time(t, unit.rstrip("s"), amount) for t in ds["time"].values]
+            ds = ds.assign_coords(time=xr.CFTimeIndex(times))
+            ds["time"].encoding["calendar"] = ds["time"].dt.calendar
+        else:
+            ds = ds.assign_coords(time=pd.DatetimeIndex(ds["time"].values) + offset)
         logger.info(
             "Time offset model=%s item=%s rule=%s offset=%s files=%s",
             model,

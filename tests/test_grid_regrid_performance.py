@@ -198,12 +198,8 @@ def test_inundation_regrid_roundoff_and_conservation(resolution, item):
     )
     intensive = fraction.rename("flood").to_dataset()
     expected_density = processor.remap_interpolate(intensive, processor.create_target_grid())
-    if resolution == 0.1:
-        for axis in ("lat", "lon"):
-            target = processor.create_target_grid()[axis].values
-            actual = expected_density[axis].values
-            assert not np.array_equal(actual, target)
-            np.testing.assert_allclose(actual, target, rtol=0, atol=2e-12)
+    for axis in ("lat", "lon"):
+        np.testing.assert_array_equal(expected_density[axis].values, processor.create_target_grid()[axis].values)
 
     extensive = item == "Inundation_Area"
     data = (fraction * _rectilinear_cell_area(source) if extensive else fraction).rename("flood").to_dataset()

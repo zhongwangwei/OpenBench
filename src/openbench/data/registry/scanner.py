@@ -13,8 +13,12 @@ resolution choices (e.g., GLEAM_v4.3a → LowRes / MidRes / HigRes).
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
+from contextvars import ContextVar
 from fnmatch import fnmatch
+from hashlib import sha256
 import logging
+import math
 import os
 import re
 from dataclasses import dataclass, field
@@ -33,7 +37,7 @@ from openbench.util.netcdf import write_file_atomic
 logger = logging.getLogger(__name__)
 
 # NetCDF file discovery — supports .nc and .nc4
-from openbench.data.coordinates import glob_nc as _glob_nc
+from openbench.data.coordinates import NC_SUFFIXES, list_nc_directory, valid_station_location
 
 from openbench.data.registry._filename_dates import (
     _classify_filename_date,
@@ -120,9 +124,86 @@ def _load_package_reference_profiles() -> dict:
         return {}
 
 
+@dataclass
+class _DiscoveryCache:
+    """One reference-tree snapshot shared by discovery workers only."""
+
+    listings: dict[Path, tuple[list[Path], list[str]]] = field(default_factory=dict)
+    resolved: dict[Path, Path] = field(default_factory=dict)
+    inspections: dict[Path, dict] = field(default_factory=dict)
+
+
+_discovery: ContextVar[_DiscoveryCache | None] = ContextVar("reference_discovery", default=None)
+
+
+def _directory_contents(directory: Path) -> tuple[list[Path], list[str]]:
+    """List child directories and NC files together, using directory entry types."""
+    cache = _discovery.get()
+    if cache is not None and directory in cache.listings:
+        return cache.listings[directory]
+    listing = list_nc_directory(directory)
+    if cache is not None:
+        cache.listings[directory] = listing
+    return listing
+
+
+def _glob_nc(directory: Path) -> list[Path]:
+    return [directory / name for name in _directory_contents(directory)[1]]
+
+
+def _discovery_path(path: Path) -> Path:
+    cache = _discovery.get()
+    if cache is None:
+        return path.resolve()
+    if path not in cache.resolved:
+        cache.resolved[path] = path.resolve()
+    return cache.resolved[path]
+
+
+class _LocalInspection(dict):
+    """Local sample identity is deliberately absent from serialized remote inspections."""
+
+    stamps: tuple
+    paths: list[Path]
+    directory_stamp: tuple
+
+    def validate(self, directory: Path, file_glob) -> None:
+        # Normal case: only stat the directory and the three names already sampled.
+        try:
+            if self.directory_stamp == _sample_stamps([directory]):
+                if self.stamps == _sample_stamps(self.paths):
+                    return
+            else:
+                files = _matching_nc_files(directory, file_glob)
+                if len(files) == self["nc_file_count"] and self.stamps == _sample_stamps(_sample_nc_files(files)):
+                    return
+        except OSError as exc:
+            raise RuntimeError(
+                f"Reference data changed or is no longer accessible under {directory}: {exc}. Please rescan."
+            ) from exc
+        raise RuntimeError(f"Reference data changed after preview under {directory}. Please rescan.")
+
+
+def _sample_stamps(paths: list[Path]) -> tuple:
+    stamps = []
+    for path in paths:
+        stat = path.stat()
+        stamps.append((path, stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns))
+    return tuple(stamps)
+
+
+def _discovery_inspection(directory: Path) -> dict:
+    cache = _discovery.get()
+    if cache is None:
+        return _inspect_nc_file(directory)
+    if directory not in cache.inspections:
+        cache.inspections[directory] = _inspect_nc_file(directory)
+    return cache.inspections[directory]
+
+
 def _count_nc(directory: Path) -> int:
     """Count NetCDF files (.nc + .nc4) in a directory."""
-    return len(_glob_nc(directory))
+    return len(_directory_contents(directory)[1])
 
 
 def _atomic_yaml_write(path: Path, data: dict) -> None:
@@ -355,7 +436,7 @@ def _catalog_write_lock(catalog_path: Path):
     except OSError as e:
         raise RuntimeError(f"failed to acquire catalog lock {lock_path}: {e}") from e
 
-    lock_file = open(lock_path, "a+")
+    lock_file = open(lock_path, "a+", encoding="utf-8")
     have_lock = False
     release = None
     try:
@@ -555,6 +636,11 @@ class ScannedDataset:
     remote_fulllist: str = ""  # station fulllist CSV generated on the remote host
     remote_fulllist_error: str = ""  # why remote station fulllist generation failed
 
+    def __post_init__(self):
+        # Kept outside dataclass fields so a serialized remote scan cannot
+        # make its file paths authoritative on the receiving computer.
+        self._locally_scanned = False
+
     @property
     def registry_name(self) -> str:
         """Name for registry entry: 'GLEAM_v4.3a_LowRes'."""
@@ -633,7 +719,7 @@ def _portable_root_dir(path: Path) -> str:
 
     expanded_root = _expand_path(ref_root)
     try:
-        rel = path.resolve().relative_to(expanded_root.resolve())
+        rel = _discovery_path(path).relative_to(_discovery_path(expanded_root))
     except (OSError, ValueError):
         return path.as_posix()
 
@@ -746,7 +832,7 @@ def _composite_children_match_parent_variable(container: Path, parent_var_name: 
         if status != "found" or nc_dir is None:
             continue
         found = True
-        info = _inspect_nc_file(nc_dir)
+        info = _discovery_inspection(nc_dir)
         data_names = {var.get("name") for var in info.get("all_data_vars", [])}
         if parent_var_name not in data_names:
             return False
@@ -756,7 +842,7 @@ def _composite_children_match_parent_variable(container: Path, parent_var_name: 
 def _is_within(path: Path, parent: Path) -> bool:
     """Return True when path is equal to or below parent."""
     try:
-        path.resolve().relative_to(parent.resolve())
+        _discovery_path(path).relative_to(_discovery_path(parent))
         return True
     except (OSError, ValueError):
         return False
@@ -791,7 +877,7 @@ def _child_dir_case_insensitive(parent: Path, name: str) -> Path:
     if exact.exists():
         return exact
     try:
-        matches = [child for child in parent.iterdir() if child.is_dir() and child.name.casefold() == name.casefold()]
+        matches = [child for child in _directory_contents(parent)[0] if child.name.casefold() == name.casefold()]
     except OSError:
         return exact
     if len(matches) == 1:
@@ -874,17 +960,26 @@ def _matching_nc_files(directory: Path, pattern: str | list[str] | tuple[str, ..
     """Return NC files in directory matching one or more profile glob patterns."""
     from pathlib import PurePosixPath
 
-    from openbench.data.coordinates import NC_SUFFIXES
-
-    if not directory.is_dir():
-        return []
-
     if isinstance(pattern, (list, tuple)):
         patterns = [str(p) for p in pattern]
     elif pattern:
         patterns = [str(pattern)]
     else:
-        patterns = ["*.nc", "*.nc4"]
+        return _glob_nc(directory)
+
+    if all("/" not in pat and "**" not in pat and "\\" not in pat for pat in patterns):
+        folded = [(pat, pat.casefold()) for pat in patterns]
+        names = _directory_contents(directory)[1]
+        # Match both native and case-folded globs, including negated character classes.
+        matches = (
+            name
+            for name in names
+            if any(fnmatch(name.casefold(), lower) or fnmatch(name, pat) for pat, lower in folded)
+        )
+        return [directory / name for name in sorted(matches)]
+
+    if not directory.is_dir():
+        return []
 
     def _casefold_match(file_path: Path, pat: str) -> bool:
         rel = file_path.relative_to(directory).as_posix().casefold()
@@ -1383,7 +1478,7 @@ def _reference_dataset_dirs(
     selected_scope: str | None = None,
 ) -> list[Path]:
     """Collect generic dataset roots that need recursive NetCDF discovery."""
-    directories = []
+    directories: list[Path] = []
     if selected_scope != "station":
         grid_dir = _child_dir_case_insensitive(ref_root, "Grid")
         for res_name, res_dir in _grid_resolution_roots(grid_dir):
@@ -1423,12 +1518,14 @@ def _find_reference_nc_dirs(directories: list[Path], max_workers: int) -> dict[P
         return _find_nc_dir_with_descent(directory, max_descent=DEFAULT_NC_DESCENT)
 
     if workers == 1:
-        results = map(find, directories)
-    else:
-        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="openbench-ref-scan") as executor:
-            results = executor.map(find, directories)
-            return dict(zip(directories, results))
-    return dict(zip(directories, results))
+        return {directory: find(directory) for directory in directories}
+    with ThreadPoolExecutor(
+        max_workers=workers,
+        thread_name_prefix="openbench-ref-scan",
+        initializer=_discovery.set,
+        initargs=(_discovery.get(),),
+    ) as executor:
+        return dict(zip(directories, executor.map(find, directories)))
 
 
 def scan_reference_directory(
@@ -1449,7 +1546,18 @@ def scan_reference_directory(
     Returns:
         List of DatasetGroup, each containing resolution variants.
     """
-    ref_root = Path(ref_root)
+    token = _discovery.set(_DiscoveryCache())
+    try:
+        groups = _discover_reference_directory(Path(ref_root), on_progress, on_skip, max_workers)
+        for group in groups:
+            for variant in group.variants.values():
+                variant._locally_scanned = True
+        return groups
+    finally:
+        _discovery.reset(token)
+
+
+def _discover_reference_directory(ref_root: Path, on_progress, on_skip, max_workers: int) -> list[DatasetGroup]:
     selected_scope = ref_root.name.casefold() if ref_root.name.casefold() in {"grid", "station"} else None
     if selected_scope:
         ref_root = ref_root.parent
@@ -1511,10 +1619,10 @@ def scan_reference_directory(
                                     ),
                                 )
                                 continue
-                        if status == "found":
+                        if status == "found" and nc_dir is not None:
                             dataset_name = var_name
                             tim_res = _detect_tim_res(nc_dir)
-                            inspection = _inspect_nc_file(nc_dir) if declared_res_name is None else {}
+                            inspection = _discovery_inspection(nc_dir) if declared_res_name is None else {}
                             res_name = declared_res_name or _resolution_from_grid_res(
                                 inspection.get("detected_grid_res")
                             )
@@ -1570,17 +1678,13 @@ def scan_reference_directory(
                             )
                             continue
 
-                        if status == "missing":
+                        if status == "missing" or nc_dir is None:
                             # Warn if deeper levels still have NC files (beyond supported depth)
-                            from openbench.data.coordinates import glob_nc as _deep_glob
-
-                            deep_nc = _deep_glob(dataset_dir, recursive=True)
-                            if deep_nc:
+                            if _has_deeper_nc(dataset_dir):
                                 logger.warning(
-                                    "Skipped '%s': %d NC files found in deeper subdirectories "
+                                    "Skipped '%s': NC files found in deeper subdirectories "
                                     "(beyond supported 3-level depth). Move files up or register manually.",
                                     dataset_dir.relative_to(ref_root),
-                                    len(deep_nc),
                                 )
                                 _notify_skip(
                                     on_skip,
@@ -1595,7 +1699,7 @@ def scan_reference_directory(
 
                         # Detect tim_res and record sub_dir from the actual NC location
                         tim_res = _detect_tim_res(nc_dir)
-                        inspection = _inspect_nc_file(nc_dir) if declared_res_name is None else {}
+                        inspection = _discovery_inspection(nc_dir) if declared_res_name is None else {}
                         res_name = declared_res_name or _resolution_from_grid_res(inspection.get("detected_grid_res"))
                         sub_dir = nc_dir.relative_to(res_dir).as_posix()
 
@@ -1688,17 +1792,13 @@ def scan_reference_directory(
                         )
                         continue
 
-                    if status == "missing":
-                        from openbench.data.coordinates import glob_nc as _deep_glob
-
-                        deep_nc = _deep_glob(dataset_dir, recursive=True)
-                        if deep_nc:
+                    if status == "missing" or nc_dir is None:
+                        if _has_deeper_nc(dataset_dir):
                             logger.warning(
-                                "Skipped station '%s': %d NC files found in deeper "
+                                "Skipped station '%s': NC files found in deeper "
                                 "subdirectories (beyond supported 3-level depth). "
                                 "Move files up or register manually.",
                                 dataset_dir.relative_to(ref_root),
-                                len(deep_nc),
                             )
                             _notify_skip(
                                 on_skip,
@@ -1711,7 +1811,7 @@ def scan_reference_directory(
                             )
                         continue
 
-                    if nc_dir is not None and _is_profile_consumed(nc_dir, consumed_dirs):
+                    if _is_profile_consumed(nc_dir, consumed_dirs):
                         continue
 
                     # Composite layout: dataset_dir is literally named "dataset"
@@ -1809,6 +1909,102 @@ def find_new_datasets(
     return new_groups
 
 
+def _list_digest(path: Path) -> str | None:
+    if path.is_symlink():
+        raise ValueError(f"Cannot replace station list symlink: {path}")
+    try:
+        return sha256(path.read_bytes()).hexdigest()
+    except FileNotFoundError:
+        return None
+
+
+@dataclass
+class _StationListPlan:
+    directory: Path
+    original: str | None
+    verify_legacy: bool = False
+
+
+@dataclass
+class _PendingRegistration:
+    lists: dict[Path, _StationListPlan] = field(default_factory=dict)
+    checks: list[tuple[_LocalInspection, Path, Any]] = field(default_factory=list)
+    on_progress: Any = None
+
+    def keep_list(self, path: Path) -> None:
+        message = (
+            f"Keeping {path} because it was edited or its origin could not be verified. "
+            "Check its station paths or move the CSV aside and rescan to regenerate it."
+        )
+        if self.on_progress:
+            self.on_progress(message)
+        else:
+            logger.warning(message)
+
+
+def _publish_registration(catalog_path: Path, catalog: dict, pending: _PendingRegistration) -> None:
+    """Generate lists after the last prompt and roll back replacements if catalog publication fails."""
+    import shutil
+    import tempfile
+
+    recovery_dirs: set[Path] = set()
+
+    def cleanup(directory: Path) -> None:
+        if directory not in recovery_dirs:
+            shutil.rmtree(directory, ignore_errors=True)
+
+    def restore(backup: Path, target: Path) -> None:
+        try:
+            os.replace(backup, target)
+        except OSError as exc:
+            recovery_dirs.add(backup.parent)
+            message = f"Could not restore {target}. Recover the original station list from {backup}: {exc}"
+            logger.error(message)
+            raise OSError(message) from exc
+
+    with ExitStack() as staging, ExitStack() as rollback:
+        prepared = {}
+        for target, plan in pending.lists.items():
+            nc_dir = plan.directory
+            target.parent.mkdir(parents=True, exist_ok=True)
+            scratch = Path(tempfile.mkdtemp(dir=target.parent))
+            staging.callback(cleanup, scratch)
+            staged = scratch / "stations.csv"
+            try:
+                generate_station_list(nc_dir, staged)
+            except (ValueError, RuntimeError, OSError) as exc:
+                raise ValueError(f"Cannot prepare station list for {target.stem} under {nc_dir}: {exc}") from exc
+            digest = _list_digest(staged)
+            if not digest:
+                raise ValueError(f"Missing generated station list for {target}")
+            if plan.verify_legacy and digest != plan.original:
+                pending.keep_list(target)
+                continue
+            catalog.setdefault(target.stem, {}).setdefault("_provenance", {})["fulllist_sha256"] = digest
+            prepared[target] = staged, digest
+        # Prompts for other datasets and list generation can take arbitrarily long.
+        for inspection, directory, file_glob in pending.checks:
+            inspection.validate(directory, file_glob)
+
+        for target, (staged, digest) in prepared.items():
+            original = pending.lists[target].original
+            if _list_digest(target) != original:
+                raise ValueError(f"Station list changed during registration: {target}")
+            if original == digest:
+                continue
+            if original is not None:
+                backup = staged.with_name("original.csv")
+                shutil.copy2(target, backup)
+                shutil.copymode(target, staged)
+                os.replace(staged, target)
+                rollback.callback(restore, backup, target)
+            else:
+                os.replace(staged, target)
+                rollback.callback(target.unlink, missing_ok=True)
+        _backup_then_write(catalog_path, catalog, separate_files="warn")
+        rollback.pop_all()
+
+
 def register_scanned_dataset(
     scanned: ScannedDataset,
     catalog_path: Optional[Path] = None,
@@ -1843,6 +2039,7 @@ def register_scanned_dataset(
     with _catalog_write_lock(catalog_path):
         catalog = _safe_load_catalog(catalog_path)
         builtin_catalog = _load_builtin_catalog_for_user_overlay(catalog_path)
+        pending = _PendingRegistration()
         base_descriptor = builtin_catalog.get(scanned.registry_name)
         existing = existing_descriptor
         if existing is None:
@@ -1856,6 +2053,7 @@ def register_scanned_dataset(
             existing_descriptor=existing,
             on_multi_var=on_multi_var,
             station_list_dir=_station_list_dir_for_catalog(scanned, catalog_path),
+            pending=pending,
         )
         _store_catalog_descriptor(
             catalog,
@@ -1863,7 +2061,7 @@ def register_scanned_dataset(
             catalog[scanned.registry_name],
             base_descriptor,
         )
-        _backup_then_write(catalog_path, catalog, separate_files="warn")
+        _publish_registration(catalog_path, catalog, pending)
         _invalidate_registry_caches()
 
     return catalog_path
@@ -1897,6 +2095,7 @@ def register_scanned_datasets_batch(
     with _catalog_write_lock(catalog_path):
         catalog = _safe_load_catalog(catalog_path)
         builtin_catalog = _load_builtin_catalog_for_user_overlay(catalog_path)
+        pending = _PendingRegistration(on_progress=on_progress)
 
         # Build all descriptors (this is where NC inspection happens)
         for i, scanned in enumerate(datasets):
@@ -1915,6 +2114,7 @@ def register_scanned_datasets_batch(
                 existing_descriptor=existing,
                 on_multi_var=on_multi_var,
                 station_list_dir=_station_list_dir_for_catalog(scanned, catalog_path),
+                pending=pending,
             )
             _store_catalog_descriptor(
                 catalog,
@@ -1924,7 +2124,7 @@ def register_scanned_datasets_batch(
             )
 
         # Write once (atomic, with backup of previous state)
-        _backup_then_write(catalog_path, catalog, separate_files="warn")
+        _publish_registration(catalog_path, catalog, pending)
         _invalidate_registry_caches()
 
     return catalog_path
@@ -1936,6 +2136,7 @@ def _register_to_dict(
     existing_descriptor: Optional[dict] = None,
     on_multi_var=None,
     station_list_dir: Optional[Path] = None,
+    pending: _PendingRegistration | None = None,
 ) -> None:
     """Build descriptor and add to catalog dict without writing the catalog file.
 
@@ -1957,7 +2158,7 @@ def _register_to_dict(
     descriptor = _build_base_descriptor(scanned, prov)
 
     # Stage 2: build variable entries
-    variables = _build_variables(scanned, descriptor, existing_descriptor, on_multi_var)
+    variables = _build_variables(scanned, descriptor, existing_descriptor, on_multi_var, pending)
 
     # Stage 3: apply NC-detected corrections
     _apply_nc_corrections(scanned, descriptor, variables, prov)
@@ -1967,7 +2168,7 @@ def _register_to_dict(
 
     # Stage 5: finalize (grid_res, provenance, fulllist)
     descriptor["variables"] = variables
-    _finalize_descriptor(scanned, descriptor, prov, existing_descriptor, station_list_dir)
+    _finalize_descriptor(scanned, descriptor, prov, existing_descriptor, station_list_dir, pending)
 
     # Stage 6: preserve user-edited descriptor-level fields (free-text /
     # categorization / years that scan can't authoritatively re-derive)
@@ -2223,7 +2424,9 @@ def _detect_data_groupby(scanned) -> str:
 # ---------------------------------------------------------------------------
 
 
-def _build_variables(scanned, descriptor: dict, existing_descriptor, on_multi_var) -> dict:
+def _build_variables(
+    scanned, descriptor: dict, existing_descriptor, on_multi_var, pending: _PendingRegistration | None = None
+) -> dict:
     """Build per-variable entries.
 
     For each scanned variable, inspect the NC file for technical metadata
@@ -2269,16 +2472,35 @@ def _build_variables(scanned, descriptor: dict, existing_descriptor, on_multi_va
         # data lives; those are authoritative even when the remote root_dir
         # string happens to exist locally too (shared mounts, coincidences).
         nc_info = (getattr(scanned, "nc_inspections", None) or {}).get(var_name)
+        file_glob = getattr(scanned, "file_globs", {}).get(var_name)
         if nc_info is None and dataset_path.is_dir():
-            file_glob = getattr(scanned, "file_globs", {}).get(var_name)
             nc_info = _inspect_nc_file(dataset_path, file_glob=file_glob)
+        if not nc_info and getattr(scanned, "_locally_scanned", False) and scanned.file_count:
+            raise RuntimeError(
+                f"No matching NetCDF files remain for {scanned.registry_name}:{var_name} under {dataset_path}. Please rescan."
+            )
         if nc_info is not None:
-            if nc_info.get("inspection_failed") and existing_var is None and not suppress_multi_var_prompt:
+            if nc_info.get("unreadable_samples"):
+                raise RuntimeError(f"Unreadable reference files under {dataset_path}: {nc_info['unreadable_samples']}")
+            if nc_info.get("inspection_failed"):
                 raise RuntimeError(
                     f"Failed to inspect NetCDF files for {scanned.registry_name}:{var_name} "
                     f"under {dataset_path}: {nc_info['inspection_failed']}"
                 )
 
+            if isinstance(nc_info, _LocalInspection):
+                if (
+                    scanned.data_type == "grid"
+                    and nc_info.get("empty_samples")
+                    and not _has_custom_station_filter(scanned.registry_name)
+                ):
+                    raise RuntimeError(
+                        f"No data variables found for {scanned.registry_name} under {dataset_path}: {nc_info['empty_samples']}"
+                    )
+                if pending is not None:
+                    pending.checks.append((nc_info, dataset_path, file_glob))
+                else:
+                    nc_info.validate(dataset_path, file_glob)
             all_vars = nc_info.get("all_data_vars", [])
             if len(all_vars) > 1 and on_multi_var and existing_var is None and not suppress_multi_var_prompt:
                 chosen = on_multi_var(var_name, sub_dir, all_vars)
@@ -2640,12 +2862,12 @@ def _finalize_descriptor(
     prov: dict,
     existing_descriptor: dict | None = None,
     station_list_dir: Path | None = None,
+    pending: _PendingRegistration | None = None,
 ) -> None:
     """Set data_type-dependent fields, record provenance, generate station fulllist.
 
-    For station datasets: if an existing fulllist points to an extant file,
-    preserve it (the user may have hand-filtered the station list). Only
-    auto-generate when no valid existing fulllist is recorded.
+    Rebuild managed lists only when their contents still match the previous
+    registration. Preserve hand-filtered subsets and custom paths.
     """
     final_dtype = descriptor["data_type"]
 
@@ -2685,6 +2907,8 @@ def _finalize_descriptor(
         if variables and all(mapping.get("fulllist") for mapping in variables.values()):
             return
 
+        lists_dir = station_list_dir or _expand_path(scanned.root_dir) / "station_lists"
+        output_csv = lists_dir / f"{scanned.registry_name}.csv"
         existing_fulllist = (existing_descriptor or {}).get("fulllist")
         if existing_fulllist and _fulllist_path_exists(
             existing_fulllist,
@@ -2692,21 +2916,34 @@ def _finalize_descriptor(
             (existing_descriptor or {}).get("root_dir"),
         ):
             descriptor["fulllist"] = existing_fulllist
-            return
+            if pending is None or _expand_path(existing_fulllist) != output_csv:
+                return
 
         nc_dir = resolve_station_nc_dir(scanned.root_dir, scanned.variables)
         if _glob_nc(nc_dir):
-            try:
-                if station_list_dir is None:
-                    lists_dir = _expand_path(scanned.root_dir) / "station_lists"
-                else:
-                    lists_dir = Path(station_list_dir)
-                lists_dir.mkdir(parents=True, exist_ok=True)
-                output_csv = lists_dir / f"{scanned.registry_name}.csv"
-                generate_station_list(nc_dir, output_csv)
-                descriptor["fulllist"] = _portable_path(output_csv)
-            except Exception as e:
-                logger.warning("Failed to generate station list for %s: %s", scanned.name, e)
+            if pending is not None:
+                if output_csv in pending.lists or output_csv.parent != lists_dir:
+                    raise ValueError(f"Invalid or duplicate station list target: {output_csv}")
+                original = _list_digest(output_csv)
+                recorded = ((existing_descriptor or {}).get("_provenance") or {}).get("fulllist_sha256")
+                if descriptor.get("fulllist") and recorded and original != recorded:
+                    prov["fulllist_sha256"] = recorded
+                    pending.keep_list(output_csv)
+                    return
+                # Before digests were recorded a hand-curated list could also
+                # occupy the default path. Adopt only byte-identical lists.
+                legacy = bool(descriptor.get("fulllist")) and not recorded
+                pending.lists[output_csv] = _StationListPlan(nc_dir, original, legacy)
+            else:
+                try:
+                    lists_dir.mkdir(parents=True, exist_ok=True)
+                    generate_station_list(nc_dir, output_csv)
+                except Exception as e:
+                    logger.warning("Failed to generate station list for %s: %s", scanned.name, e)
+                    return
+            descriptor["fulllist"] = _portable_path(output_csv)
+        elif descriptor.get("fulllist"):
+            raise ValueError(f"Cannot refresh station list for {scanned.registry_name}: no sources in {nc_dir}")
 
 
 def resolve_station_nc_dir(root_dir: str, variables) -> Path:
@@ -2786,10 +3023,8 @@ def get_compatible_resolutions(
 
 def _iter_dirs(path: Path):
     """Iterate over source-data subdirectories, skipping generated work dirs."""
-    if not path.exists():
-        return
-    for item in sorted(path.iterdir()):
-        if item.is_dir() and not item.name.startswith(".") and not _is_reference_scan_excluded_dir(item):
+    for item in _directory_contents(path)[0]:
+        if not item.name.startswith(".") and not _is_reference_scan_excluded_dir(item):
             yield item
 
 
@@ -2799,6 +3034,11 @@ def _is_reference_scan_excluded_dir(path: Path) -> bool:
     return any(
         fnmatch(name, pattern) or fnmatch(lower_name, pattern.lower()) for pattern in _REFERENCE_SCAN_EXCLUDE_DIRS
     )
+
+
+def _has_deeper_nc(directory: Path) -> bool:
+    """A skip report only needs evidence of one file, even for a huge tree."""
+    return any(path.suffix in NC_SUFFIXES and path.is_file() for path in directory.rglob("*"))
 
 
 def _find_nc_dir_with_descent(start: Path, max_descent: int = 2) -> tuple[Path | None, int, str]:
@@ -2824,6 +3064,8 @@ def _find_nc_dir_with_descent(start: Path, max_descent: int = 2) -> tuple[Path |
             return
         for sub in _iter_dirs(cur):
             collect(sub, depth + 1)
+            if len(matches) > 1:
+                return
 
     collect(start, 0)
 
@@ -2846,11 +3088,16 @@ def _detect_tim_res(dataset_dir: Path, file_glob: str | list[str] | tuple[str, .
     in _apply_nc_corrections can distinguish "scanned and confirmed" from
     "default fallback" and assign provenance accordingly.
     """
-    nc_files = _matching_nc_files(dataset_dir, file_glob) if file_glob else _glob_nc(dataset_dir)
-    if not nc_files:
-        return ""
-
-    name = nc_files[0].stem.lower()
+    if file_glob:
+        matches = _matching_nc_files(dataset_dir, file_glob)
+        if not matches:
+            return ""
+        name = matches[0].stem.lower()
+    else:
+        names = _directory_contents(dataset_dir)[1]
+        if not names:
+            return ""
+        name = Path(names[0]).stem.lower()
     # Only the dataset folder's own name — NOT the full absolute path. Scanning the
     # whole path lets unrelated parent components (e.g. macOS temp dirs under
     # /var/folders/8d/...) trip the short resolution tokens and mis-detect "8Day".
@@ -2903,48 +3150,55 @@ def _detect_data_type_from_nc(nc_file: Path) -> str | None:
         import netCDF4
 
         with netCDF4.Dataset(str(nc_file), "r") as nc:
-            dims = {k.lower(): nc.dimensions[k].size for k in nc.dimensions}
-            variables = {k.lower(): k for k in nc.variables}
-
-            # FMS/LM4-style unstructured land diagnostics carry grid cells on a
-            # grid_index axis plus auxiliary geolon_t/geolat_t coordinates,
-            # not lat/lon dimensions. Treat that as gridded, not station data.
-            grid_dim = next((name for name in ("grid_index", "grid_cell", "cell", "ncol") if name in dims), None)
-            if grid_dim and dims[grid_dim] > 1:
-                lon_name = variables.get("geolon_t") or variables.get("geolon")
-                lat_name = variables.get("geolat_t") or variables.get("geolat")
-                if lon_name and lat_name:
-                    lon_dims = {dim.lower() for dim in nc.variables[lon_name].dimensions}
-                    lat_dims = {dim.lower() for dim in nc.variables[lat_name].dimensions}
-                    if grid_dim in lon_dims and grid_dim in lat_dims:
-                        return "grid"
-
-        from openbench.data.coordinates import LAT_NAMES, LON_NAMES, STN_DIM_NAMES
-
-        if STN_DIM_NAMES & set(dims.keys()):
-            return "stn"
-
-        lat_size = 0
-        for name in LAT_NAMES:
-            if name.lower() in dims:
-                lat_size = dims[name.lower()]
-                break
-        lon_size = 0
-        for name in LON_NAMES:
-            if name.lower() in dims:
-                lon_size = dims[name.lower()]
-                break
-
-        # Any spatial axis > 1 → grid (covers 2D and 1D profile data).
-        # Previously the lat>1, lon=1 case (zonal/profile slices along lat)
-        # returned None and the caller fell back to "grid" anyway; making
-        # this explicit avoids ambiguity downstream.
-        if lat_size > 1 or lon_size > 1:
-            return "grid"
-        # Both ≤1 → single point or time-only series → station
-        return "stn"
+            return detect_open_data_type(nc)
     except Exception:
         return None
+
+
+def detect_open_data_type(nc, *, xarray: bool = False) -> str:
+    """Classify a NetCDF handle without reopening it for a second header check."""
+    sizes = nc.sizes if xarray else {k: v.size for k, v in nc.dimensions.items()}
+    dims = {k.lower(): size for k, size in sizes.items()}
+    variables = {k.lower(): k for k in nc.variables}
+
+    # FMS/LM4-style unstructured land diagnostics carry grid cells on a
+    # grid_index axis plus auxiliary geolon_t/geolat_t coordinates,
+    # not lat/lon dimensions. Treat that as gridded, not station data.
+    grid_dim = next((name for name in ("grid_index", "grid_cell", "cell", "ncol") if name in dims), None)
+    if grid_dim and dims[grid_dim] > 1:
+        lon_name = variables.get("geolon_t") or variables.get("geolon")
+        lat_name = variables.get("geolat_t") or variables.get("geolat")
+        if lon_name and lat_name:
+            attr = "dims" if xarray else "dimensions"
+            lon_dims = {dim.lower() for dim in getattr(nc.variables[lon_name], attr)}
+            lat_dims = {dim.lower() for dim in getattr(nc.variables[lat_name], attr)}
+            if grid_dim in lon_dims and grid_dim in lat_dims:
+                return "grid"
+
+    from openbench.data.coordinates import LAT_NAMES, LON_NAMES, STN_DIM_NAMES
+
+    if STN_DIM_NAMES & set(dims.keys()):
+        return "stn"
+
+    lat_size = 0
+    for name in LAT_NAMES:
+        if name.lower() in dims:
+            lat_size = dims[name.lower()]
+            break
+    lon_size = 0
+    for name in LON_NAMES:
+        if name.lower() in dims:
+            lon_size = dims[name.lower()]
+            break
+
+    # Any spatial axis > 1 → grid (covers 2D and 1D profile data).
+    # Previously the lat>1, lon=1 case (zonal/profile slices along lat)
+    # returned None and the caller fell back to "grid" anyway; making
+    # this explicit avoids ambiguity downstream.
+    if lat_size > 1 or lon_size > 1:
+        return "grid"
+    # Both ≤1 → single point or time-only series → station
+    return "stn"
 
 
 def _has_climatology_hint(dataset_dir: Path, nc_files: list[Path]) -> bool:
@@ -2975,9 +3229,9 @@ def _inspect_nc_file(
 ) -> dict:
     """Inspect a NetCDF file to extract variable name, unit, prefix, suffix.
 
-    Opens the first .nc file in the directory, finds the primary data
-    variable (skips time_bnds, lat, lon, etc.), and extracts metadata.
-    Also parses the filename to detect prefix and suffix patterns.
+    Open at most three samples once each. Use the first readable file for
+    variables and compare sample types and coordinate spacing. Parse the
+    filenames for prefix, suffix and year coverage.
 
     Returns:
         {"varname": str, "varunit": str, "prefix": str, "suffix": str,
@@ -2988,220 +3242,47 @@ def _inspect_nc_file(
     if not nc_files:
         return {}
 
-    result = {"nc_file_count": len(nc_files)}
     sample_files = _sample_nc_files(nc_files)
+    result = _LocalInspection(nc_file_count=len(nc_files))
+    result.paths = sample_files
     primary_file = sample_files[0]
 
-    data_type_votes = [dt for dt in (_detect_data_type_from_nc(path) for path in sample_files) if dt]
-    if data_type_votes:
-        result["detected_data_type"] = data_type_votes[0]
-        if len(set(data_type_votes)) > 1:
-            result["inconsistent_data_type"] = sorted(set(data_type_votes))
-
     try:
+        result.directory_stamp = _sample_stamps([dataset_dir])
+        result.stamps = _sample_stamps(sample_files)
         import netCDF4
 
-        errors = []
-        opened_nc = None
-        for candidate_file in sample_files:
-            try:
-                opened_nc = netCDF4.Dataset(str(candidate_file), "r")
-                primary_file = candidate_file
-                break
-            except Exception as e:
-                errors.append(f"{candidate_file.name}: {e}")
+        with ExitStack() as stack:
+            errors = []
+            samples = {}
+            for candidate in sample_files:
+                try:
+                    samples[candidate] = stack.enter_context(netCDF4.Dataset(str(candidate), "r"))
+                except Exception as exc:
+                    errors.append(f"{candidate.name}: {exc}")
 
-        if opened_nc is None:
-            result["inspection_failed"] = "; ".join(errors) or "no sampled NC files opened"
-        else:
-            with opened_nc as nc:
-                skip_vars = {
-                    "time_bnds",
-                    "time_bounds",
-                    "lat_bnds",
-                    "lon_bnds",
-                    "lat_bounds",
-                    "lon_bounds",
-                    "crs",
-                    "spatial_ref",
-                    "geolat_t",
-                    "geolon_t",
-                    "geolat",
-                    "geolon",
-                }
-                known_coord_var_names = {
-                    "lat",
-                    "latitude",
-                    "lon",
-                    "longitude",
-                    "x",
-                    "y",
-                    "z",
-                    "depth",
-                    "level",
-                    "elev",
-                    "elevation",
-                    "altitude",
-                    "alt",
-                    "height",
-                    "station",
-                    "station_uid",
-                    "station_id",
-                    "source_station_id",
-                    "station_name",
-                    "site",
-                    "site_id",
-                    "site_name",
-                    "id",
-                    "geolat_t",
-                    "geolon_t",
-                    "geolat",
-                    "geolon",
-                    "grid_index",
-                }
-                coord_names = set(nc.dimensions.keys())
-                min_dims = 1 if result.get("detected_data_type") == "stn" else 2
-                data_vars = [
-                    v
-                    for v in nc.variables
-                    if v not in skip_vars
-                    and v not in coord_names
-                    and v.lower() not in known_coord_var_names
-                    and len(nc.variables[v].dimensions) >= min_dims
+            if not samples:
+                result["inspection_failed"] = "; ".join(errors)
+            else:
+                primary_file = next(iter(samples))
+                votes = [detect_open_data_type(nc) for nc in samples.values()]
+                result["detected_data_type"] = votes[0]
+                if len(set(votes)) > 1:
+                    result["inconsistent_data_type"] = sorted(set(votes))
+                _inspect_primary_variables(samples[primary_file], result)
+                empty = [
+                    path.name
+                    for path, nc in samples.items()
+                    if not (result["all_data_vars"] if path == primary_file else _data_variable_names(nc, result))
                 ]
-                result["all_data_vars"] = []
-                for dv in data_vars:
-                    var = nc.variables[dv]
-                    unit = getattr(var, "units", getattr(var, "unit", ""))
-                    unit = str(unit).replace(".", " ").strip() if unit else ""
-                    result["all_data_vars"].append(
-                        {
-                            "name": dv,
-                            "unit": unit,
-                            "dims": list(var.dimensions),
-                            "long_name": getattr(var, "long_name", ""),
-                            "standard_name": getattr(var, "standard_name", ""),
-                        }
-                    )
-                if data_vars:
-                    result["varname"] = data_vars[0]
-                    result["varunit"] = result["all_data_vars"][0]["unit"]
+                if empty:
+                    result["empty_samples"] = ", ".join(empty)
+                if errors:
+                    result["unreadable_samples"] = "; ".join(errors)
+                _inspect_sample_coordinates(samples.values(), dataset_dir, nc_files, result)
     except Exception as e:
         result["inspection_failed"] = str(e)
         logger.debug("NC inspection failed for %s: %s", primary_file.name, e)
-
-    try:
-        import math
-        import netCDF4 as _nc4
-        import numpy as _np
-        import numpy.ma as _ma
-
-        from openbench.data.coordinates import LAT_NAMES
-
-        detected_tim_values = []
-        detected_grid_values = []
-        climatology_candidates = []
-
-        for sampled_file in sample_files:
-            with _nc4.Dataset(str(sampled_file), "r") as nc:
-                time_var = None
-                for time_name in ("time", "Time", "TIME", "t", "T"):
-                    if time_name in nc.variables and time_name in nc.dimensions:
-                        time_var = nc.variables[time_name]
-                        break
-
-                if time_var is not None and len(time_var) >= 2:
-                    raw_diff = time_var[1] - time_var[0]
-                    diff = None
-                    if not _ma.is_masked(raw_diff):
-                        candidate_diff = float(raw_diff)
-                        if math.isfinite(candidate_diff):
-                            diff = candidate_diff
-                    units = getattr(time_var, "units", "")
-                    detected = None
-                    if diff is None:
-                        pass
-                    elif "seconds" in units:
-                        if abs(diff - 3600) < 600:
-                            detected = "Hour"
-                        elif abs(diff - 10800) < 1800:
-                            detected = "3Hour"
-                        elif abs(diff - 21600) < 3600:
-                            detected = "6Hour"
-                        elif abs(diff - 86400) < 7200:
-                            detected = "Day"
-                        elif abs(diff - 691200) < 86400:
-                            detected = "8Day"
-                        elif abs(diff - 2592000) < 432000:
-                            detected = "Month"
-                        elif abs(diff - 31536000) < 2592000:
-                            detected = "Year"
-                    elif "hour" in units:
-                        if abs(diff - 1) < 0.2:
-                            detected = "Hour"
-                        elif abs(diff - 3) < 0.5:
-                            detected = "3Hour"
-                        elif abs(diff - 6) < 1.0:
-                            detected = "6Hour"
-                        elif abs(diff - 24) < 2.0:
-                            detected = "Day"
-                        elif abs(diff - 192) < 24:
-                            detected = "8Day"
-                        elif 696 <= diff <= 768:
-                            detected = "Month"
-                        elif abs(diff - 8760) < 720:
-                            detected = "Year"
-                    elif "day" in units:
-                        if abs(diff - 1) < 0.2:
-                            detected = "Day"
-                        elif abs(diff - 8) < 1.0:
-                            detected = "8Day"
-                        elif 28 <= diff <= 32:
-                            detected = "Month"
-                        elif abs(diff - 365) < 30:
-                            detected = "Year"
-                    if detected:
-                        detected_tim_values.append(detected)
-
-                if time_var is not None and len(time_var) == 12 and _has_climatology_hint(dataset_dir, nc_files):
-                    units = getattr(time_var, "units", "")
-                    if units:
-                        raw_values = time_var[:]
-                        if _ma.isMaskedArray(raw_values):
-                            raw_values = raw_values.compressed() if raw_values.count() == 12 else []
-                        dates = _nc4.num2date(
-                            raw_values,
-                            units=units,
-                            calendar=getattr(time_var, "calendar", "standard"),
-                        )
-                        months = {int(getattr(date, "month")) for date in dates}
-                        if months == set(range(1, 13)):
-                            climatology_candidates.append("climatology-month")
-
-                for lat_name in LAT_NAMES:
-                    if lat_name in nc.variables and lat_name in nc.dimensions and nc.dimensions[lat_name].size > 1:
-                        lat_vals = _np.asarray(_ma.filled(nc.variables[lat_name][:], _np.nan), dtype=float)
-                        diffs = _np.diff(lat_vals)
-                        diffs = diffs[_np.isfinite(diffs)]
-                        if diffs.size:
-                            grid_res = round(abs(float(_np.median(diffs))), 4)
-                            if 0.001 < grid_res < 10:
-                                detected_grid_values.append(grid_res)
-                        break
-
-        if detected_tim_values:
-            result["detected_tim_res"] = detected_tim_values[0]
-            if len(set(detected_tim_values)) > 1:
-                result["inconsistent_tim_res"] = sorted(set(detected_tim_values))
-        if detected_grid_values:
-            detected_grid_values = sorted(detected_grid_values)
-            result["detected_grid_res"] = detected_grid_values[len(detected_grid_values) // 2]
-            if len(set(detected_grid_values)) > 1:
-                result["inconsistent_grid_res"] = sorted(set(detected_grid_values))
-        if climatology_candidates:
-            result["climatology_candidate"] = climatology_candidates[0]
-    except Exception as e:
-        logger.debug("NC tim_res/grid_res detection failed: %s", e)
 
     fname = primary_file.stem
     date_match = _filename_split_match(fname)
@@ -3225,6 +3306,211 @@ def _inspect_nc_file(
         result["eyear"] = max(years)
 
     return result
+
+
+def _data_variable_names(nc, result: dict) -> list[str]:
+    skip_vars = {
+        "time_bnds",
+        "time_bounds",
+        "lat_bnds",
+        "lon_bnds",
+        "lat_bounds",
+        "lon_bounds",
+        "crs",
+        "spatial_ref",
+        "geolat_t",
+        "geolon_t",
+        "geolat",
+        "geolon",
+    }
+    known_coord_var_names = {
+        "lat",
+        "latitude",
+        "lon",
+        "longitude",
+        "x",
+        "y",
+        "z",
+        "depth",
+        "level",
+        "elev",
+        "elevation",
+        "altitude",
+        "alt",
+        "height",
+        "station",
+        "station_uid",
+        "station_id",
+        "source_station_id",
+        "station_name",
+        "site",
+        "site_id",
+        "site_name",
+        "id",
+        "geolat_t",
+        "geolon_t",
+        "geolat",
+        "geolon",
+        "grid_index",
+    }
+    coord_names = set(nc.dimensions.keys())
+    min_dims = 1 if result.get("detected_data_type") == "stn" else 2
+    return [
+        v
+        for v in nc.variables
+        if v not in skip_vars
+        and v not in coord_names
+        and v.lower() not in known_coord_var_names
+        and (
+            len(nc.variables[v].dimensions) >= min_dims
+            or (
+                len(nc.variables[v].dimensions) == 1
+                and nc.variables[v].dimensions[0].lower() in {"grid_index", "grid_cell", "ncol", "cell"}
+            )
+        )
+    ]
+
+
+def _inspect_primary_variables(nc, result: dict) -> None:
+    data_vars = _data_variable_names(nc, result)
+    result["all_data_vars"] = []
+    for dv in data_vars:
+        var = nc.variables[dv]
+        unit = getattr(var, "units", getattr(var, "unit", ""))
+        unit = str(unit).replace(".", " ").strip() if unit else ""
+        result["all_data_vars"].append(
+            {
+                "name": dv,
+                "unit": unit,
+                "dims": list(var.dimensions),
+                "long_name": getattr(var, "long_name", ""),
+                "standard_name": getattr(var, "standard_name", ""),
+            }
+        )
+    if data_vars:
+        result["varname"] = data_vars[0]
+        result["varunit"] = result["all_data_vars"][0]["unit"]
+
+
+def _inspect_sample_coordinates(samples, dataset_dir: Path, nc_files: list[Path], result: dict) -> None:
+    try:
+        import netCDF4 as _nc4
+        import numpy as _np
+        import numpy.ma as _ma
+
+        from openbench.data.coordinates import LAT_NAMES
+
+        detected_tim_values = []
+        detected_grid_values = []
+        climatology_candidates = []
+
+        for nc in samples:
+            time_var = None
+            for time_name in ("time", "Time", "TIME", "t", "T"):
+                if time_name in nc.variables and time_name in nc.dimensions:
+                    time_var = nc.variables[time_name]
+                    break
+
+            if time_var is not None and len(time_var) >= 2:
+                raw_diff = time_var[1] - time_var[0]
+                diff = None
+                if not _ma.is_masked(raw_diff):
+                    candidate_diff = float(raw_diff)
+                    if math.isfinite(candidate_diff):
+                        diff = candidate_diff
+                units = getattr(time_var, "units", "")
+                detected = None
+                step_unit = str(units).strip().lower().partition(" ")[0]
+                if diff is not None and step_unit in ("minute", "minutes", "min", "mins"):
+                    diff *= 60
+                    step_unit = "seconds"
+                if diff is None:
+                    pass
+                elif step_unit in ("seconds", "second", "sec", "s"):
+                    if abs(diff - 3600) < 600:
+                        detected = "Hour"
+                    elif abs(diff - 10800) < 1800:
+                        detected = "3Hour"
+                    elif abs(diff - 21600) < 3600:
+                        detected = "6Hour"
+                    elif abs(diff - 86400) < 7200:
+                        detected = "Day"
+                    elif abs(diff - 691200) < 86400:
+                        detected = "8Day"
+                    elif abs(diff - 2592000) < 432000:
+                        detected = "Month"
+                    elif abs(diff - 31536000) < 2592000:
+                        detected = "Year"
+                elif "hour" in step_unit:
+                    if abs(diff - 1) < 0.2:
+                        detected = "Hour"
+                    elif abs(diff - 3) < 0.5:
+                        detected = "3Hour"
+                    elif abs(diff - 6) < 1.0:
+                        detected = "6Hour"
+                    elif abs(diff - 24) < 2.0:
+                        detected = "Day"
+                    elif abs(diff - 192) < 24:
+                        detected = "8Day"
+                    elif 696 <= diff <= 768:
+                        detected = "Month"
+                    elif abs(diff - 8760) < 720:
+                        detected = "Year"
+                elif "day" in step_unit:
+                    if abs(diff - 1) < 0.2:
+                        detected = "Day"
+                    elif abs(diff - 8) < 1.0:
+                        detected = "8Day"
+                    elif 28 <= diff <= 32:
+                        detected = "Month"
+                    elif abs(diff - 365) < 30:
+                        detected = "Year"
+                if detected:
+                    detected_tim_values.append(detected)
+
+            if time_var is not None and len(time_var) == 12 and _has_climatology_hint(dataset_dir, nc_files):
+                units = getattr(time_var, "units", "")
+                if units:
+                    raw_values = time_var[:]
+                    if _ma.isMaskedArray(raw_values):
+                        raw_values = raw_values.compressed() if raw_values.count() == 12 else []
+                    try:
+                        dates = _nc4.num2date(
+                            raw_values,
+                            units=units,
+                            calendar=getattr(time_var, "calendar", "standard"),
+                        )
+                    except (TypeError, ValueError, OverflowError, RuntimeError) as exc:
+                        logger.debug("Cannot decode potential climatology in %s: %s", dataset_dir, exc)
+                    else:
+                        if {date.month for date in dates} == set(range(1, 13)):
+                            climatology_candidates.append("climatology-month")
+
+            for lat_name in LAT_NAMES:
+                lat_var = nc.variables.get(lat_name)
+                if lat_var is not None and lat_var.dimensions == (lat_name,) and nc.dimensions[lat_name].size > 1:
+                    lat_vals = _np.asarray(_ma.filled(lat_var[:], _np.nan), dtype=float)
+                    diffs = _np.diff(lat_vals)
+                    diffs = diffs[_np.isfinite(diffs)]
+                    if diffs.size:
+                        grid_res = round(abs(float(_np.median(diffs))), 4)
+                        if 0.001 < grid_res < 10:
+                            detected_grid_values.append(grid_res)
+                    break
+
+        if detected_tim_values:
+            result["detected_tim_res"] = detected_tim_values[0]
+            if len(set(detected_tim_values)) > 1:
+                result["inconsistent_tim_res"] = sorted(set(detected_tim_values))
+        if detected_grid_values:
+            detected_grid_values = sorted(detected_grid_values)
+            result["detected_grid_res"] = detected_grid_values[len(detected_grid_values) // 2]
+            if len(set(detected_grid_values)) > 1:
+                result["inconsistent_grid_res"] = sorted(set(detected_grid_values))
+        if climatology_candidates:
+            result["climatology_candidate"] = climatology_candidates[0]
+    except Exception as e:
+        logger.debug("NC tim_res/grid_res detection failed: %s", e)
 
 
 def generate_station_list(dataset_dir: Path, output_csv: Path | None = None) -> Path:
@@ -3256,24 +3542,15 @@ def generate_station_list(dataset_dir: Path, output_csv: Path | None = None) -> 
 
     rows = []
 
-    # Try one-file-per-station first
     for nc_file in nc_files:
         row = _parse_single_station_file(nc_file)
         if row:
             rows.append(row)
-
-    # If that found no stations but there are large merged files, try merged parsing
-    if not rows:
-        merged_rows = []
-        for nc_file in nc_files:
-            mr = _parse_merged_station_file(nc_file, dataset_dir)
-            if mr:
-                merged_rows.extend(mr)
-        if len(merged_rows) > len(rows):
-            rows = merged_rows
-
-    if not rows:
-        raise ValueError(f"Could not extract station info from {dataset_dir}")
+            continue
+        merged = _parse_merged_station_file(nc_file, dataset_dir, strict=True)
+        if not merged:
+            raise ValueError(f"Could not extract station info from {nc_file}")
+        rows.extend(merged)
 
     df = pd.DataFrame(rows, columns=["ID", "SYEAR", "EYEAR", "LON", "LAT", "DIR"])
     write_file_atomic(output_csv, lambda tmp_path: df.to_csv(tmp_path, index=False), suffix=".tmp.csv")
@@ -3364,14 +3641,21 @@ def _decode_station_id_value(value) -> str | None:
 
     arr = np.ma.asarray(value)
     if np.ma.is_masked(arr):
+        if arr.dtype.kind not in {"S", "U"}:
+            return None
         arr = arr.filled(b"")
 
-    if arr.shape == ():
-        return _decode_station_id_value(arr.item())
     if arr.size == 0:
         return None
     if arr.size == 1:
-        return _decode_station_id_value(arr.reshape(-1)[0].item())
+        # Match the scalar representation used by the runtime station lookup.
+        # A Python number wrapped with asarray and item() is still a number.
+        scalar = arr.item()
+        if isinstance(scalar, (str, bytes)):
+            return _decode_station_id_value(scalar)
+        if isinstance(scalar, int) or (isinstance(scalar, float) and math.isfinite(scalar)):
+            return str(scalar)
+        return None
 
     # Classic NetCDF stores one string as S1(nchar). Join those characters.
     dtype_kind = getattr(arr.dtype, "kind", "")
@@ -3414,6 +3698,20 @@ def _merged_station_dimension(ds, time_dim: str | None) -> str | None:
             if dim in var.dims and (time_dim and time_dim.lower() in var_dims):
                 return dim
     return None
+
+
+def _station_year_bounds(raw, units, calendar) -> tuple[int, int] | tuple[str, str]:
+    """Read the valid extent of a CF axis, decoding only its two extrema."""
+    import netCDF4
+    import numpy as np
+
+    if not units or "since" not in units.lower():
+        return "", ""
+    values = np.ma.masked_invalid(raw, copy=False)
+    if not values.count():
+        return "", ""
+    first, last = netCDF4.num2date([values.min(), values.max()], units, calendar)
+    return first.year, last.year
 
 
 def _parse_single_station_file(nc_file: Path) -> list | None:
@@ -3477,26 +3775,26 @@ def _parse_single_station_file(nc_file: Path) -> list | None:
                         return None
                     break
 
-            # Extract time range from filename first (faster than reading time dim)
-            stem = nc_file.stem
-            syear = eyear = ""
-            years = [
-                int(m.group("year")) for m in _most_specific_date_matches(stem) if 1900 <= int(m.group("year")) <= 2100
-            ]
-            if years:
-                syear, eyear = min(years), max(years)
-            elif "time" in nc.dimensions and nc.dimensions["time"].size > 0:
-                try:
-                    time_var = nc.variables["time"]
-                    times = netCDF4.num2date(
-                        time_var[:], time_var.units, time_var.calendar if hasattr(time_var, "calendar") else "standard"
-                    )
-                    syear = times[0].year
-                    eyear = times[-1].year
-                except Exception:
-                    pass
+            # Filenames can omit part of a station's measured coverage.
+            syear: int | str = ""
+            eyear: int | str = ""
+            time_var = next(
+                (v for k, v in nc.variables.items() if k.lower() in {"time", "t"} and v.dimensions == (k,)), None
+            )
+            if time_var is not None and "since" in str(getattr(time_var, "units", "")).lower():
+                syear, eyear = _station_year_bounds(
+                    time_var[:], time_var.units, getattr(time_var, "calendar", "standard")
+                )
+            if syear == "":
+                years = [
+                    int(m.group("year"))
+                    for m in _most_specific_date_matches(nc_file.stem)
+                    if 1900 <= int(m.group("year")) <= 2100
+                ]
+                if years:
+                    syear, eyear = min(years), max(years)
 
-        if lat is not None and lon is not None:
+        if valid_station_location(lon, lat):
             return [station_id, syear, eyear, lon, lat, str(nc_file)]
     except Exception as e:
         logger.warning("Failed to parse station file %s: %s", nc_file.name, e)
@@ -3504,12 +3802,12 @@ def _parse_single_station_file(nc_file: Path) -> list | None:
     return None
 
 
-def _parse_merged_station_file(nc_file: Path, dataset_dir: Path) -> list:
-    """Extract station info from a merged multi-station NC file."""
-    rows = []
+def _parse_merged_station_file(nc_file: Path, dataset_dir: Path, *, strict: bool = False) -> list:
+    """Filter invalid rows for inspection, but never publish a partial station list."""
+    rows: list[list] = []
+    station_id = None
     try:
         import numpy as np
-        import pandas as pd
         import xarray as xr
 
         # Use a with-block so the file handle is released even if any of
@@ -3531,42 +3829,52 @@ def _parse_merged_station_file(nc_file: Path, dataset_dir: Path) -> list:
             id_names = ("station_id", "source_station_id", "site_id", "station_name", "site")
             # List generation needs no VLEN provenance that CF decoding would pad to its longest string.
             ds = xr.decode_cf(
-                ds[[name for name in (*id_names, lat_var, lon_var, time_dim, stn_dim) if name in ds.variables]]
+                ds[[name for name in (*id_names, lat_var, lon_var, time_dim, stn_dim) if name in ds.variables]],
+                decode_times=False,
+                decode_timedelta=False,
             )
             lat_values = _station_coordinate_values(ds, lat_var, stn_dim)
             lon_values = _station_coordinate_values(ds, lon_var, stn_dim)
-            id_values = [(name, ds[name].values) for name in id_names if name in ds]
+            id_values = [
+                np.moveaxis(ds[name].values, ds[name].get_axis_num(stn_dim), 0)
+                for name in id_names
+                if name in ds and stn_dim in ds[name].dims
+            ]
             station_values = ds[stn_dim].values if stn_dim in ds.coords else None
 
             # Time range (case-insensitive dim name)
-            syear = ""
-            eyear = ""
-            if time_dim in ds.sizes and ds.sizes[time_dim] > 0:
-                time_vals = ds[time_dim].values
-                try:
-                    syear = int(pd.Timestamp(time_vals[0]).year)
-                    eyear = int(pd.Timestamp(time_vals[-1]).year)
-                except Exception:
-                    syear = ""
-                    eyear = ""
+            syear: int | str = ""
+            eyear: int | str = ""
+            if time_dim in ds.variables and ds.sizes[time_dim] > 0:
+                time = ds[time_dim]
+                syear, eyear = _station_year_bounds(
+                    time.values, time.attrs.get("units"), time.attrs.get("calendar", "standard")
+                )
 
             for i in range(n_stations):
                 station_id = None
-                for _id_var, values in id_values:
-                    try:
-                        station_id = _decode_station_id_value(values[i])
-                    except Exception:
-                        station_id = None
+                for values in id_values:
+                    station_id = _decode_station_id_value(values[i])
                     if station_id:
                         break
                 if not station_id:
-                    station_id = str(station_values[i]) if station_values is not None else str(i)
+                    station_id = _decode_station_id_value(station_values[i]) if station_values is not None else None
+                    if not station_id and (id_values or station_values is not None):
+                        if strict:
+                            raise ValueError(f"Missing station ID at row {i + 1}")
+                        continue
+                    station_id = station_id or str(i)
                 lat = _station_coordinate_value(lat_values, lat_var, i)
                 lon = _station_coordinate_value(lon_values, lon_var, i)
 
-                if lat is not None and lon is not None and not (np.isnan(lat) or np.isnan(lon)):
+                if valid_station_location(lon, lat):
                     rows.append([station_id, syear, eyear, lon, lat, str(nc_file)])
+                elif strict:
+                    raise ValueError("Missing, non-finite or out-of-range coordinates")
     except Exception as e:
+        if strict:
+            detail = f" (station {station_id})" if station_id is not None else ""
+            raise ValueError(f"Could not extract station info from {nc_file}{detail}: {e}") from e
         logger.warning("Failed to parse merged station file %s: %s", nc_file.name, e)
 
     return rows
@@ -3586,7 +3894,7 @@ def _extract_scalar(ds, var_names: list):
     return None
 
 
-def _find_var(ds, var_names: list) -> str | None:
+def _find_var(ds, var_names: tuple[str, ...]) -> str | None:
     """Find a variable name in a dataset from a list of candidates."""
     for name in var_names:
         if name in ds:

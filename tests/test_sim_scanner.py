@@ -5,6 +5,7 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+import pytest
 import xarray as xr
 
 
@@ -297,6 +298,210 @@ def test_scan_simulation_roots_infers_flat_station_tim_res_per_station_not_acros
     assert case.time_count == 731
     assert case.time_start == "2004-01-01T00:00:00"
     assert case.time_end == "2005-12-31T00:00:00"
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_station_scan_reuses_one_time_read_per_site_through_csv(tmp_path, monkeypatch, nested):
+    from openbench.data.sim_scanner import materialize_station_cases, scan_simulation_roots
+
+    root = tmp_path / "case"
+    paths = []
+    for index, site in enumerate(("US-AAA", "US-BBB", "US-CCC")):
+        path = (root / site / "history" if nested else root) / f"{site}.nc"
+        _write_station_nc(path, site_id=site, lon=102 + index, start=f"200{index}-01-01", periods=24)
+        paths.append(path)
+    original = xr.open_dataset
+    opened = []
+
+    def counted(path, *args, **kwargs):
+        opened.append(Path(path))
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(xr, "open_dataset", counted)
+    result = scan_simulation_roots([root], model_name="CoLM2024")
+    materialize_station_cases(result, tmp_path / "lists")
+    (case,) = result.cases
+    assert case.years == [2000, 2003] and case.time_count == 24
+    assert case.station_count == 3 and not result.unresolved
+    rows = pd.read_csv(case.fulllist).sort_values("ID")
+    assert rows.sim_lon.tolist() == [102, 103, 104]
+    assert rows.use_eyear.tolist() == [2001, 2002, 2003]
+    assert sorted(opened) == paths
+
+
+def test_materialization_rechecks_changed_station_and_ignores_removed_files(tmp_path):
+    from openbench.data.sim_scanner import materialize_station_cases, scan_simulation_roots
+
+    root = tmp_path / "case"
+    first, second = root / "US-AAA.nc", root / "US-BBB.nc"
+    _write_station_nc(first, periods=24)
+    _write_station_nc(second, site_id="US-BBB", start="1990-01-01")
+    result = scan_simulation_roots([root], model_name="CoLM2024")
+    second.unlink()
+    _write_station_nc(first, lon=65, start="2010-01-01", periods=36)
+    materialize_station_cases(result, tmp_path / "lists")
+    (case,) = result.cases
+    assert case.years == [2010, 2012] and case.time_count == 36
+    assert pd.read_csv(case.fulllist).sim_lon.tolist() == [65]
+
+
+def test_full_scan_reuses_time_across_grid_stream_inference(tmp_path, monkeypatch):
+    from openbench.data.sim_scanner import scan_simulation_roots
+
+    paths = []
+    for i, var in enumerate(["TLAI", "QRUNOFF", "GPP"]):
+        path = tmp_path / f"test.clm2.h{i}.2001.nc"
+        _write_grid_nc(path, var_name=var, start="2001-01-01")
+        paths.append(path)
+    original = xr.open_dataset
+    opened = []
+
+    def counted(path, *args, **kwargs):
+        opened.append(Path(path))
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(xr, "open_dataset", counted)
+    for _ in range(2):
+        opened.clear()
+        (case,) = scan_simulation_roots([tmp_path], model_name="CLM5").cases
+        assert case.variable_overrides["Total_Runoff"]["prefix"] == "test.clm2.h1."
+        assert case.years == [2001, 2001] and case.time_count == 12
+        assert sorted(opened) == paths
+
+
+def test_scan_progress_includes_case_and_station_work(tmp_path):
+    from openbench.data.sim_scanner import materialize_station_cases, scan_simulation_roots
+
+    root = tmp_path / "case"
+    _write_station_nc(root / "US-AAA.nc")
+    updates = []
+    result = scan_simulation_roots([root], model_name="CoLM2024", progress=updates.append)
+    assert any("case" in msg and "1/1" in msg for msg in updates)
+    updates.clear()
+    materialize_station_cases(result, tmp_path / "lists", progress=updates.append)
+    assert any("case" in msg for msg in updates)
+
+
+def test_time_summary_ignores_nat_and_preserves_unsorted_hourly_bounds(tmp_path):
+    from openbench.data.sim_scanner import _infer_time_coverage
+
+    times = np.array(["2020-03-01T02", "NaT", "2019-12-31T23", "2020-03-01T01"], dtype="datetime64[ns]")
+    xr.Dataset(coords={"time": times}).to_netcdf(tmp_path / "observations.nc")
+    info = _infer_time_coverage(tmp_path)
+    assert info["time_count"] == 3
+    assert info["time_start"] == "2019-12-31T23:00:00"
+    assert info["time_end"] == "2020-03-01T02:00:00"
+    assert info["months"] == [3, 12]
+
+
+def test_station_cache_keeps_non_gregorian_years_and_drops_unitless_numeric_time(tmp_path):
+    from openbench.data.sim_scanner import materialize_station_cases, scan_simulation_roots
+
+    root = tmp_path / "case"
+    root.mkdir()
+    ds = xr.Dataset({"flux": ("time", [1.0, 2.0])}, coords={"time": [0, 360], "lon": 1.0, "lat": 2.0})
+    ds.to_netcdf(root / "US-BBB.nc")
+    ds.time.attrs.update(units="days since 2000-02-30", calendar="360_day")
+    ds.to_netcdf(root / "US-AAA.nc")
+    result = scan_simulation_roots([root], model_name="CoLM2024")
+    materialize_station_cases(result, tmp_path / "lists", allow_partial=True)
+    (case,) = result.cases
+    assert case.station_dropped_sites == ["US-BBB"]
+    assert case.years == [2000, 2001]
+    assert case.time_start == "2000-02-29T00:00:00"
+    assert case.time_end == "2001-02-28T00:00:00"
+    assert pd.read_csv(case.fulllist).use_eyear.tolist() == [2001]
+
+
+def test_station_calendar_years_can_precede_python_datetime(tmp_path):
+    from openbench.data.sim_scanner import materialize_station_cases, scan_simulation_roots
+
+    ds = xr.Dataset({"flux": ("time", [1.0, 2.0])}, coords={"time": [0, 730], "lon": 1.0, "lat": 2.0})
+    ds.time.attrs.update(units="days since 0000-01-01", calendar="noleap")
+    ds.to_netcdf(tmp_path / "US-AAA.nc")
+    result = scan_simulation_roots([tmp_path], model_name="CoLM2024")
+    materialize_station_cases(result, tmp_path / "lists")
+    frame = pd.read_csv(result.cases[0].fulllist)
+    assert frame.use_syear.tolist() == [0] and frame.use_eyear.tolist() == [2]
+
+
+@pytest.mark.parametrize("bad_time", ["missing_date", "not_a_coordinate", "no_origin", "bad_cf_field"])
+def test_cached_station_validation_matches_standalone_scan(tmp_path, bad_time):
+    from openbench.data.sim_scanner import materialize_station_cases, scan_simulation_roots
+    from openbench.data.station_scanner import scan_station_sim_dir
+
+    root = tmp_path / "case"
+    _write_station_nc(root / "US-AAA" / "history" / "US-AAA.nc")
+    path = root / "US-BBB" / "history" / "US-BBB.nc"
+    path.parent.mkdir(parents=True)
+    dim = "sample" if bad_time == "not_a_coordinate" else "time"
+    units = "days" if bad_time == "no_origin" else "days since 2000-01-01"
+    axis = [0, np.nan if bad_time == "missing_date" else 1, 366]
+    ds = xr.Dataset({"flux": (dim, [1.0, 2.0, 3.0]), "time": (dim, axis, {"units": units})})
+    if bad_time == "bad_cf_field":
+        ds.flux.attrs["units"] = "months since 2000-01-01"
+    ds.to_netcdf(path)
+    result = scan_simulation_roots([root], model_name="CoLM2024")
+    materialize_station_cases(result, tmp_path / "lists")
+    (case,) = result.cases
+    assert case.station_dropped_sites == ["US-BBB"]
+    assert "station_partial" in case.unresolved and case.fulllist is None
+    frame, dropped = scan_station_sim_dir(str(root), return_dropped=True)
+    assert dropped == case.station_dropped_sites and list(frame.ID) == ["US-AAA"]
+
+
+def test_stream_header_supplies_variables_type_and_resolution_in_one_open(tmp_path, monkeypatch):
+    import netCDF4
+
+    from openbench.data import sim_scanner
+
+    paths = [tmp_path / f"case.h{i}.2001.nc" for i in range(2)]
+    for path, name in zip(paths, ["TLAI", "QRUNOFF"]):
+        _write_grid_nc(path, name)
+    original = netCDF4.Dataset
+    opened = []
+
+    def counted(path, *args, **kwargs):
+        opened.append(Path(path))
+        return original(path, *args, **kwargs)
+
+    # Isolate the extra stream headers from case discovery and time decoding.
+    monkeypatch.setattr(sim_scanner, "inspect_nc_file", lambda *_: {"detected_data_type": "grid"})
+    monkeypatch.setattr(sim_scanner, "_time_info_from_file", lambda *_: {})
+    monkeypatch.setattr(netCDF4, "Dataset", counted)
+    (case,) = sim_scanner.scan_simulation_roots([tmp_path], model_name="CLM5").cases
+    assert set(case.variables) == {"TLAI", "QRUNOFF"}
+    assert case.variable_overrides["Total_Runoff"]["grid_res"] == 0.5
+    assert sorted(opened) == paths
+
+
+def test_detailed_stream_spacing_skips_multidimensional_latitude():
+    from types import SimpleNamespace
+
+    from openbench.data.sim_scanner import _grid_res_from_dataset
+
+    class Curvilinear:
+        dimensions = ("lat", "lon")
+
+        def __getitem__(self, key):
+            pytest.fail("A curvilinear latitude field cannot give a 1-D spacing")
+
+    nc = SimpleNamespace(variables={"lat": Curvilinear()}, dimensions={"lat": SimpleNamespace(size=3000)})
+    assert _grid_res_from_dataset(nc) is None
+
+
+def test_station_metadata_failure_does_not_silently_fall_back_to_filenames(tmp_path, monkeypatch):
+    from openbench.data import sim_scanner, station_scanner
+
+    path = tmp_path / "US-AAA_2000.nc"
+    _write_station_nc(path)
+
+    def broken(*args, **kwargs):
+        raise AssertionError("unexpected failure in station helper")
+
+    monkeypatch.setattr(station_scanner, "station_metadata", broken)
+    with pytest.raises(AssertionError, match="station helper"):
+        sim_scanner.scan_simulation_roots([tmp_path], model_name="CoLM2024")
 
 
 def test_scan_simulation_roots_groups_named_station_history_dirs(tmp_path: Path):

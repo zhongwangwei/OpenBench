@@ -6,6 +6,7 @@ and produces a single openbench.yaml in the new format.
 
 from __future__ import annotations
 
+import io
 import json
 import logging
 import os
@@ -15,6 +16,7 @@ from typing import Any
 
 import yaml
 
+from openbench.config._legacy_text import read_legacy_text
 from openbench.util.netcdf import write_file_atomic
 
 logger = logging.getLogger(__name__)
@@ -495,9 +497,9 @@ def _derive_case_label(source_name: str, root_dir: str, prefix: str) -> str:
 
 
 def _read_old_config(path: Path) -> dict:
-    """Read an old config file (JSON or YAML)."""
+    """Read an old JSON, YAML or Fortran namelist using its original text encoding."""
     suffix = path.suffix.lower()
-    with open(path) as f:
+    with io.StringIO(read_legacy_text(path), newline=None) as f:
         if suffix == ".json":
             return json.load(f)
         elif suffix in (".yaml", ".yml"):
@@ -506,7 +508,7 @@ def _read_old_config(path: Path) -> dict:
             try:
                 import f90nml
 
-                nml = f90nml.read(path)
+                nml = f90nml.read(f)
                 return dict(nml)
             except ImportError:
                 raise ImportError(

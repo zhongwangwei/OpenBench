@@ -7,6 +7,17 @@ import xarray as xr
 from scipy import stats
 
 
+def _pair_difference(later, earlier):
+    if later.dtype.kind not in "iu":
+        return later - earlier
+    # Form the absolute difference in integer space before conversion. Unsigned
+    # subtraction handles spans across zero and across the int64 limits.
+    upper = np.maximum(later, earlier).astype(np.uint64)
+    lower = np.minimum(later, earlier).astype(np.uint64)
+    magnitude = (upper - lower).astype(float)
+    return np.where(later >= earlier, magnitude, -magnitude)
+
+
 def stat_mann_kendall_trend_test(self, data):
     """
     Calculates the Mann-Kendall trend test for a time series using scipy's kendalltau.
@@ -31,71 +42,80 @@ def stat_mann_kendall_trend_test(self, data):
         Applies Mann-Kendall test to a single DataArray using kendalltau.
         """
 
-        def mk_test(x):
-            if len(x) < 4 or not np.isfinite(x).any():
-                return np.full(7, np.nan)
-
-            valid = np.isfinite(x)
-            positions = np.flatnonzero(valid)
-            x = x[valid]
-            n = len(x)
-            if n < 4:
-                return np.full(7, np.nan)
-
-            _, ranks = np.unique(x, return_inverse=True)
-            tree = np.zeros(ranks.max() + 2, dtype=np.int64)
-
-            def _rank_count(rank):
-                count = 0
-                while rank > 0:
-                    count += tree[rank]
-                    rank -= rank & -rank
-                return count
-
-            s_stat = 0
-            for seen, zero_based_rank in enumerate(ranks):
-                rank = int(zero_based_rank) + 1
-                less = _rank_count(rank - 1)
-                less_or_equal = _rank_count(rank)
-                s_stat += less - (seen - less_or_equal)
-                update = rank
-                while update < tree.size:
-                    tree[update] += 1
-                    update += update & -update
-            s_stat = float(s_stat)
-
-            _, tie_counts = np.unique(x, return_counts=True)
-            tie_term = np.sum(tie_counts * (tie_counts - 1) * (2 * tie_counts + 5))
-            var_s = (n * (n - 1) * (2 * n + 5) - tie_term) / 18.0
-            if var_s > 0:
-                if s_stat > 0:
-                    z_score = (s_stat - 1) / np.sqrt(var_s)
-                elif s_stat < 0:
-                    z_score = (s_stat + 1) / np.sqrt(var_s)
+        def mk_test(values):
+            width = values.shape[-1]
+            out = np.full((*values.shape[:-1], 7), np.nan)
+            if width < 4:
+                return out
+            # Bound pairwise scratch per tile. Long records and low Sen limits
+            # take the O(n log n) Kendall path without forming all pairs.
+            pairs = width * (width - 1) // 2
+            dense = pairs <= min(max_sen_pairs, 131072)
+            if dense:
+                i, j = np.triu_indices(width, 1)
+            block = max(1, 262144 // (pairs if dense else width))
+            rows = out.reshape(-1, 7)
+            for start in range(0, len(rows), block):
+                part = rows[start : start + block]
+                if values.ndim == 1:
+                    x = values[None]
                 else:
-                    z_score = 0.0
-                p_value = float(2 * stats.norm.sf(abs(z_score)))
-            else:
-                z_score = np.nan
-                p_value = np.nan
+                    idx = np.unravel_index(np.arange(start, start + len(part)), values.shape[:-1])
+                    x = values[idx]
+                valid = np.isfinite(x)
+                counts = valid.sum(axis=1)
+                keep = counts >= 4
+                if not keep.any():
+                    continue
+                x = x[keep]
+                if x.dtype.kind not in "iu":
+                    x = np.where(valid[keep], x.astype(float), np.nan)
+                n = counts[keep]
+                total = n * (n - 1) // 2
 
-            pair_count = n * (n - 1) // 2
-            if pair_count <= max_sen_pairs:
-                pair_slopes = np.concatenate(
-                    [
-                        (x[index + 1 :] - x[index]) / (positions[index + 1 :] - positions[index])
-                        for index in range(n - 1)
-                    ]
-                )
-                sen_slope = float(np.median(pair_slopes))
-            else:
-                sen_slope = np.nan
-            tau, _ = stats.kendalltau(positions, x, method="auto")
+                # Run lengths of equal values in each sorted row, excluding gaps.
+                ordered = np.sort(x, axis=1)
+                first = np.ones_like(ordered, dtype=bool)
+                first[:, 1:] = ordered[:, 1:] != ordered[:, :-1]
+                r, c = np.nonzero(first & np.isfinite(ordered))
+                lengths = np.where(np.diff(r, append=len(x)) == 0, np.diff(c, append=0), n[r] - c)
+                ties = np.bincount(r, weights=lengths * (lengths - 1) // 2)
+                correction = np.bincount(r, weights=lengths * (lengths - 1) * (2 * lengths + 5))
+                scale = np.sqrt(total.astype(float) * (total - ties))
+                if dense:
+                    diffs = _pair_difference(x[:, j], x[:, i])
+                    s_stat = np.nansum(np.sign(diffs), axis=1)
+                    slope = np.nanmedian(diffs / (j - i), axis=1)
+                    tau = np.divide(s_stat, scale, out=np.full_like(scale, np.nan), where=scale > 0)
+                else:
+                    tau = np.full(len(x), np.nan)
+                    slope = np.full(len(x), np.nan)
+                    for k, series in enumerate(x):
+                        pos = np.flatnonzero(np.isfinite(series))
+                        series = series[pos]
+                        if scale[k]:
+                            # Some SciPy versions convert inputs to float64 before
+                            # ranking. Encode ties exactly for wide integer data.
+                            ranks = np.unique(series, return_inverse=True)[1] if series.dtype.kind in "iu" else series
+                            tau[k] = stats.kendalltau(pos, ranks, method="asymptotic")[0]
+                        if total[k] <= max_sen_pairs:
+                            slopes = np.concatenate(
+                                [
+                                    _pair_difference(series[h + 1 :], series[h]) / (pos[h + 1 :] - pos[h])
+                                    for h in range(len(pos) - 1)
+                                ]
+                            )
+                            slope[k] = np.median(slopes, overwrite_input=True)
+                    # With unique time positions Kendall tau-b equals S / scale.
+                    s_stat = np.where(scale == 0, 0, np.rint(tau * scale))
 
-            trend = np.sign(s_stat)
-            significance = np.nan if np.isnan(p_value) else float(p_value < significance_level)
-
-            return np.array([trend, significance, p_value, tau, s_stat, z_score, sen_slope])
+                var_s = (n * (n - 1) * (2 * n + 5) - correction) / 18
+                trend = np.sign(s_stat)
+                z = np.divide(s_stat - trend, np.sqrt(var_s), out=np.full_like(scale, np.nan), where=var_s > 0)
+                p = 2 * stats.norm.sf(np.abs(z))
+                significance = np.where(np.isnan(p), np.nan, p < significance_level)
+                part[keep] = np.column_stack((trend, significance, p, tau, s_stat, z, slope))
+            return out
 
         try:
             # Rechunk time dimension to single chunk for apply_ufunc with dask
@@ -107,7 +127,6 @@ def stat_mann_kendall_trend_test(self, data):
                 da,
                 input_core_dims=[["time"]],
                 output_core_dims=[["mk_params"]],
-                vectorize=True,
                 dask="parallelized",
                 output_dtypes=[float],
                 dask_gufunc_kwargs={"output_sizes": {"mk_params": 7}},

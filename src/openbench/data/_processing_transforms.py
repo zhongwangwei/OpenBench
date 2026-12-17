@@ -259,7 +259,7 @@ class ProcessingTransformMixin:
         if eyear < syear:
             logging.error(f"Error: Invalid time range (syear={syear}, eyear={eyear})")
             raise ValueError(f"Invalid time range: eyear ({eyear}) must be >= syear ({syear})")
-        return ds.sel(time=slice(f"{syear}-01-01T00:00:00", f"{eyear}-12-31T23:59:59"))
+        return ds.sel(time=slice(str(syear), str(eyear)))
 
     @performance_monitor
     def resample_data(self, dfx1: xr.Dataset, tim_res: str, startx: int, endx: int) -> xr.Dataset:

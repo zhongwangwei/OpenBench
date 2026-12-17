@@ -25,6 +25,7 @@ from openbench.core._comparison_helpers import (
 from openbench.data.station_missing import StationDataUnavailable
 from openbench.util.converttype import Convert_Type
 from openbench.util.names import select_data_array
+from openbench.util.netcdf import dataset_to_dataarray
 
 
 def _comparison_callable(name: str):
@@ -39,7 +40,7 @@ _MK_COLUMNS = ("trend", "significance", "p_value", "tau", "s_statistic", "z_scor
 
 
 def _scalar(value) -> float:
-    array = value.to_array().values if isinstance(value, xr.Dataset) else getattr(value, "values", value)
+    array = dataset_to_dataarray(value).values if isinstance(value, xr.Dataset) else getattr(value, "values", value)
     return float(np.asarray(array).squeeze())
 
 

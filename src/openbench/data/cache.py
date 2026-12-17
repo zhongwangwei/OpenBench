@@ -17,6 +17,7 @@ import logging
 import os
 import pickle
 import secrets
+import tempfile
 import threading
 import time
 import uuid
@@ -445,27 +446,31 @@ class FileSystemCache:
 
     def _load_or_create_hmac_key(self) -> bytes:
         """Load the cache HMAC key, creating it on first use."""
+        from openbench.runner.cache import _file_lock
+
         key_path = self.cache_dir / ".cache_hmac_key"
         try:
-            if key_path.exists():
-                data = key_path.read_bytes()
-                if len(data) == 32:
-                    return data
-                logging.warning(
-                    "cache HMAC key at %s is the wrong length (%d); regenerating",
-                    key_path,
-                    len(data),
-                )
-            key = secrets.token_bytes(32)
-            tmp = key_path.with_name(key_path.name + ".tmp")
-            tmp.write_bytes(key)
-            try:
-                tmp.chmod(0o600)
-            except OSError:
-                pass
-            os.replace(tmp, key_path)
-            return key
-        except OSError as exc:
+            with _file_lock(self.cache_dir / ".cache_hmac_key.lock"):
+                if key_path.exists():
+                    data = key_path.read_bytes()
+                    if len(data) == 32:
+                        return data
+                    logging.warning(
+                        "cache HMAC key at %s is the wrong length (%d); regenerating",
+                        key_path,
+                        len(data),
+                    )
+                key = secrets.token_bytes(32)
+                # mkstemp is owner-only from creation. Close before replacing on Windows.
+                fd, tmp = tempfile.mkstemp(dir=self.cache_dir, prefix=".cache_hmac_key.", suffix=".tmp")
+                try:
+                    with os.fdopen(fd, "wb") as handle:
+                        handle.write(key)
+                    os.replace(tmp, key_path)
+                finally:
+                    Path(tmp).unlink(missing_ok=True)
+                return key
+        except (OSError, RuntimeError) as exc:
             # If we can't persist a key (read-only fs), use an in-memory one.
             # Cache entries written this session won't be reusable later, but
             # we still get the integrity guarantee within the session.

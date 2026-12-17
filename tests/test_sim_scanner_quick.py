@@ -92,7 +92,7 @@ def test_quick_date_folders(tmp_path, request):
     opened = request.getfixturevalue("headers_only")
     (case,) = scan_simulation_roots([tmp_path], quick=True).cases
     assert len(opened) == 1
-    assert case.years == list(range(2000, 2006))
+    assert case.years == [2000, 2005]
     assert case.data_groupby == "Year"
     assert case.station_layout is None
 

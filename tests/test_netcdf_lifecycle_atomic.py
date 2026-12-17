@@ -14,6 +14,31 @@ def _grid_dataset(var="value", value=1.0):
     )
 
 
+def test_dataset_to_dataarray_uses_supported_xarray_method(monkeypatch):
+    from openbench.util.netcdf import dataset_to_dataarray
+
+    data = _grid_dataset("rain", 1.0)
+    data["snow"] = 2.0
+    if hasattr(xr.Dataset, "to_dataarray"):
+        monkeypatch.setattr(xr.Dataset, "to_array", lambda *_: pytest.fail("Deprecated method used"), raising=False)
+    result = dataset_to_dataarray(data)
+    assert result.dims == ("variable", "lat", "lon")
+    assert result.coords["variable"].values.tolist() == ["rain", "snow"]
+    np.testing.assert_array_equal(result.values[:, 0, 0], [1.0, 2.0])
+
+
+def test_dataset_to_dataarray_supports_older_xarray():
+    from openbench.util.netcdf import dataset_to_dataarray
+
+    expected = xr.DataArray([1, 2])
+
+    class LegacyDataset:
+        def to_array(self):
+            return expected
+
+    assert dataset_to_dataarray(LegacyDataset()) is expected
+
+
 def test_statistics_save_result_preserves_existing_netcdf_on_write_failure(tmp_path, monkeypatch):
     import openbench.core.statistics.Mod_Statistics as stats_module
 

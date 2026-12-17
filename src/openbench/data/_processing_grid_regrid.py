@@ -26,7 +26,7 @@ except ImportError:  # pragma: no cover - mirrors processing.py fallback
             _write_netcdf_atomic(ds, output_path, compression=compression)
 
 
-REGRID_ALGORITHM_VERSION = "2026-11-15.regrid-v6-extensive-coverage"
+REGRID_ALGORITHM_VERSION = "2026-12-17.regrid-v7-shared-target"
 REGRID_BACKENDS = {
     "openbench_conservative",
     "cdo_remapcon",
@@ -269,20 +269,9 @@ class GridRegridMixin:
         Kept under the historical method name for compatibility; this is not
         linear interpolation.
         """
-        from openbench.data.regrid import Grid
+        import openbench.data.regrid  # noqa: F401  # register the xarray accessor
 
-        grid = Grid(
-            north=self.max_lat - self.compare_grid_res / 2,
-            south=self.min_lat + self.compare_grid_res / 2,
-            west=self.min_lon + self.compare_grid_res / 2,
-            east=self.max_lon - self.compare_grid_res / 2,
-            resolution_lat=self.compare_grid_res,
-            resolution_lon=self.compare_grid_res,
-        )
-        target_dataset = grid.create_regridding_dataset(lat_name="lat", lon_name="lon")
-        data_regrid = data.regrid.conservative(target_dataset, nan_threshold=0)
-
-        return data_regrid
+        return data.regrid.conservative(new_grid, nan_threshold=0)
 
     @staticmethod
     def _mark_regrid_backend(data: xr.Dataset, backend: str) -> xr.Dataset:
@@ -376,7 +365,7 @@ class GridRegridMixin:
                         logging.debug(f"Could not delete temporary file {f}: {e}")
 
     def create_target_grid_file(self, filename: str, new_grid: xr.Dataset) -> None:
-        with open(filename, "w") as f:
+        with open(filename, "w", encoding="utf-8") as f:
             f.write("gridtype = lonlat\n")
             f.write(f"xsize = {len(new_grid.lon)}\n")
             f.write(f"ysize = {len(new_grid.lat)}\n")
@@ -393,7 +382,7 @@ class GridRegridMixin:
 
             # Time resampling is now done before remap in _make_grid_parallel
             # (resample before remap is much more efficient for high-frequency data)
-            data = data.sel(time=slice(f"{year}-01-01T00:00:00", f"{year}-12-31T23:59:59"))
+            data = data.sel(time=slice(str(year), str(year)))
             if "time" in data.coords:
                 data["time"].attrs.pop("_openbench_temporal_resolution", None)
 

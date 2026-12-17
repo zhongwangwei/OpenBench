@@ -54,6 +54,15 @@ def run_scan(
 
     ref_root = expand_existing_directory_fn(ref_root, "Reference root")
     ref_root_path = Path(ref_root)
+
+    def _save_root():
+        try:
+            settings_path = remember_reference_root(ref_root_path)
+        except OSError as exc:
+            click.secho(f"Could not save the reference root: {exc}", fg="yellow", err=True)
+            return
+        click.echo(f"Saved reference root: {ref_root_path} ({settings_path})")
+
     had_ref_root_env = "OPENBENCH_REF_ROOT" in os.environ
     previous_ref_root_env = os.environ.get("OPENBENCH_REF_ROOT")
     os.environ["OPENBENCH_REF_ROOT"] = ref_root
@@ -152,8 +161,7 @@ def run_scan(
             )
             click.secho(message, fg="yellow")
             if not dry_run:
-                settings_path = remember_reference_root(ref_root_path)
-                click.echo(f"Saved reference root: {ref_root_path} ({settings_path})")
+                _save_root()
                 if profiles_updated_during_scan and not rescan:
                     click.secho(
                         "Profile changes were saved. Use --rescan if matching datasets were "
@@ -258,8 +266,10 @@ def run_scan(
                 break
             except BackRequested:
                 click.secho("  Returning to the dataset registration confirmation.", fg="yellow")
+            except (OSError, RuntimeError, ValueError) as exc:
+                hint = " Retry with --only PATTERN to register selected datasets." if len(to_register) > 1 else ""
+                raise click.ClickException(f"{exc}{hint}") from exc
         registered = len(to_register)
-        settings_path = remember_reference_root(ref_root_path)
 
         # Clear registry cache so subsequent lookups see newly registered datasets
         from openbench.data.registry.manager import clear_registry_cache
@@ -274,7 +284,7 @@ def run_scan(
             backup_path = Path(str(written_catalog_path) + ".bak")
             if backup_path.exists():
                 click.echo(f"Backup: {backup_path}")
-        click.echo(f"Saved reference root: {ref_root_path} ({settings_path})")
+        _save_root()
         if final_skipped_count:
             click.secho(f"Skipped {final_skipped_count} folder(s) during scan.", fg="yellow")
         click.echo("Verify: openbench ref list")

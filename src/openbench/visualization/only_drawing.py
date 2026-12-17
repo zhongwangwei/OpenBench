@@ -804,7 +804,7 @@ class ComparisonProcessing_only_drawing(metrics, scores, statistics_calculate):
                     biases = np.zeros(len(sim_sources))
                     rmses = np.zeros(len(sim_sources))
                     crmsds = np.zeros(len(sim_sources))
-                    with open(output_file_path, "r") as file:
+                    with open(output_file_path, "r", encoding="utf-8-sig") as file:
                         lines = file.readlines()
                     second_row = lines[1].strip().split("\t")
                     values = [float(x) for x in second_row[2:] if x]

@@ -19,6 +19,13 @@ import unicodedata
 
 T = TypeVar("T")
 
+WATER_SURFACE_ELEVATION = "Water_Surface_Elevation"
+LEGACY_CORRECTED_WSE = "Water_Surface_Elevation_Corrected"
+
+
+def corrected_wse_source_name(source_name: str) -> str:
+    return f"{source_name}_Corrected"
+
 
 class NameResolutionError(ValueError):
     """Raised when a name is missing or ambiguous under case-insensitive lookup."""

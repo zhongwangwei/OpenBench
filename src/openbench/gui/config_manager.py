@@ -1195,7 +1195,7 @@ class ConfigManager:
                 def_path = sim_def_nml[source_name]
                 if os.path.exists(def_path):
                     try:
-                        with open(def_path) as f:
+                        with open(def_path, encoding="utf-8-sig") as f:
                             def_data = yaml.safe_load(f) or {}
                         src_general = def_data.get("general", {})
                     except Exception:

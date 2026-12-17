@@ -304,7 +304,7 @@ class BasicProcessing(statistics_calculate, BaseDatasetProcessing):
     def create_target_grid_file(self, filename: str, new_grid: xr.Dataset) -> None:
         min_lon = self.main_nml["general"]["min_lon"]
         min_lat = self.main_nml["general"]["min_lat"]
-        with open(filename, "w") as f:
+        with open(filename, "w", encoding="utf-8") as f:
             f.write("gridtype = lonlat\n")
             f.write(f"xsize = {len(new_grid.lon)}\n")
             f.write(f"ysize = {len(new_grid.lat)}\n")

@@ -37,7 +37,7 @@ class ParallelCoordinatesComparisonMixin:
             output_file_path = os.path.join(dir_path, "Parallel_Coordinates_evaluations.csv")
 
             def _write_evaluations_csv(tmp_output_file_path):
-                with open(tmp_output_file_path, "w") as output_file:
+                with open(tmp_output_file_path, "w", encoding="utf-8") as output_file:
                     output_file.write("Item\t")
                     output_file.write("Reference\t")
                     output_file.write("Simulation\t")
@@ -129,28 +129,20 @@ class ParallelCoordinatesComparisonMixin:
 
                                         output_file.write("\n")
                                     else:
-                                        ref_varname = ref_nml[f"{evaluation_item}"][f"{ref_source}_varname"]
-                                        sim_varname = sim_nml[f"{evaluation_item}"][f"{sim_source}_varname"]
-                                        if sim_varname is None or sim_varname == "":
-                                            sim_varname = evaluation_item
-                                        if ref_varname is None or ref_varname == "":
-                                            ref_varname = evaluation_item
-
-                                        ref_path = self._ref_data_path(
-                                            basedir, evaluation_item, ref_source, ref_varname, sim_source
-                                        )
-                                        sim_path = os.path.join(
-                                            basedir,
-                                            "data",
-                                            f"{evaluation_item}_sim_{sim_source}_{sim_varname}.nc",
-                                        )
-
-                                        with xr.open_dataset(ref_path) as ref_ds:
-                                            reffile = select_data_array(ref_ds, ref_varname).load()
-                                        with xr.open_dataset(sim_path) as sim_ds:
-                                            simfile = select_data_array(sim_ds, sim_varname).load()
-                                        reffile = Convert_Type.convert_nc(reffile)
-                                        simfile = Convert_Type.convert_nc(simfile)
+                                        # Only mass weighting needs the source flux. Reduce it once
+                                        # while the file is open, retaining just the 2-D weight field.
+                                        mass_weights = None
+                                        if scores and self.weight.lower() == "mass":
+                                            ref_varname = (
+                                                ref_nml[evaluation_item].get(f"{ref_source}_varname") or evaluation_item
+                                            )
+                                            ref_path = self._ref_data_path(
+                                                basedir, evaluation_item, ref_source, ref_varname, sim_source
+                                            )
+                                            with xr.open_dataset(ref_path, chunks="auto") as ref_ds:
+                                                ref = Convert_Type.convert_nc(select_data_array(ref_ds, ref_varname))
+                                                mass_weights = np.abs(ref.mean("time")).load()
+                                                mass_weights = (mass_weights * np.cos(np.deg2rad(ref.lat))).fillna(0)
 
                                         for score in scores:
                                             score_path = os.path.join(
@@ -162,7 +154,7 @@ class ParallelCoordinatesComparisonMixin:
                                                 ds = Convert_Type.convert_nc(ds_file.load())
 
                                             if self.weight.lower() == "area":
-                                                weights = np.cos(np.deg2rad(reffile.lat))
+                                                weights = np.cos(np.deg2rad(ds[score].lat))
                                                 kk = (
                                                     ds[score]
                                                     .where(np.isfinite(ds[score]), np.nan)
@@ -170,15 +162,11 @@ class ParallelCoordinatesComparisonMixin:
                                                     .mean(skipna=True)
                                                     .values
                                                 )
-                                            elif self.weight.lower() == "mass":
-                                                area_weights = np.cos(np.deg2rad(reffile.lat))
-                                                flux_weights = np.abs(reffile.mean("time"))
-                                                combined_weights = area_weights * flux_weights
-                                                normalized_weights = combined_weights / combined_weights.sum()
+                                            elif mass_weights is not None:
                                                 kk = (
                                                     ds[score]
                                                     .where(np.isfinite(ds[score]), np.nan)
-                                                    .weighted(normalized_weights.fillna(0))
+                                                    .weighted(mass_weights)
                                                     .mean(skipna=True)
                                                     .values
                                                 )

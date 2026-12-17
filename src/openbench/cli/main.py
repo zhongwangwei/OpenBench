@@ -55,6 +55,10 @@ class LazyGroup(click.Group):
         return [name for name in preferred if name in names] + sorted(names - set(preferred))
 
     def get_command(self, ctx, cmd_name):
+        # Click loads every command to render the top-level help. The init
+        # wizard builds its choices from the complete scientific registry.
+        if cmd_name == "init" and ctx.meta.get("openbench.argv") in ([], ["--help"]):
+            return click.Command("init", help="Interactively generate an openbench.yaml config file.")
         if cmd_name in self.COMMAND_MAP:
             module_path, attr = self.COMMAND_MAP[cmd_name].rsplit(":", 1)
             mod = importlib.import_module(module_path)
@@ -74,8 +78,9 @@ class LazyGroup(click.Group):
 _OVERLAY_WRITING_COMMANDS = frozenset({"gui", "init", "run"})
 _OVERLAY_WRITING_SUBCOMMANDS = {
     "model": frozenset({"delete", "import", "register", "remove-var", "rename"}),
-    "ref": frozenset({"delete", "register", "register-profile", "scan"}),
-    "sim": frozenset({"scan"}),
+    # Scan commands can still be cancelled. Their actual catalog writers
+    # compact the affected overlay under lock when registration succeeds.
+    "ref": frozenset({"delete", "register", "register-profile"}),
 }
 
 

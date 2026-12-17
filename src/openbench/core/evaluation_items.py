@@ -1,19 +1,18 @@
 """Evaluation variable categories shared by the CLI and GUI."""
 
-from openbench.util.names import canonical_variable_name, normalize_name
-
-WATER_SURFACE_ELEVATION = "Water_Surface_Elevation"
-LEGACY_CORRECTED_WSE = "Water_Surface_Elevation_Corrected"
+from openbench.util.names import (
+    LEGACY_CORRECTED_WSE as LEGACY_CORRECTED_WSE,
+    WATER_SURFACE_ELEVATION as WATER_SURFACE_ELEVATION,
+    canonical_variable_name,
+    corrected_wse_source_name as corrected_wse_source_name,
+    normalize_name,
+)
 
 
 def selection_variable_name(name: str) -> str:
     if normalize_name(name) in (normalize_name(WATER_SURFACE_ELEVATION), normalize_name(LEGACY_CORRECTED_WSE)):
         return WATER_SURFACE_ELEVATION
     return canonical_variable_name(name)
-
-
-def corrected_wse_source_name(source_name: str) -> str:
-    return f"{source_name}_Corrected"
 
 
 EVALUATION_ITEMS = {

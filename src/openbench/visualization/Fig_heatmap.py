@@ -36,7 +36,7 @@ def _read_comparison_file(file):
         raise FileNotFoundError(f"Neither {file} nor alternative extension found")
 
     # Read first line to detect separator
-    with open(file_to_read, "r") as f:
+    with open(file_to_read, "r", encoding="utf-8-sig") as f:
         first_line = f.readline()
 
     # Auto-detect separator: if tabs present, use tab; otherwise use comma
@@ -53,7 +53,7 @@ def make_scenarios_scores_comparison_heat_map(file, score, option):
     option = option.copy()
     # Convert the data to a DataFrame with fallback and auto-detection
     df = _read_comparison_file(file)
-    df.set_index("Item", inplace=True)
+    df = df.set_index("Item")
     ref_dataname = df.iloc[:, 0:]
     df = df.iloc[:, 1:].astype("float32")
 

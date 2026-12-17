@@ -100,14 +100,19 @@ class EvaluationCache:
         self._cache_dir = cache_dir
         self._cache_file = cache_dir / ".openbench_cache.json"
         self._lock_file = cache_dir / ".openbench_cache.lock"
-        self._cache = self._load()
+
+    @property
+    def _cache(self) -> dict[str, str]:
+        """Read a fresh snapshot only on demand, including any corruption recovery."""
+        with _file_lock(self._lock_file):
+            return self._load()
 
     def _load(self) -> dict[str, str]:
         if self._cache_file.exists():
             try:
-                with open(self._cache_file) as f:
+                with open(self._cache_file, encoding="utf-8-sig") as f:
                     return json.load(f)
-            except (json.JSONDecodeError, OSError) as e:
+            except (json.JSONDecodeError, OSError, UnicodeError) as e:
                 # Preserve the corrupted file as <cache>.corrupt for diagnostics
                 # rather than letting the next save overwrite it. Falling back
                 # to empty {} causes a silent re-evaluation of all cached
@@ -137,14 +142,14 @@ class EvaluationCache:
                 return {}
         return {}
 
-    def _save(self) -> None:
+    def _save(self, entries: dict[str, str]) -> None:
         """Save cache atomically (write to temp file, then rename)."""
         self._cache_dir.mkdir(parents=True, exist_ok=True)
         try:
             fd, tmp_path = tempfile.mkstemp(dir=str(self._cache_dir), suffix=".tmp", prefix=".cache_")
             try:
-                with os.fdopen(fd, "w") as f:
-                    json.dump(self._cache, f, indent=2)
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    json.dump(entries, f, indent=2)
                 os.replace(tmp_path, str(self._cache_file))  # Atomic on POSIX
             except Exception:
                 try:
@@ -157,11 +162,6 @@ class EvaluationCache:
 
     def is_cached(self, key: str, config_hash: str) -> bool:
         """Check if an evaluation with this config hash is already done."""
-        # Re-load from disk to pick up writes from other processes. Hold the lock
-        # so a corrupted-file rename inside _load() is serialized with
-        # mark_done()/invalidate() instead of racing a concurrent rename.
-        with _file_lock(self._lock_file):
-            self._cache = self._load()
         return self._cache.get(key) == config_hash
 
     def mark_done(self, key: str, config_hash: str) -> None:
@@ -172,22 +172,21 @@ class EvaluationCache:
         keys concurrently could lose updates via the load-modify-save race.
         """
         with _file_lock(self._lock_file):
-            self._cache = self._load()
-            self._cache[key] = config_hash
-            self._save()
+            entries = self._load()
+            entries[key] = config_hash
+            self._save(entries)
 
     def invalidate(self, key: str) -> None:
         """Remove a cache entry."""
         with _file_lock(self._lock_file):
-            self._cache = self._load()
-            self._cache.pop(key, None)
-            self._save()
+            entries = self._load()
+            entries.pop(key, None)
+            self._save(entries)
 
     def clear(self) -> None:
         """Clear all cache entries."""
         with _file_lock(self._lock_file):
-            self._cache.clear()
-            self._save()
+            self._save({})
 
     @staticmethod
     def hash_config(config: dict[str, Any]) -> str:

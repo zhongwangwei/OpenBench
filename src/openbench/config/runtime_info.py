@@ -586,7 +586,7 @@ class GeneralInfoReader:
                 df[eyear_col] = df["use_eyear"]
 
         if not ref_only and hasattr(self, "sim_stn_list"):
-            self.sim_stn_list.rename(
+            self.sim_stn_list = self.sim_stn_list.rename(
                 columns={
                     "SYEAR": "sim_syear",
                     "EYEAR": "sim_eyear",
@@ -594,11 +594,10 @@ class GeneralInfoReader:
                     "LON": "sim_lon",
                     "LAT": "sim_lat",
                 },
-                inplace=True,
             )
             _ensure_side_time_columns(self.sim_stn_list, "sim")
         if not sim_only and hasattr(self, "ref_stn_list"):
-            self.ref_stn_list.rename(
+            self.ref_stn_list = self.ref_stn_list.rename(
                 columns={
                     "SYEAR": "ref_syear",
                     "EYEAR": "ref_eyear",
@@ -606,7 +605,6 @@ class GeneralInfoReader:
                     "LON": "ref_lon",
                     "LAT": "ref_lat",
                 },
-                inplace=True,
             )
             _ensure_side_time_columns(self.ref_stn_list, "ref")
 
@@ -631,21 +629,12 @@ class GeneralInfoReader:
             }
             column_mapping.update(VERTICAL_COORDINATE_MAP)
 
-            for old_name, new_name in column_mapping.items():
-                if old_name in self.stn_list.columns:
-                    self.stn_list.rename(columns={old_name: new_name}, inplace=True)
-
             # Handle side-specific station columns based on data types.
             if self.ref_data_type == "stn" and self.sim_data_type != "stn":
-                self.stn_list.rename(
-                    columns={"DIR": "ref_dir", "SYEAR": "ref_syear", "EYEAR": "ref_eyear"},
-                    inplace=True,
-                )
+                column_mapping.update({"DIR": "ref_dir", "SYEAR": "ref_syear", "EYEAR": "ref_eyear"})
             elif self.sim_data_type == "stn" and self.ref_data_type != "stn":
-                self.stn_list.rename(
-                    columns={"DIR": "sim_dir", "SYEAR": "sim_syear", "EYEAR": "sim_eyear"},
-                    inplace=True,
-                )
+                column_mapping.update({"DIR": "sim_dir", "SYEAR": "sim_syear", "EYEAR": "sim_eyear"})
+            self.stn_list = self.stn_list.rename(columns=column_mapping)
             # Generated station lists commonly carry use_syear/use_eyear rather
             # than side-specific names; mirror them before filtering so the
             # branches below do not fail with KeyError.

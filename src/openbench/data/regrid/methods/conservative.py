@@ -17,6 +17,8 @@ import xarray as xr
 from .. import utils
 
 REGRID_WEIGHT_SCHEMA_VERSION = 2
+# Avoid dense axes above 32 MiB per float64 matrix (before working copies).
+_SPARSE_WEIGHT_ELEMENTS = 4 * 1024**2
 _WEIGHT_KEY = tuple[int, str, tuple[str, tuple[int, ...], str], tuple[str, tuple[int, ...], str]]
 
 _WEIGHTS_CACHE_LOCK = threading.Lock()
@@ -160,6 +162,41 @@ def conservative_regrid_dataset(
     coord_attrs = {c: data_coords[c].attrs for c in data_coords}
     ds_attrs = data.attrs
 
+    # Eager high-resolution grids need only the intersecting source/target
+    # intervals. Keep chunked data on the Dask-compatible xr.dot path.
+    sparse_result = None
+    if (
+        not output_chunks
+        and any(data.sizes[c] * coords[c].size >= _SPARSE_WEIGHT_ELEMENTS for c in coords)
+        and all(data.sizes[c] > 1 and coords[c].size > 1 for c in coords)
+        and all(v.chunks is None and v.dtype.kind == "f" and coords.keys() <= set(v.dims) for v in data_vars.values())
+    ):
+        try:
+            sparse_result = _regrid_sparse(data, coords, latitude_coord, skipna, nan_threshold)
+            _record_weight_cache_activity("sparse")
+        except (ImportError, TypeError, ValueError, RuntimeError, NotImplementedError) as exc:
+            logging.debug("Sparse regrid unavailable; using dense xr.dot: %s", exc)
+    data_vars = (
+        sparse_result
+        if sparse_result is not None
+        else _regrid_dense(data, coords, latitude_coord, skipna, nan_threshold, output_chunks)
+    )
+
+    for array, attrs in data_attrs.items():
+        data_vars[array].attrs = attrs
+
+    ds_regridded = xr.Dataset(data_vars=data_vars, attrs=ds_attrs)
+
+    for coord, attrs in coord_attrs.items():
+        if coord not in ds_regridded.coords:
+            ds_regridded[coord] = data_coords[coord]
+        ds_regridded[coord].attrs = attrs
+
+    return ds_regridded
+
+
+def _regrid_dense(data, coords, latitude_coord, skipna, nan_threshold, output_chunks):
+    data_vars = dict(data.data_vars)
     # Create weights array and coverage mask for each regridding dim.
     # Coverage is derived from actual source/target cell overlap, not from
     # center-point min/max bounds.  That keeps regional edges with no source
@@ -209,17 +246,46 @@ def conservative_regrid_dataset(
             var_covered = var_covered & covered[coord]
         data_vars[array] = data_vars[array].where(var_covered)
 
-    for array, attrs in data_attrs.items():
-        data_vars[array].attrs = attrs
+    return data_vars
 
-    ds_regridded = xr.Dataset(data_vars=data_vars, attrs=ds_attrs)
 
-    for coord, attrs in coord_attrs.items():
-        if coord not in ds_regridded.coords:
-            ds_regridded[coord] = data_coords[coord]
-        ds_regridded[coord].attrs = attrs
+def _sparse_weights(source, target, spherical):
+    """Build a normalized CSR overlap matrix in linear storage for sorted axes."""
+    from scipy.sparse import csr_matrix
 
-    return ds_regridded
+    a, b = utils.to_intervalindex(source), utils.to_intervalindex(target)
+    if not a.is_monotonic_increasing or not b.is_monotonic_increasing:
+        raise ValueError("Sparse overlap requires sorted coordinates")
+    # Each target overlaps a contiguous slice of the source cells.
+    start = np.searchsorted(a.right, b.left, side="right")
+    stop = np.searchsorted(a.left, b.right, side="left")
+    lengths = np.maximum(stop - start, 0)
+    cols = np.repeat(np.arange(len(b)), lengths)
+    rows = np.arange(cols.size) + np.repeat(start - (np.cumsum(lengths) - lengths), lengths)
+    lower = np.maximum(a.left.to_numpy()[rows], b.left.to_numpy()[cols])
+    upper = np.minimum(a.right.to_numpy()[rows], b.right.to_numpy()[cols])
+    if spherical:
+        lower = np.sin(np.radians(np.clip(lower, -90, 90)))
+        upper = np.sin(np.radians(np.clip(upper, -90, 90)))
+    area = np.maximum(upper - lower, 0).astype(float)
+    total = np.bincount(cols, weights=area, minlength=len(b))
+    np.divide(area, total[cols], out=area, where=total[cols] > 0)
+    return csr_matrix((area, (rows, cols)), shape=(len(a), len(b))), total > 0
+
+
+def _regrid_sparse(data, coords, latitude_coord, skipna, nan_threshold):
+    axes = {}
+    coverage = xr.DataArray(True)
+    for name, target in coords.items():
+        matrix, mask = _sparse_weights(data[name].to_numpy(), target.to_numpy(), name == latitude_coord)
+        axes[name] = (target.values, matrix)
+        coverage = coverage & xr.DataArray(mask, dims=[name], coords={name: target})
+    output = {}
+    for name, var in data.data_vars.items():
+        dtype = np.result_type(np.float32, var.dtype)
+        weights = {k: (target, mat.astype(dtype, copy=False)) for k, (target, mat) in axes.items()}
+        output[name] = _apply_sparse_matrices(var, weights, skipna, nan_threshold).where(coverage)
+    return output
 
 
 def apply_weights(
@@ -274,21 +340,40 @@ def _apply_weights_dense(
     weight_arrays = list(weights.values())
 
     if skipna:
-        valid = _shared_valid_mask(da, coords)
-        if valid is None:
-            valid = da.notnull()
-        valid_frac = xr.dot(valid, *weight_arrays, dim=list(weights.keys()), optimize=True)
+        valid = _coverage_mask(da, coords)
+        coverage_weights = [_coverage_weight(w, nan_threshold) for w in weight_arrays]
+        valid_frac = xr.dot(valid, *coverage_weights, dim=coords, optimize=True)
 
-    da_regrid: xr.DataArray = xr.dot(da.fillna(0), *weight_arrays, dim=list(weights.keys()), optimize=True)
+    da_regrid: xr.DataArray = xr.dot(da.fillna(0), *weight_arrays, dim=coords, optimize=True)
 
     if skipna:
-        da_regrid /= valid_frac
-        da_regrid = da_regrid.where(valid_frac >= get_valid_threshold(nan_threshold))
+        da_regrid = _normalize_coverage(da_regrid, valid_frac, nan_threshold)
 
     coord_map = {f"target_{coord}": coord for coord in coords}
     da_regrid = da_regrid.rename(coord_map).transpose(*da.dims)
 
     return da_regrid
+
+
+def _coverage_mask(da, coords):
+    valid = _shared_valid_mask(da, coords)
+    return da.notnull() if valid is None else valid
+
+
+def _coverage_weight(weight, nan_threshold):
+    # Accumulate many small overlaps in double precision. Promote only the
+    # separable weight matrices, not the full time-dependent validity mask.
+    if nan_threshold < 1 and weight.dtype.itemsize < 8:
+        return weight.astype(np.float64, copy=False)
+    return weight
+
+
+def _normalize_coverage(result, fraction, nan_threshold):
+    # Round once after summing. For instance, 25 float32 weights of 0.02
+    # sum to 0.4999999888 in float64, but should meet a 50% coverage cutoff.
+    fraction = fraction.astype(result.dtype, copy=False)
+    result /= fraction.where(fraction > 0)
+    return result.where(fraction >= get_valid_threshold(nan_threshold))
 
 
 def _shared_valid_mask(da: xr.DataArray, regrid_dims: list[Hashable]) -> xr.DataArray | None:
@@ -310,13 +395,11 @@ def _shared_valid_mask(da: xr.DataArray, regrid_dims: list[Hashable]) -> xr.Data
     return first
 
 
-def _sparse_contract_axis(da: xr.DataArray, weight: xr.DataArray, coord: Hashable, matrix) -> xr.DataArray:
+def _sparse_contract_axis(da: xr.DataArray, target_values: np.ndarray, coord: Hashable, matrix) -> xr.DataArray:
     """Contract one rectilinear axis with a SciPy CSR weight matrix."""
     if coord not in da.dims:
         raise ValueError(f"Data variable does not contain regrid dimension {coord!r}")
     target_dim = f"target_{coord}"
-    if tuple(weight.dims) != (coord, target_dim):
-        raise ValueError(f"Unexpected weight dimensions for {coord!r}: {weight.dims!r}")
 
     if matrix.shape[0] != da.sizes[coord]:
         raise ValueError(f"Weight/source size mismatch for {coord!r}")
@@ -343,7 +426,7 @@ def _sparse_contract_axis(da: xr.DataArray, weight: xr.DataArray, coord: Hashabl
         dask="forbidden",
         output_dtypes=[output_dtype],
     )
-    return result.assign_coords({target_dim: weight[target_dim]})
+    return result.assign_coords({target_dim: target_values})
 
 
 def _apply_weights_sparse(
@@ -355,23 +438,31 @@ def _apply_weights_sparse(
     """Apply separable rectilinear weights without multiplying stored zeros."""
     from scipy import sparse as scipy_sparse
 
-    coords = list(weights.keys())
-    sparse_weights = {
-        coord: (weight, scipy_sparse.csr_matrix(np.asarray(weight.values))) for coord, weight in weights.items()
-    }
+    sparse_weights = {}
+    for coord, weight in weights.items():
+        target_dim = f"target_{coord}"
+        if tuple(weight.dims) != (coord, target_dim):
+            raise ValueError(f"Unexpected weight dimensions for {coord!r}: {weight.dims!r}")
+        sparse_weights[coord] = (weight[target_dim].values, scipy_sparse.csr_matrix(np.asarray(weight.values)))
+    return _apply_sparse_matrices(da, sparse_weights, skipna, nan_threshold)
 
-    def contract_all(value: xr.DataArray) -> xr.DataArray:
+
+def _apply_sparse_matrices(da, sparse_weights, skipna, nan_threshold):
+    coords = list(sparse_weights)
+
+    def contract_all(value: xr.DataArray, *, coverage=False) -> xr.DataArray:
         for coord, (weight, matrix) in sparse_weights.items():
+            if coverage:
+                matrix = _coverage_weight(matrix, nan_threshold)
             value = _sparse_contract_axis(value, weight, coord, matrix)
         return value
 
     if skipna:
-        valid_frac = contract_all(da.notnull())
+        valid_frac = contract_all(_coverage_mask(da, coords), coverage=True)
     da_regrid = contract_all(da.fillna(0))
 
     if skipna:
-        da_regrid /= valid_frac
-        da_regrid = da_regrid.where(valid_frac >= get_valid_threshold(nan_threshold))
+        da_regrid = _normalize_coverage(da_regrid, valid_frac, nan_threshold)
 
     coord_map = {f"target_{coord}": coord for coord in coords}
     return da_regrid.rename(coord_map).transpose(*da.dims)
@@ -776,7 +867,7 @@ def format_weights(
     """
     # Use single precision weights at minimum, double if input is double
     weights_dtype = np.result_type(np.float32, input_dtype)
-    new_weights = weights.copy().astype(weights_dtype)
+    new_weights = weights.astype(weights_dtype, copy=False)
 
     chunks: dict[Hashable, tuple[int, ...] | int] = {}
     if input_chunks is not None:

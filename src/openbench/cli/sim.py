@@ -3,9 +3,12 @@
 import csv
 import os
 import shutil
+import sys
 import tempfile
+from contextlib import ExitStack
 from datetime import datetime
 from pathlib import Path
+from time import monotonic
 
 import click
 
@@ -24,6 +27,35 @@ def sim():
     """Manage simulation outputs."""
 
 
+def _with_scan_progress(operation, *args, **kwargs):
+    """Keep progress out of pipes and clear the line before any prompt or error."""
+    from openbench.data._station_header import MixedStationLayout
+
+    width = max(1, shutil.get_terminal_size().columns - 1)
+    next_update = 0.0
+    shown = False
+
+    def progress(message):
+        nonlocal next_update, shown
+        now = monotonic()
+        if now < next_update:
+            return
+        next_update = now + 0.2
+        text = " ".join(message.split())[:width]
+        click.echo("\r" + text.ljust(width) + "\r", err=True, nl=False)
+        shown = True
+
+    try:
+        if sys.stderr.isatty() and sys.stdout.isatty():
+            kwargs["progress"] = progress
+        return operation(*args, **kwargs)
+    except (MixedStationLayout, OSError) as exc:
+        raise click.ClickException(str(exc)) from exc
+    finally:
+        if shown:
+            click.echo("\r" + " " * width + "\r", err=True, nl=False)
+
+
 @sim.command()
 @click.argument("roots", nargs=-1, required=True)
 @click.option("--model", "model_name", default="auto", help="Model profile name, or 'auto'.")
@@ -37,11 +69,12 @@ def sim():
     show_default=True,
     help="Detect or force climatology tim_res handling.",
 )
-@click.option("--dry-run", is_flag=True, help="Preview discovered cases without writing files.")
+@click.option("--dry-run", is_flag=True, help="Preview cases from sampled headers without writing files.")
+@click.option("--deep", is_flag=True, help="Use detailed discovery and reread station files without cache.")
 @click.option("--auto", "--yes", "-y", "auto", is_flag=True, help="Write output files without confirmation.")
 @click.option("--output", default=None, help="Simulation YAML output path.")
 @click.option("--report", default=None, help="Scan report YAML output path.")
-@click.option("--station-output", default=None, help="Directory for generated station lists and merged station files.")
+@click.option("--station-output", default=None, help="Dedicated output directory outside simulation inputs.")
 @click.option("--station-workers", type=click.IntRange(1, 64), default=4, show_default=True)
 @click.option("--allow-unresolved", is_flag=True, help="Allow unresolved model inference in generated YAML.")
 @click.option(
@@ -67,6 +100,7 @@ def scan(
     exclude,
     climatology,
     dry_run,
+    deep,
     auto,
     output,
     report,
@@ -85,14 +119,40 @@ def scan(
         model_name = "auto"
     roots = tuple(str(expand_existing_directory(root, "Simulation root")) for root in roots)
 
-    result = scan_simulation_roots(
-        list(roots),
-        model_name=model_name,
-        case_depth=case_depth,
-        case_pattern=case_pattern,
-        exclude=exclude,
-        climatology=climatology,
-    )
+    preview = (dry_run or not auto) and not deep and not register_model
+
+    def discover(model, *, quick=False):
+        return _with_scan_progress(
+            scan_simulation_roots,
+            list(roots),
+            model_name=model,
+            case_depth=case_depth,
+            case_pattern=case_pattern,
+            exclude=exclude,
+            climatology=climatology,
+            quick=quick,
+            sample_files=not (quick or dry_run or deep or register_model),
+        )
+
+    result = discover(model_name, quick=preview)
+    confirmed = False
+    if preview and dry_run:
+        click.echo("[DRY RUN] " + _PREVIEW_NOTICE, err=True)
+    elif preview:
+        # Confirm the same bounded preview as init. Recheck before publishing:
+        # a sampled case may omit whole streams or leave the model unresolved.
+        if result.cases:
+            navigation_hint()
+            click.echo(_PREVIEW_NOTICE, err=True)
+            _print_scan_summary(result, dry_run=False)
+            if not _confirm_preview(len(result.cases)):
+                return
+            confirmed = True
+        sampled = _review_summary(result)
+        result = discover(model_name)
+        if confirmed and (sampled != _review_summary(result) or result.unresolved):
+            click.secho("Validation changed the preview. Review the checked cases below.", fg="yellow")
+            confirmed = False
 
     if not result.cases:
         raise click.ClickException("No simulation cases found.")
@@ -107,14 +167,7 @@ def scan(
             dry_run=dry_run,
         )
         if register_model_name != model_name:
-            result = scan_simulation_roots(
-                list(roots),
-                model_name=register_model_name,
-                case_depth=case_depth,
-                case_pattern=case_pattern,
-                exclude=exclude,
-                climatology=climatology,
-            )
+            result = discover(register_model_name)
             if not result.cases:
                 raise click.ClickException("No simulation cases found.")
         draft_model_profile = _draft_model_profile_from_scan(register_model_name, result)
@@ -123,7 +176,7 @@ def scan(
 
     if result.unresolved and not allow_unresolved:
         _print_scan_summary(result, dry_run=dry_run)
-        raise click.ClickException(_unresolved_message_for_cases(result.unresolved))
+        raise click.ClickException(_unresolved_message_for_cases(result.unresolved, sampled=preview and dry_run))
 
     candidate_state = [
         (
@@ -146,9 +199,12 @@ def scan(
         )
         _print_scan_summary(result, dry_run=dry_run)
 
-    if not auto and not dry_run:
-        navigation_hint()
-    _review_climatology_candidates()
+    if candidate_state:
+        confirmed = False
+    if not confirmed:
+        if not auto and not dry_run:
+            navigation_hint()
+        _review_climatology_candidates()
 
     if dry_run:
         if register_model_name:
@@ -162,7 +218,7 @@ def scan(
             f"Register model profile '{register_model_name}' and write simulation config "
             f"for {len(result.cases)} case(s)?"
         )
-    if not auto:
+    if not auto and not confirmed:
         while True:
             try:
                 if not wizard_confirm(confirm_message, default=False):
@@ -180,40 +236,32 @@ def scan(
                 click.secho("  Returning to climatology review.", fg="yellow")
                 _review_climatology_candidates()
 
-    sim_path, report_path, station_output_path = _resolve_output_paths(output, report, station_output)
-    sim_path.parent.mkdir(parents=True, exist_ok=True)
-    report_path.parent.mkdir(parents=True, exist_ok=True)
-    station_output_path.parent.mkdir(parents=True, exist_ok=True)
-
+    from openbench.cli._scan_outputs import mark_station_directory, publish_artifact, validate_destinations
     from openbench.data.registry.scanner import _atomic_yaml_write
 
-    station_staging_path: Path | None = None
-    try:
-        if any(case.station_layout for case in result.cases):
-            station_staging_path = Path(
-                tempfile.mkdtemp(
-                    prefix=f".{station_output_path.name}.",
-                    suffix=".tmp",
-                    dir=str(station_output_path.parent),
-                )
-            )
-            materialize_station_cases(
-                result,
-                station_staging_path,
-                num_workers=station_workers,
-                allow_partial=allow_partial_stations,
-            )
-        else:
-            materialize_station_cases(
-                result,
-                station_output_path,
-                num_workers=station_workers,
-                allow_partial=allow_partial_stations,
-            )
+    sim_path, report_path, station_output_path = _resolve_output_paths(output, report, station_output)
+    has_stations = any(case.station_layout for case in result.cases)
+    inputs = [*result.roots, *(case.root_dir for case in result.cases)]
+    with ExitStack() as staging:
+        validate_destinations(sim_path, report_path, station_output_path if has_stations else None, inputs)
+
+        def stage_next_to(target):
+            target.parent.mkdir(parents=True, exist_ok=True)
+            return Path(staging.enter_context(tempfile.TemporaryDirectory(prefix=".ob-scan-", dir=target.parent)))
+
+        station_staging_path = stage_next_to(station_output_path) if has_stations else None
+        _with_scan_progress(
+            materialize_station_cases,
+            result,
+            station_staging_path or station_output_path,
+            num_workers=station_workers,
+            allow_partial=allow_partial_stations,
+        )
 
         partial_station_cases = [case for case in result.cases if case.station_dropped_sites]
         if partial_station_cases and not allow_partial_stations:
             labels = ", ".join(case.label for case in partial_station_cases)
+            report_path.parent.mkdir(parents=True, exist_ok=True)
             _atomic_yaml_write(report_path, _report_yaml(result, case_depth=case_depth))
             raise click.ClickException(
                 f"Station materialization dropped sites for: {labels}.\n"
@@ -222,47 +270,36 @@ def scan(
                 + f"report YAML for inspection: {report_path}"
             )
 
+        artifacts = []
         if station_staging_path is not None:
-            _replace_directory_preserving_old_on_failure(station_staging_path, station_output_path)
             _rebase_station_artifacts(result, station_staging_path, station_output_path)
-            station_staging_path = None
+            mark_station_directory(station_staging_path)
+            artifacts.append((station_staging_path, station_output_path))
+        for target, data in (
+            (sim_path, _simulation_yaml(result)),
+            (report_path, _report_yaml(result, case_depth=case_depth)),
+        ):
+            staged = stage_next_to(target) / target.name
+            _atomic_yaml_write(staged, data)
+            artifacts.append((staged, target))
 
-        if register_model_name and draft_model_profile:
-            catalog_path = _register_model_profile_from_scan(
-                register_model_name,
-                draft_model_profile,
-                overwrite=overwrite_model,
-            )
-            click.secho(f"Wrote draft model profile {catalog_path}", fg="green", bold=True)
-
-        _atomic_yaml_write(sim_path, _simulation_yaml(result))
-        _atomic_yaml_write(report_path, _report_yaml(result, case_depth=case_depth))
-
-    finally:
-        if station_staging_path is not None and station_staging_path.exists():
-            shutil.rmtree(station_staging_path, ignore_errors=True)
+        with ExitStack() as commit:
+            for staged, target in artifacts:
+                commit.enter_context(publish_artifact(staged, target))
+            if register_model_name and draft_model_profile:
+                catalog_path = _register_model_profile_from_scan(
+                    register_model_name,
+                    draft_model_profile,
+                    overwrite=overwrite_model,
+                )
+                click.secho(f"Wrote draft model profile {catalog_path}", fg="green", bold=True)
 
     click.secho(f"Wrote {sim_path}", fg="green", bold=True)
     click.secho(f"Wrote {report_path}", fg="green", bold=True)
 
 
-def _replace_directory_preserving_old_on_failure(source: Path, target: Path) -> None:
-    if not target.exists():
-        os.replace(source, target)
-        return
-    backup = target.parent / f".{target.name}.old.{next(tempfile._get_candidate_names())}"
-    os.replace(target, backup)
-    try:
-        os.replace(source, target)
-    except Exception:
-        if not target.exists():
-            os.replace(backup, target)
-        raise
-    shutil.rmtree(backup, ignore_errors=True)
-
-
 def _rebase_station_artifacts(result, old_root: Path, new_root: Path) -> None:
-    """Move station artifact paths from a staging directory to the final directory."""
+    """Rewrite paths before publishing so a failed CSV update cannot replace a good list."""
     old_root = old_root.expanduser().resolve()
     new_root = new_root.expanduser().resolve()
 
@@ -278,8 +315,8 @@ def _rebase_station_artifacts(result, old_root: Path, new_root: Path) -> None:
 
     for case in result.cases:
         if getattr(case, "fulllist", None):
-            case.fulllist = rebase_path(case.fulllist)
             _rebase_station_fulllist_sim_dirs(case.fulllist, old_root, new_root)
+            case.fulllist = rebase_path(case.fulllist)
         if getattr(case, "merged_dir", None):
             case.merged_dir = rebase_path(case.merged_dir)
 
@@ -288,7 +325,7 @@ def _rebase_station_fulllist_sim_dirs(fulllist: Path | None, old_root: Path, new
     if fulllist is None or not Path(fulllist).exists():
         return
     path = Path(fulllist)
-    with path.open(newline="") as handle:
+    with path.open(newline="", encoding="utf-8-sig") as handle:
         reader = csv.DictReader(handle)
         rows = list(reader)
         fieldnames = reader.fieldnames
@@ -309,7 +346,7 @@ def _rebase_station_fulllist_sim_dirs(fulllist: Path | None, old_root: Path, new
     if not changed:
         return
     tmp_path = path.with_name(f".{path.name}.tmp")
-    with tmp_path.open("w", newline="") as handle:
+    with tmp_path.open("w", newline="", encoding="utf-8") as handle:
         writer = csv.DictWriter(handle, fieldnames=fieldnames)
         writer.writeheader()
         writer.writerows(rows)
@@ -352,6 +389,18 @@ def _resolve_registration_model_name(
 
 
 _UNRESOLVED_REASONS: dict[str, tuple[str, str]] = {
+    "unreadable_headers": (
+        "unreadable NetCDF headers",
+        "Repair or exclude the affected data and scan again.",
+    ),
+    "grid_layout_inconsistent": (
+        "inconsistent grid layout or resolution",
+        "Separate files on different grids before generating a config.",
+    ),
+    "time_coordinate_mismatch": (
+        "time coordinates disagree with the file or directory dates",
+        "Check the reported timestamps and filenames before using the inferred years.",
+    ),
     "model": (
         "model inference",
         "Specify --model MODEL for an existing profile, create a draft with "
@@ -381,12 +430,18 @@ _UNRESOLVED_REASONS: dict[str, tuple[str, str]] = {
 }
 
 
-def _unresolved_message_for_cases(unresolved_cases) -> str:
+def _unresolved_message_for_cases(unresolved_cases, *, sampled: bool = False) -> str:
     by_reason: dict[str, list[str]] = {}
     for case in unresolved_cases:
         reasons = case.unresolved or ["model"]
         for reason in reasons:
             by_reason.setdefault(reason, []).append(case.label)
+
+    if sampled:
+        details = "\n".join(
+            f"- {reason.replace('_', ' ')}: {', '.join(labels)}" for reason, labels in by_reason.items()
+        )
+        return f"Sampled preview was inconclusive. Retry with --dry-run --deep.\n{details}"
 
     sections: list[str] = []
     for reason, labels in by_reason.items():
@@ -545,6 +600,30 @@ def _resolve_output_paths(
     return sim_path, report_path, station_output_path
 
 
+_PREVIEW_NOTICE = "Sampled preview. Some details may be missing. Use --dry-run --deep for a detailed scan."
+
+
+def _confirm_preview(count: int) -> bool:
+    while True:
+        try:
+            return wizard_confirm(f"Check streams and write simulation config for {count} case(s)?", default=False)
+        except BackRequested:
+            click.secho("  Already at the first simulation review step.", fg="yellow")
+
+
+def _review_summary(result):
+    """Everything the user confirmed, including which directories were discovered."""
+    return [
+        (c.root_dir, c.label, c.model, c.data_type, c.tim_res, c.grid_res, c.data_groupby, c.unresolved)
+        for c in result.cases
+    ]
+
+
+def _show_station_preview_note(case) -> None:
+    if getattr(case, "provenance", {}).get("station_layout") == "sample":
+        click.echo("      Station grouping is provisional. Only a sample of subdirectories was checked.")
+
+
 def _print_scan_summary(result, *, dry_run: bool) -> None:
     header = "[DRY RUN] " if dry_run else ""
     click.secho(f"{header}Found {len(result.cases)} simulation case(s):", bold=True)
@@ -556,6 +635,7 @@ def _print_scan_summary(result, *, dry_run: bool) -> None:
             f"type={case.data_type or '?':<4} time={case.tim_res or '?':<6} "
             f"grid={res:<8} groupby={case.data_groupby or '?'}{unresolved}"
         )
+        _show_station_preview_note(case)
     if result.unresolved:
         click.secho(
             f"Unresolved cases: {', '.join(case.label for case in result.unresolved)}",
@@ -586,7 +666,7 @@ def _handle_climatology_candidates(result, *, climatology: str, auto: bool, dry_
         raise click.ClickException(message)
 
     index = 0
-    decisions = []
+    decisions: list[bool] = []
     while index < len(candidates):
         case = candidates[index]
         try:

@@ -6,11 +6,12 @@ import logging
 import os
 import tempfile
 import threading
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
 
 import numpy as np
-import xarray as xr
 
 logger = logging.getLogger(__name__)
 
@@ -20,12 +21,22 @@ logger = logging.getLogger(__name__)
 # ``to_netcdf`` calls can segfault the interpreter. Serialize the actual HDF5
 # write with a process-wide lock; per-site compute still runs in parallel.
 _NETCDF_WRITE_LOCK = threading.Lock()
+_BATCH_DIRECTORIES: ContextVar[set[Path] | None] = ContextVar("netcdf_batch_directories", default=None)
 
 
 _TRUTHY = {"1", "true", "yes", "y", "on"}
 _NETCDF_COMPRESSION_ENV = "OPENBENCH_NETCDF_COMPRESSION"
 _NETCDF_COMPRESSION_LEVEL_ENV = "OPENBENCH_NETCDF_COMP_LEVEL"
 _DEFAULT_COMPRESSION_LEVEL = 1
+
+
+def dataset_to_dataarray(dataset):
+    """Stack data variables using the API available in the installed xarray."""
+    convert = getattr(dataset, "to_dataarray", None)
+    if callable(convert):
+        return convert()
+    # Older supported xarray releases predate the method rename.
+    return dataset.to_array()
 
 
 def _distributed_client_active() -> bool:
@@ -40,6 +51,8 @@ def _distributed_client_active() -> bool:
 
 def _needs_local_dask_netcdf_write(data: Any) -> bool:
     """Keep Dask worker threads out of the HDF5 store phase."""
+    import xarray as xr
+
     if not isinstance(data, (xr.Dataset, xr.DataArray)):
         return False
 
@@ -93,6 +106,8 @@ def _supports_netcdf_compression(kwargs: dict[str, Any]) -> bool:
 
 
 def _compressible_variables(data: Any) -> list[str]:
+    import xarray as xr
+
     if isinstance(data, xr.DataArray):
         if data.name is None:
             return []
@@ -148,6 +163,8 @@ def _without_inherited_compression(data: Any) -> Any:
     for yearly scratch files that doubled the preprocessing time. The copy is
     shallow, so the caller's object and its encodings are untouched.
     """
+    import xarray as xr
+
     if not isinstance(data, (xr.Dataset, xr.DataArray)):
         return data
 
@@ -205,6 +222,26 @@ def _fsync_directory(path: Path) -> None:
         os.close(fd)
 
 
+@contextmanager
+def batch_directory_sync():
+    """Sync each output directory once per station batch, including on failure.
+
+    Files are individually flushed before rename. Only the directory barrier
+    is shared, and every worker finishes that barrier before returning.
+    """
+    if _BATCH_DIRECTORIES.get() is not None:
+        yield
+        return
+    directories: set[Path] = set()
+    token = _BATCH_DIRECTORIES.set(directories)
+    try:
+        yield
+    finally:
+        _BATCH_DIRECTORIES.reset(token)
+        for directory in directories:
+            _fsync_directory(directory)
+
+
 def write_file_atomic(
     output_path: str | os.PathLike[str],
     writer: Any,
@@ -221,7 +258,11 @@ def write_file_atomic(
         writer(tmp_path)
         _fsync_file(tmp_path)
         os.replace(tmp_path, target)
-        _fsync_directory(target.parent)
+        directories = _BATCH_DIRECTORIES.get()
+        if directories is None:
+            _fsync_directory(target.parent)
+        else:
+            directories.add(target.parent)
     finally:
         try:
             if tmp_path.exists():
@@ -260,15 +301,27 @@ def write_netcdf_atomic(
     if not _compression_enabled(compression):
         data = _without_inherited_compression(data)
 
+    lazy = _needs_local_dask_netcdf_write(data)
+    if lazy:
+        if _has_distributed_futures(data):
+            raise ValueError(
+                "Cannot write xarray data backed by distributed Futures; "
+                "pass the unpersisted lazy Dataset or DataArray instead."
+            )
+        # Finish bounded local reductions before opening the destination.
+        # Keep large outputs streaming and avoid materializing unbounded strings.
+        variables = data.variables.values() if hasattr(data, "variables") else (data.variable,)
+        if (
+            data.nbytes <= 16 * 1024**2
+            and all(v.dtype.kind != "O" for v in variables)
+            and not _distributed_client_active()
+        ):
+            data = data.persist(scheduler="threads", num_workers=2)
+
     def _locked_write(tmp_path: Path) -> None:
         # Serialize HDF5 writes across threads (netCDF4/HDF5 is not thread-safe).
         with _NETCDF_WRITE_LOCK:
-            if _needs_local_dask_netcdf_write(data):
-                if _has_distributed_futures(data):
-                    raise ValueError(
-                        "Cannot write xarray data backed by distributed Futures; "
-                        "pass the unpersisted lazy Dataset or DataArray instead."
-                    )
+            if lazy:
                 logger.info("Writing lazy xarray data with a single-threaded NetCDF scheduler")
                 # ponytail: serial HDF5 store; use Zarr when parallel output bandwidth becomes the bottleneck.
                 data.to_netcdf(tmp_path, compute=False, **nc_kwargs).compute(

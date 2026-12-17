@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from copy import copy
 import gc
 import logging
 import os
@@ -15,6 +16,7 @@ import xarray as xr
 from dask.diagnostics import ProgressBar
 from joblib import Parallel, delayed
 
+from openbench.data.station_missing import StationDataUnavailable
 from openbench.util.converttype import Convert_Type
 from openbench.util.netcdf import write_netcdf_atomic as _write_netcdf_atomic
 
@@ -101,6 +103,8 @@ def _regrid_worker_budget(
 
 class GridProcessingCoreMixin:
     """Split grid processing helpers."""
+
+    station_list: pd.DataFrame
 
     def process_grid_data(self, data_params: Dict[str, Any]) -> None:
         # A compute replaces ``{source}_varname`` with the item name in whichever
@@ -293,7 +297,7 @@ class GridProcessingCoreMixin:
         data_bytes = 4
 
         if years:
-            sample_file = os.path.join(data_dir, f"{data_source}_{prefix}{years[0]}{suffix}.nc")
+            sample_file = os.path.join(data_dir, f"{data_source}_{prefix or ''}{years[0]}{suffix or ''}.nc")
             try:
                 from openbench.data.coordinates import find_lat_name, find_lon_name
 
@@ -393,19 +397,39 @@ class GridProcessingCoreMixin:
             if source_files:
                 dataset_context = open_mfdataset_chunked(source_files, combine="by_coords")
             else:
-                dataset_context = xr.open_dataset(output_file)
+                # Keep point indexing lazy. The NetCDF backend alone can expand
+                # two vector indexers into the full Cartesian product.
+                dataset_context = xr.open_dataset(output_file, chunks="auto")
 
             with dataset_context as ds:
+                datasource = data_params["datasource"]
                 ds = Convert_Type.convert_nc(ds)
-                if source_files:
-                    ds = self._subset_grid_for_station_extraction(ds, data_params["datasource"])
-                    if "time" in ds.coords:
-                        ds = ds.sortby("time")
-                if hasattr(ds, "load"):
-                    ds = ds.load()
+                ds, axes = self._subset_grid_for_station_extraction(ds, datasource)
+                if source_files and "time" in ds.coords:
+                    ds = ds.sortby("time")
+                ds.load()
+
+                # A bound method would otherwise serialize self.station_list
+                # with every job, even when supplied a single input row.
+                worker = copy(self)
+                worker.station_list = pd.DataFrame()
+                positions = ds.indexes.get("_station_point")
+
+                def station_grid(i):
+                    if axes is None:
+                        return ds
+                    if positions is not None:
+                        if i not in positions:
+                            return xr.Dataset()
+                        i = positions.get_loc(i)
+                    point = ds.isel(_station_point=i)
+                    return point.expand_dims(list(axes)).transpose(..., *axes)
+
                 _parallel()(n_jobs=self.num_cores)(
-                    _delayed()(self._extract_stn_parallel)(data_params["datasource"], ds, self.station_list, i)
-                    for i in range(len(self.station_list["ID"]))
+                    _delayed()(worker._extract_stn_parallel)(
+                        datasource, station_grid(i), self.station_list.iloc[[i]], 0
+                    )
+                    for i in range(len(self.station_list))
                 )
                 gc.collect()  # Add garbage collection after extracting station data
         finally:
@@ -418,49 +442,55 @@ class GridProcessingCoreMixin:
                 except OSError as e:
                     logging.debug("Could not remove flat NC %s: %s", output_file, e)
 
-    def _subset_grid_for_station_extraction(self, dataset: xr.Dataset, datasource: str) -> xr.Dataset:
-        """Load only the grid rows/columns needed by the configured stations."""
+    def _subset_grid_for_station_extraction(
+        self, dataset: xr.Dataset, datasource: str
+    ) -> tuple[xr.Dataset, tuple[str, str] | None]:
+        """Pair row and column indices so only the requested points are loaded."""
         from openbench.data.coordinates import find_lat_name, find_lon_name
-        from openbench.data._processing_station_extract import _cyclic_lon_delta
+        from openbench.data._processing_station_extract import _cyclic_lon_delta, _nearest_longitudes, _station_target
 
-        all_names = set(dataset.coords) | set(dataset.dims)
-        lat_coord = find_lat_name(all_names) or "lat"
-        lon_coord = find_lon_name(all_names) or "lon"
-        if lat_coord not in dataset.coords or lon_coord not in dataset.coords:
-            return dataset
-        if dataset[lat_coord].ndim != 1 or dataset[lon_coord].ndim != 1:
-            return dataset
+        lat = find_lat_name(dataset.coords)
+        lon = find_lon_name(dataset.coords)
+        if not lat or not lon or dataset[lat].dims != (lat,) or dataset[lon].dims != (lon,):
+            return dataset, None
+        stations = self.station_list
+        if stations.empty or (dataset.sizes[lat] == 1 and dataset.sizes[lon] == 1):
+            return dataset, None
 
-        lat_values = dataset[lat_coord].values
-        lon_values = dataset[lon_coord].values
-        lat_indices: set[int] = set()
-        lon_indices: set[int] = set()
-        for _, station in self.station_list.iterrows():
-            if datasource == "ref":
-                lat_key, lon_key = "sim_lat", "sim_lon"
-                fallback_lat_key, fallback_lon_key = "ref_lat", "ref_lon"
-            else:
-                lat_key, lon_key = "ref_lat", "ref_lon"
-                fallback_lat_key, fallback_lon_key = "sim_lat", "sim_lon"
-
-            if lat_key not in station or pd.isna(station.get(lat_key)):
-                lat_key = fallback_lat_key
-            if lon_key not in station or pd.isna(station.get(lon_key)):
-                lon_key = fallback_lon_key
-
-            target_lat = float(station[lat_key])
-            target_lon = float(station[lon_key])
-            lat_indices.add(int(np.argmin(np.abs(lat_values - target_lat))))
-            lon_indices.add(int(np.argmin(_cyclic_lon_delta(lon_values, target_lon))))
-
-        if not lat_indices or not lon_indices:
-            return dataset
-        return dataset.isel(
+        lat_values, lon_values = dataset[lat].values, dataset[lon].values
+        valid_rows, locations = [], []
+        for i, (_, row) in enumerate(stations.iterrows()):
+            try:
+                location = _station_target(row, datasource)
+            except StationDataUnavailable:
+                # The per-station worker records a skip for this row. Keep
+                # it out of nearest-neighbor lookup and out of the grid read.
+                continue
+            valid_rows.append(i)
+            locations.append(location)
+        if not locations:
+            return xr.Dataset(), None
+        targets = np.asarray(locations)
+        try:
+            # Match xarray.sel(method="nearest"), including ties at cell edges.
+            rows = dataset.indexes[lat].get_indexer(targets[:, 0], method="nearest")
+            cols = _nearest_longitudes(dataset.indexes[lon], targets[:, 1])
+            if (rows < 0).any():
+                raise ValueError("Grid index has unmatched coordinates")
+        except (KeyError, ValueError, pd.errors.InvalidIndexError):
+            rows = [int(np.argmin(np.abs(lat_values - y))) for y in targets[:, 0]]
+            cols = [int(np.argmin(_cyclic_lon_delta(lon_values, x))) for x in targets[:, 1]]
+        points = dataset.isel(
             {
-                lat_coord: sorted(lat_indices),
-                lon_coord: sorted(lon_indices),
+                lat: xr.DataArray(rows, dims="_station_point"),
+                lon: xr.DataArray(cols, dims="_station_point"),
             }
         )
+        if len(valid_rows) != len(stations):
+            # Keep original row positions without expanding missing stations
+            # into time series or shifting valid neighbors.
+            points = points.assign_coords(_station_point=valid_rows)
+        return points, (lat, lon)
 
     def _apply_configured_grid_basin_mask(self, data: xr.Dataset) -> xr.Dataset:
         """Mask pure grid-grid output while leaving station-involved paths unchanged."""
@@ -490,7 +520,7 @@ class GridProcessingCoreMixin:
             logging.error(f"Invalid data_source: {data_source}. Expected 'ref' or 'sim'.")
             raise ValueError(f"Invalid data_source: {data_source}. Expected 'ref' or 'sim'.")
 
-        var_file = os.path.join(dirx, f"{data_source}_{prefix}{year}{suffix}.nc")
+        var_file = os.path.join(dirx, f"{data_source}_{prefix or ''}{year}{suffix or ''}.nc")
         if self.debug_mode:
             logging.debug(f"Processing {var_file} for year {year}")
             logging.debug(f"Processing {data_source} data for year {year}")

@@ -117,7 +117,7 @@ def _station_evaluation_frame(basedir, item, ref_source, sim_source, kind="metri
     frame = pd.read_csv(path, dtype={"ID": str})
     status_path = root / "data" / f"stn_{ref_source}_{sim_source}" / f"{item}_evaluation_status.csv"
     if status_path.exists():
-        status = pd.read_csv(status_path, dtype={"ID": str}).fillna({"reason": ""})
+        status = pd.read_csv(status_path, dtype={"ID": str, "reason": str}).fillna({"reason": ""})
         values = frame.drop(columns=[col for col in status if col != "ID" and col in frame])
         frame = status.merge(values, on="ID", how="left", validate="one_to_one")
         # Never revive stale values from an earlier successful evaluation.
@@ -300,7 +300,7 @@ def _atomic_text_writer(output_path: str, *, suffix: str = ".tmp.csv"):
     fd, tmp_name = tempfile.mkstemp(prefix=f".{os.path.basename(target)}.", suffix=suffix, dir=parent)
     os.close(fd)
     try:
-        with open(tmp_name, "w") as handle:
+        with open(tmp_name, "w", encoding="utf-8") as handle:
             yield handle
         os.replace(tmp_name, target)
     finally:

@@ -269,17 +269,9 @@ class SelectionMixin:
             setattr(self, f"_fb_convert_{datasource}", original_convert)
         if fb_convert:
             try:
-                from openbench.data.compute import _validate_expression
-                import numpy as np
+                from openbench.data.compute import convert_fallback
 
-                value = ds.values if load else ds.data
-                ns = {"value": value, "np": np}
-                if "full_ds" in locals() and full_ds is not None:
-                    for name, data_var in getattr(full_ds, "data_vars", {}).items():
-                        if name not in ns:
-                            ns[name] = data_var.values if load else data_var.data
-                _validate_expression(fb_convert, allowed_names=ns.keys())
-                converted = eval(fb_convert, {"__builtins__": {}}, ns)  # noqa: S307
+                converted = convert_fallback(fb_convert, ds, full_ds, load=load)
                 if load:
                     ds.values = converted
                 else:
@@ -301,6 +293,8 @@ class SelectionMixin:
                         ds.attrs.pop(_stale_attr, None)
                     ds.attrs["long_name"] = fb_item.replace("_", " ")
             except Exception as e:
+                if src_ds is not None:
+                    src_ds.close()
                 raise RuntimeError(
                     f"Fallback conversion {fb_convert!r} failed; refusing to continue with unconverted units"
                 ) from e

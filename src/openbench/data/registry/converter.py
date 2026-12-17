@@ -16,7 +16,7 @@ def convert_old_reference(
     description: str = "",
 ) -> None:
     """Convert a single old-format reference definition to new registry format."""
-    with open(old_path) as f:
+    with open(old_path, encoding="utf-8-sig") as f:
         old = yaml.safe_load(f)
 
     general = old.get("general", {})
@@ -59,7 +59,7 @@ def convert_old_reference(
         new_descriptor["fulllist"] = general["fulllist"]
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    with open(output_path, "w") as f:
+    with open(output_path, "w", encoding="utf-8") as f:
         yaml.dump(new_descriptor, f, default_flow_style=False, sort_keys=False, allow_unicode=True)
 
 
@@ -86,7 +86,7 @@ def batch_convert_references(
 
 def _guess_category(path: Path) -> str:
     """Guess dataset category from its variable names."""
-    with open(path) as f:
+    with open(path, encoding="utf-8-sig") as f:
         data = yaml.safe_load(f)
 
     variables = [k for k in data.keys() if k != "general"]

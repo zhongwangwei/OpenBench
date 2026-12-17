@@ -223,6 +223,14 @@ comma-separated numbers or names (for example, `1,2`). Each selected reference
 is evaluated separately against each simulation. Enter keeps the default.
 `0` alone skips the variable.
 
+Save YAML configurations and station lists as UTF-8. On Windows, paths can
+contain Chinese characters and spaces. For example, use
+**'D:/科研数据/模拟 输出'** in YAML. The wizard also accepts paths copied
+with double quotes from File Explorer.
+When migrating older YAML, JSON or NML files, OpenBench tries UTF-8 first
+and falls back to the system encoding for unmarked legacy files. It refuses
+to overwrite a settings file it cannot read.
+
 For **Reference**, choose the directory that contains `Grid` and/or `Station`.
 For example, if the data are under `/data/Reference/Grid/LowRes`, choose
 `/data/Reference`. The folder counts describe the directory layout. They
@@ -239,7 +247,7 @@ per sampled grid to estimate spacing from a one-dimensional coordinate.
 It reads at most three time coordinates per sampled grid file to infer
 the time interval, without loading model fields. An absent variable in a partial
 sample is **Unknown**. If the sample cannot confirm the file layouts of
-the selected variables, run openbench sim scan for a detailed inspection.
+the selected variables, run openbench sim scan DIR --deep for a detailed inspection.
 For a station case, provide the existing station CSV when prompted. If you
 need to create one, run openbench sim scan on the case directory first.
 The CLI wizard (openbench init) shows the command for your model and
@@ -432,11 +440,67 @@ Run `openbench <command> --help` for full options on any command.
 | `openbench init` | Interactively generate an `openbench.yaml` |
 | `openbench ref ...` | Manage the reference dataset registry (see below) |
 | `openbench model ...` | Manage model profiles (see below) |
-| `openbench sim scan DIR` | Scan directories for simulation cases → config fragments |
+| `openbench sim scan DIR` | Discover simulation cases and generate configuration fragments |
 | `openbench cache ...` | Inspect/clear runtime caches (see below) |
 | `openbench migrate OLD` | Convert a JSON or Fortran NML config to YAML |
 | `openbench gui` | Launch the GUI wizard (requires `[gui]` extra) |
 | `openbench version` / `--version` | Print version |
+
+The interactive **openbench sim scan DIR** starts with the same quick preview
+as **init**, sampling up to three NetCDF headers per case. The preview may
+miss variables. After confirmation, OpenBench checks all streams and asks
+again if the case summary changes. Possible climatologies are checked before
+asking how to interpret them. **--auto** goes straight to the write checks.
+Use **--dry-run** for the preview alone or **--dry-run --deep** for detailed
+discovery. Both skip station list creation and merging.
+
+Project names follow the same rules in **init**, the GUI and YAML files.
+Use letters, combining marks, numbers, underscores, hyphens and periods.
+Avoid a trailing period and Windows device names such as **CON** or **NUL**.
+These restrictions apply to project names. Input directories can contain
+spaces and non-ASCII characters.
+
+When writing a configuration, OpenBench checks each distinct grid stream.
+For regular files with one time step per date, it compares the first, middle
+and last samples of each stream for grid coordinates, spacing and agreement
+with the dates in filenames or directory names. It also checks multi-step
+files for time ranges that fall entirely outside their named period. A
+conflict or an invalid CF clock stops the default write. A sampled
+scan can miss anomalies in other files. Use **openbench check CONFIG --deep**
+to inspect all selected grid headers before an evaluation. Coverage uses
+decoded dates when available. Model time offsets respect the source calendar.
+If evaluation requires a Gregorian date that cannot represent a source date
+such as 30 February, OpenBench reports the conflict.
+
+Discovery samples stations even when a site has multiple files. CSV export
+checks the remaining files and merges multi-file sites when needed. Later
+exports reuse verified file metadata from **~/.openbench/cache/sim-scan**,
+including time coverage for sites without coordinates in the NetCDF file.
+OpenBench reads station tables again on each export. A relocated table can
+supply missing coordinates when a unique station ID and filename match.
+Requested years are limited to measured coverage. A table older than its
+source files cannot override their measured years. A filename or table
+cannot repair a damaged CF time coordinate.
+Out-of-range coordinates such as −9999 are treated as missing. If a site's
+files disagree on its location, OpenBench reports the station and skips
+its merge. By default this blocks writing an incomplete station list.
+Merged files are reused only when the source filenames and file metadata
+still match. Older merges without this information are rebuilt once.
+Use **--deep** to bypass the station cache and inspect source files.
+Model registration always uses detailed discovery. Interactive terminals
+show progress on standard error.
+
+When sampling a grid at stations, OpenBench checks the station coordinates
+and falls back to the other source's coordinates if needed. If a row still
+lacks a valid location, OpenBench skips that station and records the reason
+in a **.skip.txt** file. A table missing an entire coordinate column on
+both sides must be corrected before evaluation.
+
+Choose a dedicated **--station-output** directory outside the simulation
+input trees. OpenBench accepts a new directory, an empty one or an unchanged
+directory created by this scanner. For older outputs or edited files, use a
+new location. Keep **--output** and **--report** separate from each other,
+the registry catalogs and their backups, and the station output directory.
 
 Useful `run` flags: `--force` (ignore cache), `--resume` (reuse compatible
 station preprocessing from the previous run and continue evaluation),
@@ -469,6 +533,24 @@ invalidate existing station artifacts.
 | `ref generate-station-list` | Auto-generate a station-list CSV from NetCDF files |
 | `ref delete NAME` | Delete a user reference entry/overlay |
 | `ref convert-old` | Convert an old-format reference YAML to v3 |
+
+Use **openbench ref scan DIR --dry-run** to preview reference datasets without
+registering them. Standard layouts with a resolution label usually need only
+directory and file names. For grids without a resolution label or ambiguous
+layouts, discovery may inspect up to three sample files per data directory.
+Registration checks for changed local samples and prepares station lists
+after the last selection. If a sample changed, scan again. Repair unreadable
+station files or missing coordinates in a merged station file before registering.
+If a dataset fails validation, the selected batch stays unregistered.
+Use **--only PATTERN** to retry with a subset.
+**ref scan DIR --rescan** updates automatic station lists when stations are
+added or removed. OpenBench preserves custom paths and compares each managed
+list with its saved SHA-256 digest before replacement. It keeps edited lists
+and older lists of uncertain origin and displays a notice. To replace one,
+move the old CSV aside and rescan. Numeric station IDs retain their values,
+and text IDs retain leading zeros.
+If a failed write cannot restore an existing station list, the error message
+gives the location of the saved original.
 
 ### `openbench model` — model profiles
 
@@ -518,6 +600,9 @@ sign-changing anomaly or flux series whose positive and negative values cancel.
 For Streamflow, use Q95_Bias and Q99_Bias to compare high-flow percentiles.
 Read PeakTimingError in days alongside PeakTimingMatchRate to see how many
 observed peaks found a match. Peak timing requires daily or finer data.
+Selecting both peak timing metrics shares the same event matching pass.
+Likewise, rSpearman and KGEnp share the ranks of paired finite values
+when selected together. Tied values receive their average rank.
 For Inundation_Fraction, Inundation_CSI measures wet area overlap. Gridded
 runs also save a spatial time series and summary. See the
 [hydrology metric guide](docs/hydrology_extreme_metrics.md) for definitions,

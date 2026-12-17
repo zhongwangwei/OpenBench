@@ -172,3 +172,60 @@ def test_station_portrait_scalar_metric_result_is_accepted(tmp_path, monkeypatch
     out = pd.read_csv(tmp_path / "comparisons" / "Portrait_Plot_seasonal" / "Portrait_Plot_seasonal.csv", sep="\t")
     assert out.loc[0, "scalar_bias_DJF"] == 3.0
     assert out.loc[0, ["scalar_bias_MAM", "scalar_bias_JJA", "scalar_bias_SON"]].isna().all()
+
+
+def test_station_portrait_reads_each_pair_once_for_all_statistics_and_seasons(tmp_path, monkeypatch):
+    from openbench.core import _comparison_portrait_seasonal as seasonal
+
+    metrics = ["bias", "Q95_Bias", "double_bias"]
+    processor, comparison = _processor(tmp_path, metrics)
+    processor.bias = lambda s, o: s - o
+    processor.double_bias = lambda s, o: 2 * (s - o)
+    processor.test_score = lambda s, o: s - o
+    monkeypatch.setattr(comparison, "make_scenarios_comparison_Portrait_Plot_seasonal", lambda *a: None)
+    stations = {"A": 1, "B": 3, "C": 8}
+    times = ["2000-01-01", "2000-03-01", "2000-06-01", "2000-09-01"]
+    _write_station_case(
+        tmp_path,
+        [{"ID": name, "use_syear": 2000, "use_eyear": 2000} for name in stations],
+        {name: (2000, 2000, np.zeros(4), level + np.arange(4), times) for name, level in stations.items()},
+    )
+    opened, batches = [], []
+    read, run = seasonal._load_station_pair, processor._run_parallel_or_serial
+
+    def load(*args, **kwargs):
+        opened.append(args[5]["ID"])
+        return read(*args, **kwargs)
+
+    def record(jobs):
+        results = run(jobs)
+        batches.append(len(results))
+        return results
+
+    monkeypatch.setattr(seasonal, "_load_station_pair", load)
+    monkeypatch.setattr(processor, "_run_parallel_or_serial", record)
+    processor.scenarios_Portrait_Plot_seasonal_comparison(
+        str(tmp_path), *_nmls(), ["Runoff"], ["test_score"], metrics, {}
+    )
+    path = tmp_path / "comparisons/Portrait_Plot_seasonal/Portrait_Plot_seasonal.csv"
+    fields = path.read_text(encoding="utf-8").splitlines()[1].strip().split("\t")[3:]
+    assert fields == [
+        "3.00",
+        "4.00",
+        "5.00",
+        "6.00",
+        "N/A",
+        "N/A",
+        "N/A",
+        "N/A",
+        "6.00",
+        "8.00",
+        "10.00",
+        "12.00",
+        "4.00",
+        "5.00",
+        "6.00",
+        "7.00",
+    ]
+    assert batches == [3]
+    assert opened == list(stations)

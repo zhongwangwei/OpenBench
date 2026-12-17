@@ -105,7 +105,7 @@ def test_extreme_value_fits_return_finite_parameters():
     gev = fit_gev(da(rng.gumbel(size=200)))
     gpd = fit_gpd(da(rng.exponential(size=400)), threshold=0.5)
 
-    assert np.isfinite(gev.to_array()).all()
-    assert np.isfinite(gpd[["shape", "scale"]].to_array()).all()
+    assert all(np.isfinite(var).all() for var in gev.data_vars.values())
+    assert all(np.isfinite(gpd[name]).all() for name in ("shape", "scale"))
     assert float(gev.scale) > 0
     assert float(gpd.scale) > 0

@@ -14,6 +14,7 @@ import platform
 import shutil
 import tempfile
 from pathlib import Path
+from uuid import uuid4
 
 from PySide6.QtCore import QThread, Signal
 from PySide6.QtWidgets import QMessageBox, QFileDialog, QProgressDialog
@@ -75,6 +76,22 @@ class _RemoteDownloadCanceled(Exception):
 
 
 _REMOTE_FILE_LIST_MARKER = "__OPENBENCH_FILE_LIST__"
+
+
+def _install_download(staged: Path, target: Path) -> None:
+    """Keep the previous remote snapshot until the completed download is in place."""
+    if not target.exists():
+        os.replace(staged, target)
+        return
+    backup = target.with_name(f".{target.name}.old.{uuid4().hex}")
+    os.replace(target, backup)
+    try:
+        os.replace(staged, target)
+    except BaseException:
+        if not target.exists():
+            os.replace(backup, target)
+        raise
+    shutil.rmtree(backup, ignore_errors=True)
 
 
 class RemoteFolderDownloadWorker(QThread):
@@ -165,9 +182,7 @@ class RemoteFolderDownloadWorker(QThread):
 
             self._ensure_target_active()
             self._raise_if_canceled()
-            from openbench.cli.sim import _replace_directory_preserving_old_on_failure
-
-            _replace_directory_preserving_old_on_failure(staging_target, final_target)
+            _install_download(staging_target, final_target)
             staging_target = None
             self.finished_signal.emit(True, False, "Download complete", self._local_target)
         except _RemoteDownloadCanceled:

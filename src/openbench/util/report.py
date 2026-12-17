@@ -870,7 +870,7 @@ class ReportGenerator:
                 stats_data = []
                 for txt_file in txt_files:
                     try:
-                        with open(txt_file, "r") as f:
+                        with open(txt_file, "r", encoding="utf-8-sig") as f:
                             content = f.read()
                         stats_data.append(
                             {

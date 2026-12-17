@@ -54,7 +54,7 @@ def _read_comparison_file(file):
     if not os.path.exists(file_to_read):
         raise FileNotFoundError(f"Neither {file} nor alternative extension found")
 
-    with open(file_to_read, "r") as f:
+    with open(file_to_read, "r", encoding="utf-8-sig") as f:
         first_line = f.readline()
 
     sep = "\t" if "\t" in first_line else ","
