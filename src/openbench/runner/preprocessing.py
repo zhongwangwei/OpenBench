@@ -14,7 +14,7 @@ from openbench.runner.preflight import (
     station_preprocess_marker_path,
 )
 from openbench.runner.progress_events import emit_gui_preprocessing_completion, emit_gui_preprocessing_started
-from openbench.util.netcdf import write_file_atomic
+from openbench.util.netcdf import unlink_and_sync, write_file_atomic
 
 logger = logging.getLogger(__name__)
 
@@ -181,7 +181,7 @@ def preprocess_variable(
                     # Invalidate before touching artifacts so an interrupted run can
                     # never leave a marker describing partially rewritten outputs.
                     marker_path = station_preprocess_marker_path(info["casedir"], var_name, ref_source, sim_source)
-                    marker_path.unlink(missing_ok=True)
+                    unlink_and_sync(marker_path)
 
                 processor = DatasetProcessing(info)
 

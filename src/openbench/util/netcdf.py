@@ -21,7 +21,8 @@ logger = logging.getLogger(__name__)
 # ``to_netcdf`` calls can segfault the interpreter. Serialize the actual HDF5
 # write with a process-wide lock; per-site compute still runs in parallel.
 _NETCDF_WRITE_LOCK = threading.Lock()
-_BATCH_DIRECTORIES: ContextVar[set[Path] | None] = ContextVar("netcdf_batch_directories", default=None)
+_BATCH_DIRECTORIES: ContextVar[dict[Path, int] | None] = ContextVar("netcdf_batch_directories", default=None)
+_DIRECTORY_SYNC_INTERVAL = 64
 
 
 _TRUTHY = {"1", "true", "yes", "y", "on"}
@@ -222,9 +223,18 @@ def _fsync_directory(path: Path) -> None:
         os.close(fd)
 
 
+def unlink_and_sync(path: Path) -> None:
+    """Persist removal of a completion marker before replacing its outputs."""
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        return
+    _fsync_directory(path.parent)
+
+
 @contextmanager
 def batch_directory_sync():
-    """Sync each output directory once per station batch, including on failure.
+    """Bound pending renames per directory and flush the rest even on failure.
 
     Files are individually flushed before rename. Only the directory barrier
     is shared, and every worker finishes that barrier before returning.
@@ -232,7 +242,7 @@ def batch_directory_sync():
     if _BATCH_DIRECTORIES.get() is not None:
         yield
         return
-    directories: set[Path] = set()
+    directories: dict[Path, int] = {}
     token = _BATCH_DIRECTORIES.set(directories)
     try:
         yield
@@ -262,7 +272,12 @@ def write_file_atomic(
         if directories is None:
             _fsync_directory(target.parent)
         else:
-            directories.add(target.parent)
+            count = directories.get(target.parent, 0) + 1
+            if count >= _DIRECTORY_SYNC_INTERVAL:
+                _fsync_directory(target.parent)
+                directories.pop(target.parent, None)
+            else:
+                directories[target.parent] = count
     finally:
         try:
             if tmp_path.exists():
@@ -302,6 +317,7 @@ def write_netcdf_atomic(
         data = _without_inherited_compression(data)
 
     lazy = _needs_local_dask_netcdf_write(data)
+    precompute = False
     if lazy:
         if _has_distributed_futures(data):
             raise ValueError(
@@ -311,20 +327,21 @@ def write_netcdf_atomic(
         # Finish bounded local reductions before opening the destination.
         # Keep large outputs streaming and avoid materializing unbounded strings.
         variables = data.variables.values() if hasattr(data, "variables") else (data.variable,)
-        if (
+        precompute = (
             data.nbytes <= 16 * 1024**2
             and all(v.dtype.kind != "O" for v in variables)
             and not _distributed_client_active()
-        ):
-            data = data.persist(scheduler="threads", num_workers=2)
+        )
 
     def _locked_write(tmp_path: Path) -> None:
         # Serialize HDF5 writes across threads (netCDF4/HDF5 is not thread-safe).
         with _NETCDF_WRITE_LOCK:
             if lazy:
+                # Even a scalar reduction may still read HDF5 source chunks.
+                payload = data.persist(scheduler="threads", num_workers=2) if precompute else data
                 logger.info("Writing lazy xarray data with a single-threaded NetCDF scheduler")
                 # ponytail: serial HDF5 store; use Zarr when parallel output bandwidth becomes the bottleneck.
-                data.to_netcdf(tmp_path, compute=False, **nc_kwargs).compute(
+                payload.to_netcdf(tmp_path, compute=False, **nc_kwargs).compute(
                     scheduler="threads",
                     num_workers=1,
                 )
