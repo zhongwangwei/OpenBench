@@ -161,7 +161,7 @@ def decode_nonstandard_time(ds: xr.Dataset | xr.DataArray, source_path: str | No
 
     if units_str == CDO_ABSOLUTE_DAY_UNITS:
         calendar = time_var.attrs.get("calendar") or time_var.encoding.get("calendar") or "standard"
-        if calendar not in {"standard", "gregorian", "proleptic_gregorian"}:
+        if str(calendar).strip().lower() not in {"standard", "gregorian", "proleptic_gregorian"}:
             raise ValueError(f"Unsupported calendar {calendar!r} for CDO absolute dates")
         if not np.isfinite(offsets).all():
             raise ValueError("CDO absolute dates must contain only finite values")

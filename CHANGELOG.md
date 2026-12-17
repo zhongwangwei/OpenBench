@@ -1,5 +1,10 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+- Accept mixed-case Gregorian calendar names and surrounding whitespace when decoding station month offsets and CDO absolute dates.
+
 ## [3.2.4] - 2026-12-17
 
 ### Fixed

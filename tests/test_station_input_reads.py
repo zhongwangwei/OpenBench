@@ -89,6 +89,31 @@ def test_station_duration_stays_numeric_through_monthly_output(tmp_path, unit, m
         assert (ds.time.dt.year == 2001).all()
 
 
+@pytest.mark.parametrize("calendar", ["Standard", "GREGORIAN", " Proleptic_Gregorian "])
+@pytest.mark.parametrize(
+    ("units", "offsets"),
+    [("months since 2000-01-01", [0, 1, 2]), ("day as %Y%m%d.%f", [20000101, 20000201, 20000301])],
+)
+def test_station_calendar_case_in_time_fallback(tmp_path, calendar, units, offsets):
+    data = xr.Dataset(
+        {"flow": ("time", [2.0, 3.0, 4.0], {"units": "days"})},
+        coords={"time": ("time", offsets, {"units": units, "calendar": calendar})},
+    )
+    decoded = _processor(tmp_path)._decode_station_data(data, "sim")
+    np.testing.assert_array_equal(decoded.time.values, pd.date_range("2000-01-01", periods=3, freq="MS").values)
+    np.testing.assert_array_equal(decoded.flow.values, [2, 3, 4])
+
+
+def test_station_calendar_case_keeps_360_day_dates(tmp_path):
+    data = xr.Dataset(
+        {"flow": ("time", [2.0, 3.0])},
+        coords={"time": ("time", [0, 1], {"units": "months since 2000-01-30", "calendar": "360_DAY"})},
+    )
+    decoded = _processor(tmp_path)._decode_station_data(data, "sim")
+    assert decoded.indexes["time"].calendar == "360_day"
+    assert decoded.time.values[1].day == 30 and decoded.time.values[1].month == 2
+
+
 def test_station_time_fallback_rejects_unknown_calendar(tmp_path):
     data = xr.Dataset(
         {"flow": ("time", [2.0, 3.0], {"units": "days"})},

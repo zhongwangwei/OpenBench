@@ -152,7 +152,8 @@ def _decode_station_cf(data):
         time = data.coords.get("time")
         if time is None or time.dtype.kind not in "iuf":
             raise
-        if time.attrs.get("calendar", "standard") not in {"standard", "gregorian", "proleptic_gregorian"}:
+        calendar = str(time.attrs.get("calendar", "standard")).strip().lower()
+        if calendar not in {"standard", "gregorian", "proleptic_gregorian"}:
             raise
         if "since" not in str(time.attrs.get("units", "")).lower().split():
             raise
