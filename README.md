@@ -100,7 +100,7 @@ source .venv/bin/activate  # Windows: .venv\Scripts\activate
 python -m pip install --upgrade pip
 ```
 
-The current release is **3.2.2**.
+The current release is **3.2.3**.
 
 Install from PyPI:
 
@@ -122,7 +122,7 @@ pip install "colm-openbench[all]"
 Upgrade an existing installation to the latest release:
 
 ```bash
-python -m pip install --upgrade "colm-openbench==3.2.2"
+python -m pip install --upgrade "colm-openbench==3.2.3"
 openbench --version
 openbench smoke-test
 ```
@@ -167,7 +167,7 @@ post-release compatibility patches:
 ```bash
 conda create -n openbench-build --override-channels -c conda-forge python=3.12 conda-build
 conda run -n openbench-build conda build conda/ --python 3.12 --override-channels -c conda-forge --no-anaconda-upload --output-folder ./dist/conda
-conda create -n openbench-conda --override-channels -c ./dist/conda -c conda-forge colm-openbench=3.2.2
+conda create -n openbench-conda --override-channels -c ./dist/conda -c conda-forge colm-openbench=3.2.3
 conda run -n openbench-conda openbench smoke-test
 ```
 
@@ -226,7 +226,10 @@ is evaluated separately against each simulation. Enter keeps the default.
 Save YAML configurations and station lists as UTF-8. On Windows, paths can
 contain Chinese characters and spaces. For example, use
 **'D:/科研数据/模拟 输出'** in YAML. The wizard also accepts paths copied
-with double quotes from File Explorer.
+with double quotes from File Explorer. When a Windows NetCDF library needs
+an ASCII path, OpenBench uses a short name or a temporary hard link. If
+neither is available, it copies the input to temporary storage and logs
+a warning. Keep enough free space in TEMP for these files.
 When migrating older YAML, JSON or NML files, OpenBench tries UTF-8 first
 and falls back to the system encoding for unmarked legacy files. It refuses
 to overwrite a settings file it cannot read.
@@ -286,7 +289,10 @@ quick check only compares the sampled time ranges. It warns if files
 use incompatible calendars or mix decoded dates with raw time values.
 Deep checks and evaluation reject those combinations before merging.
 CF timestamps can use different units or origins when they describe
-the same dates. Raw offsets must use matching units.
+the same dates. Standard and proleptic Gregorian dates agree from
+15 October 1582 onward. For raw numeric offsets, the units and offsets
+must match. Calendar labels only apply to decoded dates. These checks
+compare time coordinates and do not scan data values for missing samples.
 
 Deep checks read pinned and OpenBench-managed Zenodo files to verify
 SHA-256 checksums. Large files can take time to verify. Deep checks also

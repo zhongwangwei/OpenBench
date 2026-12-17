@@ -1,6 +1,6 @@
 {% set name = "colm-openbench" %}
 {% set dist_name = name|replace("-", "_") %}
-{% set version = "3.2.2" %}
+{% set version = "3.2.3" %}
 
 package:
   name: {{ name|lower }}
@@ -8,7 +8,7 @@ package:
 
 source:
   url: https://files.pythonhosted.org/packages/source/{{ name[0] }}/{{ name }}/{{ dist_name }}-{{ version }}.tar.gz
-  sha256: 6ba047027368808bbbd80c5438418eec2287c8b038d6e6eebcdc2f6223afbe17
+  sha256: 0b1580d9ecae7ac0e73052362468de0432a4f2e5ecd4d100ed615d2e663066e5
 
 build:
   noarch: python
