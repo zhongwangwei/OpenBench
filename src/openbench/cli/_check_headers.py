@@ -35,16 +35,17 @@ def _read_header(path: str, mode: str) -> Header | None:
             }
             timed = frozenset(name for name, field in nc.variables.items() if "time" in field.dimensions)
             endpoints: list = []
-            years = time_years(nc, deep=mode == "deep", endpoints=endpoints if mode == "quick" else None)
             axis = nc.variables.get("time")
+            raw_units = str(getattr(axis, "units", ""))
+            cf_time = "since" in raw_units.lower().split()
+            years = time_years(nc, deep=mode == "deep", endpoints=endpoints if mode == "quick" or cf_time else None)
             encoding = None
             if axis is not None and axis.dimensions == ("time",):
-                raw_units = str(getattr(axis, "units", ""))
                 encoding = time_encoding(
                     raw_units,
                     getattr(axis, "calendar", "standard"),
                     axis.dtype,
-                    decoded="since" in raw_units.lower().split(),
+                    decoded=cf_time,
                 )
             return Header(units, years, timed, tuple(endpoints), tuple(nc.variables), encoding)
     except (OSError, RuntimeError, ValueError, TypeError, OverflowError):
@@ -157,7 +158,8 @@ def _compute_time_issue(paths, headers, required, years, mode):
     coverage = ComputeTimeCoverage(required, years)
     for path in paths:
         try:
-            coverage.check_encoding(headers[path].time_encoding)
+            header = headers[path]
+            coverage.check_encoding(header.time_encoding, earliest=min(header.endpoints, default=None))
         except ComputeIntegrityError as exc:
             return f"{exc} (file {path})"
     targets = {key.lower() for key in required}

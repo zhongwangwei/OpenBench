@@ -221,6 +221,11 @@ class _TaskMetrics(metrics, scores):
             return pair
         return super()._validate_inputs(s, o)
 
+    def _unmasked_metrics(self, s, o):
+        # Persistence needs obs[t-1] even when sim[t-1] is missing. Compute
+        # from the aligned pair before masking either series at that time.
+        return {"cp": self.cp(s, o)} if "cp" in self.metrics else {}
+
     def _shared_metrics(self, s, o):
         shared = {}
         names = _mfm_shared_metric_names(self.metrics)
@@ -568,9 +573,13 @@ class Evaluation_grid(_TaskMetrics):
                 len(self.metrics),
                 int(s.nbytes + o.nbytes),
             )
+            unmasked = self._unmasked_metrics(s, o)
             if len(self.metrics) + len(self.scores) > 1 or "Overall_Score" in self.scores:
                 s, o = self._prepared_pair = _apply_pairwise_valid_mask(s, o)
             shared_metrics = self._prepare_shared_metrics(s, o)
+            # Keep lazy reductions in their batch so they share source reads.
+            for name, field in unmasked.items():
+                shared_metrics[name] = _grid_output_array(field, o, name)
             if metric_workers > 1 and (s.chunks is not None or o.chunks is not None):
                 self._process_chunked_metrics(s, o, shared_metrics, metric_workers)
             elif _HAS_PARALLEL_ENGINE and metric_workers > 1:
@@ -823,6 +832,7 @@ class Evaluation_stn(_TaskMetrics):
             s, o = self._align_station_times(s, o, station_id)
             if not _has_any_valid_pair(s, o):
                 raise StationDataUnavailable("no shared finite sim/ref pairs")
+            unmasked = self._unmasked_metrics(s, o)
             s, o = self._prepared_pair = _apply_pairwise_valid_mask(s, o)
 
             row = {}
@@ -840,6 +850,7 @@ class Evaluation_stn(_TaskMetrics):
                     station_id=station_id,
                 )
             shared = self._shared_metrics(s, o)
+            shared.update(unmasked)
             for name in ("KGESS", "RMSE", "correlation"):
                 value = getattr(self, name)(s, o)
                 row[name] = value.values if hasattr(value, "values") else value

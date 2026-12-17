@@ -324,6 +324,8 @@ def _encoded_pair(root, first, second, *, joint=False):
     "first,second",
     [
         (("days since 2001-01-01", "standard", [0, 31]), ("days since 2001-01-01", "noleap", [0, 31])),
+        (("days since 1500-01-01", "standard", [0, 1]), ("days since 1500-01-01", "proleptic_gregorian", [0, 1])),
+        (("days since 2001-01-01", "standard", [0, 1]), ("days since 2001-01-01", "360_day", [0, 1])),
         (("days since 2001-01-01", "noleap", [0, 31]), ("days since 2001-01-01", "360_day", [0, 31])),
         (("days since 2001-01-01", "standard", [0, 31]), ("YYYYMMDD", "standard", [20010101, 20010201])),
         (("days", "standard", [0, 31]), ("hours", "standard", [0, 31])),
@@ -352,6 +354,27 @@ def test_compute_checks_time_encoding_even_for_complete_shards(tmp_path):
         _time_run(files)
 
 
+def test_later_historical_shard_prevents_mixing_gregorian_calendars(tmp_path):
+    from openbench.data.compute import ComputeIntegrityError
+
+    files = _encoded_pair(
+        tmp_path,
+        ("days since 2001-01-01", "standard", [0, 1]),
+        ("days since 2001-01-01", "proleptic_gregorian", [2, 3]),
+        joint=True,
+    )
+    path = tmp_path / "q_2001_03.nc"
+    attrs = {"units": "days since 1582-10-15", "calendar": "standard"}
+    ds = xr.Dataset(
+        {"rain": ("time", [1.0, 1.0]), "snow": ("time", [2.0, 2.0])}, coords={"time": ("time", [-1, 0], attrs)}
+    )
+    ds.to_netcdf(path)
+    assert any("incompatible time" in issue for issue in _time_check(tmp_path, "Year", "quick")[1])
+    assert any("incompatible time" in issue for issue in _time_check(tmp_path, "Year", "deep")[0])
+    with pytest.raises(ComputeIntegrityError, match="incompatible time"):
+        _time_run([*files, str(path)])
+
+
 @pytest.mark.parametrize(
     "first,second",
     [
@@ -366,6 +389,34 @@ def test_compute_preserves_compatible_time_encodings(tmp_path, first, second):
     for mode in ("quick", "deep", None):
         assert _time_check(tmp_path, "Year", mode) == ([], [])
     assert _time_run(files).values.tolist() == [3.0, 3.0]
+
+
+@pytest.mark.parametrize("grouping", ["Year", "Single"])
+@pytest.mark.parametrize(
+    "first,second",
+    [
+        (("days since 2001-01-01", "standard", [0, 1]), ("days since 2001-01-01", "proleptic_gregorian", [0, 1])),
+        (("hours since 2000-12-31", "proleptic_gregorian", [24, 48]), ("days since 2001-01-01", "gregorian", [0, 1])),
+        (("days", "standard", [0, 1]), ("days", "360_day", [0, 1])),
+    ],
+)
+def test_compute_accepts_equivalent_dates_and_calendar_free_offsets(tmp_path, grouping, first, second):
+    files = _encoded_pair(tmp_path, first, second)
+    for mode in ("quick", "deep", None):
+        assert _time_check(tmp_path, grouping, mode) == ([], [])
+    assert _time_run(files, single=grouping == "Single").values.tolist() == [3.0, 3.0]
+
+
+@pytest.mark.parametrize("units,other", [("days", "360_day"), ("days since 2001-01-01", "proleptic_gregorian")])
+def test_compatible_encodings_still_require_the_same_interior_times(tmp_path, units, other):
+    from openbench.data.compute import ComputeIntegrityError
+
+    files = _encoded_pair(tmp_path, (units, "standard", [0, 1, 3]), (units, other, [0, 2, 3]))
+    assert _time_check(tmp_path, "Year", "quick") == ([], [])
+    errors, _ = _time_check(tmp_path, "Year", "deep")
+    assert any("different time coverage" in error for error in errors)
+    with pytest.raises(ComputeIntegrityError, match="different time coverage"):
+        _time_run(files)
 
 
 def test_compute_compares_non_cf_time_values(tmp_path):

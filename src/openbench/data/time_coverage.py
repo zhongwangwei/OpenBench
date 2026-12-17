@@ -1,6 +1,7 @@
 """Decode NetCDF time coverage for validation without loading data fields."""
 
 _CALENDAR_ALIASES = {"gregorian": "standard", "365_day": "noleap", "366_day": "all_leap"}
+_GREGORIAN_DATES = {"standard dates", "proleptic_gregorian dates"}
 
 
 def canonical_calendar(calendar):
@@ -15,8 +16,9 @@ def time_encoding(units, calendar, dtype, *, decoded):
     calendar = canonical_calendar(calendar)
     if decoded:
         return f"{calendar} dates"
-    kind = "numeric" if np.dtype(dtype).kind in "iuf" else "text"
-    return f"{calendar} {kind} offsets ({str(units).strip() or 'no units'})"
+    # A numeric axis without a CF origin has no dates to interpret in a calendar.
+    kind = "numeric" if np.dtype(dtype).kind in "iuf" else f"{calendar} text"
+    return f"{kind} offsets ({str(units).strip() or 'no units'})"
 
 
 def time_years(
@@ -79,20 +81,27 @@ class ComputeTimeCoverage:
         self.shards = []
         self.fields = set()
         self.unlabelled = set()
-        self.encoding = None
+        self.encodings = set()
+        self.post_reform = True
 
-    def check_encoding(self, encoding):
+    def check_encoding(self, encoding, *, earliest=None):
         """Guard before xarray can align incompatible calendars or raw offsets."""
         from openbench.data.compute import ComputeIntegrityError
 
         if encoding is None:
             return
-        if self.encoding is not None and self.encoding != encoding:
-            raise ComputeIntegrityError(
-                f"compute inputs have incompatible time coordinates: {self.encoding} and {encoding}. "
-                "Use the same calendar and compatible time units before combining files."
-            )
-        self.encoding = encoding
+        self.encodings.add(encoding)
+        if encoding in _GREGORIAN_DATES:
+            # Standard uses Julian dates before the cutover. Check every shard,
+            # including those with the same label as an earlier modern shard.
+            if earliest is None or not (earliest.year, earliest.month, earliest.day) >= (1582, 10, 15):
+                self.post_reform = False
+        if len(self.encodings) == 1 or (self.post_reform and self.encodings == _GREGORIAN_DATES):
+            return
+        raise ComputeIntegrityError(
+            f"compute inputs have incompatible time coordinates: {' and '.join(sorted(self.encodings))}. "
+            "Use compatible calendars and time units before combining files."
+        )
 
     def add(self, fields, timed, index):
         """Keep native spellings. xarray aligns even files that supply only auxiliary fields."""
@@ -110,7 +119,9 @@ class ComputeTimeCoverage:
             axis = dataset["time"]
             calendar = getattr(index, "calendar", None) or axis.encoding.get("calendar") or axis.attrs.get("calendar")
             decoded = axis.dtype.kind == "M" or hasattr(index, "calendar")
-            self.check_encoding(time_encoding(axis.attrs.get("units", ""), calendar, axis.dtype, decoded=decoded))
+            encoding = time_encoding(axis.attrs.get("units", ""), calendar, axis.dtype, decoded=decoded)
+            earliest = index.min() if encoding in _GREGORIAN_DATES and len(index) else None
+            self.check_encoding(encoding, earliest=earliest)
         self.add(dataset.variables, timed, index)
         return dataset
 
