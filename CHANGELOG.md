@@ -1,5 +1,21 @@
 # Changelog
 
+## [3.2.2] - 2026-12-17
+
+### Station setup
+- Run openbench init, check and run without a separate simulation scan. After you select station cases, init generates the station CSVs, fills in fulllist and reuses unchanged lists on later runs.
+- Use openbench init --manual-station-lists to supply your own CSVs. The wizard preserves edited lists and leaves the previous configuration intact if preparation fails.
+
+### Performance
+- Use the same quick preview for init and interactive simulation scans. Reuse station metadata and check the selected inputs before writing lists.
+- Reduce repeated NetCDF reads during grid and station evaluation. Allow annual preprocessing to use more workers while limiting memory use during conservative remapping.
+
+### Fixed
+- Prevent mixed grid and station cases with matching names from reusing stale results. Rerun affected evaluations with this version to refresh the outputs.
+- Check that inputs to derived variables cover compatible dates and calendars. Preserve numeric durations across yearly files.
+- Recover station coordinates from matching tables, skip invalid extraction locations and avoid stalled multi-file merges after threaded processing.
+- Improve handling of Windows paths and legacy text encodings. Avoid repeated xarray deprecation warnings during station evaluation.
+
 ## [3.2.1] - 2026-12-16
 
 ### Added
