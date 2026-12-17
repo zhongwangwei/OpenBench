@@ -18,12 +18,14 @@ class Header:
     timed: frozenset[str] = frozenset()
     endpoints: tuple = ()
     fields: tuple[str, ...] = ()
+    time_encoding: str | None = None
 
 
 def _read_header(path: str, mode: str) -> Header | None:
     import netCDF4
 
     from openbench.cli._check_time import time_years
+    from openbench.data.time_coverage import time_encoding
 
     try:
         with netCDF4.Dataset(path, "r") as nc:
@@ -34,7 +36,17 @@ def _read_header(path: str, mode: str) -> Header | None:
             timed = frozenset(name for name, field in nc.variables.items() if "time" in field.dimensions)
             endpoints: list = []
             years = time_years(nc, deep=mode == "deep", endpoints=endpoints if mode == "quick" else None)
-            return Header(units, years, timed, tuple(endpoints), tuple(nc.variables))
+            axis = nc.variables.get("time")
+            encoding = None
+            if axis is not None and axis.dimensions == ("time",):
+                raw_units = str(getattr(axis, "units", ""))
+                encoding = time_encoding(
+                    raw_units,
+                    getattr(axis, "calendar", "standard"),
+                    axis.dtype,
+                    decoded="since" in raw_units.lower().split(),
+                )
+            return Header(units, years, timed, tuple(endpoints), tuple(nc.variables), encoding)
     except (OSError, RuntimeError, ValueError, TypeError, OverflowError):
         return None
 
@@ -137,10 +149,17 @@ def _missing_year_fields(selected, names_by_file):
 
 def _compute_time_issue(paths, headers, required, years, mode):
     """Only split operands need a second pass over their coordinates in deep mode."""
+    from openbench.data.compute import ComputeIntegrityError
     from openbench.data.time_coverage import ComputeTimeCoverage
 
     if len(paths) < 2 or not required:
         return None
+    coverage = ComputeTimeCoverage(required, years)
+    for path in paths:
+        try:
+            coverage.check_encoding(headers[path].time_encoding)
+        except ComputeIntegrityError as exc:
+            return f"{exc} (file {path})"
     targets = {key.lower() for key in required}
     groups = [{name for name in headers[path].timed if name.lower() in targets} for path in paths]
     if all(names == groups[0] for names in groups):
@@ -148,27 +167,28 @@ def _compute_time_issue(paths, headers, required, years, mode):
     import netCDF4
     import xarray as xr
 
-    coverage = ComputeTimeCoverage(required, years)
     for path in paths:
         header = headers[path]
-        if not header.timed or mode == "quick":
-            index = xr.CFTimeIndex(header.endpoints) if header.endpoints else None
-            coverage.add(header.fields, header.timed, index)
-            continue
         try:
+            if not header.timed or mode == "quick":
+                index = xr.IndexVariable("time", list(header.endpoints)).to_index() if header.endpoints else None
+                if header.time_encoding and index is None:
+                    return f"cannot check compute time coordinate in {path}"
+                coverage.add(header.fields, header.timed, index)
+                continue
             with netCDF4.Dataset(path) as nc:
                 time = nc.variables.get("time")
                 if time is None or time.ndim != 1:
                     coverage.add(header.fields, header.timed, None)
                     continue
-                units = getattr(time, "units", "")
+                units = str(getattr(time, "units", ""))
                 for start in range(0, time.size, 65536):
                     raw = time[start : start + 65536]
                     if "since" in units.lower().split():
                         raw = xr.coding.times.decode_cf_datetime(raw, units, getattr(time, "calendar", "standard"))
                     index = xr.IndexVariable("time", raw).to_index()
                     coverage.add(header.fields, header.timed, index)
-        except (OSError, RuntimeError, TypeError, ValueError, OverflowError) as exc:
+        except (OSError, RuntimeError, TypeError, ValueError, OverflowError, IndexError) as exc:
             return f"cannot check compute time coordinate in {path}: {exc}"
     return coverage.mismatch(bounds_only=mode == "quick")
 
@@ -194,7 +214,25 @@ def check_fields(
     from openbench.data.unit import file_unit_differs
 
     per_file = str(grouping).strip().lower() not in {"single", "year"}
-    if mode is None and not (compute and per_file):
+    if mode is None and not compute:
+        return [], []
+    if mode is None and not per_file:
+        # Runtime preflight only samples multi-file compute bindings. The
+        # preprocess callback validates every selected axis before merging.
+        required = compute_required_inputs(compute)[0]
+        if not required:
+            return [], []
+        groups = [(year, paths) for year, paths in selected.items() if len(paths) > 1]
+        for year, paths in sample_paths(groups):
+            sample = sample_paths([path for path in paths if path not in pending])
+            if len(sample) < 2:
+                continue
+            probes = {path: read_header(path, "quick") for path in sample}
+            if None in probes.values():
+                continue
+            issue = _compute_time_issue(sample, probes, required, [year] if year is not None else years, "quick")
+            if issue:
+                return [], [f"{kind} {year or 'Single'} in {data_dir}: {issue} in the sample. Use --deep to verify."]
         return [], []
     ordered = list(dict.fromkeys(path for files in selected.values() for path in files if path not in pending))
     if mode is None:

@@ -172,6 +172,7 @@ def test_algorithm_source_fingerprint_tracks_runner_processing_and_comparisons()
     assert "openbench.runner.masking" in modules
     assert "openbench.data._processing_grid_regrid" in modules
     assert "openbench.data.compute" in modules
+    assert "openbench.data.time_coverage" in modules
     assert "openbench.data.file_lookup" in modules
 
 

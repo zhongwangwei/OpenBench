@@ -5,19 +5,17 @@ from __future__ import annotations
 from datetime import datetime
 import re
 
+from openbench.data.time_coverage import canonical_calendar
+
 CF_UNITS = re.compile(r"(days|hours|minutes|seconds) since \d{4}-\d{1,2}-\d{1,2}(?:[ T]\d{1,2}:\d{1,2}:\d{1,2})?")
-
-
-_CALENDAR_ALIASES = {"gregorian": "standard", "365_day": "noleap", "366_day": "all_leap"}
 
 
 def raw_time_summary(raw, units: str, calendar: str) -> dict:
     """Keep the same raw cadence estimate across native and xarray reads."""
     import numpy as np
 
-    calendar = calendar.strip().lower()
     info = {
-        "calendar": _CALENDAR_ALIASES.get(calendar, calendar),
+        "calendar": canonical_calendar(calendar),
         "readable": True,
         "has_time": True,
         "time_size": int(raw.size),

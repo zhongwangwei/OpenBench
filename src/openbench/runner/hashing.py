@@ -95,6 +95,7 @@ COMMON_ALGORITHM_SOURCE_MODULES = (
     "openbench.data._processing_transforms",
     "openbench.data._processing_utils",
     "openbench.data._processing_yearly",
+    "openbench.data.time_coverage",
     "openbench.data.time_utils",
     "openbench.data.unit",
     "openbench.data.vertical_datum",

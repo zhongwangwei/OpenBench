@@ -347,20 +347,15 @@ def _get_auto_chunks(path: str) -> Dict[str, int]:
         Chunk sizes for each dimension found in the file
     """
     try:
-        with xr.open_dataset(path) as ds:
+        # Chunk sizes depend only on the stored layout. Do not decode a raw
+        # offset (e.g. "days") as a timedelta during this metadata probe.
+        with xr.open_dataset(path, decode_times=False, decode_timedelta=False) as ds:
             dims = ds.sizes
             if any(ds[name].encoding.get("chunksizes") for name in ds.data_vars):
                 return _merged_native_time_chunks(ds)
-    except Exception:
-        # Try with decode_times=False
-        try:
-            with xr.open_dataset(path, decode_times=False) as ds:
-                dims = ds.sizes
-                if any(ds[name].encoding.get("chunksizes") for name in ds.data_vars):
-                    return _merged_native_time_chunks(ds)
-        except Exception as e:
-            logging.warning(f"Could not inspect file for auto-chunking: {e}")
-            return DEFAULT_CHUNKS.copy()
+    except Exception as e:
+        logging.warning(f"Could not inspect file for auto-chunking: {e}")
+        return DEFAULT_CHUNKS.copy()
 
     chunks = {}
     for dim_name, dim_size in dims.items():

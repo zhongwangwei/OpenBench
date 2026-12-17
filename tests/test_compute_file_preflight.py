@@ -304,6 +304,114 @@ def _time_run(files, expression="ds['rain'] + ds['snow']", *, single=False):
     return processor.select_var(2001, 2001, "Day", files, ["ro"], "sim")
 
 
+def _encoded_pair(root, first, second, *, joint=False):
+    files = []
+    for i, (units, calendar, values) in enumerate((first, second)):
+        path = root / f"q_2001_{i + 1:02}.nc"
+        attrs = {"units": units, "calendar": calendar}
+        ds = xr.Dataset(coords={"time": ("time", values, attrs)})
+        if joint or i == 0:
+            ds["rain"] = ("time", [1.0] * len(values))
+        if joint or i == 1:
+            ds["snow"] = ("time", [2.0] * len(values))
+        ds.to_netcdf(path)
+        files.append(str(path))
+    return files
+
+
+@pytest.mark.parametrize("grouping", ["Year", "Single"])
+@pytest.mark.parametrize(
+    "first,second",
+    [
+        (("days since 2001-01-01", "standard", [0, 31]), ("days since 2001-01-01", "noleap", [0, 31])),
+        (("days since 2001-01-01", "noleap", [0, 31]), ("days since 2001-01-01", "360_day", [0, 31])),
+        (("days since 2001-01-01", "standard", [0, 31]), ("YYYYMMDD", "standard", [20010101, 20010201])),
+        (("days", "standard", [0, 31]), ("hours", "standard", [0, 31])),
+    ],
+)
+def test_compute_rejects_incompatible_time_encodings(tmp_path, grouping, first, second):
+    from openbench.data.compute import ComputeIntegrityError
+
+    files = _encoded_pair(tmp_path, first, second)
+    for mode in ("quick", None):
+        errors, warnings = _time_check(tmp_path, grouping, mode)
+        assert not errors and any("incompatible time" in warning for warning in warnings)
+    errors, _ = _time_check(tmp_path, grouping, "deep")
+    assert any("incompatible time" in error for error in errors)
+    with pytest.raises(ComputeIntegrityError, match="incompatible time"):
+        _time_run(files, single=grouping == "Single")
+
+
+def test_compute_checks_time_encoding_even_for_complete_shards(tmp_path):
+    from openbench.data.compute import ComputeIntegrityError
+
+    files = _encoded_pair(tmp_path, ("days", "standard", [0, 1]), ("hours", "standard", [2, 3]), joint=True)
+    assert _time_check(tmp_path, "Year", "quick")[1]
+    assert _time_check(tmp_path, "Year", "deep")[0]
+    with pytest.raises(ComputeIntegrityError, match="incompatible time"):
+        _time_run(files)
+
+
+@pytest.mark.parametrize(
+    "first,second",
+    [
+        (("days since 2001-01-01", "gregorian", [0, 1]), ("hours since 2000-12-31", "standard", [24, 48])),
+        (("days since 2001-01-01", "365_day", [0, 1]), ("hours since 2001-01-01", "noleap", [0, 24])),
+        (("YYYYMMDD", "standard", [20010101, 20010201]), ("YYYYMMDD", "standard", [20010101, 20010201])),
+        (("", "standard", [0, 1]), ("", "standard", [0, 1])),
+    ],
+)
+def test_compute_preserves_compatible_time_encodings(tmp_path, first, second):
+    files = _encoded_pair(tmp_path, first, second)
+    for mode in ("quick", "deep", None):
+        assert _time_check(tmp_path, "Year", mode) == ([], [])
+    assert _time_run(files).values.tolist() == [3.0, 3.0]
+
+
+def test_compute_compares_non_cf_time_values(tmp_path):
+    from openbench.data.compute import ComputeIntegrityError
+
+    files = _encoded_pair(tmp_path, ("days", "standard", [0, 1]), ("days", "standard", [2, 3]))
+    assert _time_check(tmp_path, "Year", "quick")[1]
+    assert _time_check(tmp_path, "Year", "deep")[0]
+    with pytest.raises(ComputeIntegrityError, match="different time coverage"):
+        _time_run(files)
+
+
+@pytest.mark.parametrize("mode", [None, "quick"])
+def test_raw_time_preflight_stays_bounded(tmp_path, monkeypatch, mode):
+    import netCDF4
+
+    from openbench.cli._check_headers import header_cache
+
+    for year in range(2001, 2006):
+        for part in range(12):
+            field = "rain" if part % 2 == 0 else "snow"
+            ds = xr.Dataset({field: ("time", [1.0, 2.0])}, coords={"time": ("time", [0, 1], {"units": "days"})})
+            ds.to_netcdf(tmp_path / f"q_{year}_{part:02}.nc")
+    opened = []
+    backend = netCDF4.Dataset
+
+    def counted(path, *args, **kwargs):
+        opened.append(path)
+        return backend(path, *args, **kwargs)
+
+    monkeypatch.setattr(netCDF4, "Dataset", counted)
+    with header_cache():
+        errors, warnings = data_file_findings(
+            "Simulation",
+            str(tmp_path),
+            prefix="q_",
+            suffix="",
+            data_groupby="Year",
+            years=list(range(2001, 2006)),
+            compute="ds['rain'] + ds['snow']",
+            mode=mode,
+        )
+    assert not errors and not warnings
+    assert 0 < len(opened) <= 9
+
+
 @pytest.mark.parametrize("grouping", ["Year", "Single"])
 @pytest.mark.parametrize("rain,snow", [([0, 31], [59, 90]), ([0, 31, 59], [31, 59]), ([0, 31, 59], [0, 30, 59])])
 def test_compute_rejects_time_gaps_before_outer_join(tmp_path, grouping, rain, snow):

@@ -1,5 +1,23 @@
 """Decode NetCDF time coverage for validation without loading data fields."""
 
+_CALENDAR_ALIASES = {"gregorian": "standard", "365_day": "noleap", "366_day": "all_leap"}
+
+
+def canonical_calendar(calendar):
+    name = str(calendar or "standard").strip().lower()
+    return _CALENDAR_ALIASES.get(name, name)
+
+
+def time_encoding(units, calendar, dtype, *, decoded):
+    """Only decoded dates can be compared across different units and epochs."""
+    import numpy as np
+
+    calendar = canonical_calendar(calendar)
+    if decoded:
+        return f"{calendar} dates"
+    kind = "numeric" if np.dtype(dtype).kind in "iuf" else "text"
+    return f"{calendar} {kind} offsets ({str(units).strip() or 'no units'})"
+
 
 def time_years(
     nc, *, deep: bool, observed: set[int] | None = None, endpoints: list | None = None
@@ -12,9 +30,15 @@ def time_years(
     if time is None or not getattr(time, "size", 0) or time.ndim > 1:
         return None
     units = str(getattr(time, "units", ""))
-    if "since" not in units.lower().split():
-        return None
     try:
+        if "since" not in units.lower().split():
+            # A raw coordinate can establish relative coverage, but not a year.
+            if endpoints is not None and time.ndim == 1:
+                first = time[0]
+                last = time[-1] if time.size > 1 else first
+                if not (np.ma.is_masked(first) or np.ma.is_masked(last)):
+                    endpoints.extend((first, last))
+            return None
         if deep or time.ndim == 0:
             # Read only the 1-D CF axis, with bounded memory even for sub-hourly files.
             low = high = None
@@ -55,6 +79,20 @@ class ComputeTimeCoverage:
         self.shards = []
         self.fields = set()
         self.unlabelled = set()
+        self.encoding = None
+
+    def check_encoding(self, encoding):
+        """Guard before xarray can align incompatible calendars or raw offsets."""
+        from openbench.data.compute import ComputeIntegrityError
+
+        if encoding is None:
+            return
+        if self.encoding is not None and self.encoding != encoding:
+            raise ComputeIntegrityError(
+                f"compute inputs have incompatible time coordinates: {self.encoding} and {encoding}. "
+                "Use the same calendar and compatible time units before combining files."
+            )
+        self.encoding = encoding
 
     def add(self, fields, timed, index):
         """Keep native spellings. xarray aligns even files that supply only auxiliary fields."""
@@ -67,7 +105,13 @@ class ComputeTimeCoverage:
     def observe(self, dataset):
         """xarray preprocess callback. Keep only coordinate indexes, never model data."""
         timed = {name for name, var in dataset.variables.items() if "time" in var.dims}
-        self.add(dataset.variables, timed, dataset.indexes.get("time"))
+        index = dataset.indexes.get("time")
+        if index is not None:
+            axis = dataset["time"]
+            calendar = getattr(index, "calendar", None) or axis.encoding.get("calendar") or axis.attrs.get("calendar")
+            decoded = axis.dtype.kind == "M" or hasattr(index, "calendar")
+            self.check_encoding(time_encoding(axis.attrs.get("units", ""), calendar, axis.dtype, decoded=decoded))
+        self.add(dataset.variables, timed, index)
         return dataset
 
     def _dates(self, axes, bounds_only):
@@ -107,11 +151,14 @@ class ComputeTimeCoverage:
             if not axes or name in self.unlabelled or len(axes) == len(self.shards):
                 # Static fields broadcast. Unlabelled inputs align by position.
                 continue
-            if baseline is None:
-                baseline = self._dates([index for _, index in self.shards], bounds_only)
+            try:
                 if baseline is None:
-                    return None
-            dates = self._dates(axes, bounds_only)
+                    baseline = self._dates([index for _, index in self.shards], bounds_only)
+                    if baseline is None:
+                        return None
+                dates = self._dates(axes, bounds_only)
+            except (TypeError, ValueError, IndexError, OverflowError) as exc:
+                return f"cannot compare compute time coordinates for {name}: {exc}"
             if dates is not None and not baseline.equals(dates):
                 return f"compute inputs {', '.join(names)} have different time coverage ({name} does not cover all merged dates)"
         return None
