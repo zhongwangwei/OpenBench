@@ -41,6 +41,26 @@ def make_scenarios_comparison_Taylor_Diagram(
 
     fig, ax = plt.subplots(figsize=(option["x_wise"], option["y_wise"]))
 
+    output_file_path = os.path.join(
+        f"{basedir}",
+        "comparisons",
+        "Taylor_Diagram",
+        f"{join_filename_components('Taylor_Diagram', evaluation_item, ref_source)}.{option['saving_format']}",
+    )
+
+    # Apply the same rule to fresh computations and CSV-only redraws.
+    values = np.asarray([STDs, RMSs, cors])
+    valid = np.isfinite(values[:, 1:]).all(axis=0)
+    if not np.isfinite(STDs[0]) or not valid.any():
+        logger.warning("No valid Taylor statistics for %s / %s", evaluation_item, ref_source)
+        ax.set_axis_off()
+        ax.text(0.5, 0.5, "No valid Taylor statistics", ha="center", va="center", transform=ax.transAxes)
+        save_figure(fig, output_file_path, format=option["saving_format"], dpi=option["dpi"], bbox_inches="tight")
+        plt.close(fig)
+        return
+    if not valid.all():
+        sim_sources = [source for source, keep in zip(sim_sources, valid) if keep]
+        STDs, RMSs, cors = values[:, np.r_[True, valid]]
     (STDs, RMSs, cors), sim_sources = limit_diagram_points(
         [STDs, RMSs, cors],
         sim_sources,
@@ -111,12 +131,6 @@ def make_scenarios_comparison_Taylor_Diagram(
         option["title"] = evaluation_item.replace("_", " ")
     # ax.set_title(option['title'], fontsize=option['title_size'], pad=30)
 
-    output_file_path = os.path.join(
-        f"{basedir}",
-        "comparisons",
-        "Taylor_Diagram",
-        f"{join_filename_components('Taylor_Diagram', evaluation_item, ref_source)}.{option['saving_format']}",
-    )
     save_figure(fig, output_file_path, format=f"{option['saving_format']}", dpi=option["dpi"], bbox_inches="tight")
     plt.close(fig)
 

@@ -197,8 +197,8 @@ def test_station_portrait_reads_each_pair_once_for_all_statistics_and_seasons(tm
         opened.append(args[5]["ID"])
         return read(*args, **kwargs)
 
-    def record(jobs):
-        results = run(jobs)
+    def record(jobs, **kwargs):
+        results = run(jobs, **kwargs)
         batches.append(len(results))
         return results
 

@@ -166,3 +166,18 @@ def test_scan_summary_and_folder_counts_switch_languages(qapp):
     assert "Variables not inspected" in summary.text()
     assert preview.text() == "Candidate folders · Station 3"
     dialog.close()
+
+
+def test_automatic_worker_limit_and_standalone_are_localized(qapp):
+    from PySide6.QtWidgets import QSpinBox
+
+    manager = LanguageManager(persist=False)
+    control = QSpinBox()
+    control.setSpecialValueText("Auto")
+    manager.language = CHINESE
+    manager.apply(control)
+    assert control.specialValueText() == "自动"
+    assert translate_text("Standalone HTML", CHINESE) == "单文件 HTML"
+    manager.language = ENGLISH
+    manager.apply(control)
+    assert control.specialValueText() == "Auto"

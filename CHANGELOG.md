@@ -1,5 +1,22 @@
 # Changelog
 
+## [3.2.4] - 2026-12-17
+
+### Fixed
+- Keep numeric variables with units such as days or hours numeric when extracting station data from grids. Rerun affected evaluations with --force. Accept case variants of the same raw time unit.
+- Resolve a relative simulation station list from the case root in check, run, year selection and cache validation. A variable-specific list takes precedence. Ignore stale station lists for grid variables.
+- Keep generated station lists outside simulation inputs even when running openbench init --sim-root . and choose a new directory if the name is taken.
+- Use a consistent set of complete stations within each Taylor and SMPI summary. Mark incomplete rows in station CSVs and handle empty Target and SMPI inputs. Rerun comparisons to update existing summaries.
+- Preserve literal Windows file paths with brackets, prefer temporary files on the same drive for Unicode paths and protect existing files if a lazy NetCDF write fails.
+- Validate GUI project names before writing files or rendering previews. Report unreadable settings during remote scans.
+- Warn about an unset OPENBENCH_REF_ROOT only when a selected reference still needs it after project overrides.
+
+### Performance
+- Limit automatic Streamflow station runs to four workers, with lower limits when available memory is scarce. Respect Linux cgroup memory limits and fall back to serial preprocessing when the worker pool is unavailable. Select Auto in the local GUI to use this policy with existing projects.
+- Stream monthly station inputs through annual files in chunks, bound grid-to-station reads and release Streamflow preprocessing workers before evaluation. Reclaim closed station figures in batches.
+- Keep linked HTML reports by default and reduce duplicate image copies. Set project.standalone_report to true or select Standalone HTML in the GUI to also embed figures in a separate file. Existing standalone files stay unchanged when this option is off.
+- Reuse consolidated station matching within one evaluation when the source, selection and station files remain unchanged. Reduce automatic worker counts for small station sets.
+
 ## [3.2.3] - 2026-12-17
 
 ### Fixed

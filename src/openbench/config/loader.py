@@ -14,7 +14,7 @@ import threading
 from difflib import get_close_matches
 from importlib.resources import files
 from pathlib import Path
-from typing import Any
+from typing import Any, overload
 
 import yaml
 
@@ -98,6 +98,7 @@ _PROJECT_KEYS = {
     "regrid_backend",
     "unified_mask",
     "generate_report",
+    "standalone_report",
     "station_plots",
     "IGBP_groupby",
     "PFT_groupby",
@@ -393,6 +394,14 @@ def _validated_numeric_pair(
     if value[0] < lower or value[1] > upper:
         raise ConfigError(f"project.{field_name} must be within [{lower}, {upper}]")
     return list(value)
+
+
+@overload
+def _validated_optional_bool(raw: Any, path: str, *, default: bool) -> bool: ...
+
+
+@overload
+def _validated_optional_bool(raw: Any, path: str, *, default: None = None) -> bool | None: ...
 
 
 def _validated_optional_bool(raw: Any, path: str, *, default: bool | None = None) -> bool | None:
@@ -972,6 +981,9 @@ def _build_project(raw: dict[str, Any]) -> ProjectConfig:
         or "openbench_conservative",
         unified_mask=_validated_optional_bool(raw.get("unified_mask"), "project.unified_mask", default=True),
         generate_report=_validated_optional_bool(raw.get("generate_report"), "project.generate_report", default=True),
+        standalone_report=_validated_optional_bool(
+            raw.get("standalone_report"), "project.standalone_report", default=False
+        ),
         station_plots=_validated_optional_bool(raw.get("station_plots"), "project.station_plots", default=True),
         # Groupby
         IGBP_groupby=_validated_optional_bool(raw.get("IGBP_groupby"), "project.IGBP_groupby", default=False),

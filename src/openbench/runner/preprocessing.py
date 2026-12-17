@@ -41,6 +41,8 @@ def preprocess_variable(
     that ref_source (tracked separately).
     For per_pair: each sim gets its own ref copy (no cross-contamination).
     """
+    from openbench.data._station_pool import station_preprocessing_pool
+    from openbench.data._system_resources import station_worker_budget
     from openbench.data.processing import DatasetProcessing
 
     # A path in either mapping means the grid-only preparation succeeded.
@@ -161,6 +163,10 @@ def preprocess_variable(
                 task["ref_data_type"] = ref_dtype
                 task["sim_data_type"] = sim_dtype
                 is_stn_path = (ref_dtype == "stn") or (sim_dtype == "stn")
+                # Legacy bindings can omit a filtered table, bypassing the
+                # normal per-station budget in build_bridge_runtime_info.
+                if is_stn_path and var_name.casefold() == "streamflow" and (info.get("num_cores") or 0) <= 0:
+                    info["num_cores"] = station_worker_budget(None, item=var_name)
 
                 # Track whether this ref ever sees stn-involved or grid-only paths
                 # for end-of-loop flat-NC restoration when both kinds coexist.
@@ -192,13 +198,14 @@ def preprocess_variable(
                         station_artifact_snapshot(marker_path.parent, var_name) if station_list is not None else {}
                     )
                     preserve_flat = getattr(processor, "station_extraction_uses_yearly_files", False)
-                    for side, source, backup in (
-                        ("ref", ref_source, _backup_flat_ref),
-                        ("sim", sim_source, _backup_flat_sim),
-                    ):
-                        if not preserve_flat:
-                            backup(source)
-                        processor.prepare_source(side)
+                    with station_preprocessing_pool(var_name, info.get("num_cores", 1)):
+                        for side, source, backup in (
+                            ("ref", ref_source, _backup_flat_ref),
+                            ("sim", sim_source, _backup_flat_sim),
+                        ):
+                            if not preserve_flat:
+                                backup(source)
+                            processor.prepare_source(side)
                     if station_list is not None:
                         ready, reason = station_artifacts_ready(
                             marker_path.parent, var_name, station_list, previous=previous

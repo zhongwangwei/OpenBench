@@ -177,3 +177,56 @@ def test_init_relative_simulation_root_and_sidecar_invalidation(project):
         frame = pd.read_csv(_table(output, root.name))
         assert frame.sim_dir.tolist() == [str(root / "US-AAA.nc")]
         assert frame.use_syear.tolist() == [start]
+
+
+def test_init_station_from_simulation_cwd_uses_private_lists(project, monkeypatch, tmp_path):
+    root, _ = project
+    _write_station_nc(root / "US-AAA.nc")
+    monkeypatch.chdir(root)
+    result = CliRunner().invoke(
+        cli,
+        ["init", "--no-ref-check", "--sim-root", ".", "--sim-model", "CoLM2024"],
+        input="\n\n2000\n2005\n\nyes\n" + _init_options_input(),
+    )
+    assert result.exit_code == 0, (result.output, result.exception)
+    output = next(root.glob("openbench_init_*.yaml"))
+    csv = _table(output, root.name)
+    assert csv.is_relative_to(tmp_path / "home/.openbench/station_lists")
+    assert "outside" in result.output and str(csv) in result.output
+    assert not list(root.rglob("*.csv"))
+    assert pd.read_csv(csv).sim_dir.tolist() == [str(root / "US-AAA.nc")]
+    repeated = _init(".", output)
+    assert repeated.exit_code == 0 and "Reusing station CSV" in repeated.output
+    assert _table(output, root.name) == csv
+
+
+def test_init_station_with_both_destinations_inside_inputs_explains_output_option(project, monkeypatch):
+    root, _ = project
+    _write_station_nc(root / "US-AAA.nc")
+    monkeypatch.chdir(root)
+    monkeypatch.setenv("OPENBENCH_HOME", str(root / "home"))
+    result = _init(".", root / "openbench.yaml")
+    assert result.exit_code == 1
+    assert "--output" in result.output and "--station-output" not in result.output
+    assert not list(root.rglob("*.csv"))
+
+
+@pytest.mark.parametrize("link", [False, True])
+def test_init_numbers_lists_when_name_taken_by_file_or_link(project, link):
+    root, output = project
+    _write_station_nc(root / "US-AAA.nc")
+    output.parent.mkdir()
+    taken = output.with_name(f"{output.stem}_sim_station_lists")
+    if link:
+        try:
+            taken.symlink_to(root, target_is_directory=True)
+        except OSError:
+            pytest.skip("directory symlinks unavailable")
+    else:
+        taken.write_text("user")
+    result = _init(root, output)
+    assert result.exit_code == 0, (result.output, result.exception)
+    csv = _table(output, root.name)
+    assert csv.parent.parent.name == taken.name + "_2"
+    assert taken.is_symlink() if link else taken.read_text() == "user"
+    assert not list(root.rglob("*.csv"))

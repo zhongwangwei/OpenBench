@@ -45,9 +45,7 @@ class BasicComparisonMixin:
         if not os.path.exists(dir_path):
             os.makedirs(dir_path)
 
-        def calculate_basic_parallel(
-            station_list, iik, evaluation_item, ref_source, sim_source, ref_varname, sim_varname
-        ):
+        def calculate_basic_parallel(station_row, evaluation_item, ref_source, sim_source, ref_varname, sim_varname):
             try:
                 s, o = _load_station_pair(
                     self,
@@ -55,7 +53,7 @@ class BasicComparisonMixin:
                     evaluation_item,
                     ref_source,
                     sim_source,
-                    station_list.iloc[iik],
+                    station_row,
                     ref_varname,
                     sim_varname,
                     ref_nml=ref_nml,
@@ -117,10 +115,18 @@ class BasicComparisonMixin:
 
                             sim_varname = sim_nml[f"{evaluation_item}"][f"{sim_source}_varname"]
                             results = self._run_parallel_or_serial(
-                                delayed(calculate_basic_parallel)(
-                                    station_list, iik, evaluation_item, ref_source, sim_source, ref_varname, sim_varname
-                                )
-                                for iik in range(len(station_list["ID"]))
+                                (
+                                    delayed(calculate_basic_parallel)(
+                                        station_row,
+                                        evaluation_item,
+                                        ref_source,
+                                        sim_source,
+                                        ref_varname,
+                                        sim_varname,
+                                    )
+                                    for _, station_row in station_list.iterrows()
+                                ),
+                                item=evaluation_item,
                             )
                             basic_data = pd.concat(
                                 [

@@ -339,14 +339,15 @@ def write_netcdf_atomic(
         # Serialize HDF5 writes across threads (netCDF4/HDF5 is not thread-safe).
         with netcdf_write_path(tmp_path) as safe_path, _NETCDF_WRITE_LOCK:
             if lazy:
+                from dask import config
+
                 # Even a scalar reduction may still read HDF5 source chunks.
-                payload = data.persist(scheduler="threads", num_workers=2) if precompute else data
+                payload = data.persist(scheduler="synchronous") if precompute else data
                 logger.info("Writing lazy xarray data with a single-threaded NetCDF scheduler")
-                # ponytail: serial HDF5 store; use Zarr when parallel output bandwidth becomes the bottleneck.
-                payload.to_netcdf(safe_path, compute=False, **nc_kwargs).compute(
-                    scheduler="threads",
-                    num_workers=1,
-                )
+                # With compute=True xarray closes the store in its finally
+                # block, including when a chunk fails before the final write.
+                with config.set(scheduler="synchronous"):
+                    payload.to_netcdf(safe_path, compute=True, **nc_kwargs)
             else:
                 data.to_netcdf(safe_path, **nc_kwargs)
 

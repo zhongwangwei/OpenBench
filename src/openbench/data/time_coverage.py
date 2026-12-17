@@ -18,7 +18,23 @@ def time_encoding(units, calendar, dtype, *, decoded):
         return f"{calendar} dates"
     # A numeric axis without a CF origin has no dates to interpret in a calendar.
     kind = "numeric" if np.dtype(dtype).kind in "iuf" else f"{calendar} text"
-    return f"{kind} offsets ({str(units).strip() or 'no units'})"
+    # Normalize spelled-out units only. Abbreviations (e.g. m and M)
+    # and custom date formats can be case sensitive.
+    unit = str(units).strip()
+    if unit.lower().removesuffix("s") in {
+        "day",
+        "hour",
+        "minute",
+        "second",
+        "millisecond",
+        "microsecond",
+        "nanosecond",
+        "month",
+        "year",
+        "week",
+    }:
+        unit = unit.lower()
+    return f"{kind} offsets ({unit or 'no units'})"
 
 
 def time_years(

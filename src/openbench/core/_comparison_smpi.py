@@ -8,7 +8,6 @@ import os
 import sys
 
 import numpy as np
-import pandas as pd
 import xarray as xr
 from joblib import delayed
 
@@ -16,6 +15,7 @@ from openbench.core._comparison_helpers import (
     _apply_pairwise_valid_mask,
     _atomic_text_writer,
     _load_station_pair,
+    _station_diagram_frame,
     _station_evaluation_frame,
     _write_csv_atomic,
 )
@@ -27,22 +27,6 @@ from openbench.util.names import select_data_array
 from openbench.util.netcdf import write_netcdf_atomic as _write_netcdf_atomic
 
 from openbench.util._nc_paths import open_nc_dataset
-
-
-def _station_metadata_for_results(station_list: pd.DataFrame, results: pd.DataFrame) -> pd.DataFrame:
-    """Keep station metadata only before appending freshly computed result columns."""
-    metadata_columns = [
-        "ID",
-        "sim_lat",
-        "sim_lon",
-        "ref_lon",
-        "ref_lat",
-        "lon",
-        "lat",
-        "use_syear",
-        "use_eyear",
-    ]
-    return station_list[[column for column in metadata_columns if column in station_list.columns]]
 
 
 def _comparison_callable(name: str):
@@ -200,55 +184,37 @@ class SingleModelPerformanceIndexComparisonMixin:
                                         sim_nml=sim_nml,
                                     )
                                     smpi, lower, upper = calculate_smpi(s, o)
-                                    result = {"SMPI": smpi, "Lower_CI": lower, "Upper_CI": upper}
-                                    if not np.isfinite(list(result.values())).any():
-                                        result.update(
-                                            {
-                                                "status": "unavailable",
-                                                "reason": "computed SMPI metrics are undefined",
-                                            }
-                                        )
-                                    else:
-                                        result.update({"status": "ok", "reason": ""})
-                                    return result
+                                    return {"SMPI": smpi, "Lower_CI": lower, "Upper_CI": upper}
                                 except StationDataUnavailable as exc:
-                                    return {
-                                        "SMPI": np.nan,
-                                        "Lower_CI": np.nan,
-                                        "Upper_CI": np.nan,
-                                        "status": "unavailable",
-                                        "reason": str(exc),
-                                    }
+                                    return {"reason": str(exc)}
 
                             results = self._run_parallel_or_serial(
-                                delayed(_process_station_data_parallel)(
-                                    basedir,
-                                    ref_source,
-                                    sim_source,
-                                    evaluation_item,
-                                    sim_varname,
-                                    ref_varname,
-                                    station_row,
-                                )
-                                for _, station_row in station_list.iterrows()
+                                (
+                                    delayed(_process_station_data_parallel)(
+                                        basedir,
+                                        ref_source,
+                                        sim_source,
+                                        evaluation_item,
+                                        sim_varname,
+                                        ref_varname,
+                                        station_row,
+                                    )
+                                    for _, station_row in station_list.iterrows()
+                                ),
+                                item=evaluation_item,
                             )
-                            result_frame = pd.DataFrame(results)
-                            station_list = pd.concat(
-                                [_station_metadata_for_results(station_list, result_frame), result_frame],
-                                axis=1,
+                            fields = ["SMPI", "Lower_CI", "Upper_CI"]
+                            station_list = _station_diagram_frame(
+                                station_list, results, fields, "SMPI", dtype="float32"
                             )
-                            station_list = Convert_Type.convert_Frame(station_list)
                             output_stn_path = os.path.join(
                                 dir_path, f"SMPI_{evaluation_item}_stn_{ref_source}_{sim_source}.csv"
                             )
                             _write_csv_atomic(station_list, output_stn_path, index=False)
 
-                            smpi_values = np.asarray(station_list["SMPI"], dtype=float)
-                            lower_values = np.asarray(station_list["Lower_CI"], dtype=float)
-                            upper_values = np.asarray(station_list["Upper_CI"], dtype=float)
-                            mean_smpi = float(np.nanmean(smpi_values)) if np.isfinite(smpi_values).any() else np.nan
-                            mean_lower = float(np.nanmean(lower_values)) if np.isfinite(lower_values).any() else np.nan
-                            mean_upper = float(np.nanmean(upper_values)) if np.isfinite(upper_values).any() else np.nan
+                            # Use the same stations for each mean, keeping partial estimates in the CSV.
+                            complete = station_list.loc[station_list["status"] == "ok", fields]
+                            mean_smpi, mean_lower, mean_upper = complete.astype("float64").mean()
                             output_file.write(f"{mean_smpi:.4f}\t{mean_lower:.4f}\t{mean_upper:.4f}\n")
 
                         else:

@@ -26,13 +26,14 @@ import pandas as pd
 import xarray as xr
 from joblib import Parallel, delayed
 
-from openbench.data._system_resources import effective_cpu_count
+from openbench.data._station_match_cache import file_stamp, lookup_match, remember_match
+from openbench.data._system_resources import effective_cpu_count, station_worker_budget
 from openbench.data.station_missing import missing_sentinels as _as_missing_sentinels
 from openbench.data.station_missing import valid_station_mask as _valid_flow_mask
 from openbench.util.exceptions import DataProcessingError
 from openbench.util.filenames import filename_component, station_file_path
 from openbench.util.names import get_xarray_key_case_insensitive
-from openbench.util.netcdf import write_file_atomic
+from openbench.util.netcdf import batch_directory_sync, write_file_atomic
 from openbench.util.netcdf import write_netcdf_atomic
 
 from openbench.util._nc_paths import open_nc_dataset
@@ -410,8 +411,8 @@ def _normalize_lon_to_range(lon: float, min_lon: float, max_lon: float) -> float
 
 def _station_matching_jobs(n_stations: int, requested: int | None = None) -> int:
     """Choose a conservative station-matching worker count."""
-    if requested is not None:
-        return max(1, int(requested))
+    if requested is not None and requested > 0:
+        return int(requested)
     env_value = os.environ.get("OPENBENCH_STATION_MATCHER_JOBS")
     if env_value:
         try:
@@ -420,6 +421,21 @@ def _station_matching_jobs(n_stations: int, requested: int | None = None) -> int
             logging.warning("Ignoring invalid OPENBENCH_STATION_MATCHER_JOBS=%r", env_value)
     cpu_count = effective_cpu_count(os.cpu_count() or 1)
     return max(1, min(n_stations, cpu_count, 4))
+
+
+def _match_station_rows(process, flow_data, workers, **kwargs):
+    """Flush each scratch file, grouping directory syncs within each worker."""
+    count = len(flow_data)
+    batch_size = max(1, min(64, (count + workers - 1) // workers))
+
+    def batch(start):
+        with batch_directory_sync():
+            return [process(i, flow=flow_data[i, :], **kwargs) for i in range(start, min(start + batch_size, count))]
+
+    groups = Parallel(n_jobs=workers, verbose=1, prefer="threads")(
+        delayed(batch)(start) for start in range(0, count, batch_size)
+    )
+    return [row for group in groups for row in group if row is not None]
 
 
 # ---------------------------------------------------------------------------
@@ -496,7 +512,7 @@ def _process_site_cama(
     file_path = station_file_path(scratch_dir, station_id, index=original_idx, duplicate_ids=duplicate_station_ids)
     clean_flow = np.where(valid_mask, np.asarray(flow, dtype=float), np.nan)
     ds_out = xr.Dataset({output_var: (["time"], clean_flow)}, coords={"time": times})
-    write_netcdf_atomic(ds_out, file_path)
+    write_netcdf_atomic(ds_out, file_path, compression=False)
 
     return [output_station_id, cama_lon, cama_lat, use_syear, use_eyear, str(file_path)]
 
@@ -576,7 +592,7 @@ def _process_site_direct(
     else:
         clean_flow = np.where(valid_mask, np.asarray(flow, dtype=float), np.nan)
         ds_out = xr.Dataset({output_var: (["time"], clean_flow)}, coords={"time": times})
-    write_netcdf_atomic(ds_out, file_path)
+    write_netcdf_atomic(ds_out, file_path, compression=False)
 
     return [output_station_id, lon, lat, use_syear, use_eyear, str(file_path)]
 
@@ -586,9 +602,20 @@ def _process_site_direct(
 # ---------------------------------------------------------------------------
 
 
+def _publish_station_match(info, list_path: str, frame: pd.DataFrame) -> None:
+    # The processing phase can replace this list with a filtered version,
+    # especially on case-insensitive filesystems. Rebuild it from the match,
+    # without repeating allocation or extracting station NetCDF files again.
+    info.stn_list = frame.copy()
+    info.ref_fulllist = list_path
+    info.use_syear = int(frame["use_syear"].min())
+    info.use_eyear = int(frame["use_eyear"].max())
+    write_file_atomic(list_path, lambda tmp_path: frame.to_csv(tmp_path, index=False), suffix=".tmp.csv")
+
+
 def run_station_matching(
     info,
-    dataset_path: str,
+    dataset_path: str | Path,
     method: str = "cama_allocation",
     station_id_var: str = "station",
     lon_var: str = "lon",
@@ -640,6 +667,42 @@ def run_station_matching(
 
     info.min_uparea = min_uparea
     info.max_uparea = max_uparea
+
+    list_path = f"{info.casedir}/stn_{ref_name}_{info.sim_source}_list.txt"
+    source_stamp = file_stamp(dataset_path)
+    key = (
+        dataset_path.absolute(),
+        source_stamp,
+        scratch_dir.absolute(),
+        method,
+        station_id_var,
+        lon_var,
+        lat_var,
+        area_var,
+        discharge_var,
+        time_var,
+        station_dim,
+        time_format,
+        varname,
+        varname_falls_back,
+        getattr(info, "ref_varunit", None),
+        info.sim_grid_res,
+        min_uparea,
+        max_uparea,
+        max_hii,
+        MAX_CAMA_ALLOC_ERR,
+        _target_year_window(info),
+        info.min_year,
+        info.min_lon,
+        info.max_lon,
+        info.min_lat,
+        info.max_lat,
+    )
+    matched = lookup_match(list_path, key)
+    if matched is not None:
+        _publish_station_match(info, list_path, matched)
+        logging.info("Reusing station matching for %s (%d stations)", dataset_path.name, len(matched))
+        return
 
     with open_nc_dataset(xr.open_dataset, dataset_path) as ds:
         station_id_key = _require_dataset_field(ds, station_id_var, "station_id_var", dataset_path)
@@ -696,6 +759,10 @@ def run_station_matching(
             validate_storage_unit(unit, getattr(info, "ref_varunit", "") or "m3", dataset_path)
         missing_sentinels = _as_missing_sentinels(discharge_da.attrs, discharge_da.encoding)
         worker_count = _station_matching_jobs(n_stations, n_jobs)
+        if (n_jobs is None or n_jobs <= 0) and str(getattr(info, "item", "")).casefold() == "streamflow":
+            budget = getattr(info, "num_cores", None)
+            automatic = getattr(info, "auto_num_cores", False) or budget is None or budget <= 0
+            worker_count = min(worker_count, station_worker_budget(budget, item="Streamflow" if automatic else ""))
         normalized_station_ids = [_station_id_to_string(station_id) for station_id in station_ids]
         station_id_counts = Counter(normalized_station_ids)
         duplicate_station_ids = {station_id for station_id, count in station_id_counts.items() if count > 1}
@@ -765,29 +832,27 @@ def run_station_matching(
             alloc_errs_subset = alloc_errs[station_indices]
             output_station_ids_subset = [output_station_ids[int(idx)] for idx in station_indices]
 
-            rows = Parallel(n_jobs=worker_count, verbose=1, prefer="threads")(
-                delayed(_process_site_cama)(
-                    idx,
-                    station_ids_subset,
-                    lons_subset,
-                    lats_subset,
-                    areas_subset,
-                    cama_lons_subset,
-                    cama_lats_subset,
-                    alloc_errs_subset,
-                    flow_data[idx, :],
-                    target_times,
-                    info,
-                    scratch_dir,
-                    min_uparea,
-                    max_uparea,
-                    output_station_ids_subset,
-                    station_indices,
-                    duplicate_station_ids,
-                    missing_sentinels,
-                    output_var=output_var,
-                )
-                for idx in range(station_indices.size)
+            rows = _match_station_rows(
+                _process_site_cama,
+                flow_data,
+                worker_count,
+                station_ids=station_ids_subset,
+                lons=lons_subset,
+                lats=lats_subset,
+                areas=areas_subset,
+                cama_lons=cama_lons_subset,
+                cama_lats=cama_lats_subset,
+                alloc_errs=alloc_errs_subset,
+                times=target_times,
+                info=info,
+                scratch_dir=scratch_dir,
+                min_uparea=min_uparea,
+                max_uparea=max_uparea,
+                output_station_ids=output_station_ids_subset,
+                original_indices=station_indices,
+                duplicate_station_ids=duplicate_station_ids,
+                missing_sentinels=missing_sentinels,
+                output_var=output_var,
             )
 
         elif method == "direct":
@@ -823,32 +888,29 @@ def run_station_matching(
             areas_subset = areas[station_indices]
             output_station_ids_subset = [output_station_ids[int(idx)] for idx in station_indices]
 
-            rows = Parallel(n_jobs=worker_count, verbose=1, prefer="threads")(
-                delayed(_process_site_direct)(
-                    idx,
-                    station_ids_subset,
-                    lons_subset,
-                    lats_subset,
-                    areas_subset,
-                    flow_data[idx, :],
-                    target_times,
-                    info,
-                    scratch_dir,
-                    min_uparea,
-                    max_uparea,
-                    output_station_ids_subset,
-                    time_format,
-                    station_indices,
-                    duplicate_station_ids,
-                    missing_sentinels,
-                    output_var=output_var,
-                )
-                for idx in range(station_indices.size)
+            rows = _match_station_rows(
+                _process_site_direct,
+                flow_data,
+                worker_count,
+                station_ids=station_ids_subset,
+                lons=lons_subset,
+                lats=lats_subset,
+                areas=areas_subset,
+                time_format=time_format,
+                times=target_times,
+                info=info,
+                scratch_dir=scratch_dir,
+                min_uparea=min_uparea,
+                max_uparea=max_uparea,
+                output_station_ids=output_station_ids_subset,
+                original_indices=station_indices,
+                duplicate_station_ids=duplicate_station_ids,
+                missing_sentinels=missing_sentinels,
+                output_var=output_var,
             )
         else:
             raise ValueError(f"Unknown station matching method: {method}")
 
-    rows = [r for r in rows if r is not None]
     if not rows:
         raise ValueError(f"No stations passed filters for {dataset_path.name}")
 
@@ -856,11 +918,10 @@ def run_station_matching(
     df["use_syear"] = df["use_syear"].astype(int)
     df["use_eyear"] = df["use_eyear"].astype(int)
 
-    info.use_syear = int(df["use_syear"].min())
-    info.use_eyear = int(df["use_eyear"].max())
-    info.ref_fulllist = f"{info.casedir}/stn_{ref_name}_{info.sim_source}_list.txt"
-    info.stn_list = df.copy()
-    write_file_atomic(info.ref_fulllist, lambda tmp_path: df.to_csv(tmp_path, index=False), suffix=".tmp.csv")
+    _publish_station_match(info, list_path, df)
+
+    if file_stamp(dataset_path) == source_stamp:
+        remember_match(list_path, key, df)
 
     logging.info(
         "Station matching complete: %d stations, %d-%d",

@@ -19,6 +19,8 @@ import pandas as pd
 import xarray as xr
 from joblib import Parallel, delayed
 
+from openbench.data._station_pool import preprocessing_parallel
+
 from openbench.data.compute import ComputeError, MissingComputeVariable, convert_fallback, fallback_inputs
 from openbench.data.station_missing import StationDataUnavailable, mask_station_missing, record_station_skip
 from openbench.util._nc_paths import open_nc_header
@@ -153,7 +155,7 @@ class StationProcessingCoreMixin:
             self._remove_stale_station_temp_files(data_params["datasource"])
             try:
                 datasource = data_params["datasource"]
-                groups = _parallel()(n_jobs=self.num_cores)(
+                groups = preprocessing_parallel(_parallel(), self.num_cores)(
                     _delayed()(worker._station_batch)(datasource) for worker in self._station_workers()
                 )
                 results = [result for group in groups for result in group]

@@ -368,26 +368,25 @@ def _run_model_preflight(cfg):
 
 
 def _simulation_fulllist_errors(cfg):
-    """Validate station simulation list files without requiring registry access."""
-    from openbench.cli.check import _fulllist_path_findings
+    """Validate only lists used by selected station variables."""
+    from openbench.cli.check import _simulation_list_findings
+    from openbench.config.adapter import simulation_file_layout
+    from openbench.data.registry.manager import get_registry
 
     errors = []
     for label, entry in cfg.simulation.items():
-        if entry.fulllist:
-            list_errors, _warnings = _fulllist_path_findings(
-                str(entry.fulllist),
-                f"simulation.{label}.fulllist",
-                entry.root_dir,
-            )
-            errors.extend(list_errors)
-        for var_name, inline in (entry.variables or {}).items():
-            if not isinstance(inline, dict) or not inline.get("fulllist"):
+        if not entry.fulllist and not any(
+            isinstance(v, dict) and v.get("fulllist") for v in (entry.variables or {}).values()
+        ):
+            continue
+        registry = get_registry() if not entry.data_type else None
+        profile = registry.get_model(entry.model) if registry is not None and hasattr(registry, "get_model") else None
+        checked_lists: set[str] = set()
+        for var_name in cfg.evaluation.variables:
+            layout = simulation_file_layout(entry, profile, var_name)
+            if str(layout["data_type"]).lower() != "stn":
                 continue
-            list_errors, _warnings = _fulllist_path_findings(
-                str(inline["fulllist"]),
-                f"simulation.{label}.variables.{var_name}.fulllist",
-                entry.root_dir,
-            )
+            list_errors, _warnings = _simulation_list_findings(label, var_name, layout, checked_lists)
             errors.extend(list_errors)
     return errors
 

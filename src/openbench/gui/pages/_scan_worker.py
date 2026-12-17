@@ -299,7 +299,10 @@ if {remember_root!r} and selected_variants is None:
 
     if not os.path.isdir(_scan_root):
         raise NotADirectoryError(_scan_root)
-    remember_reference_root(_data_root)
+    try:
+        remember_reference_root(_data_root)
+    except OSError as exc:
+        raise SystemExit("Cannot save the remote reference root: %s" % exc) from None
 print(json.dumps({{"groups": payload, "skipped": [dataclasses.asdict(item) for item in skipped], "data_root": _data_root}}, default=_json_default))
 """
     payload = run_remote_python_json(
@@ -509,7 +512,10 @@ datasets = []
 for item in json.loads({json.dumps(payload)!r}):
     item.pop("registry_name", None)
     datasets.append(ScannedDataset(**{{key: value for key, value in item.items() if key in field_names}}))
-remember_reference_root(_data_root)
+try:
+    remember_reference_root(_data_root)
+except OSError as exc:
+    raise SystemExit("Cannot save the remote reference root: %s" % exc) from None
 catalog_path = register_scanned_datasets_batch(datasets)
 print(json.dumps({{"catalog_path": str(catalog_path), "data_root": _data_root}}))
 """

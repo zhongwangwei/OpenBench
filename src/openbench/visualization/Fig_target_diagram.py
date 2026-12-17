@@ -35,22 +35,18 @@ def make_scenarios_comparison_Target_Diagram(
     # where crmsd is the centered/unbiased RMSD (x-axis) and rmsd is the total RMSD.
     # If callers swap these, radial distances are wrong; warn loudly so the bug is
     # caught instead of silently producing incorrect figures.
-    try:
-        _b = np.asarray(bias, dtype=float)
-        _c = np.asarray(crmsd, dtype=float)
-        _r = np.asarray(rmsd, dtype=float)
-        _m = np.isfinite(_b) & np.isfinite(_c) & np.isfinite(_r)
-        if _m.any() and not np.allclose(_r[_m] ** 2, _b[_m] ** 2 + _c[_m] ** 2, rtol=1e-3, atol=1e-6):
-            import logging
-
-            logging.warning(
-                "Target diagram '%s/%s': RMSD^2 != bias^2 + uRMSD^2 — check that the "
-                "crmsd (centered) and rmsd (total) arguments are not swapped.",
-                evaluation_item,
-                ref_source,
-            )
-    except (TypeError, ValueError):
-        pass
+    values = np.asarray([bias, crmsd, rmsd], dtype=float)
+    valid = np.isfinite(values).all(axis=0)
+    if not valid.all():
+        sim_sources = [source for source, keep in zip(sim_sources, valid) if keep]
+    bias, crmsd, rmsd = values[:, valid]
+    if valid.any() and not np.allclose(rmsd**2, bias**2 + crmsd**2, rtol=1e-3, atol=1e-6):
+        logger.warning(
+            "Target diagram '%s/%s': RMSD^2 != bias^2 + uRMSD^2 — check that the "
+            "crmsd (centered) and rmsd (total) arguments are not swapped.",
+            evaluation_item,
+            ref_source,
+        )
 
     import matplotlib
     import matplotlib.pyplot as plt
@@ -73,6 +69,18 @@ def make_scenarios_comparison_Target_Diagram(
     rcParams.update(params)
 
     fig, ax = plt.subplots(figsize=(option["x_wise"], option["y_wise"]))
+
+    output_file_path = os.path.join(
+        f"{basedir}",
+        f"{join_filename_components('Target_Diagram', evaluation_item, ref_source)}.{option['saving_format']}",
+    )
+    if not valid.any():
+        logger.warning("No valid Target statistics for %s / %s", evaluation_item, ref_source)
+        ax.set_axis_off()
+        ax.text(0.5, 0.5, "No valid Target statistics", ha="center", va="center", transform=ax.transAxes)
+        save_figure(fig, output_file_path, format=option["saving_format"], dpi=option["dpi"], bbox_inches="tight")
+        plt.close(fig)
+        return
 
     (bias, crmsd, rmsd), sim_sources = limit_diagram_points(
         [bias, crmsd, rmsd],
@@ -102,10 +110,6 @@ def make_scenarios_comparison_Target_Diagram(
     #    option['title'] = evaluation_item.replace('_', " ")
     # ax.set_title(option['title'], fontsize=option['title_size'], pad=30)
 
-    output_file_path = os.path.join(
-        f"{basedir}",
-        f"{join_filename_components('Target_Diagram', evaluation_item, ref_source)}.{option['saving_format']}",
-    )
     save_figure(fig, output_file_path, format=f"{option['saving_format']}", dpi=option["dpi"], bbox_inches="tight")
     plt.close(fig)
 
@@ -1424,7 +1428,7 @@ def get_target_diagram_axes(x, y, option) -> dict:
     thexoffset = find_exp(maxx)
     if use_sci_notation(maxx):
         ixsoffset = True
-        xsoffset_str = r"$\tx\mathdefault{10^{" + str(thexoffset) + r"}}\mathdefault{}$"
+        xsoffset_str = rf"$\times 10^{{{thexoffset}}}$"
     else:
         ixsoffset = False
         xsoffset_str = "None"
@@ -1432,7 +1436,7 @@ def get_target_diagram_axes(x, y, option) -> dict:
     theyoffset = find_exp(maxy)
     if use_sci_notation(maxy):
         iysoffset = True
-        ysoffset_str = r"$\tx\mathdefault{10^{" + str(theyoffset) + r"}}\mathdefault{}$"
+        ysoffset_str = rf"$\times 10^{{{theyoffset}}}$"
     else:
         iysoffset = False
         ysoffset_str = "None"

@@ -971,3 +971,12 @@ def test_station_plots_defaults_on_and_must_be_boolean():
     assert _build_config(_minimal_raw_config(station_plots=False)).project.station_plots is False
     with pytest.raises(ConfigError, match="project.station_plots must be a boolean"):
         _build_config(_minimal_raw_config(station_plots="no"))
+
+
+def test_standalone_report_is_opt_in_and_boolean():
+    from openbench.config.loader import _build_config
+
+    assert _build_config(_minimal_raw_config()).project.standalone_report is False
+    assert _build_config(_minimal_raw_config(standalone_report=True)).project.standalone_report is True
+    with pytest.raises(ConfigError, match="project.standalone_report must be a boolean"):
+        _build_config(_minimal_raw_config(standalone_report="no"))

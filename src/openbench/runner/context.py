@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from typing import Any
 
 from openbench.config.adapter import BridgeRuntimeInfo
+from openbench.data._system_resources import auto_station_workers, streamflow_worker_limit
+
+logger = logging.getLogger(__name__)
 
 BRIDGE_RUNTIME_FIELDS = {
     "casedir",
@@ -63,6 +67,21 @@ def build_runtime_context(task: dict[str, Any]) -> RuntimeContext:
 def build_bridge_runtime_info(task: dict[str, Any]) -> dict[str, Any]:
     """Build the runner-owned bridge info dict for one task."""
     info = build_runtime_context(task).to_info()
+    # The filtered station table is shared by preprocessing and evaluation.
+    # Apply the cap per task, leaving the next pair's CPU budget intact.
+    if info.get("stn_list") is not None:
+        item = task["var_name"]
+        if info.get("auto_num_cores") or (info.get("num_cores") or 0) <= 0:
+            info["num_cores"] = auto_station_workers(info.get("num_cores"), len(info["stn_list"]), item=item)
+        elif item.casefold() == "streamflow" and not task.get("warned_streamflow_workers"):
+            limit = streamflow_worker_limit()
+            if (info.get("num_cores") or 1) > limit:
+                logger.warning(
+                    "Streamflow will use %d requested workers. To save memory, try --cores %d or automatic sizing.",
+                    info["num_cores"],
+                    limit,
+                )
+                task["warned_streamflow_workers"] = True
     if "metrics" in info:
         from openbench.core.registry import metrics_for_variable
 

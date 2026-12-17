@@ -49,7 +49,7 @@ def test_target_and_mean_agree_with_metrics(tmp_path, monkeypatch):
     monkeypatch.setattr(
         comparison.ComparisonProcessing,
         "_run_parallel_or_serial",
-        lambda self, tasks: [fn(*args, **kw) for fn, args, kw in tasks],
+        lambda self, tasks, **kwargs: [fn(*args, **kw) for fn, args, kw in tasks],
     )
     main = {"general": {"basedir": str(tmp_path), "basename": "", "compare_grid_res": 1, "compare_tim_res": "Day"}}
     handler = comparison.ComparisonProcessing(main, [], ["bias"])

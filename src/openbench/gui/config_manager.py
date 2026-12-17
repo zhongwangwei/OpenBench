@@ -42,15 +42,29 @@ def _read_definition(path: str) -> dict:
     return data
 
 
-def _simulation_general(sim_data: dict, source_name: str) -> dict:
+def _definition_path(path: str, openbench_root: Optional[str]) -> str:
+    """Use the same project-relative legacy path for export and copying."""
+    resolved = to_absolute_path(str(path), openbench_root)
+    if not os.path.exists(resolved):
+        alternate = Path(resolved.replace("nml-Fortran", "nml-yaml"))
+        if alternate.suffix.lower() == ".nml":
+            alternate = alternate.with_suffix(".yaml")
+        if alternate.is_file():
+            return str(alternate)
+    return resolved
+
+
+def _simulation_general(sim_data: dict, source_name: str, openbench_root: Optional[str] = None) -> dict:
     """Use the same source settings for validation and export."""
-    source = sim_data.get("source_configs", {}).get(source_name)
+    source = (sim_data.get("source_configs") or {}).get(source_name)
     general = source.get("general", {}) if isinstance(source, dict) else {}
-    path = sim_data.get("def_nml", {}).get(source_name)
+    path = (sim_data.get("def_nml") or {}).get(source_name)
     if not general and path:
-        general = _read_definition(path).get("general")
+        general = _read_definition(_definition_path(path, openbench_root)).get("general")
         if not general:
             raise ValueError(f"Missing general settings in simulation definition {path}.")
+    if not isinstance(general, dict):
+        raise ValueError(f"Simulation source '{source_name}' is missing configuration")
     return general
 
 
@@ -588,7 +602,7 @@ class ConfigManager:
             "min_lon": lon_range[0] if len(lon_range) > 0 else -180.0,
             "max_lon": lon_range[1] if len(lon_range) > 1 else 180.0,
             "time_alignment": project.get("time_alignment", "intersection"),
-            "num_cores": project.get("num_cores", DEFAULT_NUM_CORES),
+            "num_cores": project.get("num_cores") or 0,
             "strict_reference": bool(project.get("strict_reference", False)),
             "evaluation": True,
             "comparison": bool((config.get("comparison") or {}).get("enabled", False)),
@@ -597,6 +611,7 @@ class ConfigManager:
             "only_drawing": project.get("only_drawing", False),
             "unified_mask": project.get("unified_mask", True),
             "generate_report": project.get("generate_report", True),
+            "standalone_report": project.get("standalone_report", False),
             "station_plots": project.get("station_plots", True),
             "dask": project.get("dask", {}) or {},
             "io": project.get("io", {}) or {},
@@ -835,6 +850,7 @@ class ConfigManager:
             "Climate_zone_groupby": general.get("Climate_zone_groupby", True),
             "unified_mask": general.get("unified_mask", True),
             "generate_report": general.get("generate_report", True),
+            "standalone_report": general.get("standalone_report", False),
             "station_plots": general.get("station_plots", True),
         }
 
@@ -983,7 +999,7 @@ class ConfigManager:
 
         return yaml.dump(sim_data, default_flow_style=False, allow_unicode=True, sort_keys=False, indent=2)
 
-    def validate(self, config: Dict[str, Any]) -> List[str]:
+    def validate(self, config: Dict[str, Any], *, openbench_root: Optional[str] = None) -> List[str]:
         """
         Validate configuration completeness.
 
@@ -1053,7 +1069,7 @@ class ConfigManager:
                     continue
                 seen_sim_sources.add(source_name)
                 try:
-                    source_general = _simulation_general(sim_data, source_name)
+                    source_general = _simulation_general(sim_data, source_name, openbench_root)
                 except ValueError as exc:
                     errors.append(str(exc))
                     continue
@@ -1083,6 +1099,7 @@ class ConfigManager:
         config: Dict[str, Any],
         *,
         case_output_dir: Optional[str] = None,
+        openbench_root: Optional[str] = None,
         path_transform: Optional[Callable[[str], str]] = None,
     ) -> str:
         """Generate unified openbench.yaml content from internal GUI dict.
@@ -1146,13 +1163,18 @@ class ConfigManager:
         if weight is not None and str(weight).lower() != "":
             project["weight"] = "none" if str(weight).lower() == "none" else weight
 
-        num_cores = general.get("num_cores", DEFAULT_NUM_CORES)
+        # Older GUI dictionaries omitted the field and used six workers.
+        # New local projects record Auto as zero, including after a YAML import.
+        streamflow = (config.get("evaluation_items") or {}).get("Streamflow")
+        num_cores = general.get("num_cores", 0 if streamflow else DEFAULT_NUM_CORES)
         if num_cores:
             project["num_cores"] = int(num_cores)
         if not general.get("unified_mask", True):
             project["unified_mask"] = False
         if not general.get("generate_report", True):
             project["generate_report"] = False
+        if general.get("standalone_report", False):
+            project["standalone_report"] = True
         if not general.get("station_plots", True):
             project["station_plots"] = False
         if general.get("only_drawing"):
@@ -1217,7 +1239,7 @@ class ConfigManager:
         sim_entries: Dict[str, Dict[str, Any]] = {}
         for source_name in all_sources:
             src_cfg = sim_source_configs.get(source_name, {})
-            src_general = _simulation_general(sim_data, source_name)
+            src_general = _simulation_general(sim_data, source_name, openbench_root)
 
             model_nml = src_general.get("model_namelist", "") or src_general.get("model", "")
             model = self._detect_model_from_path(model_nml) if model_nml else "unknown"
@@ -1508,6 +1530,8 @@ class ConfigManager:
         """
         if basename is None:
             basename = config.get("general", {}).get("basename", "config")
+        if not is_simple_project_name(basename):
+            raise ValueError("Invalid project name.")
 
         if openbench_root is None:
             openbench_root = get_openbench_root()
@@ -1517,7 +1541,7 @@ class ConfigManager:
         files = {}
 
         config_path = os.path.join(output_dir, "openbench.yaml")
-        config_content = self.generate_config_yaml(config, case_output_dir=output_dir)
+        config_content = self.generate_config_yaml(config, case_output_dir=output_dir, openbench_root=openbench_root)
         with open(config_path, "w", encoding="utf-8") as f:
             f.write(config_content)
         files["config"] = config_path
@@ -1541,6 +1565,8 @@ class ConfigManager:
         if openbench_root is None:
             openbench_root = get_openbench_root()
 
+        if not is_simple_project_name((config.get("general") or {}).get("basename")):
+            raise ValueError("Invalid project name.")
         nml_dir = os.path.join(output_dir, "nml")
         sim_nml_dir = os.path.join(nml_dir, "sim")
         ref_nml_dir = os.path.join(nml_dir, "ref")
@@ -1701,15 +1727,7 @@ class ConfigManager:
             if not nml_path:
                 continue
 
-            # Resolve to absolute path
-            src_path = to_absolute_path(nml_path, openbench_root)
-
-            # Try YAML path if .nml doesn't exist
-            if not os.path.exists(src_path):
-                yaml_path = src_path.replace("nml-Fortran", "nml-yaml").replace(".nml", ".yaml")
-                if os.path.exists(yaml_path):
-                    src_path = yaml_path
-
+            src_path = _definition_path(nml_path, openbench_root)
             if not os.path.exists(src_path):
                 continue
 
@@ -2084,6 +2102,8 @@ class ConfigManager:
             config: Configuration dictionary
             output_dir: Output directory path
         """
+        if not is_simple_project_name((config.get("general") or {}).get("basename")):
+            raise ValueError("Invalid project name.")
         nml_dir = os.path.join(output_dir, "nml")
         if not os.path.exists(nml_dir):
             return

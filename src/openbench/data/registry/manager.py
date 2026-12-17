@@ -20,6 +20,7 @@ from importlib.resources import files
 import logging
 import os
 from pathlib import Path
+import re
 from typing import Any, Optional
 
 import yaml
@@ -181,15 +182,7 @@ def _same_concrete_path(left: Any, right: Any) -> bool:
 
 
 def _expand_env_path(value, context: str = "", *, ref_root: str | None = None) -> Optional[str]:
-    """Expand $VAR / ${VAR} in a path string and warn (once) if unresolved.
-
-    The bundled reference_catalog.yaml uses ${OPENBENCH_REF_ROOT}/... so
-    paths are not hard-coded to a single developer's machine. End users
-    override by setting the env var. If the var is unset the literal
-    placeholder is returned so the resulting "file not found" error at
-    I/O time clearly names the missing variable rather than producing a
-    silently-empty path.
-    """
+    """Expand catalog templates, retaining unresolved variables for validation."""
     if not isinstance(value, str) or "$" not in value:
         return value
     if "OPENBENCH_REF_ROOT" in value and "OPENBENCH_REF_ROOT" not in os.environ:
@@ -198,24 +191,26 @@ def _expand_env_path(value, context: str = "", *, ref_root: str | None = None) -
         if ref_root:
             value = value.replace("${OPENBENCH_REF_ROOT}", ref_root).replace("$OPENBENCH_REF_ROOT", ref_root)
     expanded = os.path.expandvars(value)
-    if "$" in expanded:
-        # Extract the first unresolved var for the warning
-        import re as _re
-
-        match = _re.search(r"\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?", expanded)
-        var_name = match.group(1) if match else "<unknown>"
-        # Dedupe by var name so one missing env var = one warning, not 100+
-        if not _QUIET_UNRESOLVED_ENV and var_name not in _UNRESOLVED_ENV_VARS_WARNED:
-            _UNRESOLVED_ENV_VARS_WARNED.add(var_name)
-            logger.warning(
-                "Reference catalog references env var $%s which is unset. "
-                "Set it (e.g., export %s=/path/to/data) so registry paths "
-                "resolve. First unresolved entry: %s",
-                var_name,
-                var_name,
-                context or value,
-            )
+    warn_unresolved_path(expanded, context, catalog_template=True)
     return expanded
+
+
+def warn_unresolved_path(value: str | None, context: str, *, catalog_template: bool = False) -> None:
+    """Report each missing variable once, after any project-specific root overrides."""
+    if not value or "$" not in value or _QUIET_UNRESOLVED_ENV:
+        return
+    for name in re.findall(r"\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?", value):
+        # Loading a catalog (including in workers) does not imply a dataset is used.
+        if catalog_template and name == "OPENBENCH_REF_ROOT":
+            continue
+        if name not in _UNRESOLVED_ENV_VARS_WARNED:
+            _UNRESOLVED_ENV_VARS_WARNED.add(name)
+            logger.warning(
+                "Reference path %s uses $%s which is unset. Set %s or override the path in the project.",
+                context or value,
+                name,
+                name,
+            )
 
 
 def get_registry() -> "RegistryManager":

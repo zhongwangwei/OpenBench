@@ -24,7 +24,6 @@ from PySide6.QtWidgets import (
 
 from PySide6.QtCore import QThread, Signal
 
-from openbench.config.schema import DEFAULT_NUM_CORES
 from openbench.data._system_resources import effective_cpu_count
 from openbench.gui.pages.base_page import BasePage
 from openbench.gui.widgets.remote_config import RemoteConfigWidget, _InstallProgressDialog
@@ -160,10 +159,13 @@ class PageRuntime(BasePage):
         # Number of CPU cores
         cores_layout = QHBoxLayout()
         self.num_cores_spin = NoScrollSpinBox()
-        self.num_cores_spin.setRange(1, 128)
-        self.num_cores_spin.setValue(min(DEFAULT_NUM_CORES, effective_cpu_count(os.cpu_count() or 1)))
+        self.num_cores_spin.setRange(0, 128)
+        self.num_cores_spin.setSpecialValueText("Auto")
+        self.num_cores_spin.setValue(0)
         self.num_cores_spin.setMinimumWidth(80)
-        self.num_cores_spin.setToolTip("Number of CPU cores to use for parallel processing")
+        self.num_cores_spin.setToolTip(
+            "Auto sizes workers for each task. Streamflow station runs use up to four workers based on available memory."
+        )
         self.num_cores_spin.valueChanged.connect(self._on_config_changed)
         cores_layout.addWidget(self.num_cores_spin)
         self.cpu_available_label = QLabel(f"(Available: {effective_cpu_count(os.cpu_count() or 1)})")
@@ -925,7 +927,7 @@ class PageRuntime(BasePage):
 
             self.num_cores_spin.blockSignals(True)
             try:
-                self.num_cores_spin.setValue(general.get("num_cores", DEFAULT_NUM_CORES))
+                self.num_cores_spin.setValue(general.get("num_cores") or 0)
             finally:
                 self.num_cores_spin.blockSignals(False)
 
@@ -1088,7 +1090,7 @@ class PageRuntime(BasePage):
 
             self.num_cores_spin.blockSignals(True)
             try:
-                self.num_cores_spin.setValue(settings.get("num_cores", DEFAULT_NUM_CORES))
+                self.num_cores_spin.setValue(settings.get("num_cores") or 0)
             finally:
                 self.num_cores_spin.blockSignals(False)
 
@@ -1216,7 +1218,7 @@ class PageRuntime(BasePage):
                 logger.info(f"Removed cached settings: {default_path}")
 
             self.radio_local.setChecked(True)
-            self.num_cores_spin.setValue(min(DEFAULT_NUM_CORES, effective_cpu_count(os.cpu_count() or 1)))
+            self.num_cores_spin.setValue(0)
             self.python_combo.setCurrentIndex(0)
             self.conda_combo.setCurrentIndex(0)
             self.local_openbench_input.clear()

@@ -78,7 +78,7 @@ class ProjectConfig:
     weight: Optional[str] = None  # Spatial weighting: area | mass | none (omitted → adapter substitutes "area")
 
     # --- Runtime ---
-    num_cores: Optional[int] = None  # Parallel cores (None/0 → os.cpu_count())
+    num_cores: Optional[int] = None  # Parallel workers (None/0 selects automatic sizing)
     time_alignment: str = "intersection"  # intersection | per_pair | strict
     # openbench_conservative | cdo_remapcon | xesmf_conservative | basic_interpolation
     regrid_backend: str = "openbench_conservative"
@@ -99,6 +99,7 @@ class ProjectConfig:
     dask: DaskConfig = field(default_factory=DaskConfig)  # Optional dask.distributed runtime options
     io: IOConfig = field(default_factory=IOConfig)  # Optional high-volume IO performance options
     streamflow_max_hii: Optional[float] = None  # Maximum per-station Human Impact Index for Streamflow
+    standalone_report: bool = False  # Also embed figures into a single HTML file
 
 
 @dataclass

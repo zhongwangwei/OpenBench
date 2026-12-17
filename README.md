@@ -100,7 +100,7 @@ source .venv/bin/activate  # Windows: .venv\Scripts\activate
 python -m pip install --upgrade pip
 ```
 
-The current release is **3.2.3**.
+The current release is **3.2.4**.
 
 Install from PyPI:
 
@@ -122,7 +122,7 @@ pip install "colm-openbench[all]"
 Upgrade an existing installation to the latest release:
 
 ```bash
-python -m pip install --upgrade "colm-openbench==3.2.3"
+python -m pip install --upgrade "colm-openbench==3.2.4"
 openbench --version
 openbench smoke-test
 ```
@@ -167,7 +167,7 @@ post-release compatibility patches:
 ```bash
 conda create -n openbench-build --override-channels -c conda-forge python=3.12 conda-build
 conda run -n openbench-build conda build conda/ --python 3.12 --override-channels -c conda-forge --no-anaconda-upload --output-folder ./dist/conda
-conda create -n openbench-conda --override-channels -c ./dist/conda -c conda-forge colm-openbench=3.2.3
+conda create -n openbench-conda --override-channels -c ./dist/conda -c conda-forge colm-openbench=3.2.4
 conda run -n openbench-conda openbench smoke-test
 ```
 
@@ -264,9 +264,17 @@ The first setup reads station coordinates and dates and merges multi-file
 sites when needed. Generated files go beside the YAML in
 **openbench_station_sim_station_lists** for this example. Repeating init
 with the same output and unchanged inputs reuses the generated lists.
+If the YAML is inside a simulation input directory, init stores the lists
+under **~/.openbench/station_lists/** to keep them out of future scans.
 If the directory contains user edits or belongs to another config, init
 chooses a separate numbered directory. To supply your own CSV, start
 **openbench init --manual-station-lists** and give the full path to the file.
+For a relative **fulllist** in a simulation entry or variable override,
+OpenBench resolves the CSV from the simulation **root_dir**. For example,
+with **root_dir: ./Simulation/CaseA** and **fulllist: stations.csv**,
+check and run both read **./Simulation/CaseA/stations.csv**. Relative
+station file paths inside the CSV start from the CSV directory.
+
 If any station cannot be prepared, fix its inputs before retrying. To
 explicitly accept a subset, use **openbench sim scan --allow-partial-stations**
 and pass the resulting CSV through the manual option.
@@ -318,7 +326,7 @@ For older simulation scanners, the GUI lists a bounded set of file names
 and flags incomplete results. Confirm the model and station layout before
 using this preview. No data variables are inspected in this mode.
 
-Results land in `output/<project_name>/`; start with `reports/report.html`.
+Results land in `output/<project_name>/`; start with **reports/evaluation_report.html**.
 
 ## How It Works
 
@@ -343,8 +351,15 @@ config.yaml
    per-station CSV).
 3. **Compare** — when `comparison.enabled`, results across all pairs feed shared
    figures (Taylor, portrait, heat-map, …) and optional statistics.
-4. **Report** — everything is assembled into an HTML report, plus a
-   single-file copy with the figures embedded for sharing.
+4. **Report** — open **reports/evaluation_report.html** and keep the
+   adjacent **figures** directory when sharing it. For a portable copy,
+   set **standalone_report** to **true** in **project** or select
+   **Standalone HTML** in the GUI. Embedding thousands of station plots
+   may add significant time and disk usage. **generate_report: false**
+   disables both HTML files without disabling metrics or comparison plots.
+   An existing standalone file stays unchanged when the option is off.
+   The two published figure folders may share files via hard links.
+   Make a separate copy before editing a report image.
 
 ## Configuration
 
@@ -429,19 +444,41 @@ statistics:
 | `lat_range` / `lon_range` | `[min, max]` | Spatial domain |
 | `streamflow_max_hii` | 0–10 / `null` (default) | Retain Streamflow stations whose human impact index is at or below this value |
 | `grid_res` | float (degrees) | Common grid the data is regridded to |
-| `num_cores` | int / `null` | Parallel workers (`null`/`0` → all CPUs) |
+| `num_cores` | int / `null` | Automatic sizing uses available CPUs and reduces worker counts for small station sets |
 | `time_alignment` | `intersection` (default) / `per_pair` / `strict` | How model & reference time windows are matched |
 | `regrid_backend` | `openbench_conservative` (default) / `cdo_remapcon` / `xesmf_conservative` / `basic_interpolation` | Regridding engine |
 | `unified_mask` | `true` (default) | Cumulative NaN mask across sims for cross-model fairness |
 | `weight` | `area` (default when omitted) / `mass` / `none` | Spatial aggregation weighting |
 | `IGBP_groupby` / `PFT_groupby` / `climate_zone_groupby` | `false` | Per-class aggregation (see below) |
-| `generate_report` | `true` | Emit HTML report |
+| `generate_report` | `true` | Generate an HTML report with links to full-resolution figures |
+| **standalone_report** | **false** | Also save a single HTML file with embedded figures when reports are enabled |
 | `station_plots` | `true` | One time-series figure per station; set `false` for large station sets |
 
 The Streamflow HII limit requires a consolidated station NetCDF with numeric
 `HII` on the station dimension. Stations with missing or invalid HII are
 excluded when the limit is enabled. In the GUI, enable **Streamflow HII
 maximum** under **General Settings → Spatial-Temporal Settings**.
+
+With automatic parallelism, OpenBench allows roughly one worker per
+16 stations, up to the available CPU count. **Streamflow station runs**
+use at most four workers. With less than 8 GiB of available memory the
+limit drops to two, and below 5 GiB it drops to one. On Linux, OpenBench
+also checks the remaining cgroup memory allowance. When system memory is
+unknown, it allows at most two workers. Peak memory still depends on data
+size and layout. In the local GUI select **Auto** under CPU Cores,
+or omit **num_cores** in YAML. A positive **num_cores** or **--cores**
+setting overrides automatic sizing, subject to CPU availability.
+
+Station Taylor diagrams use
+only stations with finite simulation and reference standard deviations,
+correlation and centered RMS difference for all four means. The station
+CSV retains incomplete rows as **partial** or **unavailable**. For a
+simulation named **sim**, the summary gives the diagram distance in
+**sim_RMS** using the shared **Reference_std**. **sim_RMS_mean** is the
+mean station distance and **sim_std_ref** is the reference standard
+deviation averaged over that simulation's complete stations.
+Station SMPI summaries use the same stations for the point estimate
+and both confidence limits. All three values must be finite.
 
 ### Advanced config helpers
 
@@ -1463,7 +1500,7 @@ output/<project_name>/
 ├── statistics/          # statistical analyses (if enabled)
 ├── reports/
 │   ├── evaluation_report.html             # figures linked from reports/figures/
-│   ├── evaluation_report_standalone.html  # figures embedded; share this one file
+│   ├── evaluation_report_standalone.html  # optional single-file copy
 │   └── figures/
 └── .openbench_cache.json # incremental cache index
 ```

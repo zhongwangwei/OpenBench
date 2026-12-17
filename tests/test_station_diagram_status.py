@@ -192,3 +192,133 @@ def test_station_diagram_unknown_missing_file_remains_fatal(tmp_path, monkeypatc
         except FileNotFoundError:
             continue
         raise AssertionError(f"{method_name} hid an unrecorded station file gap")
+
+
+def _run_station_taylor(tmp_path, monkeypatch):
+    processor, comparison_module = _processor(tmp_path)
+    sim_nml, ref_nml = _nmls()
+    monkeypatch.setattr(comparison_module, "make_scenarios_comparison_Taylor_Diagram", lambda *a, **k: None)
+    processor.scenarios_Taylor_Diagram_comparison(str(tmp_path), sim_nml, ref_nml, ["Runoff"], [], [], {})
+    folder = tmp_path / "comparisons" / "Taylor_Diagram"
+    return (
+        pd.read_csv(folder / "taylor_diagram_Runoff_stn_RefA_SimA.csv").set_index("ID"),
+        pd.read_csv(folder / "taylor_diagram__Runoff__RefA.csv").iloc[0],
+    )
+
+
+def test_station_taylor_uses_only_complete_stations_for_all_four_means(tmp_path, monkeypatch):
+    _write_station_inputs(tmp_path)
+    data = tmp_path / "data" / "stn_RefA_SimA"
+    (data / "Runoff_evaluation_status.csv").unlink()
+    times = pd.date_range("2000-01-01", periods=4, freq="MS")
+    xr.Dataset({"runoff_ref": ("time", np.zeros(4))}, coords={"time": times}).to_netcdf(
+        data / "Runoff_ref_B_2000_2000.nc"
+    )
+    xr.Dataset({"runoff_sim": ("time", [0.0, 8.0, 0.0, 8.0])}, coords={"time": times}).to_netcdf(
+        data / "Runoff_sim_B_2000_2000.nc"
+    )
+    rows, summary = _run_station_taylor(tmp_path, monkeypatch)
+    assert rows.loc["A", "status"] == "ok"
+    assert rows.loc["B", "status"] == "partial"
+    assert "correlation" in rows.loc["B", "reason"]
+    assert rows.loc["B", "std_s"] == 4.0
+    assert rows.loc["B", "std_o"] == 0.0
+    np.testing.assert_allclose(
+        summary[["SimA_std", "SimA_std_ref", "SimA_COR", "SimA_RMS_mean", "Reference_std"]].astype(float),
+        [0.5, 0.5, 1.0, 0.0, 0.5],
+        atol=1.0e-6,
+    )
+
+
+def test_station_taylor_has_no_summary_when_every_station_incomplete(tmp_path, monkeypatch):
+    _write_station_inputs(tmp_path)
+    data = tmp_path / "data" / "stn_RefA_SimA"
+    xr.Dataset({"runoff_ref": ("time", [1.0])}, coords={"time": [pd.Timestamp("2000-01-01")]}).to_netcdf(
+        data / "Runoff_ref_A_2000_2000.nc"
+    )
+    rows, summary = _run_station_taylor(tmp_path, monkeypatch)
+    assert rows.loc["A", "status"] == "partial"
+    assert rows.loc["B", "status"] == "unavailable"
+    assert summary.filter(like="SimA_").isna().all()
+    assert pd.isna(summary["Reference_std"])
+
+
+def test_station_taylor_preserves_pair_specific_reference_std(tmp_path, monkeypatch):
+    import openbench.core._comparison_taylor as taylor
+
+    processor, comparison_module = _processor(tmp_path)
+    sim_nml, ref_nml = _nmls()
+    sim_nml["general"]["Runoff_sim_source"].append("SimB")
+    sim_nml["Runoff"].update(SimB_data_type="stn", SimB_varname="runoff_sim")
+    monkeypatch.setattr(comparison_module, "make_scenarios_comparison_Taylor_Diagram", lambda *args: None)
+    monkeypatch.setattr(taylor, "_station_evaluation_frame", lambda *a, **kw: pd.DataFrame({"ID": ["site"]}))
+
+    def pair(handler, basedir, item, ref, sim, *args, **kwargs):
+        data = xr.DataArray([1.0, 3.0, 1.0, 3.0], dims="time")
+        return data, data * (2 if sim == "SimB" else 1)
+
+    monkeypatch.setattr(taylor, "_load_station_pair", pair)
+    processor.scenarios_Taylor_Diagram_comparison(str(tmp_path), sim_nml, ref_nml, ["Runoff"], [], [], {})
+    folder = tmp_path / "comparisons" / "Taylor_Diagram"
+    summary = pd.read_csv(folder / "taylor_diagram__Runoff__RefA.csv").iloc[0]
+    assert summary["Reference_std"] == summary["SimA_std_ref"] == 1.0
+    assert summary["SimB_std_ref"] == 2.0
+    assert summary["SimB_RMS_mean"] == 1.0
+    assert summary["SimB_RMS"] == 0.0  # Diagram geometry still uses the shared reference point.
+
+
+def _run_target_smpi(tmp_path, monkeypatch, station_ids):
+    processor, module = _processor(tmp_path)
+    for name in ("Target_Diagram", "Single_Model_Performance_Index"):
+        monkeypatch.setattr(module, "make_scenarios_comparison_" + name, lambda *args, **kwargs: None)
+    (tmp_path / "metrics").mkdir()
+    pd.DataFrame({"ID": station_ids}).to_csv(tmp_path / "metrics/Runoff_stn_RefA_SimA_evaluations.csv", index=False)
+    return processor
+
+
+def test_empty_station_target_and_smpi_write_headers_and_missing_summary(tmp_path, monkeypatch):
+    processor = _run_target_smpi(tmp_path, monkeypatch, [])
+    for name, stem, summary, columns in (
+        ("Target_Diagram", "target_diagram", "target_diagram__Runoff__RefA", ["bias", "rmse", "CRMSD"]),
+        ("Single_Model_Performance_Index", "SMPI", "SMPI_comparison", ["SMPI", "Lower_CI", "Upper_CI"]),
+    ):
+        getattr(processor, f"scenarios_{name}_comparison")(str(tmp_path), *_nmls(), ["Runoff"], [], [], {})
+        folder = tmp_path / "comparisons" / name
+        frame = pd.read_csv(folder / f"{stem}_Runoff_stn_RefA_SimA.csv")
+        assert frame.empty and set(["ID", "status", "reason", *columns]).issubset(frame)
+        values = pd.read_csv(folder / f"{summary}.csv", sep="\t").iloc[0]
+        assert values.drop(labels=["Item", "Reference", "Simulation"], errors="ignore").isna().all()
+
+
+def test_partial_station_target_and_smpi_keep_values_and_exclude_missing_inputs(tmp_path, monkeypatch):
+    from openbench.core import _comparison_smpi as smpi
+    from openbench.core import _comparison_target as target
+
+    processor = _run_target_smpi(tmp_path, monkeypatch, ["A", "B"])
+
+    def pair(*args, **kwargs):
+        base = xr.DataArray([1.0, 2.0], dims=["time"])
+        return base + (1 if args[5].ID == "A" else 9), base
+
+    monkeypatch.setattr(target, "_load_station_pair", pair)
+    monkeypatch.setattr(smpi, "_load_station_pair", pair)
+    monkeypatch.setattr(processor, "ubRMSE", lambda s, o: 0.0 if s[0] < 5 else np.nan)
+    monkeypatch.setattr(smpi, "bootstrap_means", lambda s, *_: [1.0, 2.0] if s[0] < 5 else [])
+    processor.scenarios_Target_Diagram_comparison(str(tmp_path), *_nmls(), ["Runoff"], [], [], {})
+    processor.scenarios_Single_Model_Performance_Index_comparison(str(tmp_path), *_nmls(), ["Runoff"], [], [], {})
+
+    folder = tmp_path / "comparisons" / "Target_Diagram"
+    details = pd.read_csv(folder / "target_diagram_Runoff_stn_RefA_SimA.csv").set_index("ID")
+    assert details.loc["B", "status"] == "partial"
+    assert "CRMSD" in details.loc["B", "reason"]
+    assert details.loc["B", "bias"] == 9
+    summary = pd.read_csv(folder / "target_diagram__Runoff__RefA.csv", sep="\t").iloc[0]
+    assert summary["SimA_bias"] == 1
+    folder = tmp_path / "comparisons" / "Single_Model_Performance_Index"
+    details = pd.read_csv(folder / "SMPI_Runoff_stn_RefA_SimA.csv").set_index("ID")
+    assert details.loc["B", "status"] == "partial"
+    assert "Lower_CI" in details.loc["B", "reason"]
+    assert details.loc["B", "SMPI"] > details.loc["A", "SMPI"]
+    summary = pd.read_csv(folder / "SMPI_comparison.csv", sep="\t").iloc[0]
+    for name in ("SMPI", "Lower_CI", "Upper_CI"):
+        np.testing.assert_allclose(summary[name], details.loc["A", name], atol=1e-4)

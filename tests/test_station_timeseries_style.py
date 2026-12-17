@@ -162,3 +162,13 @@ def test_station_timeseries_leaves_dense_records_without_gaps_unmarked(monkeypat
 
     assert obs_line.get_marker() in (None, "None", "")
     assert obs_line.get_markevery() is None
+
+
+def test_station_plot_releases_cycles_in_batches(monkeypatch, tmp_path):
+    import gc
+
+    calls = []
+    monkeypatch.setattr(gc, "collect", lambda *args, **kwargs: calls.append(True))
+    for _ in range(16):
+        _drawn_figure(monkeypatch, tmp_path, 12, "MS")
+    assert len(calls) == 2

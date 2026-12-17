@@ -107,6 +107,25 @@ def _station_frames_aligned_by_id(
     return {label: frame.reset_index() for label, frame in aligned.items()}
 
 
+def _station_diagram_frame(stations, results, fields, label, *, dtype="float64"):
+    """Keep station metadata and fresh statistics, even for an empty comparison."""
+    frame = pd.DataFrame(results, columns=[*fields, "reason"], index=stations.index)
+    frame[fields] = frame[fields].astype(dtype)
+    finite = np.isfinite(frame[fields])
+    complete = finite.all(axis=1)
+    frame["status"] = np.where(complete, "ok", np.where(finite.any(axis=1), "partial", "unavailable"))
+    frame["reason"] = frame["reason"].fillna("")
+    for idx in frame.index[~complete & frame["reason"].eq("")]:
+        missing = finite.columns[~finite.loc[idx]].tolist()
+        frame.at[idx, "reason"] = (
+            f"computed {label} metrics are undefined"
+            if len(missing) == len(fields)
+            else f"Undefined {label} statistics: " + ", ".join(missing)
+        )
+    metadata = ["ID", "sim_lat", "sim_lon", "ref_lon", "ref_lat", "lon", "lat", "use_syear", "use_eyear"]
+    return pd.concat([stations.filter(items=metadata), frame[[*fields, "status", "reason"]]], axis=1)
+
+
 def _station_evaluation_frame(basedir, item, ref_source, sim_source, kind="metrics"):
     """Reload full station membership, including recorded evaluation data gaps."""
     root = Path(basedir)

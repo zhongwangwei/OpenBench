@@ -71,6 +71,8 @@ def make_scenarios_comparison_Single_Model_Performance_Index(basedir, evaluation
     # Read file with fallback and auto-detection
     df = _read_comparison_file(data_path)
     df = Convert_Type.convert_Frame(df)
+    df["SMPI"] = pd.to_numeric(df["SMPI"])
+    labels = df["Simulation"].drop_duplicates().tolist()
     n_items = len(evaluation_items)
 
     fig, axs = plt.subplots(
@@ -88,7 +90,8 @@ def make_scenarios_comparison_Single_Model_Performance_Index(basedir, evaluation
     # color_map = plt.cm.get_cmap('tab20')
 
     for i, item in enumerate(evaluation_items):
-        smpi_max = df[(df["Item"] == item)]["SMPI"].max()
+        item_rows = df.loc[(df["Item"] == item) & np.isfinite(df["SMPI"])]
+        smpi_max = item_rows["SMPI"].max()
         max_I2 = math.ceil(max(1, smpi_max))
 
         ref_sources = ref_nml["general"][f"{item}_ref_source"]
@@ -97,20 +100,25 @@ def make_scenarios_comparison_Single_Model_Performance_Index(basedir, evaluation
         ax = axs[i, 0]
 
         for j, ref_source in enumerate(ref_sources):
-            item_data = df[(df["Item"] == item) & (df["Reference"] == ref_source)]
+            item_data = item_rows.loc[item_rows["Reference"] == ref_source]
 
             if item_data.empty:
                 ax.text(
-                    0.5, 0.5, "No Data", ha="center", va="center", transform=ax.transAxes, fontsize=option["fontsize"]
+                    0.4 * j,
+                    1,
+                    f"ref{j + 1}: {ref_source.replace('_', ' ')} (No Data)",
+                    ha="left",
+                    va="center",
+                    transform=ax.transAxes,
+                    fontsize=option["fontsize"],
                 )
                 continue
 
             I2_values = item_data["SMPI"].tolist()
-            labels = item_data["Simulation"].tolist()
 
             # Calculate confidence intervals. Need ≥2 samples for a t-based
             # CI; with a single sim, st.sem/st.t.ppf(., 0) would raise or
-            # produce NaN before reaching the np.isnan(size) fallback below.
+            # produce NaN.
             mean = np.mean(I2_values)
             if len(I2_values) >= 2:
                 sem = st.sem(I2_values)
@@ -118,16 +126,9 @@ def make_scenarios_comparison_Single_Model_Performance_Index(basedir, evaluation
             else:
                 sem = 0.0
                 conf_interval = 0.0
-            sizes = [150 * conf_interval] * len(I2_values)  # Reduced circle size
-
-            # Plot. Pre-initialize k so the later `generate_colors(k+1, j)`
-            # call doesn't raise NameError if the inner loop never executes
-            # (the empty-data path is already short-circuited above, but
-            # belt-and-suspenders is cheap here).
-            k = -1
-            for k, (value, size) in enumerate(zip(I2_values, sizes)):
-                if np.isnan(size):
-                    size = 2
+            size = max(20, 150 * conf_interval)
+            for model, value in zip(item_data["Simulation"], I2_values):
+                k = labels.index(model)
                 MCOLORS = generate_colors(k, j)
                 ax.scatter(
                     value,
@@ -160,7 +161,7 @@ def make_scenarios_comparison_Single_Model_Performance_Index(basedir, evaluation
             #         rotation=45
             #     )
 
-            MCOLORS = generate_colors(k + 1, j)
+            MCOLORS = generate_colors(len(labels), j)
             ax.scatter(mean, 0, color=MCOLORS["selected_color"]["Color"], s=50, marker="s", alpha=0.6)
             ax.scatter(mean, 0, color="white", s=2, marker="s", alpha=0.6)
             # ax.annotate(
@@ -210,7 +211,7 @@ def make_scenarios_comparison_Single_Model_Performance_Index(basedir, evaluation
         )
 
         if i == (len(evaluation_items) - 1):
-            for k, value in enumerate(I2_values):
+            for k, label in enumerate(labels):
                 legend_elements = []
                 for j, ref_source in enumerate(ref_sources):
                     MCOLORS = generate_colors(k, j)
@@ -256,7 +257,7 @@ def make_scenarios_comparison_Single_Model_Performance_Index(basedir, evaluation
                 fig.text(
                     0.701,
                     -0.06 - k * 0.07,
-                    f"sim{str(k + 1)}: {labels[k]}",
+                    f"sim{str(k + 1)}: {label}",
                     va="center",
                     ha="left",
                     fontsize=option["fontsize"],
@@ -264,7 +265,7 @@ def make_scenarios_comparison_Single_Model_Performance_Index(basedir, evaluation
 
             legend_elements = []
             for j, ref_source in enumerate(ref_sources):
-                MCOLORS = generate_colors(k + 1, j)
+                MCOLORS = generate_colors(len(labels), j)
                 # legend_elements.append(Patch(facecolor=MCOLORS["selected_color"]["Color"],
                 #                     linewidth=1.5, edgecolor='black', label=''))
                 legend_elements.append(
@@ -282,7 +283,7 @@ def make_scenarios_comparison_Single_Model_Performance_Index(basedir, evaluation
                 )
             fig.legend(
                 handles=legend_elements,
-                bbox_to_anchor=(0.125 + k * 0.07 + 0.07, 0.045),
+                bbox_to_anchor=(0.125 + len(labels) * 0.07, 0.045),
                 frameon=False,
                 title="mean",
                 fontsize=option["fontsize"],

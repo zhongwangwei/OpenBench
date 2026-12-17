@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+from functools import partial
 import glob
 import logging
 import os
 import sys
-from typing import List
+from typing import Callable, List
 
 import xarray as xr
 
@@ -66,6 +67,7 @@ class SelectionMixin:
         *,
         load: bool = True,
         return_source: bool = False,
+        force_chunking: bool = False,
     ) -> xr.Dataset:
         if not load and not return_source:
             raise ValueError("select_var(load=False) requires return_source=True so the caller can close the dataset")
@@ -104,18 +106,21 @@ class SelectionMixin:
                     item = getattr(self, "item", datasource)
                     raise ComputeIntegrityError(f"{item} ({syear}–{eyear}): {issue}")
             else:
+                # A small compressed file can still decode to a large grid.
+                # For lazy multi-file years, chunk before filters or casts run.
+                opener: Callable
+                if load:
+                    opener = partial(open_nc_dataset, _xr().open_dataset)
+                elif force_chunking and open_dataset_chunked is xr.open_dataset:
+                    opener = partial(open_nc_dataset, _xr().open_dataset, chunks="auto")
+                elif force_chunking:
+                    opener = partial(open_dataset_chunked, size_threshold=0)
+                else:
+                    opener = open_dataset_chunked
                 try:
-                    src_ds = (
-                        open_nc_dataset(_xr().open_dataset, VarFile, decode_timedelta=False)
-                        if load
-                        else open_dataset_chunked(VarFile, decode_timedelta=False)
-                    )
+                    src_ds = opener(VarFile, decode_timedelta=False)
                 except (ValueError, OSError):
-                    src_ds = (
-                        open_nc_dataset(_xr().open_dataset, VarFile, decode_times=False, decode_timedelta=False)
-                        if load
-                        else open_dataset_chunked(VarFile, decode_times=False, decode_timedelta=False)
-                    )
+                    src_ds = opener(VarFile, decode_times=False, decode_timedelta=False)
                     src_ds = decode_nonstandard_time(src_ds, source_path=str(VarFile))
             ds = src_ds
         except Exception as e:

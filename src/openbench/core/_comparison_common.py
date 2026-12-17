@@ -9,6 +9,7 @@ import sys
 import xarray as xr
 from joblib import Parallel
 
+from openbench.data._system_resources import auto_station_workers
 from openbench.util.netcdf import write_netcdf_atomic as _write_netcdf_atomic
 
 
@@ -21,7 +22,7 @@ def _comparison_attr(name: str, fallback=None):
 
 
 class CommonComparisonMixin:
-    def _run_parallel_or_serial(self, jobs_iter):
+    def _run_parallel_or_serial(self, jobs_iter, *, item=""):
         """Execute joblib `delayed(...)` jobs in parallel or eagerly serial.
 
         Falls back to a plain list comprehension when ``self.num_cores == 1``.
@@ -36,6 +37,8 @@ class CommonComparisonMixin:
         """
         n_jobs = getattr(self, "num_cores", -1)
         jobs = list(jobs_iter)
+        if n_jobs is None or n_jobs <= 0 or getattr(self, "auto_num_cores", False):
+            n_jobs = auto_station_workers(n_jobs, len(jobs), item=item)
         if n_jobs == 1:
             return [func(*args, **kwargs) for func, args, kwargs in jobs]
         return _comparison_attr("Parallel", Parallel)(n_jobs=n_jobs)(jobs)

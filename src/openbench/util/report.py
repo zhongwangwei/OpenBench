@@ -25,6 +25,7 @@ import xarray as xr
 from jinja2 import Environment, select_autoescape
 
 from openbench.core.registry import IMPLEMENTED_METRIC_NAMES, IMPLEMENTED_SCORE_NAMES
+from openbench.util.file_clone import try_clonefile, try_reflink
 from openbench.util.filenames import filename_component, join_filename_components
 
 from openbench.util._nc_paths import open_nc_dataset
@@ -66,6 +67,30 @@ _STANDALONE_SIZE_WARNING_BYTES = 50 * 1024 * 1024
 def _is_report_figure(path: str) -> bool:
     """Accept real figure files, not hidden filesystem metadata sidecars."""
     return not os.path.basename(path).startswith(".") and path.lower().endswith(_REPORT_FIGURE_SUFFIXES)
+
+
+def _try_clone_figure(source, target) -> bool:
+    """Clone into an empty destination, keeping the original independent."""
+    if os.path.islink(source):
+        return False
+    try:
+        return try_clonefile(source, target) or try_reflink(source, target)
+    except OSError:
+        # A failed Linux FICLONE can leave an empty destination.
+        if os.path.isfile(target) and not os.path.islink(target):
+            os.remove(target)
+        return False
+
+
+def _mirror_figure(source, target):
+    # Only the two disposable published views may share an inode. Never link
+    # a report directly to the original plot in data, metrics or scores.
+    if not _try_clone_figure(source, target):
+        try:
+            os.link(source, target)
+        except OSError:
+            shutil.copy2(source, target)
+    return target
 
 
 def _remove_report_tree(path: str) -> None:
@@ -199,7 +224,7 @@ class ReportGenerator:
 
     def generate_report(self, report_name: str = "evaluation_report") -> Dict[str, str]:
         """
-        Generate the HTML report and its self-contained single-file copy
+        Generate a linked HTML report and optionally a self-contained copy.
 
         Args:
             report_name: Base name for the report files
@@ -221,15 +246,16 @@ class ReportGenerator:
         # Generate HTML report
         html_path = self._generate_html_report(report_data, report_name)
 
-        # Generate the shareable single-file report (after figures are copied)
-        standalone_path = self._generate_standalone_html_report(html_path, report_name)
+        paths = {"html": html_path}
+        if self.config.get("general", {}).get("standalone_report", False):
+            paths["standalone_html"] = self._generate_standalone_html_report(html_path, report_name)
+        else:
+            previous = os.path.join(self.report_dir, f"{report_name}_standalone.html")
+            if os.path.isfile(previous):
+                logger.warning("Existing standalone report was not updated. Open %s for the current run.", html_path)
         _remove_appledouble_files(self.report_dir)
-
         logger.info("Report generation completed successfully")
-        logger.info(f"HTML report: {html_path}")
-        logger.info(f"Standalone HTML report: {standalone_path}")
-
-        return {"html": html_path, "standalone_html": standalone_path}
+        return paths
 
     def _collect_report_data(self) -> Dict[str, Any]:
         """Collect all data needed for the report"""
@@ -1556,60 +1582,24 @@ class ReportGenerator:
             _remove_report_tree(figures_dir)
         os.makedirs(figures_dir, exist_ok=True)
 
-        # Track copied files for debugging
         copied_count = 0
-
-        # Copy metrics figures (including groupby subdirectories)
-        if os.path.exists(self.metrics_dir):
-            for root, dirs, files in os.walk(self.metrics_dir):
-                for file in files:
-                    if _is_report_figure(file):
-                        src_file = os.path.join(root, file)
-                        rel_path = os.path.relpath(src_file, self.metrics_dir).replace(os.sep, "/")
-                        dst_file = os.path.join(figures_dir, "metrics", rel_path)
-                        os.makedirs(os.path.dirname(dst_file), exist_ok=True)
-                        shutil.copyfile(src_file, dst_file)
-                        copied_count += 1
-                        logger.debug(f"Copied metrics figure: {rel_path}")
-
-        # Copy scores figures (including groupby subdirectories)
-        if os.path.exists(self.scores_dir):
-            for root, dirs, files in os.walk(self.scores_dir):
-                for file in files:
-                    if _is_report_figure(file):
-                        src_file = os.path.join(root, file)
-                        rel_path = os.path.relpath(src_file, self.scores_dir).replace(os.sep, "/")
-                        dst_file = os.path.join(figures_dir, "scores", rel_path)
-                        os.makedirs(os.path.dirname(dst_file), exist_ok=True)
-                        shutil.copyfile(src_file, dst_file)
-                        copied_count += 1
-                        logger.debug(f"Copied scores figure: {rel_path}")
-
-        # Copy comparison figures
-        if os.path.exists(self.comparisons_dir):
-            for root, dirs, files in os.walk(self.comparisons_dir):
-                for file in files:
-                    if _is_report_figure(file):
-                        src_file = os.path.join(root, file)
-                        rel_path = os.path.relpath(src_file, self.comparisons_dir).replace(os.sep, "/")
-                        dst_file = os.path.join(figures_dir, "comparisons", rel_path)
-                        os.makedirs(os.path.dirname(dst_file), exist_ok=True)
-                        shutil.copyfile(src_file, dst_file)
-                        copied_count += 1
-                        logger.debug(f"Copied comparison figure: {rel_path}")
-
-        # Copy station/data figures
-        if os.path.exists(self.data_dir):
-            for root, dirs, files in os.walk(self.data_dir):
-                for file in files:
-                    if _is_report_figure(file):
-                        src_file = os.path.join(root, file)
-                        rel_path = os.path.relpath(src_file, self.data_dir).replace(os.sep, "/")
-                        dst_file = os.path.join(figures_dir, "data", rel_path)
-                        os.makedirs(os.path.dirname(dst_file), exist_ok=True)
-                        shutil.copyfile(src_file, dst_file)
-                        copied_count += 1
-                        logger.debug(f"Copied data figure: {rel_path}")
+        for section, directory in (
+            ("metrics", self.metrics_dir),
+            ("scores", self.scores_dir),
+            ("comparisons", self.comparisons_dir),
+            ("data", self.data_dir),
+        ):
+            for root, _, files in os.walk(directory):
+                for name in files:
+                    if not _is_report_figure(name):
+                        continue
+                    source = os.path.join(root, name)
+                    relative = os.path.relpath(source, directory)
+                    target = os.path.join(figures_dir, section, relative)
+                    os.makedirs(os.path.dirname(target), exist_ok=True)
+                    if not _try_clone_figure(source, target):
+                        shutil.copyfile(source, target)
+                    copied_count += 1
 
         logger.info(f"Copied {copied_count} figures to report directory")
         _remove_appledouble_files(figures_dir)
@@ -1617,7 +1607,7 @@ class ReportGenerator:
         output_figures_dir = os.path.join(self.output_dir, "figures")
         if os.path.exists(output_figures_dir):
             _remove_report_tree(output_figures_dir)
-        shutil.copytree(figures_dir, output_figures_dir)
+        shutil.copytree(figures_dir, output_figures_dir, copy_function=_mirror_figure)
         logger.info(f"Published {copied_count} figures to output figures directory")
 
     def _verify_figure_paths(self, report_data: Dict[str, Any]):

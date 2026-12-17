@@ -114,7 +114,7 @@ def test_basic_station_pair_keeps_missing_rows(tmp_path, monkeypatch, ref_type, 
         compare_tim_res="Day",
         main_nml={"general": {}},
         stat_mean=lambda data: data.mean("time"),
-        _run_parallel_or_serial=lambda tasks: [fn(*args, **kwargs) for fn, args, kwargs in tasks],
+        _run_parallel_or_serial=lambda tasks, **kwargs: [fn(*args, **kwargs) for fn, args, kwargs in tasks],
     )
     monkeypatch.setattr(comparison, "make_stn_plot_index", lambda *args: None)
     sim = {"general": {"Runoff_sim_source": "Sim"}, "Runoff": {"Sim_data_type": sim_type, "Sim_varname": "flow"}}
@@ -238,7 +238,7 @@ def test_basic_partial_statistic_keeps_valid_role_and_redraws_na(tmp_path, monke
     handler = SimpleNamespace(
         main_nml={"general": {}},
         stat_mean=lambda data: data,
-        _run_parallel_or_serial=lambda tasks: [fn(*args, **kw) for fn, args, kw in tasks],
+        _run_parallel_or_serial=lambda tasks, **kwargs: [fn(*args, **kw) for fn, args, kw in tasks],
     )
     sim = {"general": {"Runoff_sim_source": "Sim"}, "Runoff": {"Sim_data_type": "stn", "Sim_varname": "flow"}}
     ref = {"general": {"Runoff_ref_source": "Ref"}, "Runoff": {"Ref_data_type": "stn", "Ref_varname": "flow"}}
@@ -252,3 +252,40 @@ def test_basic_partial_statistic_keeps_valid_role_and_redraws_na(tmp_path, monke
     assert result.status_sim_value.tolist() == ["ok"]
     _require_station_csv_values(str(path), "ref_value")
     _require_station_csv_values(str(path), "sim_value")
+
+
+def test_basic_jobs_send_only_the_current_station(tmp_path, monkeypatch):
+    from openbench.core import _comparison_basic as basic
+
+    rows = pd.DataFrame({"ID": ["A", "B"]})
+    monkeypatch.setattr(basic, "_station_evaluation_frame", lambda *args: rows)
+    monkeypatch.setattr(basic, "_load_station_pair", lambda *args, **kw: (1.0, 2.0))
+    monkeypatch.setattr(basic, "_comparison_callable", lambda name: lambda *args: None)
+    seen = []
+
+    def dispatch(tasks, **options):
+        result = []
+        for fn, args, kwargs in tasks:
+            assert not any(isinstance(value, pd.DataFrame) for value in args)
+            seen.extend(value.ID for value in args if isinstance(value, pd.Series))
+            result.append(fn(*args, **kwargs))
+        return result
+
+    handler = SimpleNamespace(main_nml={"general": {}}, stat_mean=float, _run_parallel_or_serial=dispatch)
+    sim = {"general": {"Runoff_sim_source": "Sim"}, "Runoff": {"Sim_data_type": "stn", "Sim_varname": "flow"}}
+    ref = {"general": {"Runoff_ref_source": "Ref"}, "Runoff": {"Ref_data_type": "stn", "Ref_varname": "flow"}}
+    basic.BasicComparisonMixin.scenarios_Basic_comparison(
+        handler, str(tmp_path), sim, ref, ["Runoff"], [], [], {"key": "Mean"}
+    )
+    assert seen == ["A", "B"]
+
+
+@pytest.mark.parametrize("cores", [None, -1, 0])
+def test_legacy_comparison_worker_sentinels_use_auto_budget(monkeypatch, cores):
+    from openbench.core import _comparison_common as common
+
+    handler = common.CommonComparisonMixin()
+    handler.num_cores = cores
+    monkeypatch.setattr(common, "auto_station_workers", lambda budget, count, *, item: 1)
+    monkeypatch.setattr(common, "_comparison_attr", lambda *args: pytest.fail("unexpected second pool"))
+    assert handler._run_parallel_or_serial([(float, (3,), {})], item="Streamflow") == [3.0]

@@ -8,6 +8,8 @@ import shutil
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
+from openbench.util.file_clone import try_clonefile, try_reflink
+
 logger = logging.getLogger(__name__)
 
 
@@ -89,48 +91,6 @@ def remove_partial_pair_ref(path: str) -> None:
             os.remove(path)
     except OSError:
         logger.debug("Could not remove partial per-pair ref path: %s", path)
-
-
-def try_clonefile(src: str, dst: str) -> bool:
-    """Try macOS/APFS clonefile copy-on-write."""
-    import ctypes
-    import ctypes.util
-
-    libc_path = ctypes.util.find_library("c")
-    if not libc_path:
-        return False
-    libc = ctypes.CDLL(libc_path, use_errno=True)
-    clonefile = getattr(libc, "clonefile", None)
-    if clonefile is None:
-        return False
-    clonefile.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint32]
-    clonefile.restype = ctypes.c_int
-    result = clonefile(os.fsencode(src), os.fsencode(dst), 0)
-    if result == 0:
-        return True
-    errno_value = ctypes.get_errno()
-    if errno_value:
-        raise OSError(errno_value, os.strerror(errno_value), dst)
-    return False
-
-
-def try_reflink(src: str, dst: str) -> bool:
-    """Try Linux FICLONE reflink copy-on-write."""
-    if os.name != "posix":
-        return False
-    try:
-        import fcntl
-    except ImportError:  # pragma: no cover
-        return False
-
-    ficlone = 0x40049409
-    with open(src, "rb") as src_fh, open(dst, "wb") as dst_fh:
-        try:
-            fcntl.ioctl(dst_fh.fileno(), ficlone, src_fh.fileno())
-        except OSError:
-            raise
-    shutil.copystat(src, dst, follow_symlinks=True)
-    return True
 
 
 def try_hardlink(src: str, dst: str) -> bool:

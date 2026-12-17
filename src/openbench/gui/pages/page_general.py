@@ -23,7 +23,7 @@ from openbench.remote.ssh import expand_remote_home
 from openbench.gui.widgets._ssh_worker import execute_responsive
 from openbench.gui.widgets.no_scroll_widgets import NoScrollSpinBox, NoScrollDoubleSpinBox, NoScrollComboBox
 
-from openbench.config.schema import DEFAULT_NUM_CORES, is_simple_project_name
+from openbench.config.schema import is_simple_project_name
 from openbench.gui.pages.base_page import BasePage
 from openbench.gui.path_utils import browse_directory, get_remote_ssh_manager, is_windows_absolute_path
 from openbench.gui.widgets import PathSelector
@@ -221,6 +221,14 @@ class PageGeneral(BasePage):
         self.cb_station_plots.stateChanged.connect(self._on_toggle_changed)
         toggle_layout.addWidget(self.cb_station_plots, 2, 1)
 
+        self.cb_standalone_report = QCheckBox("Standalone HTML")
+        self.cb_standalone_report.setToolTip(
+            "Also embed all figures in one shareable HTML file. Large station sets may take longer."
+        )
+        self.cb_standalone_report.stateChanged.connect(self._on_toggle_changed)
+        self.cb_report.toggled.connect(self.cb_standalone_report.setEnabled)
+        toggle_layout.addWidget(self.cb_standalone_report, 2, 2)
+
         self.content_layout.addWidget(toggle_group)
 
         groupby_group = QGroupBox("Groupby Options")
@@ -336,8 +344,8 @@ class PageGeneral(BasePage):
         # Note: Runtime Environment is now on a separate page (PageRuntime)
         # num_cores_spin kept for config compatibility
         self.num_cores_spin = NoScrollSpinBox()
-        self.num_cores_spin.setRange(1, 128)
-        self.num_cores_spin.setValue(DEFAULT_NUM_CORES)
+        self.num_cores_spin.setRange(0, 128)
+        self.num_cores_spin.setValue(0)
         self.num_cores_spin.hide()  # Hidden, but kept for config compatibility
 
     def _on_toggle_changed(self, state):
@@ -425,6 +433,7 @@ class PageGeneral(BasePage):
         Directory creation happens only when Confirm button is clicked.
         """
         self._confirmed_project = None
+        self.controller.confirmed_output_dir = None
         self._save_to_config_no_sync()
 
     def _on_basedir_changed(self, path):
@@ -434,6 +443,7 @@ class PageGeneral(BasePage):
         Directory creation happens only when Confirm button is clicked.
         """
         self._confirmed_project = None
+        self.controller.confirmed_output_dir = None
         self._save_to_config_no_sync()
 
     def _on_confirm_project(self):
@@ -473,6 +483,7 @@ class PageGeneral(BasePage):
         if is_remote:
             # Create directories on remote server
             if self._create_remote_project_folder(output_dir):
+                self.controller.confirmed_output_dir = output_dir
                 self._confirmed_project = (basedir, basename)
         else:
             # Create the output directory and nml subdirectories locally
@@ -481,7 +492,8 @@ class PageGeneral(BasePage):
                 os.makedirs(os.path.join(output_dir, "nml", "sim"), exist_ok=True)
                 os.makedirs(os.path.join(output_dir, "nml", "ref"), exist_ok=True)
 
-                # Trigger namelist sync
+                # Trigger namelist sync only for the confirmed destination.
+                self.controller.confirmed_output_dir = output_dir
                 self.controller.sync_namelists()
                 self._confirmed_project = (basedir, basename)
 
@@ -552,6 +564,7 @@ class PageGeneral(BasePage):
             self.cb_statistics,
             self.cb_debug,
             self.cb_report,
+            self.cb_standalone_report,
             self.cb_only_drawing,
             self.cb_unified_mask,
             self.cb_station_plots,
@@ -647,6 +660,8 @@ class PageGeneral(BasePage):
             self.cb_statistics.setChecked(general.get("statistics", False))
             self.cb_debug.setChecked(general.get("debug_mode", False))
             self.cb_report.setChecked(general.get("generate_report", True))
+            self.cb_standalone_report.setChecked(general.get("standalone_report", False))
+            self.cb_standalone_report.setEnabled(self.cb_report.isChecked())
             self.cb_only_drawing.setChecked(general.get("only_drawing", False))
 
             self.cb_igbp.setChecked(general.get("IGBP_groupby", True))
@@ -655,7 +670,7 @@ class PageGeneral(BasePage):
             self.cb_unified_mask.setChecked(general.get("unified_mask", True))
             self.cb_station_plots.setChecked(general.get("station_plots", True))
 
-            self.num_cores_spin.setValue(general.get("num_cores", DEFAULT_NUM_CORES))
+            self.num_cores_spin.setValue(general.get("num_cores") or 0)
             self._load_performance_settings(general)
 
             weight = general.get("weight", "none")
@@ -817,13 +832,14 @@ class PageGeneral(BasePage):
             "statistics": self.cb_statistics.isChecked(),
             "debug_mode": self.cb_debug.isChecked(),
             "generate_report": self.cb_report.isChecked(),
+            "standalone_report": self.cb_standalone_report.isChecked(),
             "only_drawing": self.cb_only_drawing.isChecked(),
             "IGBP_groupby": self.cb_igbp.isChecked(),
             "PFT_groupby": self.cb_pft.isChecked(),
             "Climate_zone_groupby": self.cb_climate.isChecked(),
             "unified_mask": self.cb_unified_mask.isChecked(),
             "station_plots": self.cb_station_plots.isChecked(),
-            "num_cores": self.num_cores_spin.value(),
+            "num_cores": existing_general.get("num_cores", self.num_cores_spin.value()),
             "weight": self.weight_combo.currentText().lower(),
             # Preserve runtime settings from PageRuntime
             "execution_mode": existing_general.get("execution_mode", "local"),

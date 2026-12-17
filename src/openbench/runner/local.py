@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from openbench.config.schema import OpenBenchConfig
+from openbench.data._station_match_cache import station_match_session
 from openbench.runner import cache_state as _runner_cache_state
 from openbench.runner import config_preflight as _runner_config_preflight
 from openbench.runner import context as _runner_context
@@ -377,8 +378,8 @@ def run_evaluation(
             download_configured_references(cfg)
     io_env_defaults = _local_attr("_io_env_defaults")(_local_attr("_project_io_config")(cfg))
     dask_config = _local_attr("_project_dask_config")(cfg)
-    station_heavy = _local_attr("_config_uses_station_data")(cfg)
-    with _local_attr("_temporary_env_defaults")(io_env_defaults):
+    with station_match_session(), _local_attr("_temporary_env_defaults")(io_env_defaults):
+        station_heavy = _local_attr("_config_uses_station_data")(cfg)
         dask_handle = _local_attr("_start_optional_dask_client")(
             _local_attr("_project_num_cores")(cfg),
             only_drawing=bool(getattr(project, "only_drawing", False)),

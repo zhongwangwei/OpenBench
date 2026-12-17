@@ -9,6 +9,7 @@ from pathlib import Path
 from PySide6.QtCore import QEvent, QObject, Qt, Signal
 from PySide6.QtWidgets import (
     QAbstractButton,
+    QAbstractSpinBox,
     QApplication,
     QComboBox,
     QGroupBox,
@@ -164,6 +165,14 @@ ZH_CN = {
     "Only Drawing": "仅绘图",
     "Unified Mask": "统一掩膜",
     "Station Plots": "逐站点时序图",
+    "Standalone HTML": "单文件 HTML",
+    "Auto": "自动",
+    "Also embed all figures in one shareable HTML file. Large station sets may take longer.": (
+        "另生成一个内嵌全部图片、可分享的 HTML 文件。站点较多时耗时较长。"
+    ),
+    "Auto sizes workers for each task. Streamflow station runs use up to four workers based on available memory.": (
+        "自动模式按任务分配进程。径流站点评估根据可用内存最多使用 4 个进程。"
+    ),
     "Groupby Options": "分组选项",
     "IGBP Groupby": "按 IGBP 分组",
     "PFT Groupby": "按 PFT 分组",
@@ -566,6 +575,8 @@ class LanguageManager(QObject):
 
         if isinstance(widget, QAbstractButton):
             self._translate_property(widget, "text", widget.text, widget.setText)
+        elif isinstance(widget, QAbstractSpinBox):
+            self._translate_property(widget, "special_value", widget.specialValueText, widget.setSpecialValueText)
         elif isinstance(widget, QLabel):
             self._translate_property(widget, "text", widget.text, widget.setText)
         elif isinstance(widget, QGroupBox):

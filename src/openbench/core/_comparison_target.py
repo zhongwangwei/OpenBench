@@ -8,13 +8,13 @@ import os
 import sys
 
 import numpy as np
-import pandas as pd
 import xarray as xr
 from joblib import delayed
 
 from openbench.core._comparison_helpers import (
     _atomic_text_writer,
     _load_station_pair,
+    _station_diagram_frame,
     _station_evaluation_frame,
     _write_csv_atomic,
 )
@@ -47,22 +47,6 @@ def _target_point(bias, crmsd):
     centred = float(np.sqrt(np.mean(crmsd[valid] ** 2 + (bias[valid] - mean_bias) ** 2)))
     rmsd = float(np.hypot(mean_bias, centred))
     return mean_bias, rmsd, centred
-
-
-def _station_metadata_for_results(station_list: pd.DataFrame, results: pd.DataFrame) -> pd.DataFrame:
-    """Keep station metadata only before appending freshly computed result columns."""
-    metadata_columns = [
-        "ID",
-        "sim_lat",
-        "sim_lon",
-        "ref_lon",
-        "ref_lat",
-        "lon",
-        "lat",
-        "use_syear",
-        "use_eyear",
-    ]
-    return station_list[[column for column in metadata_columns if column in station_list.columns]]
 
 
 def _comparison_callable(name: str):
@@ -155,56 +139,37 @@ class TargetDiagramComparisonMixin:
                                             )
                                             s = s.astype("float64")
                                             o = o.astype("float64")
-                                            result = {
+                                            return {
                                                 "CRMSD": _to_float(self.ubRMSE(s, o)),
                                                 "bias": _to_float(self.bias(s, o)),
                                                 "rmse": _to_float(self.RMSE(s, o)),
                                             }
-                                            if not np.isfinite(list(result.values())).any():
-                                                result.update(
-                                                    {
-                                                        "status": "unavailable",
-                                                        "reason": "computed target metrics are undefined",
-                                                    }
-                                                )
-                                            else:
-                                                result.update({"status": "ok", "reason": ""})
-                                            return result
                                         except StationDataUnavailable as exc:
-                                            return {
-                                                "CRMSD": np.nan,
-                                                "bias": np.nan,
-                                                "rmse": np.nan,
-                                                "status": "unavailable",
-                                                "reason": str(exc),
-                                            }
+                                            return {"reason": str(exc)}
 
                                     results = self._run_parallel_or_serial(
-                                        delayed(_make_validation_parallel)(
-                                            casedir,
-                                            ref_source,
-                                            sim_source,
-                                            evaluation_item,
-                                            sim_varname,
-                                            ref_varname,
-                                            station_row,
-                                        )
-                                        for _, station_row in station_list.iterrows()
+                                        (
+                                            delayed(_make_validation_parallel)(
+                                                casedir,
+                                                ref_source,
+                                                sim_source,
+                                                evaluation_item,
+                                                sim_varname,
+                                                ref_varname,
+                                                station_row,
+                                            )
+                                            for _, station_row in station_list.iterrows()
+                                        ),
+                                        item=evaluation_item,
                                     )
 
-                                    result_frame = pd.DataFrame(results)
-                                    bias_sim, rmse_sim, crmsd_sim = _target_point(
-                                        result_frame["bias"], result_frame["CRMSD"]
+                                    station_list = _station_diagram_frame(
+                                        station_list, results, ["CRMSD", "bias", "rmse"], "target"
                                     )
-                                    station_list = pd.concat(
-                                        [
-                                            _station_metadata_for_results(station_list, result_frame),
-                                            result_frame,
-                                        ],
-                                        axis=1,
+                                    bias_sim, rmse_sim, crmsd_sim = _target_point(
+                                        station_list["bias"], station_list["CRMSD"]
                                     )
                                     station_list = Convert_Type.convert_Frame(station_list)
-
                                     output_stn_path = os.path.join(
                                         dir_path,
                                         f"target_diagram_{evaluation_item}_stn_{ref_source}_{sim_source}.csv",

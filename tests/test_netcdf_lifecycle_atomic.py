@@ -299,14 +299,14 @@ def test_lazy_netcdf_write_uses_local_serial_scheduler(tmp_path, monkeypatch, ki
     lazy = array.to_dataset() if kind == "dataset" else array
     captured = {}
 
-    class FakeDelayed:
-        def compute(self, **kwargs):
-            captured["compute"] = kwargs
+    import dask
+
+    initial_scheduler = dask.config.get("scheduler", None)
 
     def fake_to_netcdf(self, path, *args, **kwargs):
-        captured["compute_false"] = kwargs.get("compute") is False
+        captured["compute"] = kwargs.get("compute", True)
+        captured["scheduler"] = dask.config.get("scheduler", None)
         captured["lazy"] = hasattr(self["metric"].data if isinstance(self, xr.Dataset) else self.data, "compute")
-        return FakeDelayed()
 
     monkeypatch.setattr(netcdf, "_distributed_client_active", lambda: distributed)
     monkeypatch.setattr(type(lazy), "to_netcdf", fake_to_netcdf)
@@ -314,11 +314,8 @@ def test_lazy_netcdf_write_uses_local_serial_scheduler(tmp_path, monkeypatch, ki
     netcdf.write_netcdf_atomic(lazy, tmp_path / "out.nc")
 
     assert hasattr(lazy["metric"].data if kind == "dataset" else lazy.data, "compute")
-    assert captured == {
-        "compute_false": True,
-        "lazy": True,
-        "compute": {"scheduler": "threads", "num_workers": 1},
-    }
+    assert captured == {"compute": True, "lazy": True, "scheduler": "synchronous"}
+    assert dask.config.get("scheduler", None) == initial_scheduler
 
 
 def test_distributed_netcdf_write_rejects_persisted_futures(tmp_path, monkeypatch):
@@ -500,3 +497,36 @@ def test_netcdf_write_drops_compression_inherited_from_source(tmp_path, monkeypa
         assert filters["complevel"] == 1
     with xr.open_dataset(tmp_path / "out.nc") as written:
         np.testing.assert_array_equal(written["v"].values, np.arange(20.0).reshape(4, 5))
+
+
+@pytest.mark.parametrize("small", [True, False])
+def test_lazy_write_closes_store_when_computation_fails(tmp_path, monkeypatch, small):
+    import threading
+
+    import dask
+
+    from openbench.util import netcdf
+
+    threads, closed = [], []
+    close = xr.backends.NetCDF4DataStore.close
+
+    def record_close(self, *args, **kwargs):
+        closed.append(True)
+        return close(self, *args, **kwargs)
+
+    def fail():
+        threads.append(threading.get_ident())
+        raise ValueError("input chunk failed")
+
+    monkeypatch.setattr(xr.backends.NetCDF4DataStore, "close", record_close)
+    target = tmp_path / "original.nc"
+    target.write_bytes(b"old")
+    before = set(tmp_path.iterdir())
+    size = 1 if small else 3_000_000
+    lazy = xr.DataArray(da.from_delayed(dask.delayed(fail)(), shape=(size,), dtype="f8"), dims="x", name="v")
+    with pytest.raises(ValueError, match="input chunk failed"):
+        netcdf.write_netcdf_atomic(lazy, target, engine="netcdf4")
+    assert threads == [threading.get_ident()]
+    assert bool(closed) == (not small)
+    assert target.read_bytes() == b"old"
+    assert set(tmp_path.iterdir()) == before

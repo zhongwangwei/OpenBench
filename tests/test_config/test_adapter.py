@@ -177,6 +177,8 @@ def test_adapter_declares_legacy_general_key_contract():
         "unified_mask",
         "time_alignment",
         "generate_report",
+        "standalone_report",
+        "auto_num_cores",
         "station_plots",
         "weight",
         "compare_tim_res",
@@ -199,6 +201,7 @@ def test_full_config_adapter():
             tim_res="Month",
             grid_res=0.5,
             num_cores=8,
+            standalone_report=True,
             time_alignment="per_pair",
         ),
         evaluation=EvaluationConfig(variables=["GPP", "Latent_Heat"]),
@@ -218,6 +221,8 @@ def test_full_config_adapter():
 
     available_cores = adapter_module.effective_cpu_count(adapter_module.os.cpu_count() or 1)
     assert legacy["general"]["num_cores"] == min(8, available_cores)
+    assert legacy["general"]["auto_num_cores"] is False
+    assert bindings.build_report_config().to_report_config()["general"]["standalone_report"] is True
     assert legacy["general"]["comparison"] is True
     assert legacy["general"]["statistics"] is True
     assert legacy["general"]["min_year"] == 5
@@ -261,6 +266,8 @@ def test_defaults_applied():
     assert legacy["general"]["num_cores"] >= 1
     assert legacy["general"]["unified_mask"] is True
     assert legacy["general"]["generate_report"] is True
+    assert legacy["general"]["auto_num_cores"] is True
+    assert legacy["general"]["standalone_report"] is False
     assert legacy["general"]["comparison"] is False
     assert "bias" in legacy["metrics"]  # Default metrics
 

@@ -153,3 +153,83 @@ def test_default_taylor_target_options_expose_diagram_limits():
         assert section["plotting_mode"] == "balanced"
         assert section["max_diagram_points"] == 200
         assert section["diagram_sample_method"] == "stride"
+
+
+def test_taylor_excludes_undefined_points_before_sampling(tmp_path, monkeypatch):
+    import openbench.visualization.Fig_taylor_diagram as fig_taylor
+    from openbench.config.adapter import build_fig_nml
+
+    calls = []
+    figures = []
+    monkeypatch.setattr(fig_taylor, "taylor_diagram", lambda *args, **kw: calls.append((args[1:], kw["markers"])))
+    monkeypatch.setattr(fig_taylor, "save_figure", lambda fig, *args, **kw: figures.append(fig))
+    option = build_fig_nml()["Comparison"]["Taylor_Diagram"]
+    fig_taylor.make_scenarios_comparison_Taylor_Diagram(
+        str(tmp_path), "Runoff", [1, np.nan, 2], [0, np.nan, 1], [0, np.nan, 1], "Ref", ["Bad", "Good"], option
+    )
+    assert list(calls[0][1]) == ["Good"]
+    np.testing.assert_allclose(calls[0][0], [[1, 2], [0, 1], [0, 1]])
+    fig_taylor.make_scenarios_comparison_Taylor_Diagram(
+        str(tmp_path), "Runoff", [np.nan, np.nan], [0, np.nan], [0, np.nan], "Ref", ["Bad"], option
+    )
+    assert len(calls) == 1
+    assert "No valid" in figures[-1].axes[0].texts[0].get_text()
+
+
+def test_target_skips_nonfinite_points_before_sampling(tmp_path, monkeypatch):
+    import openbench.visualization.Fig_target_diagram as target
+    from openbench.config.adapter import build_fig_nml
+
+    calls, figures = [], []
+    monkeypatch.setattr(target, "target_diagram", lambda *a, **kw: calls.append((a[1:], kw["markerLabel"])))
+    monkeypatch.setattr(target, "save_figure", lambda fig, *args, **kwargs: figures.append(fig))
+    option = build_fig_nml()["Comparison"]["Target_Diagram"]
+    target.make_scenarios_comparison_Target_Diagram(
+        str(tmp_path), "Runoff", [1, 3], [np.nan, 4], [1, 5], "Ref", ["Bad", "Good"], option
+    )
+    assert calls[0][1] == ["Good"]
+    np.testing.assert_allclose(calls[0][0], [[3], [4], [5]])
+    target.make_scenarios_comparison_Target_Diagram(
+        str(tmp_path), "Runoff", [np.nan], [np.nan], [np.nan], "Ref", ["Bad"], option
+    )
+    assert len(calls) == 1 and "No valid" in figures[-1].axes[0].texts[0].get_text()
+
+
+def test_target_renders_small_nonzero_scientific_ticks(tmp_path):
+    from openbench.config.adapter import build_fig_nml
+    from openbench.visualization.Fig_target_diagram import make_scenarios_comparison_Target_Diagram
+
+    option = build_fig_nml()["Comparison"]["Target_Diagram"]
+    option["dpi"] = 50
+    make_scenarios_comparison_Target_Diagram(str(tmp_path), "Runoff", [3e-6], [4e-6], [5e-6], "Ref", ["Sim"], option)
+    assert (tmp_path / "Target_Diagram__Runoff__Ref.jpg").stat().st_size > 0
+
+
+def test_smpi_plot_excludes_missing_estimates_without_shifting_labels(tmp_path, monkeypatch):
+    import openbench.visualization.Fig_Single_Model_Performance_Index as smpi
+    from openbench.config.adapter import build_fig_nml
+
+    directory = tmp_path / "comparisons" / "Single_Model_Performance_Index"
+    directory.mkdir(parents=True)
+    (directory / "SMPI_comparison.csv").write_text(
+        "Item,Reference,Simulation,SMPI\nRunoff,Empty,A,nan\nRunoff,Empty,B,nan\n"
+        "Runoff,Ref,A,nan\nRunoff,Ref,B,2\nRunoff,Ref,C,4\n"
+    )
+    figures = []
+    monkeypatch.setattr(smpi, "save_figure", lambda fig, *a, **kw: figures.append(fig))
+    opts = build_fig_nml()["Comparison"]["Single_Model_Performance_Index"]
+    refs = {"general": {"Runoff_ref_source": ["Empty", "Ref"]}}
+    smpi.make_scenarios_comparison_Single_Model_Performance_Index(str(tmp_path), ["Runoff"], refs, {}, opts)
+    ax = figures[0].axes[0]
+    assert any("No Data" in t.get_text() for t in ax.texts)
+    assert [c.get_offsets()[0, 0] for c in ax.collections[::2]] == [2, 4, 3]
+    assert "sim2: B" in [t.get_text() for t in figures[0].texts]
+
+    refs["general"]["Runoff_ref_source"] = ["Empty"]
+    smpi.make_scenarios_comparison_Single_Model_Performance_Index(str(tmp_path), ["Runoff"], refs, {}, opts)
+    assert not figures[1].axes[0].collections
+    assert any("No Data" in t.get_text() for t in figures[1].axes[0].texts)
+
+    (directory / "SMPI_comparison.csv").write_text("Item,Reference,Simulation,SMPI\n")
+    smpi.make_scenarios_comparison_Single_Model_Performance_Index(str(tmp_path), ["Runoff"], refs, {}, opts)
+    assert not figures[2].axes[0].collections

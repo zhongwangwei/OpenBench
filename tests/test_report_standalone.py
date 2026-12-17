@@ -41,7 +41,9 @@ def test_report_writes_standalone_html_with_downscaled_embedded_figures(tmp_path
     svg = b'<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="10" height="10"/></svg>'
     (scores_dir / "Runoff_score.svg").write_bytes(svg)
 
-    result = _generator(case_dir).generate_report()
+    generator = _generator(case_dir)
+    generator.config["general"] = {"standalone_report": True}
+    result = generator.generate_report()
 
     reports_dir = case_dir / "reports"
     assert result == {
@@ -88,3 +90,68 @@ def test_standalone_report_embeds_unreadable_figures_as_is_and_keeps_missing_lin
     assert '<img src="figures/metrics/gone.png" alt="gone">' in standalone
     assert "without resizing" in caplog.text
     assert "missing figure" in caplog.text
+
+
+def test_default_report_links_figures_without_embedding(tmp_path, monkeypatch, caplog):
+    directory = tmp_path / "case"
+    (directory / "metrics").mkdir(parents=True)
+    Image.new("RGB", (24, 12)).save(directory / "metrics" / "Runoff_bias.jpg")
+    generator = _generator(directory)
+
+    def unexpected_embed(*args):
+        raise AssertionError("regular reports must not read or re-encode the figure bytes")
+
+    monkeypatch.setattr(generator, "_generate_standalone_html_report", unexpected_embed)
+    result = generator.generate_report()
+    report = directory / "reports" / "evaluation_report.html"
+    assert result == {"html": str(report)}
+    assert "figures/metrics/Runoff_bias.jpg" in report.read_text(encoding="utf-8")
+    previous = report.with_name("evaluation_report_standalone.html")
+    assert not previous.exists()
+
+    previous.write_text("kept", encoding="utf-8")
+    generator.generate_report()
+    assert previous.read_text(encoding="utf-8") == "kept"
+    assert "not updated" in caplog.text
+
+
+def test_report_publishes_station_figures_without_copying_twice(tmp_path, monkeypatch):
+    from openbench.util import report
+
+    original = tmp_path / "data/stn_ref_sim/site.jpg"
+    original.parent.mkdir(parents=True)
+    original.write_bytes(b"image")
+    copies = []
+    copyfile = report.shutil.copyfile
+
+    def copy(src, dst, **kwargs):
+        copies.append(dst)
+        return copyfile(src, dst, **kwargs)
+
+    monkeypatch.setattr(report.shutil, "copyfile", copy)
+    monkeypatch.setattr(report, "_try_clone_figure", lambda *args: False)
+    _generator(tmp_path)._copy_figures_to_report_dir()
+    main = tmp_path / "reports/figures/data/stn_ref_sim/site.jpg"
+    mirror = tmp_path / "figures/data/stn_ref_sim/site.jpg"
+    assert len(copies) == 1 and main.samefile(mirror)
+    assert not main.samefile(original)
+    original.write_bytes(b"changed")
+    assert main.read_bytes() == b"image"
+    mirror.unlink()
+    assert main.read_bytes() == b"image"
+
+
+def test_report_mirror_falls_back_when_links_are_unavailable(tmp_path, monkeypatch):
+    from openbench.util import report
+
+    def unsupported(*args, **kw):
+        raise OSError("cross-device link")
+
+    monkeypatch.setattr(report, "_try_clone_figure", lambda *args: False)
+    monkeypatch.setattr(report.os, "link", unsupported)
+    source = tmp_path / "metrics/map.jpg"
+    source.parent.mkdir()
+    source.write_bytes(b"pixels")
+    _generator(tmp_path)._copy_figures_to_report_dir()
+    assert (tmp_path / "figures/metrics/map.jpg").read_bytes() == b"pixels"
+    assert (tmp_path / "reports/figures/metrics/map.jpg").read_bytes() == b"pixels"

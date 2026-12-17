@@ -128,7 +128,9 @@ def _station_portrait_values(
                     logging.debug("Station %s has no %s/%s value: %s", row["ID"], name, season, exc)
         return values
 
-    results = handler._run_parallel_or_serial(delayed(process_station)(row) for _, row in stations.iterrows())
+    results = handler._run_parallel_or_serial(
+        (delayed(process_station)(row) for _, row in stations.iterrows()), item=item
+    )
     table = np.empty((len(results), len(columns), len(seasons)))
     for index, result in enumerate(results):
         # One missing station marks every statistic and season unavailable.

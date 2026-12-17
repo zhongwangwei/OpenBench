@@ -15,11 +15,16 @@ from pathlib import Path
 _WINDOWS = os.name == "nt"
 
 
+def _is_url(name: str) -> bool:
+    # Windows also accepts a repeated separator following a drive letter.
+    return "://" in name and not (name[0].isalpha() and name[1:4] == "://")
+
+
 def _needs_alias(path):
     if not _WINDOWS or not isinstance(path, (str, os.PathLike)):
         return False
     name = os.fspath(path)
-    return isinstance(name, str) and "://" not in name and not os.path.abspath(name).isascii()
+    return isinstance(name, str) and not _is_url(name) and not os.path.abspath(name).isascii()
 
 
 def _short_path(path):
@@ -40,15 +45,33 @@ def _ascii_folder(path):
     temp = Path(tempfile.gettempdir())
     parent = path.parent
     # Prefer the input volume for hard links and single-volume renames.
-    roots = (temp, parent) if temp.drive.lower() == parent.drive.lower() else (parent, temp)
-    for base in (*roots, *parent.parents, *temp.parents):
+    roots = (parent, *parent.parents, temp, *temp.parents)
+    if temp.drive.lower() == parent.drive.lower():
+        roots = (temp, *roots)
+    for base in dict.fromkeys(roots):
         folder = base if str(base).isascii() else _short_path(base)
         if folder is not None:
             try:
-                return tempfile.TemporaryDirectory(prefix="ob-nc-", dir=folder)
+                return tempfile.TemporaryDirectory(prefix=".ob-nc-", dir=folder)
             except OSError:
                 continue
     raise OSError(f"Cannot stage {path}. Set TEMP to a writable directory with an ASCII path.")
+
+
+@contextmanager
+def _staging_folder(path):
+    folder = _ascii_folder(path)
+    try:
+        yield Path(folder.name)
+    except BaseException:
+        # A backend handle still open on Windows must not hide the I/O error.
+        try:
+            folder.cleanup()
+        except OSError:
+            logging.getLogger(__name__).warning("Could not remove NetCDF staging directory %s", folder.name)
+        raise
+    else:
+        folder.cleanup()
 
 
 @contextmanager
@@ -63,8 +86,9 @@ def _read_path(path):
     if short is not None:
         yield short
         return
-    with _ascii_folder(source) as folder:
-        alias = Path(folder) / "input.nc"
+    with _staging_folder(source) as folder:
+        # Interrupted processes must not leave files matching a *.nc scan.
+        alias = folder / "input.tmp"
         try:
             # A read-only Windows hard link cannot be removed without changing
             # the attributes of the original file.
@@ -83,15 +107,24 @@ def netcdf_write_path(path):
     if not _needs_alias(path):
         yield path
         return
-    with _ascii_folder(Path(path).absolute()) as folder:
-        staged = Path(folder) / "output.nc"
+    with _staging_folder(Path(path).absolute()) as folder:
+        staged = folder / "output.tmp"
         yield staged
         try:
             os.replace(staged, path)
         except OSError as error:
             if error.errno != errno.EXDEV and getattr(error, "winerror", None) != 17:
                 raise
-            shutil.copyfile(staged, path)
+            # Copy into a new file on the destination volume, then replace
+            # the directory entry without following a destination symlink.
+            local = tempfile.NamedTemporaryFile(dir=Path(path).parent, delete=False)
+            try:
+                with local, staged.open("rb") as source:
+                    shutil.copyfileobj(source, local)
+                os.replace(local.name, path)
+            except BaseException:
+                Path(local.name).unlink(missing_ok=True)
+                raise
 
 
 @contextmanager
@@ -123,11 +156,11 @@ def open_nc_mfdataset(opener, paths, *args, **kwargs):
     if isinstance(paths, (str, os.PathLike)):
         # An ASCII glob may match a non-ASCII filename.
         name = os.fspath(paths)
-        if not isinstance(name, str) or "://" in name:
+        if not isinstance(name, str) or _is_url(name):
             return opener(paths, *args, **kwargs)
-        if glob.has_magic(name):
+        if isinstance(paths, str) and glob.has_magic(name):
             paths = sorted(glob.glob(name))
-        elif _needs_alias(paths):
+        elif _needs_alias(paths) or not isinstance(paths, str):
             paths = [paths]
         else:
             return opener(paths, *args, **kwargs)

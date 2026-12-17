@@ -66,7 +66,7 @@ def test_cross_variable_table_preserves_shared_and_specific_columns(mixed_case, 
     tables = []
     plot = "parallel_coordinates" if scenario == "Parallel_Coordinates" else scenario
     monkeypatch.setattr(comparison, f"make_scenarios_comparison_{plot}", lambda *a: tables.append(a[0]))
-    monkeypatch.setattr(handler, "_run_parallel_or_serial", lambda jobs: [3.0 for job in jobs])
+    monkeypatch.setattr(handler, "_run_parallel_or_serial", lambda jobs, **kwargs: [3.0 for job in jobs])
     getattr(handler, f"scenarios_{scenario}_comparison")(*args)
     (table,) = tables
     frame = pd.read_csv(table, sep="\t", index_col="Item")
@@ -141,7 +141,7 @@ def test_only_flow_metrics_do_not_require_other_station_files(mixed_case, tmp_pa
     tables = []
     plot = "parallel_coordinates" if scenario == "Parallel_Coordinates" else scenario
     monkeypatch.setattr(comparison, f"make_scenarios_comparison_{plot}", lambda *a: tables.append(a[0]))
-    monkeypatch.setattr(handler, "_run_parallel_or_serial", lambda jobs: [3.0 for job in jobs])
+    monkeypatch.setattr(handler, "_run_parallel_or_serial", lambda jobs, **kwargs: [3.0 for job in jobs])
     getattr(handler, f"scenarios_{scenario}_comparison")(*args[:5], ["Q95_Bias"], {})
     (table,) = tables
     assert pd.read_csv(table, sep="\t")["Item"].tolist() == ["Streamflow"]
@@ -152,7 +152,7 @@ def test_portrait_redraw_ignores_unrelated_grid_rows(mixed_case, monkeypatch):
 
     handler, args = mixed_case
     monkeypatch.setattr(comparison, "make_scenarios_comparison_Portrait_Plot_seasonal", lambda *a: None)
-    monkeypatch.setattr(handler, "_run_parallel_or_serial", lambda jobs: [3.0 for job in jobs])
+    monkeypatch.setattr(handler, "_run_parallel_or_serial", lambda jobs, **kwargs: [3.0 for job in jobs])
     handler.scenarios_Portrait_Plot_seasonal_comparison(*args)
     for nml, key in [(args[1], "S_data_type"), (args[2], "R_data_type")]:
         nml["Evapotranspiration"][key] = "grid"
@@ -178,7 +178,7 @@ def test_portrait_redraw_does_not_require_unselected_variable_columns(mixed_case
 
     handler, args = mixed_case
     monkeypatch.setattr(comparison, "make_scenarios_comparison_Portrait_Plot_seasonal", lambda *a: None)
-    monkeypatch.setattr(handler, "_run_parallel_or_serial", lambda jobs: [3.0 for job in jobs])
+    monkeypatch.setattr(handler, "_run_parallel_or_serial", lambda jobs, **kwargs: [3.0 for job in jobs])
     handler.scenarios_Portrait_Plot_seasonal_comparison(*args[:3], ["Evapotranspiration"], [], ["RMSE"], {})
     redraw = only_drawing.ComparisonProcessing_only_drawing(handler.main_nml, [], METRICS)
     rendered = []

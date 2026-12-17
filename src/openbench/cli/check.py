@@ -840,6 +840,18 @@ def _fulllist_path_findings(raw: str, label: str, root_dir: str | None = None) -
     return [], []
 
 
+def _simulation_list_findings(label, var_name, layout, checked):
+    """Validate each effective station CSV once per simulation case."""
+    path = layout["fulllist"]
+    if not path or path in checked:
+        return [], []
+    checked.add(path)
+    key = f"simulation.{label}"
+    if "fulllist" in layout["inline_vars"]:
+        key += f".variables.{var_name}"
+    return _fulllist_path_findings(path, f"{key}.fulllist")
+
+
 def _reference_metadata_findings(
     cfg,
     resolved_ref,
@@ -919,7 +931,6 @@ def _effective_sim_values(entry, model_profile, var_name: str) -> dict[str, Any]
             if entry.grid_res is not None
             else (getattr(model_profile, "grid_res", None) if model_profile else None)
         ),
-        "fulllist": inline.get("fulllist") if "fulllist" in inline else entry.fulllist,
         "dir": layout["dir"],
         "data_groupby": layout["data_groupby"],
         "sub_dir": inline.get("sub_dir")
@@ -1054,6 +1065,7 @@ def _simulation_findings(
     for label, entry in cfg.simulation.items():
         can_validate_model = hasattr(registry, "get_model")
         model_profile = registry.get_model(entry.model) if can_validate_model else None
+        checked_lists: set[str] = set()
         for var_name in cfg.evaluation.variables:
             values = _effective_sim_values(entry, model_profile, var_name)
             values["required_years"] = probe_years[var_name]
@@ -1121,20 +1133,8 @@ def _simulation_findings(
                     if message not in findings[label]["warnings"]:
                         findings[label]["warnings"].append(message)
             if str(values["data_type"]).lower() == "stn":
-                fulllist = values["fulllist"]
-                if fulllist:
-                    inline_variables = entry.variables or {}
-                    inline_key = get_mapping_key_case_insensitive(inline_variables, var_name)
-                    inline = inline_variables.get(inline_key, {}) if inline_key is not None else {}
-                    if isinstance(inline, dict) and inline.get("fulllist"):
-                        fulllist_label = f"simulation.{label}.variables.{var_name}.fulllist"
-                    else:
-                        fulllist_label = f"simulation.{label}.fulllist"
-                    list_errors, list_warnings = _fulllist_path_findings(
-                        str(fulllist),
-                        fulllist_label,
-                        entry.root_dir,
-                    )
+                if layout["fulllist"]:
+                    list_errors, list_warnings = _simulation_list_findings(label, var_name, layout, checked_lists)
                     findings[label]["errors"].extend(list_errors)
                     findings[label]["warnings"].extend(list_warnings)
                 else:

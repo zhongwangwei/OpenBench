@@ -4216,7 +4216,8 @@ def test_init_writes_loadable_yaml_with_commented_template_options(tmp_path, mon
     assert "  lat_range: [-90.0, 90.0]" in text
     assert "  time_alignment: intersection" in text
     assert "  IGBP_groupby: false" in text
-    assert "  # num_cores: 4  # unset = all CPU cores (auto)" in text
+    assert "  # num_cores: 4  # unset = automatic worker count" in text
+    assert "  # standalone_report: false" in text
     assert "# - Evapotranspiration" in text
     assert "# Latent_Heat: ERA5LAND_LowRes" in text
     assert "# - KGE" in text

@@ -50,8 +50,7 @@ def required_reference_years(cfg, registry, variable, ref_ds, var_map) -> list[i
         layout = simulation_file_layout(entry, profile, variable)
         if str(layout["data_type"]).lower() != "stn":
             break
-        fulllist = layout["inline_vars"].get("fulllist", entry.fulllist)
-        span = station_year_span(fulllist, entry.root_dir, project_years, side="sim")
+        span = station_year_span(layout["fulllist"], None, project_years, side="sim")
         station_years.update(probe_years(project_years, span))
     else:
         if cfg.simulation:

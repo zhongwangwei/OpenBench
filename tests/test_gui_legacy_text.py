@@ -94,3 +94,38 @@ def test_preview_rejects_invalid_name_before_resolving_output(tmp_path, monkeypa
     monkeypatch.setattr("PySide6.QtWidgets.QMessageBox.warning", lambda *a: messages.append(a[-1]))
     assert PagePreview._export_and_run_once(page) is False
     assert messages and "project name" in messages[0].lower()
+
+
+def test_missing_general_fails_clearly_or_loads_relative_definition(tmp_path, monkeypatch):
+    manager = ConfigManager()
+    config = _legacy_config(tmp_path / "ignored.yaml")
+    config["sim_data"]["source_configs"] = {"A": {"general": None}}
+    config["sim_data"]["def_nml"] = {}
+    assert any("missing configuration" in error for error in manager.validate(config))
+    with pytest.raises(ValueError, match="missing configuration"):
+        manager.generate_config_yaml(config)
+    root = tmp_path / "install"
+    src = root / "nml-yaml" / "case.yaml"
+    src.parent.mkdir(parents=True)
+    src.write_text("general: {model: CoLM2024, root_dir: /sim}", encoding="utf-8")
+    config["sim_data"]["def_nml"] = {"A": "nml-Fortran/case.nml"}
+    monkeypatch.chdir(tmp_path)
+    assert not manager.validate(config, openbench_root=str(root))
+    files = manager.export_all(config, str(tmp_path / "out"), openbench_root=str(root))
+    assert manager.load_from_yaml(files["config"])["simulation"]["A"]["root_dir"] == "/sim"
+
+
+def test_preview_displays_no_yaml_or_output_for_invalid_name(tmp_path):
+    pytest.importorskip("PySide6")
+    from openbench.gui.pages.page_preview import PagePreview
+
+    outputs, previews = [], []
+    page = SimpleNamespace(
+        controller=SimpleNamespace(
+            config={"general": {"basename": "../escape"}}, get_output_dir=lambda: pytest.fail("unsafe output")
+        ),
+        config_preview=SimpleNamespace(set_content=previews.append),
+        output_dir_label=SimpleNamespace(setText=outputs.append),
+    )
+    PagePreview.load_from_config(page)
+    assert outputs == previews == [""]

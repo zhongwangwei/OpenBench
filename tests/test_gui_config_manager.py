@@ -173,6 +173,17 @@ def test_generate_main_nml_accepts_null_weight(tmp_path):
     assert data["general"]["weight"] == "None"
 
 
+def test_legacy_gui_streamflow_without_cores_uses_auto(tmp_path):
+    config = _runnable_config(tmp_path)
+    config["evaluation_items"]["Streamflow"] = True
+    config["ref_data"]["general"]["Streamflow_ref_source"] = "GRDC_Monthly"
+    config["sim_data"]["general"]["Streamflow_sim_source"] = ["CaseA"]
+    manager = ConfigManager()
+    assert "num_cores" not in yaml.safe_load(manager.generate_config_yaml(config))["project"]
+    config["general"]["num_cores"] = 6
+    assert yaml.safe_load(manager.generate_config_yaml(config))["project"]["num_cores"] == 6
+
+
 def test_generated_gui_config_loads_with_gui_default_min_year_and_none_weight(tmp_path):
     from openbench.config.loader import load_config
 

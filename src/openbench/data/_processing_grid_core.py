@@ -18,6 +18,8 @@ import xarray as xr
 from dask.diagnostics import ProgressBar
 from joblib import Parallel, delayed
 
+from openbench.data._station_pool import preprocessing_parallel
+
 from openbench.data.station_missing import StationDataUnavailable
 from openbench.util.converttype import Convert_Type
 from openbench.util.netcdf import write_netcdf_atomic as _write_netcdf_atomic
@@ -26,11 +28,9 @@ from openbench.util._nc_paths import open_nc_dataset, open_nc_mfdataset
 
 try:
     from openbench.util.dataset_loader import (
-        open_mfdataset as open_mfdataset_chunked,
         write_mfdataset_atomic as write_mfdataset_chunked_atomic,
     )
 except ImportError:  # pragma: no cover - mirrors processing.py fallback
-    open_mfdataset_chunked = xr.open_mfdataset
 
     def write_mfdataset_chunked_atomic(paths, output_path, *, sortby=None, compression=None, **kwargs):
         with open_nc_mfdataset(xr.open_mfdataset, paths, **kwargs) as ds:
@@ -205,7 +205,8 @@ class GridProcessingCoreMixin:
     def process_non_yearly_files(self, data_params: Dict[str, Any]) -> None:
         logging.debug("Combining data to yearly files...")
         years = range(self.minyear, self.maxyear + 1)
-        _parallel()(n_jobs=self.num_cores)(
+        workers = min(self.num_cores, max(1, len(years)))
+        preprocessing_parallel(_parallel(), workers)(
             _delayed()(self.check_all)(
                 data_params["data_dir"],
                 year,
@@ -289,16 +290,15 @@ class GridProcessingCoreMixin:
 
     def process_yearly_files(self, data_params: Dict[str, Any]) -> set[int]:
         years = range(self.minyear, self.maxyear + 1)
-        workers = self.num_cores
+        workers = min(self.num_cores, max(1, len(years)))
         pure_grid = self.ref_data_type == self.sim_data_type == "grid"
         backend = getattr(self, "regrid_backend", "openbench_conservative") or "openbench_conservative"
         prepare_remap = None
         if pure_grid and backend == "openbench_conservative" and workers > 0:
             # Preprocessing can use the full pool. Years needing more expensive
             # remapping defer to the separately budgeted second pass.
-            workers = min(workers, max(1, len(years)))
             prepare_remap = self._prepare_matching_year
-        finished = _parallel()(n_jobs=workers)(
+        finished = preprocessing_parallel(_parallel(), workers)(
             _delayed()(self.preprocess_yearly_files)(
                 data_params["data_dir"],
                 year,
@@ -480,32 +480,48 @@ class GridProcessingCoreMixin:
         data_params: Dict[str, Any],
         source_files: List[str] | None = None,
     ) -> None:
+        from dask import config
+        from dask.utils import parse_bytes
+
+        from openbench.util.dataset_loader import _merged_native_time_chunks
+
         output_file = self.get_output_filename(data_params)
+        limit = parse_bytes(config.get("array.chunk-size"))
         try:
             if source_files:
-                dataset_context = open_mfdataset_chunked(source_files, combine="by_coords")
+                # Apply the same limit to yearly scratch files as to flat grids.
+                # Select chunks when opening, before Dask creates source tasks.
+                with open_nc_dataset(
+                    xr.open_dataset, source_files[0], decode_times=False, decode_timedelta=False
+                ) as first:
+                    chunks = _merged_native_time_chunks(first, max_bytes=limit) or "auto"
+                dataset_context = open_nc_mfdataset(
+                    xr.open_mfdataset,
+                    source_files,
+                    chunks=chunks,
+                    combine="by_coords",
+                    join="outer",
+                    decode_timedelta=False,
+                )
             else:
-                dataset_context = open_nc_dataset(xr.open_dataset, output_file, cache=False)
+                dataset_context = open_nc_dataset(xr.open_dataset, output_file, cache=False, decode_timedelta=False)
 
             with dataset_context as ds:
                 if not source_files:
-                    from dask import config
-                    from dask.utils import parse_bytes
-
-                    from openbench.util.dataset_loader import _merged_native_time_chunks
-
-                    # Keep native tiles so paired indexing skips empty regions.
-                    # For contiguous or ambiguous layouts, retain Dask's size limit.
-                    limit = parse_bytes(config.get("array.chunk-size"))
                     ds = ds.chunk(_merged_native_time_chunks(ds, max_bytes=limit) or "auto")
                 datasource = data_params["datasource"]
                 ds = Convert_Type.convert_nc(ds)
-                ds, axes = self._subset_grid_for_station_extraction(ds, datasource)
-                if source_files and "time" in ds.coords:
-                    ds = ds.sortby("time")
-                ds.load()
-
-                _parallel()(n_jobs=self.num_cores)(self._station_extraction_jobs(datasource, ds, axes))
+                for batch in self._station_grid_batches(ds, datasource):
+                    points, axes = batch._subset_grid_for_station_extraction(ds, datasource)
+                    if source_files and "time" in points.coords:
+                        points = points.sortby("time")
+                    # Only one source block should be decoded at a time. Release
+                    # each detached point batch before selecting the next one.
+                    points.load(scheduler="synchronous")
+                    preprocessing_parallel(_parallel(), self.num_cores)(
+                        batch._station_extraction_jobs(datasource, points, axes)
+                    )
+                    del points
         finally:
             if not source_files:
                 # Remove the consumed flat NC even if station extraction raised mid-loop.
@@ -515,6 +531,51 @@ class GridProcessingCoreMixin:
                         os.remove(output_file)
                 except OSError as e:
                     logging.debug("Could not remove flat NC %s: %s", output_file, e)
+
+    def _station_grid_batches(self, ds: xr.Dataset, datasource: str):
+        """Keep the usual one-pass selection, splitting only large point series."""
+        from openbench.data.coordinates import find_lat_name, find_lon_name
+
+        lat, lon = find_lat_name(ds.coords), find_lon_name(ds.coords)
+        if not lat or not lon or ds[lat].dims != (lat,) or ds[lon].dims != (lon,):
+            yield self
+            return
+
+        # Reserve space for source chunks, Dask intermediates and the worker
+        # copies. Non-spatial coordinates such as time are shared by all rows.
+        available = float(getattr(self, "system_resources", {}).get("available_memory_gb", 4.0))
+        budget = min(128 * 1024**2, int(available * 1024**3 / 16))
+        per_point = sum(
+            var.nbytes // max(1, var.sizes.get(lat, 1) * var.sizes.get(lon, 1))
+            for var in ds.variables.values()
+            if lat in var.dims or lon in var.dims
+        )
+        size = max(1, budget // max(1, per_point))
+        if len(self.station_list) <= size or ds.sizes[lat] * ds.sizes[lon] == 1:
+            yield self
+            return
+        # Interleaved stations can otherwise reread every source tile in
+        # every batch. Use the largest spatial field's actual chunk edges.
+        field = max(
+            (v for v in ds.data_vars.values() if v.chunks and lat in v.dims and lon in v.dims),
+            key=lambda v: v.nbytes,
+            default=None,
+        )
+        stations = self.station_list
+        if field is not None and (len(field.chunksizes[lat]) > 1 or len(field.chunksizes[lon]) > 1):
+            valid, rows, cols = self._station_grid_indices(ds, datasource, lat, lon)
+            if valid:
+                y = np.searchsorted(np.cumsum(field.chunksizes[lat]), rows, side="right")
+                x = np.searchsorted(np.cumsum(field.chunksizes[lon]), cols, side="right")
+                # Keep gaps in place. Only reorder the temporary view, never
+                # the input table or the row identities used for output.
+                order = np.arange(len(stations))
+                order[valid] = np.asarray(valid)[np.lexsort((x, y))]
+                stations = stations.iloc[order]
+        for start in range(0, len(stations), size):
+            batch = copy(self)
+            batch.station_list = stations.iloc[start : start + size]
+            yield batch
 
     def _station_extraction_jobs(self, datasource, ds, axes):
         from math import ceil
@@ -557,7 +618,6 @@ class GridProcessingCoreMixin:
     ) -> tuple[xr.Dataset, tuple[str, str] | None]:
         """Pair row and column indices so only the requested points are loaded."""
         from openbench.data.coordinates import find_lat_name, find_lon_name
-        from openbench.data._processing_station_extract import _cyclic_lon_delta, _nearest_longitudes, _station_target
 
         lat = find_lat_name(dataset.coords)
         lon = find_lon_name(dataset.coords)
@@ -567,6 +627,25 @@ class GridProcessingCoreMixin:
         if stations.empty or (dataset.sizes[lat] == 1 and dataset.sizes[lon] == 1):
             return dataset, None
 
+        valid_rows, rows, cols = self._station_grid_indices(dataset, datasource, lat, lon)
+        if not valid_rows:
+            return xr.Dataset(), None
+        points = dataset.isel(
+            {
+                lat: xr.DataArray(rows, dims="_station_point"),
+                lon: xr.DataArray(cols, dims="_station_point"),
+            }
+        )
+        if len(valid_rows) != len(stations):
+            # Keep original row positions without expanding missing stations
+            # into time series or shifting valid neighbors.
+            points = points.assign_coords(_station_point=valid_rows)
+        return points, (lat, lon)
+
+    def _station_grid_indices(self, dataset, datasource, lat, lon):
+        from openbench.data._processing_station_extract import _cyclic_lon_delta, _nearest_longitudes, _station_target
+
+        stations = self.station_list
         lat_values, lon_values = dataset[lat].values, dataset[lon].values
         valid_rows, locations = [], []
         for i, (_, row) in enumerate(stations.iterrows()):
@@ -579,7 +658,7 @@ class GridProcessingCoreMixin:
             valid_rows.append(i)
             locations.append(location)
         if not locations:
-            return xr.Dataset(), None
+            return [], [], []
         targets = np.asarray(locations)
         try:
             # Match xarray.sel(method="nearest"), including ties at cell edges.
@@ -590,17 +669,7 @@ class GridProcessingCoreMixin:
         except (KeyError, ValueError, pd.errors.InvalidIndexError):
             rows = [int(np.argmin(np.abs(lat_values - y))) for y in targets[:, 0]]
             cols = [int(np.argmin(_cyclic_lon_delta(lon_values, x))) for x in targets[:, 1]]
-        points = dataset.isel(
-            {
-                lat: xr.DataArray(rows, dims="_station_point"),
-                lon: xr.DataArray(cols, dims="_station_point"),
-            }
-        )
-        if len(valid_rows) != len(stations):
-            # Keep original row positions without expanding missing stations
-            # into time series or shifting valid neighbors.
-            points = points.assign_coords(_station_point=valid_rows)
-        return points, (lat, lon)
+        return valid_rows, rows, cols
 
     def _apply_configured_grid_basin_mask(self, data: xr.Dataset) -> xr.Dataset:
         """Mask pure grid-grid output while leaving station-involved paths unchanged."""

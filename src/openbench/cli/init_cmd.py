@@ -741,7 +741,8 @@ def _parse_simulation_roots(value: str) -> list[str]:
         path = Path(os.path.expandvars(os.path.expanduser(text)))
         if not path.exists() or not path.is_dir():
             raise click.ClickException(f"Simulation data root does not exist: {path}")
-        roots.append(str(path))
+        # Give "." the same case label as the corresponding absolute root.
+        roots.append(str(path.resolve() if path == Path(".") else path))
     return roots
 
 
@@ -1240,7 +1241,7 @@ class _TargetGridResType(click.ParamType):
 
 
 class _NumCoresType(click.ParamType):
-    """Accept a positive core count, or ``auto`` for all CPU cores."""
+    """Accept a positive core count, or ``auto`` to size workers to the task."""
 
     name = "cores"
 
@@ -1472,7 +1473,7 @@ def _prompt_domain_runtime_options(project_resolution: dict, simulation: dict, s
                 "    Number of cores",
                 _NumCoresType(),
                 "",
-                f"  Parallel workers - 'auto' uses all CPU cores on this machine ({cpu_count}).",
+                f"  Parallel workers - 'auto' uses up to {cpu_count} cores and scales down for small station sets.",
                 "    On shared HPC login or compute nodes, enter the number of cores you were allocated.",
                 unset_word="auto",
             ),
@@ -1858,7 +1859,7 @@ def _render_project_section(lines: list[str], project: dict) -> None:
         if key in project:
             _append_key_value(lines, key, project[key], indent=2)
     if "num_cores" not in project:
-        lines.append("  # num_cores: 4  # unset = all CPU cores (auto)")
+        lines.append("  # num_cores: 4  # unset = automatic worker count")
 
     lines.append("  # Optional project controls:")
     examples = {
@@ -1869,6 +1870,7 @@ def _render_project_section(lines: list[str], project: dict) -> None:
         "time_alignment": "intersection",
         "unified_mask": True,
         "generate_report": True,
+        "standalone_report": False,
         "station_plots": True,
         "IGBP_groupby": False,
         "PFT_groupby": False,

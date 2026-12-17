@@ -51,3 +51,57 @@ def test_general_requires_confirm_after_project_name_changes(qapp, monkeypatch, 
 
     page.basename_input.setText("renamed")
     assert page.validate() is False
+
+
+def test_standalone_report_follows_report_switch_and_survives_export(qapp, tmp_path):
+    import yaml
+
+    from openbench.gui.config_manager import ConfigManager
+
+    controller = WizardController()
+    controller.config["general"].update(basename="reports", basedir=str(tmp_path))
+    page = PageGeneral(controller)
+    page.load_from_config()
+    assert page.cb_standalone_report.isEnabled()
+    assert not page.cb_standalone_report.isChecked()
+    page.cb_standalone_report.setChecked(True)
+    page.cb_report.setChecked(False)
+    assert not page.cb_standalone_report.isEnabled()
+    page.cb_report.setChecked(True)
+    page._save_to_config_no_sync()
+    manager = ConfigManager()
+    config = yaml.safe_load(manager.generate_config_yaml(controller.config))
+    assert config["project"]["standalone_report"] is True
+    assert manager.unified_to_gui_config(config)["general"]["standalone_report"] is True
+
+    controller.config["general"].update(generate_report=False, standalone_report=False)
+    page.load_from_config()
+    assert not page.cb_standalone_report.isChecked()
+    assert not page.cb_standalone_report.isEnabled()
+
+
+@pytest.mark.parametrize("storage", [None, object()])
+def test_sync_rejects_unsafe_or_unconfirmed_output(qapp, tmp_path, monkeypatch, storage):
+    controller = WizardController()
+    controller.storage = storage
+    calls = []
+    monkeypatch.setattr(controller, "_sync_namelists_with_storage", lambda: calls.append("storage"))
+    monkeypatch.setattr(controller.config_manager, "sync_namelists", lambda *a: calls.append("sync"))
+    monkeypatch.setattr(controller.config_manager, "cleanup_unused_namelists", lambda *a: calls.append("cleanup"))
+    monkeypatch.setattr(controller, "_save_main_config", lambda *a: calls.append("main"))
+    page = PageGeneral(controller)
+    page.basedir_input.set_path(str(tmp_path))
+    for name in ("../escape", "..", "CON", "not_confirmed"):
+        page.basename_input.setText(name)
+        page.syear_spin.setValue(page.syear_spin.value() + 1)
+        controller.sync_namelists()
+    assert not calls
+    assert not (tmp_path / "not_confirmed").exists()
+    monkeypatch.setattr("openbench.gui.pages.page_general.QMessageBox.information", lambda *args: None)
+    page._on_confirm_project()
+    assert calls == (["storage"] if storage else ["sync", "cleanup", "main"])
+    calls.clear()
+    page.basename_input.setText("other")
+    page.basename_input.setText("not_confirmed")
+    controller.sync_namelists()
+    assert not calls

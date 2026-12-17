@@ -12,6 +12,7 @@ from pathlib import Path
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QMessageBox
 from PySide6.QtCore import Signal
 
+from openbench.config.schema import is_simple_project_name
 from openbench.gui.remote_python import quote_remote_path
 from openbench.remote.ssh import expand_remote_home
 from openbench.gui.widgets._ssh_worker import call_responsive, execute_responsive
@@ -160,11 +161,17 @@ class PagePreview(BasePage):
         """Load and generate previews."""
 
         config = self.controller.config
+        if not is_simple_project_name((config.get("general") or {}).get("basename")):
+            self.output_dir_label.setText("")
+            self.config_preview.set_content("")
+            return
 
         output_dir = self.controller.get_output_dir()
         self.output_dir_label.setText(output_dir)
 
         generate_kwargs = {"case_output_dir": output_dir}
+        if root := getattr(self.controller, "project_root", None):
+            generate_kwargs["openbench_root"] = root
         from openbench.remote.storage import RemoteStorage
 
         if isinstance(self.controller.storage, RemoteStorage):
@@ -201,7 +208,8 @@ class PagePreview(BasePage):
 
     def _export_and_run_once(self) -> bool:
         """Export files and trigger one run attempt."""
-        errors = self.config_manager.validate(self.controller.config)
+        root = getattr(self.controller, "project_root", None)
+        errors = self.config_manager.validate(self.controller.config, **({"openbench_root": root} if root else {}))
         if errors:
             error_msg = "Cannot run with validation errors:\n\n" + "\n".join(f"• {e}" for e in errors)
             QMessageBox.warning(self, "Validation Failed", error_msg)
@@ -424,6 +432,7 @@ class PagePreview(BasePage):
         config_content = self.config_manager.generate_config_yaml(
             config,
             case_output_dir=remote_dir,
+            openbench_root=openbench_root,
             path_transform=lambda path: self._resolve_path_for_remote(path, remote_path_base, ssh_manager),
         )
         _ensure_remote_target(ssh_manager, target_identity)

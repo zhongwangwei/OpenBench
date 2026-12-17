@@ -71,7 +71,14 @@ def test_copy_fallback_and_failed_opens_leave_sources_untouched(tmp_path, no_sho
         paths.open_nc_dataset(fail, source)
     assert not aliases[0].exists()
     assert source.read_bytes() == b"original"
-    monkeypatch.setattr(paths.os, "replace", cross_device)
+    replace = paths.os.replace
+
+    def replace_on_same_volume(src, dst):
+        if Path(src).parent != Path(dst).parent:
+            cross_device()
+        replace(src, dst)
+
+    monkeypatch.setattr(paths.os, "replace", replace_on_same_volume)
     with paths.netcdf_write_path(source) as safe:
         safe.write_bytes(b"replacement")
     assert source.read_bytes() == b"replacement"
@@ -185,3 +192,71 @@ def test_ascii_glob_can_match_unicode_filenames(tmp_path, no_short_names, monkey
 
     with paths.open_nc_mfdataset(ascii_only, "*.nc") as ds:
         assert ds.rain.values.tolist() == [1]
+
+
+def test_windows_path_brackets_are_literal_but_strings_remain_globs(tmp_path, no_short_names):
+    literal = tmp_path / "run[1]" / "a.nc"
+    pattern_match = tmp_path / "run1" / "a.nc"
+    for path, value in ((literal, 1), (pattern_match, 2)):
+        path.parent.mkdir()
+        write_netcdf_atomic(xr.Dataset({"q": ("time", [value])}, coords={"time": [0]}), path)
+    for path, expected in ((literal, 1), (str(literal), 2)):
+        with paths.open_nc_mfdataset(xr.open_mfdataset, path) as ds:
+            assert ds.q.compute().item() == expected
+
+
+def test_windows_drive_with_double_slash_is_not_remote(no_short_names):
+    assert paths._needs_alias("D://数据/file.nc")
+    assert not paths._needs_alias("https://example.org/数据/file.nc")
+
+
+def test_stage_prefers_same_drive_ancestor(no_short_names, monkeypatch):
+    from pathlib import PureWindowsPath
+
+    monkeypatch.setattr(paths, "Path", PureWindowsPath)
+    monkeypatch.setattr(paths.tempfile, "gettempdir", lambda: "C:/Temp")
+    monkeypatch.setattr(paths.tempfile, "TemporaryDirectory", lambda prefix, dir: dir)
+    assert paths._ascii_folder(PureWindowsPath("D:/base/资料/source.nc")) == PureWindowsPath("D:/base")
+
+
+def test_stale_aliases_do_not_look_like_netcdf_inputs(tmp_path, no_short_names):
+    source = tmp_path / "参考.nc"
+    source.touch()
+    with paths._read_path(source) as alias, paths.netcdf_write_path(source) as staged:
+        staged.touch()
+        for path in (alias, staged):
+            assert path.parent.name.startswith(".")
+            assert path.suffix not in {".nc", ".nc4", ".cdf"}
+
+
+def test_failed_cross_volume_copy_keeps_old_destination(tmp_path, no_short_names, monkeypatch):
+    target = tmp_path / "旧.nc"
+    target.write_bytes(b"existing")
+    before = set(tmp_path.iterdir())
+
+    def cross_device(*args):
+        raise OSError(errno.EXDEV, "cross-device")
+
+    def fail_copy(*args, **kwargs):
+        raise OSError("out of space")
+
+    monkeypatch.setattr(paths.os, "replace", cross_device)
+    monkeypatch.setattr(paths.shutil, "copyfileobj", fail_copy)
+    with pytest.raises(OSError, match="out of space"):
+        with paths.netcdf_write_path(target) as safe:
+            safe.write_bytes(b"changed")
+    assert target.read_bytes() == b"existing"
+    assert set(tmp_path.iterdir()) == before
+
+
+def test_staging_permission_error_preserves_backend_error(tmp_path, no_short_names, monkeypatch):
+    class BusyDirectory:
+        name = str(tmp_path)
+
+        def cleanup(self):
+            raise PermissionError("still open")
+
+    monkeypatch.setattr(paths, "_ascii_folder", lambda _: BusyDirectory())
+    with pytest.raises(ValueError, match="bad data"):
+        with paths.netcdf_write_path(tmp_path / "结果.nc"):
+            raise ValueError("bad data")

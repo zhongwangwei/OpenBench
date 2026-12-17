@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+from math import ceil
 from pathlib import Path
 from typing import Any, Dict
 
@@ -44,6 +45,80 @@ def effective_cpu_count(host_count: int | None = None) -> int:
     if cgroup_limit is not None:
         counts.append(cgroup_limit)
     return min(counts)
+
+
+_CGROUP_ROOT = Path("/sys/fs/cgroup")
+_SELF_CGROUP = Path("/proc/self/cgroup")
+
+
+def _cgroup_available_memory() -> int | None:
+    """Find the tightest remaining v1/v2 memory quota, including parent groups."""
+    if not _CGROUP_ROOT.is_dir():
+        return None
+    groups = {
+        _CGROUP_ROOT: ("memory.max", "memory.current"),
+        _CGROUP_ROOT / "memory": ("memory.limit_in_bytes", "memory.usage_in_bytes"),
+    }
+    try:
+        entries = _SELF_CGROUP.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeError):
+        entries = []
+    remaining = []
+    for root, (limit, usage) in groups.items():
+        directories = {root}
+        for line in entries:
+            fields = line.split(":", 2)
+            if len(fields) != 3:
+                continue
+            controllers = fields[1].split(",")
+            if ("" if root == _CGROUP_ROOT else "memory") not in controllers:
+                continue
+            path = Path(fields[2].lstrip("/"))
+            if ".." in path.parts or path.is_absolute():
+                continue
+            directory = root
+            for part in path.parts:
+                directory = directory / part
+                directories.add(directory)
+        for directory in directories:
+            try:
+                maximum = int((directory / limit).read_text(encoding="ascii"))
+                if maximum < 0 or maximum >= 2**60:  # v1 unlimited sentinel
+                    continue
+                current = int((directory / usage).read_text(encoding="ascii"))
+            except (OSError, ValueError):
+                continue
+            remaining.append(max(0, maximum - current))
+    return min(remaining, default=None)
+
+
+def streamflow_worker_limit() -> int:
+    """Budget for plots, grid reads and the parent using currently free RAM."""
+    try:
+        available = psutil.virtual_memory().available if psutil is not None else None
+    except Exception:
+        available = None
+    # If system memory is unknown, allow at most two workers.
+    available = available if available is not None else 5 * 1024**3
+    quota = _cgroup_available_memory()
+    if quota is not None:
+        available = min(available, quota)
+    # Leave about 2 GiB for the parent and allow 1.5 GiB per worker.
+    return 4 if available >= 8 * 1024**3 else 2 if available >= 5 * 1024**3 else 1
+
+
+def station_worker_budget(core_budget: int | None, *, item: str = "") -> int:
+    """Resolve automatic worker sentinels before applying the memory limit."""
+    if core_budget is None or core_budget <= 0:
+        core_budget = effective_cpu_count()
+    if item.casefold() == "streamflow":
+        core_budget = min(core_budget, streamflow_worker_limit())
+    return core_budget
+
+
+def auto_station_workers(core_budget: int | None, station_count: int, *, item: str = "") -> int:
+    """Amortize process startup over roughly 16 stations per worker."""
+    return max(1, min(station_worker_budget(core_budget, item=item), ceil(station_count / 16)))
 
 
 _NATIVE_THREAD_LIMITER = None

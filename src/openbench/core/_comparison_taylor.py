@@ -10,7 +10,6 @@ import sys
 from typing import NamedTuple
 
 import numpy as np
-import pandas as pd
 import xarray as xr
 from joblib import delayed
 
@@ -18,6 +17,7 @@ from openbench.core._comparison_helpers import (
     _apply_pairwise_valid_mask,
     _atomic_text_writer,
     _load_station_pair,
+    _station_diagram_frame,
     _station_evaluation_frame,
     _write_csv_atomic,
 )
@@ -134,20 +134,13 @@ def _write_taylor_summary(row, stds, cors, RMSs, index: int, summary: TaylorSumm
     RMSs[index] = summary.diagram_crmsd
 
 
-def _station_metadata_for_results(station_list: pd.DataFrame, results: pd.DataFrame) -> pd.DataFrame:
-    """Keep station metadata only before appending freshly computed result columns."""
-    metadata_columns = [
-        "ID",
-        "sim_lat",
-        "sim_lon",
-        "ref_lon",
-        "ref_lat",
-        "lon",
-        "lat",
-        "use_syear",
-        "use_eyear",
-    ]
-    return station_list[[column for column in metadata_columns if column in station_list.columns]]
+def _station_taylor_results(station_list, results):
+    """Keep partial rows for inspection but use one finite sample for every mean."""
+    fields = ["std_s", "std_o", "CRMSD", "correlation"]
+    details = _station_diagram_frame(station_list, results, fields, "Taylor", dtype="float32")
+    means = details.loc[details["status"] == "ok", fields].mean()
+    summary = _taylor_summary_statistics(means.std_s, means.correlation, means.CRMSD, means.std_o)
+    return details, summary
 
 
 def _comparison_callable(name: str):
@@ -235,71 +228,38 @@ class TaylorDiagramComparisonMixin:
                                                 ref_nml=ref_nml,
                                                 sim_nml=sim_nml,
                                             )
-                                            result = {
+                                            return {
                                                 "std_s": _to_scalar_float(_taylor_standard_deviation(s)),
                                                 "std_o": _to_scalar_float(_taylor_standard_deviation(o)),
                                                 "CRMSD": _to_scalar_float(self.CRMSD(s, o)),
                                                 "correlation": _to_scalar_float(self.correlation(s, o)),
                                             }
-                                            if not np.isfinite(list(result.values())).any():
-                                                result.update(
-                                                    {
-                                                        "status": "unavailable",
-                                                        "reason": "computed Taylor metrics are undefined",
-                                                    }
-                                                )
-                                            else:
-                                                result.update({"status": "ok", "reason": ""})
-                                            return result
                                         except StationDataUnavailable as exc:
-                                            return {
-                                                "std_s": np.nan,
-                                                "std_o": np.nan,
-                                                "CRMSD": np.nan,
-                                                "correlation": np.nan,
-                                                "status": "unavailable",
-                                                "reason": str(exc),
-                                            }
+                                            return {"reason": str(exc)}
 
                                     results = self._run_parallel_or_serial(
-                                        delayed(_make_validation_parallel)(
-                                            casedir,
-                                            ref_source,
-                                            sim_source,
-                                            evaluation_item,
-                                            sim_varname,
-                                            ref_varname,
-                                            station_row,
-                                        )
-                                        for _, station_row in station_list.iterrows()
+                                        (
+                                            delayed(_make_validation_parallel)(
+                                                casedir,
+                                                ref_source,
+                                                sim_source,
+                                                evaluation_item,
+                                                sim_varname,
+                                                ref_varname,
+                                                station_row,
+                                            )
+                                            for _, station_row in station_list.iterrows()
+                                        ),
+                                        item=evaluation_item,
                                     )
 
-                                    result_frame = pd.DataFrame(results)
-                                    station_list = pd.concat(
-                                        [
-                                            _station_metadata_for_results(station_list, result_frame),
-                                            result_frame,
-                                        ],
-                                        axis=1,
-                                    )
-                                    station_list = Convert_Type.convert_Frame(station_list)
-
+                                    station_list, summary = _station_taylor_results(station_list, results)
                                     output_stn_path = os.path.join(
                                         dir_path,
                                         f"taylor_diagram_{evaluation_item}_stn_{ref_source}_{sim_source}.csv",
                                     )
                                     _write_csv_atomic(station_list, output_stn_path, index=False)
 
-                                    std_sim = station_list["std_s"].mean(skipna=True)
-                                    cor_sim = station_list["correlation"].mean(skipna=True)
-                                    std_ref = station_list["std_o"].mean(skipna=True)
-                                    mean_crmsd = station_list["CRMSD"].mean(skipna=True)
-                                    summary = _taylor_summary_statistics(
-                                        std_sim=std_sim,
-                                        cor_sim=cor_sim,
-                                        mean_crmsd=mean_crmsd,
-                                        std_ref=std_ref,
-                                    )
                                 else:
                                     ref_varname = ref_nml[f"{evaluation_item}"][f"{ref_source}_varname"]
                                     sim_varname = sim_nml[f"{evaluation_item}"][f"{sim_source}_varname"]
@@ -346,7 +306,8 @@ class TaylorDiagramComparisonMixin:
                                         summary.std_ref,
                                     )
                                     summary = summary._replace(
-                                        std_ref=stds[0],
+                                        # Preserve the pair-specific station mean in the CSV.
+                                        std_ref=summary.std_ref if "stn" in (ref_data_type, sim_data_type) else stds[0],
                                         diagram_crmsd=_taylor_implied_crmsd(
                                             summary.std_sim,
                                             summary.cor_sim,

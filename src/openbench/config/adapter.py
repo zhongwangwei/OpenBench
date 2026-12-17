@@ -68,6 +68,7 @@ LEGACY_GENERAL_KEYS = {
     "basin_mask",
     "streamflow_max_hii",
     "num_cores",
+    "auto_num_cores",
     "evaluation",
     "comparison",
     "statistics",
@@ -80,6 +81,7 @@ LEGACY_GENERAL_KEYS = {
     "time_alignment",
     "regrid_backend",
     "generate_report",
+    "standalone_report",
     "station_plots",
     "weight",
     "compare_tim_res",
@@ -885,6 +887,11 @@ def simulation_file_layout(sim_entry, model_profile, var_name: str) -> dict[str,
 
     entry_prefix = sim_entry.prefix or ""
     entry_suffix = sim_entry.suffix or ""
+    # Resolve once against the case root, not the variable subdirectory.
+    # The cache also resolves relative list paths, so pass an absolute path.
+    fulllist = inline_vars.get("fulllist", getattr(sim_entry, "fulllist", None))
+    if fulllist:
+        fulllist = os.path.abspath(_resolve_root_relative_path(str(fulllist), sim_entry.root_dir))
     sim_dir = sim_entry.root_dir
     sub_dir = inline_vars.get("sub_dir")
     if sub_dir is None and profile_var is not None:
@@ -900,6 +907,7 @@ def simulation_file_layout(sim_entry, model_profile, var_name: str) -> dict[str,
         prefix_fallback = getattr(profile_var, "prefix_fallback", None)
     return {
         "inline_vars": inline_vars,
+        "fulllist": fulllist,
         "profile_var": profile_var,
         "dir": sim_dir,
         "prefix": inline_vars.get(
@@ -955,6 +963,7 @@ def build_runner_config(cfg: OpenBenchConfig) -> RunnerConfig:
         "basin_mask": cfg.project.basin_mask,
         "streamflow_max_hii": cfg.project.streamflow_max_hii,
         "num_cores": min(available_cores, cfg.project.num_cores or available_cores),
+        "auto_num_cores": not cfg.project.num_cores,
         "evaluation": True,
         "comparison": cfg.comparison.enabled,
         "statistics": cfg.statistics.enabled,
@@ -967,6 +976,7 @@ def build_runner_config(cfg: OpenBenchConfig) -> RunnerConfig:
         "time_alignment": cfg.project.time_alignment,
         "regrid_backend": cfg.project.regrid_backend,
         "generate_report": cfg.project.generate_report,
+        "standalone_report": cfg.project.standalone_report,
         "station_plots": cfg.project.station_plots,
         "weight": cfg.project.weight or "area",
         "compare_tim_res": target_ctx.tim_res or "Month",
@@ -1223,7 +1233,7 @@ def build_legacy_namelists(cfg: OpenBenchConfig) -> tuple[dict, dict, dict]:
         (main_nl, ref_nml, sim_nml) tuple of legacy-format dicts.
     """
     from openbench.config.zenodo import zenodo_version
-    from openbench.data.registry.manager import get_registry
+    from openbench.data.registry.manager import get_registry, warn_unresolved_path
 
     registry = get_registry()
     legacy = to_legacy_config(cfg)
@@ -1348,6 +1358,9 @@ def build_legacy_namelists(cfg: OpenBenchConfig) -> tuple[dict, dict, dict]:
                     ref_ds.fulllist,
                     ref_ds.root_dir or data_root,
                 )
+            if not cfg.project.only_drawing:
+                warn_unresolved_path(ref_dir, f"{prefix}.root_dir")
+                warn_unresolved_path(section.get(f"{prefix}_fulllist"), f"{prefix}.fulllist")
             if var_map.max_uparea is not None:
                 section[f"{prefix}_max_uparea"] = var_map.max_uparea
             if var_map.min_uparea is not None:
@@ -1499,10 +1512,8 @@ def build_legacy_namelists(cfg: OpenBenchConfig) -> tuple[dict, dict, dict]:
             var_section[f"{prefix}_timezone"] = inline_vars.get("timezone", 0)
 
             # Optional station-related fields: inline config > entry-level > model profile
-            if "fulllist" in inline_vars:
-                var_section[f"{prefix}_fulllist"] = inline_vars["fulllist"]
-            elif sim_entry.fulllist:
-                var_section[f"{prefix}_fulllist"] = sim_entry.fulllist
+            if str(data_type).lower() == "stn" and (layout["fulllist"] or "fulllist" in inline_vars):
+                var_section[f"{prefix}_fulllist"] = layout["fulllist"]
             if "max_uparea" in inline_vars:
                 var_section[f"{prefix}_max_uparea"] = inline_vars["max_uparea"]
             if "min_uparea" in inline_vars:

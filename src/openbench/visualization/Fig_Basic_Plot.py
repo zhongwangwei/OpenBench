@@ -1,3 +1,5 @@
+import gc
+from itertools import count
 import logging
 import os
 from openbench.visualization._rc_isolation import with_isolated_rc  # noqa: E402
@@ -430,6 +432,11 @@ def _stn_series_style(option, side, values, n_points):
     return style
 
 
+# A worker draws many independent high-resolution station figures. Closed
+# figures can retain large renderer buffers in cycles until a full collection.
+_STATION_PLOTS = count(1)
+
+
 @with_isolated_rc
 def plot_stn(self, sim, obs, ID, key, RMSE, KGESS, correlation, lat_lon):
     option = self.fig_nml["plot_stn"].copy()
@@ -553,6 +560,8 @@ def plot_stn(self, sim, obs, ID, key, RMSE, KGESS, correlation, lat_lon):
         dpi=option["dpi"],
     )
     plt.close(fig)
+    if next(_STATION_PLOTS) % 8 == 0:
+        gc.collect()
 
 
 @with_isolated_rc

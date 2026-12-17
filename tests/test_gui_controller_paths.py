@@ -18,10 +18,10 @@ def _controller(config, storage=None, project_root=""):
     return controller
 
 
-def test_default_cpu_count_is_six():
+def test_new_local_projects_defer_worker_sizing_to_runner():
     controller = WizardController.__new__(WizardController)
 
-    assert controller._default_config()["general"]["num_cores"] == 6
+    assert controller._default_config()["general"]["num_cores"] == 0
 
 
 def test_remote_default_output_dir_uses_remote_openbench_path_not_local_root():

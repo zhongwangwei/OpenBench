@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import ExitStack
 import gc
 import logging
 import os
@@ -11,6 +12,8 @@ from typing import Callable, List
 
 import xarray as xr
 from joblib import Parallel, delayed
+
+from openbench.data._station_pool import preprocessing_parallel
 
 from openbench.data._processing_utils import performance_monitor
 from openbench.util.netcdf import write_netcdf_atomic as _write_netcdf_atomic
@@ -53,7 +56,7 @@ class YearlyPreprocessingMixin:
             optimal_cores = min(self.get_optimal_cores(dataset_size_gb), self.num_cores, len(years))
             logging.debug(f"Using {optimal_cores} cores for splitting years")
 
-            _processing_attr("Parallel", Parallel)(n_jobs=optimal_cores)(
+            preprocessing_parallel(_processing_attr("Parallel", Parallel), optimal_cores)(
                 _processing_attr("delayed", delayed)(save_year)(casedir, suffix, prefix, ds, year) for year in years
             )
         finally:
@@ -74,6 +77,7 @@ class YearlyPreprocessingMixin:
         tim_res: str,
         *,
         return_sources: bool = False,
+        source_stack: ExitStack | None = None,
     ) -> xr.Dataset:
         var_files = self._find_data_files(dirx, prefix, year, suffix, datasource, varname=varname)
 
@@ -84,17 +88,20 @@ class YearlyPreprocessingMixin:
             )
 
         datasets = []
-        try:
+        options = {} if source_stack is None else {"load": False, "return_source": True, "force_chunking": True}
+        with ExitStack() as eager:
             for file in var_files:
-                ds = self.select_var(year, year, tim_res, file, varname, datasource)
+                selected = self.select_var(year, year, tim_res, file, varname, datasource, **options)
+                if source_stack is not None:
+                    ds, source = selected
+                    source_stack.callback(source.close)
+                else:
+                    ds = selected
+                    if hasattr(ds, "close"):
+                        eager.callback(ds.close)
                 datasets.append(ds)
             data0 = xr.concat(datasets, dim="time").sortby("time")
             return (data0, var_files) if return_sources else data0
-        finally:
-            # Clean up memory
-            for ds in datasets:
-                if hasattr(ds, "close"):
-                    ds.close()
 
     def check_file_exist(self, file: str) -> str:
         if not os.path.exists(file):
@@ -184,23 +191,36 @@ class YearlyPreprocessingMixin:
         datasource: str,
     ) -> None:
         logging.debug("The dataset groupby is not Year --> combine it to Year")
-        ds, source_files = self.combine_year(
-            syear, casedir, dirx, suffix, prefix, varname, datasource, tim_res, return_sources=True
-        )
-        ds = self.check_coordinate(ds)
-        ds = self.check_dataset_time_integrity(ds, syear, eyear, tim_res, datasource, source_files=source_files)
-        # Use updated varunit from filter if available (filter may have modified it)
-        current_varunit = getattr(self, f"{datasource}_varunit", varunit)
-        ds = self._deaccumulate_if_configured(ds, datasource)
-        ds, varunit = self.process_units(ds, current_varunit, datasource)
-        ds = self.select_timerange(ds, syear, eyear)
-        _write_netcdf_atomic(
-            ds,
-            os.path.join(casedir, "scratch", f"{datasource}_{prefix or ''}{syear}{suffix or ''}.nc"),
-            # None defers to OPENBENCH_NETCDF_COMPRESSION; yearly scratch files
-            # are the bulk of the data and feed the final flat-NC combine.
-            compression=None,
-        )
+        # Keep source handles and Windows path aliases valid through the lazy
+        # scratch write. xarray can evict and reopen files within its file cache.
+        station = "stn" in (getattr(self, "ref_data_type", None), getattr(self, "sim_data_type", None))
+        with ExitStack() as sources:
+            ds, source_files = self.combine_year(
+                syear,
+                casedir,
+                dirx,
+                suffix,
+                prefix,
+                varname,
+                datasource,
+                tim_res,
+                return_sources=True,
+                source_stack=sources if station else None,
+            )
+            ds = self.check_coordinate(ds)
+            ds = self.check_dataset_time_integrity(ds, syear, eyear, tim_res, datasource, source_files=source_files)
+            # Use updated varunit from filter if available (filter may have modified it)
+            current_varunit = getattr(self, f"{datasource}_varunit", varunit)
+            ds = self._deaccumulate_if_configured(ds, datasource)
+            ds, varunit = self.process_units(ds, current_varunit, datasource)
+            ds = self.select_timerange(ds, syear, eyear)
+            _write_netcdf_atomic(
+                ds,
+                os.path.join(casedir, "scratch", f"{datasource}_{prefix or ''}{syear}{suffix or ''}.nc"),
+                # None defers to OPENBENCH_NETCDF_COMPRESSION; yearly scratch files
+                # are the bulk of the data and feed the final flat-NC combine.
+                compression=None,
+            )
 
     @performance_monitor
     def preprocess_yearly_files(

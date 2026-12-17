@@ -674,3 +674,29 @@ def test_switching_local_is_blocked_during_active_remote_run(qapp, monkeypatch):
 
     assert page.radio_remote.isChecked()
     assert switches == []
+
+
+@pytest.mark.parametrize("configured", [None, 0, 6])
+def test_runtime_preserves_local_auto_or_explicit_worker_setting(qapp, monkeypatch, tmp_path, configured):
+    import yaml
+
+    from openbench.gui.config_manager import ConfigManager
+
+    runtime = _runtime_page(qapp, monkeypatch)
+    assert runtime.num_cores_spin.value() == 0
+    assert runtime.num_cores_spin.text() == "Auto"
+    manager = ConfigManager()
+    project = {"name": "case", "output_dir": str(tmp_path), "num_cores": configured}
+    cfg = manager.unified_to_gui_config({"project": project, "evaluation": {"variables": ["Streamflow"]}})
+    runtime.controller.config = cfg
+    runtime.load_from_config()
+    assert runtime.num_cores_spin.value() == (configured or 0)
+    runtime.save_to_config()
+    general = PageGeneral(runtime.controller)
+    general.load_from_config()
+    general._save_to_config_no_sync()
+    result = yaml.safe_load(manager.generate_config_yaml(runtime.controller.config))
+    assert result["project"].get("num_cores") == (configured or None)
+    runtime.num_cores_spin.setValue(3)
+    general._save_to_config_no_sync()
+    assert runtime.controller.config["general"]["num_cores"] == 3

@@ -7,7 +7,7 @@ import os
 from typing import List, Dict, Any, Optional, TYPE_CHECKING
 from PySide6.QtCore import QObject, Signal
 
-from openbench.config.schema import DEFAULT_NUM_CORES
+from openbench.config.schema import is_simple_project_name
 from openbench.gui.config_manager import ConfigManager, migrate_gui_variable_config
 from openbench.gui.path_utils import get_openbench_root, is_windows_absolute_path
 from openbench.remote.ssh import expand_remote_home
@@ -68,6 +68,7 @@ class WizardController(QObject):
         self._project_root: str = ""
         self._config_manager = ConfigManager()
         self._auto_sync_enabled = True
+        self.confirmed_output_dir: str | None = None
         self._ssh_manager = None  # SSH manager for remote mode
         self._storage: Optional["ProjectStorage"] = None
 
@@ -99,6 +100,7 @@ class WizardController(QObject):
     @storage.setter
     def storage(self, value: Optional["ProjectStorage"]):
         """Set project storage instance."""
+        self.confirmed_output_dir = None
         self._storage = value
 
     def is_remote_mode(self) -> bool:
@@ -134,7 +136,7 @@ class WizardController(QObject):
                 "min_lon": -180.0,
                 "max_lon": 180.0,
                 "time_alignment": "intersection",
-                "num_cores": DEFAULT_NUM_CORES,
+                "num_cores": 0,
                 "evaluation": True,
                 "comparison": True,
                 "statistics": False,
@@ -142,6 +144,7 @@ class WizardController(QObject):
                 "only_drawing": False,
                 "unified_mask": True,
                 "generate_report": True,
+                "standalone_report": False,
                 "station_plots": True,
                 "IGBP_groupby": True,
                 "PFT_groupby": True,
@@ -166,6 +169,7 @@ class WizardController(QObject):
     @config.setter
     def config(self, value: Dict[str, Any]):
         """Set configuration and emit signal."""
+        self.confirmed_output_dir = None
         self._config = migrate_gui_variable_config(value)
         self.config_updated.emit(self._config)
         self.pages_visibility_changed.emit()
@@ -270,6 +274,7 @@ class WizardController(QObject):
 
     def reset(self):
         """Reset to default state."""
+        self.confirmed_output_dir = None
         self._config = self._default_config()
         self._current_page = self.ALL_PAGES[0]  # "runtime"
         self.config_updated.emit(self._config)
@@ -364,14 +369,16 @@ class WizardController(QObject):
 
         general = self._config.get("general", {})
         basename = general.get("basename", "")
-        if not basename:
-            return  # No project name yet, skip sync
+        if not is_simple_project_name(basename) or not self.confirmed_output_dir:
+            return
+        output_dir = self.get_output_dir()
+        if output_dir != self.confirmed_output_dir:
+            return
 
         if self._storage:
             self._sync_namelists_with_storage()
         else:
             # Fallback to file-based sync
-            output_dir = self.get_output_dir()
             openbench_root = self._project_root or get_openbench_root()
 
             try:
@@ -387,7 +394,9 @@ class WizardController(QObject):
     def _sync_namelists_with_storage(self):
         """Sync namelists using ProjectStorage."""
         general = self._config.get("general", {})
-        basename = general.get("basename", "config")
+        basename = general.get("basename", "")
+        if not is_simple_project_name(basename):
+            return
         output_dir = self.get_output_dir()
         openbench_root = self._project_root or get_openbench_root()
 

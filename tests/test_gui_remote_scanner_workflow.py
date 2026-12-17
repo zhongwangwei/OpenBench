@@ -1976,3 +1976,26 @@ def test_registry_remote_scan_clears_cached_root_without_scanning_again(monkeypa
     monkeypatch.setattr("PySide6.QtWidgets.QMessageBox.information", lambda *_: None)
     PageRegistry._on_scan_directory_finished(page, ([], []))
     assert calls == ["clear"]
+
+
+@pytest.mark.parametrize("register", [False, True])
+def test_remote_scan_settings_failure_stops_before_registration(monkeypatch, tmp_path, register):
+    from openbench.config import user_settings
+    from openbench.data.registry import scanner
+    from openbench.gui.pages import _scan_worker
+
+    monkeypatch.setenv("OPENBENCH_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("OPENBENCH_REF_ROOT", "/old")
+    settings = user_settings.get_user_settings_path()
+    settings.parent.mkdir(parents=True)
+    settings.write_bytes(b"bad: [")
+    monkeypatch.setattr(scanner, "scan_reference_directory", lambda *a, **k: [])
+    monkeypatch.setattr(scanner, "register_scanned_datasets_batch", lambda *a: pytest.fail("unexpected registration"))
+    captured = _capture_remote_json(monkeypatch, result={"groups": []})
+    if register:
+        _scan_worker.register_scanned_datasets_remote(object(), [], str(tmp_path))
+    else:
+        _scan_worker.scan_reference_datasets_remote(object(), str(tmp_path), rescan=True, remember_root=True)
+    with pytest.raises(SystemExit, match="settings.yaml"):
+        exec(compile(captured["script"], "<remote>", "exec"), {})
+    assert settings.read_bytes() == b"bad: ["

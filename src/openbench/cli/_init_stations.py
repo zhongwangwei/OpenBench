@@ -13,6 +13,8 @@ import click
 
 from openbench.cli._scan_outputs import (
     UnmanagedStationDirectory,
+    _is_link,
+    _path_key,
     mark_station_directory,
     publish_artifact,
     validate_destinations,
@@ -83,11 +85,33 @@ class InitStationLists:
             self.temp = None
 
     def _destination(self):
+        from openbench.config.user_settings import get_user_config_dir
+
+        # When init runs inside a simulation tree, even a numbered sibling
+        # of the YAML could be mistaken for station inputs on the next scan.
+        roots = {_path_key(root) for root in self.inputs}
+        folder = self.output.parent
+        folder_key = _path_key(folder)
+        if any(folder_key.is_relative_to(root) for root in roots):
+            folder = get_user_config_dir().absolute() / "station_lists"
+            folder_key = _path_key(folder)
+            if any(folder_key.is_relative_to(root) for root in roots):
+                raise click.ClickException(
+                    "Both the YAML and the OpenBench station list folder are inside simulation inputs. "
+                    "Use --output to write the YAML outside the simulation directories or use --manual-station-lists."
+                )
+            click.echo(f"  Keeping generated station lists outside simulation inputs in {folder}")
+
         # A previous sim scan, an edited CSV and another YAML with the same
         # stem all belong to the user. Never replace or adopt those files.
         base = f"{self.output.stem}_sim_station_lists"
         for i in count(1):
-            target = self.output.with_name(base if i == 1 else f"{base}_{i}")
+            target = folder / (base if i == 1 else f"{base}_{i}")
+            if _is_link(target) or (target.exists() and not target.is_dir()):
+                continue
+            target_key = _path_key(target)
+            if any(root.is_relative_to(target_key) for root in roots):
+                continue
             try:
                 validate_destinations(self.output, None, target, self.inputs)
             except UnmanagedStationDirectory:

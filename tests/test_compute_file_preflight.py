@@ -329,6 +329,7 @@ def _encoded_pair(root, first, second, *, joint=False):
         (("days since 2001-01-01", "noleap", [0, 31]), ("days since 2001-01-01", "360_day", [0, 31])),
         (("days since 2001-01-01", "standard", [0, 31]), ("YYYYMMDD", "standard", [20010101, 20010201])),
         (("days", "standard", [0, 31]), ("hours", "standard", [0, 31])),
+        (("M", "standard", [0, 31]), ("m", "standard", [0, 31])),
     ],
 )
 def test_compute_rejects_incompatible_time_encodings(tmp_path, grouping, first, second):
@@ -398,6 +399,8 @@ def test_compute_preserves_compatible_time_encodings(tmp_path, first, second):
         (("days since 2001-01-01", "standard", [0, 1]), ("days since 2001-01-01", "proleptic_gregorian", [0, 1])),
         (("hours since 2000-12-31", "proleptic_gregorian", [24, 48]), ("days since 2001-01-01", "gregorian", [0, 1])),
         (("days", "standard", [0, 1]), ("days", "360_day", [0, 1])),
+        (("days", "standard", [0, 1]), ("Days", "standard", [0, 1])),
+        (("hours", "standard", [0, 1]), ("HOURS", "360_day", [0, 1])),
     ],
 )
 def test_compute_accepts_equivalent_dates_and_calendar_free_offsets(tmp_path, grouping, first, second):
