@@ -1166,9 +1166,9 @@ class ConfigManager:
         # Older GUI dictionaries omitted the field and used six workers.
         # New local projects record Auto as zero, including after a YAML import.
         streamflow = (config.get("evaluation_items") or {}).get("Streamflow")
-        num_cores = general.get("num_cores", 0 if streamflow else DEFAULT_NUM_CORES)
-        if num_cores:
-            project["num_cores"] = int(num_cores)
+        num_cores = int(general.get("num_cores", 0 if streamflow else DEFAULT_NUM_CORES) or 0)
+        if num_cores > 0:
+            project["num_cores"] = num_cores
         if not general.get("unified_mask", True):
             project["unified_mask"] = False
         if not general.get("generate_report", True):

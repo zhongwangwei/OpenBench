@@ -13,7 +13,7 @@ from typing import Any
 
 import numpy as np
 
-from openbench.util._nc_paths import netcdf_write_path
+from openbench.util._nc_paths import netcdf_write_path, open_nc_dataset, open_nc_header
 
 logger = logging.getLogger(__name__)
 
@@ -31,6 +31,21 @@ _TRUTHY = {"1", "true", "yes", "y", "on"}
 _NETCDF_COMPRESSION_ENV = "OPENBENCH_NETCDF_COMPRESSION"
 _NETCDF_COMPRESSION_LEVEL_ENV = "OPENBENCH_NETCDF_COMP_LEVEL"
 _DEFAULT_COMPRESSION_LEVEL = 1
+
+
+@contextmanager
+def open_raw_station_dataset(path):
+    """Select station variables before expanding variable-length CF strings."""
+    import xarray as xr
+
+    opener = getattr(getattr(xr.backends, "NetCDF4DataStore", None), "open", None)
+    load_store = getattr(xr.Dataset, "load_store", None)
+    if opener is None or load_store is None:
+        with open_nc_dataset(xr.open_dataset, path, engine="netcdf4", decode_cf=False, cache=False) as raw:
+            yield raw
+    else:
+        with open_nc_header(opener, path) as store:
+            yield load_store(store)
 
 
 def dataset_to_dataarray(dataset):

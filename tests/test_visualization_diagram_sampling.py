@@ -165,12 +165,19 @@ def test_taylor_excludes_undefined_points_before_sampling(tmp_path, monkeypatch)
     monkeypatch.setattr(fig_taylor, "save_figure", lambda fig, *args, **kw: figures.append(fig))
     option = build_fig_nml()["Comparison"]["Taylor_Diagram"]
     fig_taylor.make_scenarios_comparison_Taylor_Diagram(
-        str(tmp_path), "Runoff", [1, np.nan, 2], [0, np.nan, 1], [0, np.nan, 1], "Ref", ["Bad", "Good"], option
+        str(tmp_path),
+        "Runoff",
+        [1, None, 2],
+        [0, np.nan, 1],
+        np.array([0, np.nan, 1], dtype=object),
+        "Ref",
+        ["Bad", "Good"],
+        option,
     )
     assert list(calls[0][1]) == ["Good"]
     np.testing.assert_allclose(calls[0][0], [[1, 2], [0, 1], [0, 1]])
     fig_taylor.make_scenarios_comparison_Taylor_Diagram(
-        str(tmp_path), "Runoff", [np.nan, np.nan], [0, np.nan], [0, np.nan], "Ref", ["Bad"], option
+        str(tmp_path), "Runoff", [None, np.nan], [0, np.nan], [0, np.nan], "Ref", ["Bad"], option
     )
     assert len(calls) == 1
     assert "No valid" in figures[-1].axes[0].texts[0].get_text()

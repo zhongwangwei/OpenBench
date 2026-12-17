@@ -55,3 +55,60 @@ def test_station_expression_keeps_auxiliary_fields(tmp_path, mode):
     stations = pd.DataFrame([dict(ID="a", use_syear=2001, use_eyear=2001, sim_dir=str(path))])
     assert proc._make_stn_parallel(stations, "sim", 0)["ok"]
     np.testing.assert_equal(saved[0].values, [4, 3])
+
+
+@pytest.mark.parametrize("unit", ["days", "hours"])
+@pytest.mark.parametrize("mode", ["direct", "standard", "fallback", "compute", "legacy_time", "months_since"])
+def test_station_duration_stays_numeric_through_monthly_output(tmp_path, unit, mode):
+    path = tmp_path / "site.nc"
+    var = "Duration" if mode == "standard" else "alternate" if mode == "fallback" else "flow"
+    time = pd.date_range("2001", periods=2)
+    if mode == "legacy_time":
+        time = ("time", [20010101, 20010102], {"units": "day as %Y%m%d.%f"})
+    elif mode == "months_since":
+        time = ("time", [0, 1], {"units": "months since 2001-01-01"})
+    xr.Dataset(
+        {var: ("time", [2.0, -9999.0], {"units": unit})},
+        coords={"time": time},
+    ).to_netcdf(path)
+    proc = _processor(tmp_path)
+    proc.item = "Duration"
+    proc.compare_tim_res = "ME"
+    del proc._resample_to_compare_resolution
+    proc.sim_varunit = unit
+    if mode == "fallback":
+        proc.Sim_fallbacks = [{"varname": "alternate", "convert": "value * 2"}]
+    elif mode == "compute":
+        proc.sim_compute = "ds['flow'] * 2"
+    stations = pd.DataFrame([dict(ID="a", use_syear=2001, use_eyear=2001, sim_dir=str(path))])
+    assert proc._make_stn_parallel(stations, "sim", 0)["ok"]
+    with xr.open_dataset(tmp_path / "data/stn_Ref_Sim/Duration_sim_a_2001_2001.nc", decode_timedelta=False) as ds:
+        assert ds.flow.dtype.kind == "f"
+        expected = [2, np.nan] if mode == "months_since" else [4 if mode in {"compute", "fallback"} else 2]
+        np.testing.assert_equal(ds.flow.values, expected)
+        assert (ds.time.dt.year == 2001).all()
+
+
+def test_station_time_fallback_rejects_unknown_calendar(tmp_path):
+    data = xr.Dataset(
+        {"flow": ("time", [2.0, 3.0], {"units": "days"})},
+        coords={"time": ("time", [0, 1], {"units": "days since 2001-01-01", "calendar": "invalid"})},
+    )
+    with pytest.raises(ValueError, match="time"):
+        _processor(tmp_path)._decode_station_data(data, "sim")
+
+
+def test_raw_station_read_falls_back_without_low_level_xarray_store(tmp_path, monkeypatch):
+    from openbench.data._processing_station_core import _station_source
+    from openbench.data.registry.scanner import _parse_merged_station_file
+
+    path = tmp_path / "merged.nc"
+    xr.Dataset(
+        {"q": (("station", "time"), [[2.0, -9999.0]], {"units": "days"}), "station_id": ("station", ["001"])},
+        coords={"lat": ("station", [20.0]), "lon": ("station", [120.0]), "time": pd.date_range("2001", periods=2)},
+    ).to_netcdf(path)
+    monkeypatch.delattr(xr.Dataset, "load_store", raising=False)
+    with _station_source(path) as raw:
+        assert raw.q.values.tolist() == [[2.0, -9999.0]]
+        assert raw.time.dtype.kind in "iu"
+    assert _parse_merged_station_file(path, path.parent, strict=True)[0][0] == "001"

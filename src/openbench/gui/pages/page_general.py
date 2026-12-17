@@ -484,6 +484,7 @@ class PageGeneral(BasePage):
             # Create directories on remote server
             if self._create_remote_project_folder(output_dir):
                 self.controller.confirmed_output_dir = output_dir
+                self.controller.sync_namelists()
                 self._confirmed_project = (basedir, basename)
         else:
             # Create the output directory and nml subdirectories locally

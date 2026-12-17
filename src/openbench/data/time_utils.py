@@ -27,8 +27,7 @@ def _with_time(ds, time):
     # assign_coords drops the backend close callback. Keep the original
     # handle (and any temporary Windows name) alive through lazy reads.
     decoded = ds.assign_coords(time=time)
-    if ds._close is not None:
-        decoded.set_close(ds.close)
+    decoded.set_close(ds.close)
     return decoded
 
 

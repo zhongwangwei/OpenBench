@@ -322,3 +322,29 @@ def test_partial_station_target_and_smpi_keep_values_and_exclude_missing_inputs(
     summary = pd.read_csv(folder / "SMPI_comparison.csv", sep="\t").iloc[0]
     for name in ("SMPI", "Lower_CI", "Upper_CI"):
         np.testing.assert_allclose(summary[name], details.loc["A", name], atol=1e-4)
+
+
+def test_taylor_station_summary_preserves_double_precision():
+    from openbench.core._comparison_taylor import _station_taylor_results
+
+    rows = pd.DataFrame({"ID": ["A", "B"]})
+    results = [dict(std_s=value, std_o=1, CRMSD=2, correlation=1) for value in (1.0, 1.00000002)]
+    _, summary = _station_taylor_results(rows, results)
+    assert summary.std_sim == np.mean([1.0, 1.00000002])
+
+
+def test_target_excludes_partial_station_with_undefined_rmse(tmp_path, monkeypatch):
+    from openbench.core import _comparison_target as target
+
+    processor = _run_target_smpi(tmp_path, monkeypatch, ["A", "B"])
+
+    def pair(*args, **kwargs):
+        base = xr.DataArray([1.0, 2.0], dims=["time"])
+        return base + (1 if args[5].ID == "A" else 9), base
+
+    monkeypatch.setattr(target, "_load_station_pair", pair)
+    monkeypatch.setattr(processor, "RMSE", lambda s, o: 1.0 if s[0] < 5 else np.nan)
+    processor.scenarios_Target_Diagram_comparison(str(tmp_path), *_nmls(), ["Runoff"], [], [], {})
+    folder = tmp_path / "comparisons" / "Target_Diagram"
+    summary = pd.read_csv(folder / "target_diagram__Runoff__RefA.csv", sep="\t").iloc[0]
+    assert summary["SimA_bias"] == 1

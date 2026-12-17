@@ -60,7 +60,16 @@ class BasicComparisonMixin:
                     sim_nml=sim_nml,
                 )
             except StationDataUnavailable as exc:
-                return {"ref_value": np.nan, "sim_value": np.nan, "status": "unavailable", "reason": str(exc)}
+                return {
+                    "ref_value": np.nan,
+                    "sim_value": np.nan,
+                    "status": "unavailable",
+                    "reason": str(exc),
+                    "status_ref_value": "unavailable",
+                    "status_sim_value": "unavailable",
+                    "reason_ref_value": str(exc),
+                    "reason_sim_value": str(exc),
+                }
             method = _require_stat_method(self, basic_method)
             ref_value, sim_value = float(method(o)), float(method(s))
             ref_valid, sim_valid = np.isfinite(ref_value), np.isfinite(sim_value)
@@ -131,7 +140,20 @@ class BasicComparisonMixin:
                             basic_data = pd.concat(
                                 [
                                     station_list.drop(columns=["status", "reason"], errors="ignore"),
-                                    pd.DataFrame(results),
+                                    pd.DataFrame(
+                                        results,
+                                        index=station_list.index,
+                                        columns=[
+                                            "ref_value",
+                                            "sim_value",
+                                            "status",
+                                            "reason",
+                                            "status_ref_value",
+                                            "status_sim_value",
+                                            "reason_ref_value",
+                                            "reason_sim_value",
+                                        ],
+                                    ),
                                 ],
                                 axis=1,
                             )

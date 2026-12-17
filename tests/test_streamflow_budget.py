@@ -12,6 +12,7 @@ from openbench.runner.context import build_bridge_runtime_info
 @pytest.fixture(autouse=True)
 def _isolate_container_limits(monkeypatch, tmp_path):
     monkeypatch.setattr(resources, "_CGROUP_ROOT", tmp_path / "no-cgroup")
+    monkeypatch.setattr(resources, "_SELF_MOUNTINFO", tmp_path / "no-mountinfo")
 
 
 def _task(variable="Streamflow", *, workers=24, automatic=True, stations=1888):
@@ -236,12 +237,29 @@ def test_cgroup_available_memory_is_the_remaining_quota(tmp_path, monkeypatch, v
     assert resources.streamflow_worker_limit() == 4
 
 
-@pytest.mark.parametrize("workers", [None, 0, -1])
-def test_preprocessing_normalizes_legacy_worker_budget_before_processor_init(tmp_path, monkeypatch, workers):
-    from openbench.data import processing
+@pytest.mark.parametrize(
+    "workers,automatic,has_table,max_workers,gib,expected",
+    [
+        (None, False, False, None, 4, 1),
+        (0, False, False, None, 4, 1),
+        (-1, False, False, None, 4, 1),
+        (16, True, False, None, 6, 2),
+        (16, True, False, 1, 8, 1),
+        (2, True, False, None, 8, 2),
+        (8, False, False, None, 4, 8),
+        (4, True, True, None, 4, 4),
+    ],
+)
+def test_preprocessing_normalizes_legacy_worker_budget_before_processor_init(
+    tmp_path, monkeypatch, workers, automatic, has_table, max_workers, gib, expected
+):
+    from contextlib import nullcontext
+
+    from openbench.data import _station_pool, processing
     from openbench.runner import preprocessing
 
-    _memory(monkeypatch, 4)
+    _memory(monkeypatch, gib)
+    monkeypatch.setattr(_station_pool, "station_preprocessing_pool", lambda *args: nullcontext())
     seen = []
 
     class Processor:
@@ -260,12 +278,47 @@ def test_preprocessing_normalizes_legacy_worker_budget_before_processor_init(tmp
         [task],
         unified_mask=False,
         time_alignment="intersection",
+        max_workers=max_workers,
         build_bridge_runtime_info_fn=lambda task: dict(
-            casedir=str(tmp_path), ref_data_type="stn", sim_data_type="grid", num_cores=workers
+            casedir=str(tmp_path),
+            ref_data_type="stn",
+            sim_data_type="grid",
+            num_cores=workers,
+            auto_num_cores=automatic,
+            **({"stn_list": range(1888)} if has_table else {}),
         ),
         make_phase_error_fn=lambda phase, message, **kw: {"phase": phase, "message": message},
         clone_or_link_ref_for_pair_fn=None,
         apply_unified_mask_fn=None,
     )
     assert not errors
-    assert seen == [1, "ref", "sim"]
+    assert seen == [expected, "ref", "sim"]
+
+
+@pytest.mark.parametrize("v1", [True, False])
+@pytest.mark.parametrize("membership", ["/tenant/job/task", "/job/task", "/"])
+def test_cgroup_memory_mount_roots_and_namespaces(tmp_path, monkeypatch, v1, membership):
+    _memory(monkeypatch, 64)
+    mount = tmp_path / "custom mount"
+    mountinfo = tmp_path / "mountinfo"
+    member = tmp_path / "membership"
+    monkeypatch.setattr(resources, "_SELF_MOUNTINFO", mountinfo)
+    monkeypatch.setattr(resources, "_SELF_CGROUP", member)
+    member.write_text(("7:cpu,memory:" if v1 else "0::") + membership + "\n")
+    escaped = str(mount).replace(" ", r"\040")
+    fs = "cgroup cgroup rw,memory,cpu" if v1 else "cgroup2 cgroup rw"
+    mountinfo.write_text(
+        "malformed entry\n"
+        f"30 12 0:27 /tenant {tmp_path}/cpu rw - cgroup cgroup rw,cpu\n"
+        f"31 12 0:28 /tenant {escaped} rw shared:1 - {fs}\n"
+    )
+    limit, used = ("memory.limit_in_bytes", "memory.usage_in_bytes") if v1 else ("memory.max", "memory.current")
+    child = mount if membership == "/" else mount / "job/task"
+    child.mkdir(parents=True)
+    (child / limit).write_text(str(9 * 1024**3))
+    (child / used).write_text(str(3 * 1024**3))
+    assert resources.streamflow_worker_limit() == 2
+    # Usage changes must be reread even when the mount mapping is reused.
+    (mount / limit).write_text(str(8 * 1024**3))
+    (mount / used).write_text(str(6 * 1024**3))
+    assert resources.streamflow_worker_limit() == 1

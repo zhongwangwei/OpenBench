@@ -166,9 +166,8 @@ class TargetDiagramComparisonMixin:
                                     station_list = _station_diagram_frame(
                                         station_list, results, ["CRMSD", "bias", "rmse"], "target"
                                     )
-                                    bias_sim, rmse_sim, crmsd_sim = _target_point(
-                                        station_list["bias"], station_list["CRMSD"]
-                                    )
+                                    complete = station_list.loc[station_list["status"] == "ok"]
+                                    bias_sim, rmse_sim, crmsd_sim = _target_point(complete["bias"], complete["CRMSD"])
                                     station_list = Convert_Type.convert_Frame(station_list)
                                     output_stn_path = os.path.join(
                                         dir_path,

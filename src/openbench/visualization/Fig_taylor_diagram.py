@@ -49,7 +49,8 @@ def make_scenarios_comparison_Taylor_Diagram(
     )
 
     # Apply the same rule to fresh computations and CSV-only redraws.
-    values = np.asarray([STDs, RMSs, cors])
+    values = np.asarray([STDs, RMSs, cors], dtype=float)
+    STDs, RMSs, cors = values
     valid = np.isfinite(values[:, 1:]).all(axis=0)
     if not np.isfinite(STDs[0]) or not valid.any():
         logger.warning("No valid Taylor statistics for %s / %s", evaluation_item, ref_source)

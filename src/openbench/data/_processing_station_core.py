@@ -23,10 +23,9 @@ from openbench.data._station_pool import preprocessing_parallel
 
 from openbench.data.compute import ComputeError, MissingComputeVariable, convert_fallback, fallback_inputs
 from openbench.data.station_missing import StationDataUnavailable, mask_station_missing, record_station_skip
-from openbench.util._nc_paths import open_nc_header
 from openbench.util.converttype import Convert_Type
 from openbench.util.names import get_xarray_key_case_insensitive
-from openbench.util.netcdf import batch_directory_sync, dataset_to_dataarray
+from openbench.util.netcdf import batch_directory_sync, dataset_to_dataarray, open_raw_station_dataset
 from openbench.util.netcdf import write_netcdf_atomic as _write_netcdf_atomic
 from openbench.util.station_ids import station_id_key
 
@@ -132,14 +131,39 @@ def _station_identity(path):
 def _station_source(path):
     # Keep raw VLEN metadata unexpanded until the station has been selected.
     identity = _station_identity(path)
-    with open_nc_header(xr.backends.NetCDF4DataStore.open, path) as store:
-        raw = xr.Dataset.load_store(store)
+    with open_raw_station_dataset(path) as raw:
         raw.encoding["source"] = str(path)
         # Only the full, untransformed dataset can share an index. Never
         # associate an old open handle with a replacement at the same path.
         if _station_identity(path) == identity:
             raw.encoding["_station_identity"] = identity
         yield raw
+
+
+def _decode_station_cf(data):
+    """Decode the clock, keeping duration fields numeric for sentinel masking."""
+    from openbench.data.time_utils import decode_nonstandard_time
+
+    try:
+        decoded = xr.decode_cf(data, decode_timedelta=False)
+    except ValueError:
+        # Only recover recognized nonstandard clocks. Never silently replace
+        # a failed non-Gregorian calendar with Gregorian dates.
+        time = data.coords.get("time")
+        if time is None or time.dtype.kind not in "iuf":
+            raise
+        if time.attrs.get("calendar", "standard") not in {"standard", "gregorian", "proleptic_gregorian"}:
+            raise
+        if "since" not in str(time.attrs.get("units", "")).lower().split():
+            raise
+        raw = xr.decode_cf(data, decode_times=False, decode_timedelta=False)
+        decoded = decode_nonstandard_time(raw, source_path=data.encoding.get("source"))
+        if decoded is raw:
+            raise
+    if "time" in decoded.coords and decoded.time.dtype.kind in "iuf":
+        # CDO absolute dates and compact calendar dates have no CF epoch.
+        decoded = decode_nonstandard_time(decoded, source_path=data.encoding.get("source"))
+    return decoded
 
 
 class StationProcessingCoreMixin:
@@ -480,7 +504,7 @@ class StationProcessingCoreMixin:
         source = getattr(self, f"{datasource}_source", "")
         primary = getattr(self, f"{datasource}_varname", None)
         if not primary:
-            return xr.decode_cf(data)
+            return _decode_station_cf(data)
         target = get_xarray_key_case_insensitive(data, primary[0] if isinstance(primary, list) else primary)
         expression = getattr(self, f"_fb_convert_{datasource}", None)
         if target is None:
@@ -492,14 +516,14 @@ class StationProcessingCoreMixin:
                     expression = conversion or expression
                     break
             if not expression:
-                return xr.decode_cf(data)
+                return _decode_station_cf(data)
         # A catalog compute can override even a same-named raw variable.
         if target is None or self._compute_expressions_for_file_lookup(datasource):
-            return xr.decode_cf(data)
+            return _decode_station_cf(data)
         if not expression:
             # Keep CF coordinates and static station metadata, including
             # provenance selected from a merged multi-station file.
-            decoded = xr.decode_cf(data)
+            decoded = _decode_station_cf(data)
             if target in decoded.data_vars:
                 unused = [k for k, v in decoded.data_vars.items() if k != target and "time" in v.dims]
                 if unused:
@@ -512,7 +536,7 @@ class StationProcessingCoreMixin:
         except ComputeError as exc:
             raise RuntimeError(f"Station fallback conversion {expression!r} failed") from exc
         keep.update((target, "time", "lat", "lon", "latitude", "longitude"))
-        return xr.decode_cf(data.drop_vars([v for v in data.data_vars if v not in keep]))
+        return _decode_station_cf(data.drop_vars([v for v in data.data_vars if v not in keep]))
 
     def _make_stn_parallel(self, station_list: pd.DataFrame, datasource: str, index: int, *, raw=None) -> dict:
         station = None

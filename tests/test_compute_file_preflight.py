@@ -400,6 +400,9 @@ def test_compute_preserves_compatible_time_encodings(tmp_path, first, second):
         (("hours since 2000-12-31", "proleptic_gregorian", [24, 48]), ("days since 2001-01-01", "gregorian", [0, 1])),
         (("days", "standard", [0, 1]), ("days", "360_day", [0, 1])),
         (("days", "standard", [0, 1]), ("Days", "standard", [0, 1])),
+        (("days", "standard", [0, 1]), ("day", "standard", [0, 1])),
+        (("Days", "standard", [0, 1]), ("DAY", "standard", [0, 1])),
+        (("weeks", "standard", [0, 1]), ("Week", "standard", [0, 1])),
         (("hours", "standard", [0, 1]), ("HOURS", "360_day", [0, 1])),
     ],
 )

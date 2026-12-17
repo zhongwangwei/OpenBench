@@ -762,3 +762,16 @@ def test_generate_config_yaml_transforms_project_output_parent_for_remote_previe
 
     assert transformed[0] == "/remote/output"
     assert data["project"]["output_dir"] == "/checked/remote/output"
+
+
+@pytest.mark.parametrize("cores", [-1, "-1", -2, "0", 0, None, 3, "4"])
+def test_export_legacy_auto_cores_roundtrips_through_loader(tmp_path, cores):
+    from openbench.config.loader import load_config
+
+    config = _runnable_config(tmp_path)
+    config["general"]["num_cores"] = cores
+    path = tmp_path / "openbench.yaml"
+    path.write_text(ConfigManager().generate_config_yaml(config), encoding="utf-8")
+    expected = int(cores) if cores and int(cores) > 0 else None
+    assert load_config(path).project.num_cores == expected
+    assert ("num_cores" in yaml.safe_load(path.read_text(encoding="utf-8"))["project"]) == (expected is not None)

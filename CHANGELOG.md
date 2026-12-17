@@ -4,7 +4,8 @@
 
 ### Fixed
 - Write grid statistics with their own units across xarray versions. Keep physical units on bias and RMSE, and mark correlations, scores and validity masks as dimensionless.
-- Keep numeric variables with units such as days or hours numeric when extracting station data from grids. Rerun affected evaluations with --force. Accept case variants of the same raw time unit.
+- Keep variables measured in days or hours numeric throughout station preprocessing, grid extraction, evaluation and comparison. Rerun affected evaluations with --force. Accept singular, plural and case variants of the same spelled-out raw time unit.
+- Handle empty station tables in Basic comparisons, exclude incomplete Target rows and accept missing Taylor diagram values. Preserve automatic CPU sizing when exporting legacy GUI configurations and when a station binding omits the filtered station list.
 - Resolve a relative simulation station list from the case root in check, run, year selection and cache validation. A variable-specific list takes precedence. Ignore stale station lists for grid variables.
 - Keep generated station lists outside simulation inputs even when running openbench init --sim-root . and choose a new directory if the name is taken.
 - Use a consistent set of complete stations within each Taylor and SMPI summary. Mark incomplete rows in station CSVs and handle empty Target and SMPI inputs. Rerun comparisons to update existing summaries.

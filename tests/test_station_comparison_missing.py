@@ -254,13 +254,15 @@ def test_basic_partial_statistic_keeps_valid_role_and_redraws_na(tmp_path, monke
     _require_station_csv_values(str(path), "sim_value")
 
 
-def test_basic_jobs_send_only_the_current_station(tmp_path, monkeypatch):
+@pytest.mark.parametrize("ids", [[], ["A", "B"]])
+def test_basic_jobs_send_only_the_current_station(tmp_path, monkeypatch, ids):
     from openbench.core import _comparison_basic as basic
 
-    rows = pd.DataFrame({"ID": ["A", "B"]})
+    rows = pd.DataFrame({"ID": ids}, index=[5, 8][: len(ids)])
     monkeypatch.setattr(basic, "_station_evaluation_frame", lambda *args: rows)
     monkeypatch.setattr(basic, "_load_station_pair", lambda *args, **kw: (1.0, 2.0))
-    monkeypatch.setattr(basic, "_comparison_callable", lambda name: lambda *args: None)
+    if ids:
+        monkeypatch.setattr(basic, "_comparison_callable", lambda name: lambda *args: None)
     seen = []
 
     def dispatch(tasks, **options):
@@ -277,7 +279,14 @@ def test_basic_jobs_send_only_the_current_station(tmp_path, monkeypatch):
     basic.BasicComparisonMixin.scenarios_Basic_comparison(
         handler, str(tmp_path), sim, ref, ["Runoff"], [], [], {"key": "Mean"}
     )
-    assert seen == ["A", "B"]
+    assert seen == ids
+    table = pd.read_csv(tmp_path / "comparisons/Mean/Runoff_stn_Ref_Sim_Mean.csv")
+    assert table.ID.tolist() == ids
+    assert table.ref_value.tolist() == [2] * len(ids)
+    assert table.sim_value.tolist() == [1] * len(ids)
+    assert {"status", "reason", "status_ref_value", "status_sim_value", "reason_ref_value", "reason_sim_value"} <= set(
+        table
+    )
 
 
 @pytest.mark.parametrize("cores", [None, -1, 0])

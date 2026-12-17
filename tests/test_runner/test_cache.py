@@ -311,7 +311,7 @@ def test_unified_mask_keeps_chunked_data_lazy_until_writer(tmp_path, monkeypatch
     )
 
     assert observed["lazy"] is True
-    assert open_calls == [{"chunks": "auto"}, {"chunks": "auto"}]
+    assert open_calls == [{"chunks": "auto", "decode_timedelta": False}] * 2
     assert ref_path.read_bytes() == b"masked"
     assert observed["values"].shape == (1, 1, 1)
     assert observed["values"][0, 0, 0] == 1.0

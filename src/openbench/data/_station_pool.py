@@ -11,7 +11,11 @@ from functools import partial
 from typing import Any
 
 from joblib import effective_n_jobs
-from joblib.externals.loky import ProcessPoolExecutor
+
+try:
+    from joblib.externals.loky import ProcessPoolExecutor
+except ImportError:  # A private executor is optional for serial preprocessing.
+    ProcessPoolExecutor = None
 
 from openbench.data._system_resources import limit_native_threads, station_worker_budget
 
@@ -33,13 +37,13 @@ def station_preprocessing_pool(item: str, workers: int | None):
         workers = station_worker_budget(workers, item=item)
     with ExitStack() as stack:
         executor = None
-        if workers > 1 and os.environ.get("JOBLIB_MULTIPROCESSING") != "0":
+        if workers > 1 and ProcessPoolExecutor is not None and os.environ.get("JOBLIB_MULTIPROCESSING") != "0":
             try:
                 if effective_n_jobs(workers) > 1:
                     executor = stack.enter_context(
                         ProcessPoolExecutor(max_workers=workers, initializer=limit_native_threads)
                     )
-            except (OSError, RuntimeError) as exc:
+            except (OSError, RuntimeError, ValueError, ImportError) as exc:
                 logging.warning("Station worker pool unavailable (%s). Preprocessing serially.", exc)
         token = _POOL.set((executor, workers) if executor is not None else _SERIAL)
         try:
@@ -69,7 +73,7 @@ def _run_batches(executor, n_jobs, jobs):
                 collect(wait(pending, return_when=FIRST_COMPLETED).done)
             try:
                 future = executor.submit(fn, *args, **kwargs)
-            except (OSError, RuntimeError) as exc:
+            except (OSError, RuntimeError, ValueError, ImportError) as exc:
                 # Only submission errors trigger fallback. Propagate computation
                 # failures and finish all accepted writes before continuing.
                 if _POOL.get() is not None:

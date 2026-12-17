@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 import errno
 import glob
 import logging
@@ -15,9 +16,23 @@ from pathlib import Path
 _WINDOWS = os.name == "nt"
 
 
+def _mounted_drive(letter: str) -> bool:
+    if sys.platform != "win32":
+        return False
+    import ctypes
+
+    return bool(ctypes.windll.kernel32.GetLogicalDrives() & (1 << (ord(letter.upper()) - ord("A"))))
+
+
 def _is_url(name: str) -> bool:
-    # Windows also accepts a repeated separator following a drive letter.
-    return "://" in name and not (name[0].isalpha() and name[1:4] == "://")
+    scheme, marker, rest = name.partition("://")
+    if not marker:
+        return False
+    if len(scheme) == 1 and scheme.isascii() and scheme.isalpha():
+        # Prefer a mounted drive for ambiguous x:// paths. A non-ASCII
+        # initial directory is also a common drive spelling (D://数据).
+        return rest.partition("/")[0].isascii() and not _mounted_drive(scheme)
+    return True
 
 
 def _needs_alias(path):
@@ -40,15 +55,31 @@ def _short_path(path):
     return None
 
 
+def _shared_drive(path):
+    if path.drive.startswith("\\\\"):
+        return True
+    if sys.platform != "win32":
+        return False
+    import ctypes
+
+    return ctypes.windll.kernel32.GetDriveTypeW(str(path.anchor)) == 4  # DRIVE_REMOTE
+
+
 def _ascii_folder(path):
     # Short names may be disabled and TEMP itself can contain a Chinese username.
     temp = Path(tempfile.gettempdir())
     parent = path.parent
     # Prefer the input volume for hard links and single-volume renames.
-    roots = (parent, *parent.parents, temp, *temp.parents)
-    if temp.drive.lower() == parent.drive.lower():
-        roots = (temp, *roots)
+    # Do not climb a remote share or use a volume root as scratch space.
+    if _shared_drive(parent):
+        roots = (temp, parent)
+    elif temp.drive.lower() == parent.drive.lower():
+        roots = (temp, parent, *parent.parents)
+    else:
+        roots = (parent, *parent.parents, temp)
     for base in dict.fromkeys(roots):
+        if base == base.parent:
+            continue
         folder = base if str(base).isascii() else _short_path(base)
         if folder is not None:
             try:
@@ -63,15 +94,13 @@ def _staging_folder(path):
     folder = _ascii_folder(path)
     try:
         yield Path(folder.name)
-    except BaseException:
-        # A backend handle still open on Windows must not hide the I/O error.
+    finally:
+        # A busy Windows handle must not hide the I/O error or turn a
+        # completed replacement into a reported failure.
         try:
             folder.cleanup()
         except OSError:
             logging.getLogger(__name__).warning("Could not remove NetCDF staging directory %s", folder.name)
-        raise
-    else:
-        folder.cleanup()
 
 
 @contextmanager
@@ -117,13 +146,16 @@ def netcdf_write_path(path):
                 raise
             # Copy into a new file on the destination volume, then replace
             # the directory entry without following a destination symlink.
-            local = tempfile.NamedTemporaryFile(dir=Path(path).parent, delete=False)
+            local = tempfile.NamedTemporaryFile(dir=Path(path).parent, prefix=".ob-nc-", suffix=".tmp", delete=False)
             try:
                 with local, staged.open("rb") as source:
                     shutil.copyfileobj(source, local)
                 os.replace(local.name, path)
             except BaseException:
-                Path(local.name).unlink(missing_ok=True)
+                try:
+                    Path(local.name).unlink(missing_ok=True)
+                except OSError:
+                    logging.getLogger(__name__).warning("Could not remove NetCDF staging file %s", local.name)
                 raise
 
 
@@ -143,6 +175,12 @@ def _keep_aliases(dataset, stack):
 
 
 def open_nc_dataset(opener, path, *args, **kwargs):
+    from xarray import open_dataset
+
+    # A physical field measured in days or hours must stay numeric through
+    # preprocessing, evaluation and comparison. CF dates still decode normally.
+    if opener is open_dataset:
+        kwargs.setdefault("decode_timedelta", False)
     if not _needs_alias(path):
         return opener(path, *args, **kwargs)
     with ExitStack() as stack:
@@ -151,8 +189,14 @@ def open_nc_dataset(opener, path, *args, **kwargs):
 
 
 def open_nc_mfdataset(opener, paths, *args, **kwargs):
+    from xarray import open_mfdataset
+
+    if opener is open_mfdataset:
+        kwargs.setdefault("decode_timedelta", False)
     if not _WINDOWS:
         return opener(paths, *args, **kwargs)
+    if isinstance(paths, Iterator):
+        paths = list(paths)
     if isinstance(paths, (str, os.PathLike)):
         # An ASCII glob may match a non-ASCII filename.
         name = os.fspath(paths)

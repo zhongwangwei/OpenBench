@@ -31,6 +31,9 @@ def make_stn_plot_index(file, method_name, main_nml, sources, option, *, value_c
     df = Convert_Type.convert_Frame(df)
     if len(value_columns) != len(sources):
         raise ValueError("Station plot columns and source labels must have the same length")
+    if df.empty:
+        logger.warning("Skipping station map for empty table %s", file)
+        return
     for type, source in zip(value_columns, sources):
         option = option_base.copy()
         available = np.isfinite(df[type])

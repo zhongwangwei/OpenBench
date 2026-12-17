@@ -105,3 +105,23 @@ def test_sync_rejects_unsafe_or_unconfirmed_output(qapp, tmp_path, monkeypatch, 
     page.basename_input.setText("not_confirmed")
     controller.sync_namelists()
     assert not calls
+
+
+def test_remote_confirmation_syncs_only_after_directory_creation(qapp, monkeypatch):
+    from openbench.remote.storage import RemoteStorage
+
+    controller = WizardController()
+    controller.storage = RemoteStorage("/remote/project", sync_engine=object())
+    calls = []
+    monkeypatch.setattr(
+        controller, "_sync_namelists_with_storage", lambda: calls.append(controller.confirmed_output_dir)
+    )
+    page = PageGeneral(controller)
+    page.basedir_input.set_path("/remote/project/output")
+    page.basename_input.setText("demo")
+    monkeypatch.setattr(page, "_create_remote_project_folder", lambda path: False)
+    page._on_confirm_project()
+    assert not calls
+    monkeypatch.setattr(page, "_create_remote_project_folder", lambda path: True)
+    page._on_confirm_project()
+    assert calls == ["/remote/project/output/demo"]

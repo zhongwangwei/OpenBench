@@ -32,7 +32,7 @@ from openbench.data.registry._tim_res import _TIM_RES_RANK, _tim_res_rank  # noq
 from openbench.config.schema import DEFAULT_NUM_CORES
 from openbench.config.user_settings import resolve_home_dir, resolve_reference_root
 from openbench.util.names import AmbiguousNameError, canonical_variable_name
-from openbench.util.netcdf import write_file_atomic
+from openbench.util.netcdf import open_raw_station_dataset, write_file_atomic
 
 from openbench.util._nc_paths import open_nc_dataset, open_nc_header
 
@@ -3815,8 +3815,7 @@ def _parse_merged_station_file(nc_file: Path, dataset_dir: Path, *, strict: bool
         # Use a with-block so the file handle is released even if any of
         # the per-station unpacking below raises (previously the outer
         # except swallowed the error and leaked the open NC file).
-        with open_nc_header(xr.backends.NetCDF4DataStore.open, nc_file) as store:
-            ds = xr.Dataset.load_store(store)
+        with open_raw_station_dataset(nc_file) as ds:
             from openbench.data.coordinates import LAT_NAMES, LON_NAMES
 
             time_dim = next((dim for dim in ds.dims if dim.lower() in ("time", "t")), None)

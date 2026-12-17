@@ -165,8 +165,10 @@ def preprocess_variable(
                 is_stn_path = (ref_dtype == "stn") or (sim_dtype == "stn")
                 # Legacy bindings can omit a filtered table, bypassing the
                 # normal per-station budget in build_bridge_runtime_info.
-                if is_stn_path and var_name.casefold() == "streamflow" and (info.get("num_cores") or 0) <= 0:
-                    info["num_cores"] = station_worker_budget(None, item=var_name)
+                if is_stn_path and var_name.casefold() == "streamflow":
+                    budget = info.get("num_cores")
+                    if not budget or budget < 0 or (info.get("auto_num_cores") and info.get("stn_list") is None):
+                        info["num_cores"] = station_worker_budget(budget, item=var_name)
 
                 # Track whether this ref ever sees stn-involved or grid-only paths
                 # for end-of-loop flat-NC restoration when both kinds coexist.

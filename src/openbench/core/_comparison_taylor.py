@@ -137,7 +137,7 @@ def _write_taylor_summary(row, stds, cors, RMSs, index: int, summary: TaylorSumm
 def _station_taylor_results(station_list, results):
     """Keep partial rows for inspection but use one finite sample for every mean."""
     fields = ["std_s", "std_o", "CRMSD", "correlation"]
-    details = _station_diagram_frame(station_list, results, fields, "Taylor", dtype="float32")
+    details = _station_diagram_frame(station_list, results, fields, "Taylor")
     means = details.loc[details["status"] == "ok", fields].mean()
     summary = _taylor_summary_statistics(means.std_s, means.correlation, means.CRMSD, means.std_o)
     return details, summary

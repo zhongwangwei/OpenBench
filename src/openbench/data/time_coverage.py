@@ -33,7 +33,7 @@ def time_encoding(units, calendar, dtype, *, decoded):
         "year",
         "week",
     }:
-        unit = unit.lower()
+        unit = unit.lower().removesuffix("s")
     return f"{kind} offsets ({unit or 'no units'})"
 
 

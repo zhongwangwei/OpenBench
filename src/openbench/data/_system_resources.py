@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+from functools import lru_cache
 import logging
 import os
 from math import ceil
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+import re
 from typing import Any, Dict
 
 logger = logging.getLogger(__name__)
@@ -49,35 +51,62 @@ def effective_cpu_count(host_count: int | None = None) -> int:
 
 _CGROUP_ROOT = Path("/sys/fs/cgroup")
 _SELF_CGROUP = Path("/proc/self/cgroup")
+_SELF_MOUNTINFO = Path("/proc/self/mountinfo")
+
+
+@lru_cache(maxsize=1)
+def _memory_mounts(mountinfo: Path) -> tuple[tuple[bool, PurePosixPath, Path], ...]:
+    """Cache mount topology only. Membership and usage can change between tasks."""
+    try:
+        lines = mountinfo.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeError):
+        return ()
+
+    def unescape(value):
+        return re.sub(r"\\(040|011|012|134)", lambda m: chr(int(m[1], 8)), value)
+
+    mounts = []
+    for line in lines:
+        left, _, right = line.partition(" - ")
+        fields, fs = left.split(), right.split()
+        if len(fields) < 5 or len(fs) < 3:
+            continue
+        v1 = fs[0] == "cgroup"
+        if fs[0] != "cgroup2" and not (v1 and "memory" in fs[2].split(",")):
+            continue
+        root, mount = PurePosixPath(unescape(fields[3])), Path(unescape(fields[4]))
+        if root.is_absolute() and mount.is_absolute():
+            mounts.append((v1, root, mount))
+    return tuple(mounts)
 
 
 def _cgroup_available_memory() -> int | None:
     """Find the tightest remaining v1/v2 memory quota, including parent groups."""
-    if not _CGROUP_ROOT.is_dir():
-        return None
-    groups = {
-        _CGROUP_ROOT: ("memory.max", "memory.current"),
-        _CGROUP_ROOT / "memory": ("memory.limit_in_bytes", "memory.usage_in_bytes"),
-    }
+    mounts = _memory_mounts(_SELF_MOUNTINFO)
+    if not mounts:
+        if not _CGROUP_ROOT.is_dir():
+            return None
+        mounts = ((False, PurePosixPath("/"), _CGROUP_ROOT), (True, PurePosixPath("/"), _CGROUP_ROOT / "memory"))
     try:
         entries = _SELF_CGROUP.read_text(encoding="utf-8").splitlines()
     except (OSError, UnicodeError):
         entries = []
     remaining = []
-    for root, (limit, usage) in groups.items():
-        directories = {root}
+    for v1, root, mount in mounts:
+        limit, usage = ("memory.limit_in_bytes", "memory.usage_in_bytes") if v1 else ("memory.max", "memory.current")
+        directories = {mount}
         for line in entries:
             fields = line.split(":", 2)
-            if len(fields) != 3:
+            if len(fields) != 3 or ("memory" if v1 else "") not in fields[1].split(","):
                 continue
-            controllers = fields[1].split(",")
-            if ("" if root == _CGROUP_ROOT else "memory") not in controllers:
+            path = PurePosixPath(fields[2])
+            if path.anchor != "/" or ".." in path.parts:
                 continue
-            path = Path(fields[2].lstrip("/"))
-            if ".." in path.parts or path.is_absolute():
-                continue
-            directory = root
-            for part in path.parts:
+            # A bind mount strips its hierarchy root. A cgroup namespace
+            # can already express membership relative to the mounted subtree.
+            relative = path.relative_to(root) if path.is_relative_to(root) else path.relative_to("/")
+            directory = mount
+            for part in relative.parts:
                 directory = directory / part
                 directories.add(directory)
         for directory in directories:

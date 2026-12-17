@@ -76,6 +76,7 @@ def test_copy_fallback_and_failed_opens_leave_sources_untouched(tmp_path, no_sho
     def replace_on_same_volume(src, dst):
         if Path(src).parent != Path(dst).parent:
             cross_device()
+        assert Path(src).name.startswith(".ob-nc-") and Path(src).suffix == ".tmp"
         replace(src, dst)
 
     monkeypatch.setattr(paths.os, "replace", replace_on_same_volume)
@@ -260,3 +261,60 @@ def test_staging_permission_error_preserves_backend_error(tmp_path, no_short_nam
     with pytest.raises(ValueError, match="bad data"):
         with paths.netcdf_write_path(tmp_path / "结果.nc"):
             raise ValueError("bad data")
+
+
+def test_unicode_generator_aliases_last_until_closed(tmp_path, no_short_names):
+    inputs = [tmp_path / f"观测{i}.nc" for i in range(2)]
+    for i, path in enumerate(inputs):
+        write_netcdf_atomic(xr.Dataset({"v": ("time", [i])}, coords={"time": [i]}), path)
+    seen = []
+
+    def open_many(items):
+        seen.extend(map(Path, items))
+        assert len(seen) == 2 and all(str(p).isascii() for p in seen)
+        return xr.open_mfdataset(seen)
+
+    with paths.open_nc_mfdataset(open_many, iter(inputs)) as ds:
+        assert ds.v.values.tolist() == [0, 1]
+        assert all(p.is_file() for p in seen)
+    assert not any(p.exists() for p in seen)
+
+
+def test_successful_write_survives_staging_cleanup_error(tmp_path, no_short_names, monkeypatch, caplog):
+    class BusyDirectory:
+        name = str(tmp_path)
+
+        def cleanup(self):
+            raise PermissionError("still open")
+
+    monkeypatch.setattr(paths, "_ascii_folder", lambda _: BusyDirectory())
+    target = tmp_path / "结果.nc"
+    with paths.netcdf_write_path(target) as staged:
+        staged.write_bytes(b"complete")
+    assert target.read_bytes() == b"complete"
+    assert "Could not remove" in caplog.text
+
+
+def test_shared_windows_drive_prefers_private_temp(no_short_names, monkeypatch):
+    from pathlib import PureWindowsPath
+
+    monkeypatch.setattr(paths, "Path", PureWindowsPath)
+    monkeypatch.setattr(paths.tempfile, "gettempdir", lambda: "C:/Temp")
+    monkeypatch.setattr(paths.tempfile, "TemporaryDirectory", lambda prefix, dir: dir)
+    assert paths._ascii_folder(PureWindowsPath("//server/data/base/资料/file.nc")) == PureWindowsPath("C:/Temp")
+
+
+def test_single_letter_scheme_on_unmounted_drive(no_short_names, monkeypatch):
+    monkeypatch.setattr(paths, "_mounted_drive", lambda letter: letter.upper() == "D")
+    assert paths._is_url("x://example.org/资料.nc")
+    assert not paths._is_url("D://数据/file.nc")
+    assert not paths._is_url("d://base/数据.nc")
+
+
+@pytest.mark.parametrize("format_name", ["NETCDF3_CLASSIC", "NETCDF4"])
+def test_temporary_alias_opens_by_magic_without_nc_extension(tmp_path, no_short_names, format_name):
+    path = tmp_path / "观测.nc"
+    write_netcdf_atomic(xr.Dataset({"q": ("time", [7])}), path, format=format_name)
+    with paths.open_nc_dataset(xr.open_dataset, path) as ds:
+        assert Path(ds.encoding["source"]).suffix == ".tmp"
+        assert ds.q.item() == 7

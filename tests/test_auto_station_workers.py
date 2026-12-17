@@ -71,3 +71,19 @@ def test_requested_cores_reach_station_bridge(tmp_path, monkeypatch, requested, 
     assert len(info["stn_list"]) == 54
     assert info["num_cores"] == expected
     assert bindings.namelists.main["general"]["num_cores"] == (requested or 16)
+
+
+@pytest.mark.parametrize("missing", [True, False])
+def test_streamflow_pool_falls_back_for_unsupported_executor(monkeypatch, missing):
+    from openbench.data import _station_pool as pool
+
+    def unsupported(**kwargs):
+        raise ValueError("worker count exceeds the platform limit")
+
+    monkeypatch.setattr(pool, "ProcessPoolExecutor", None if missing else unsupported)
+    monkeypatch.setattr(pool, "effective_n_jobs", lambda n: n)
+    with pool.station_preprocessing_pool("Streamflow", 4):
+        run = pool.preprocessing_parallel(lambda **kw: pytest.fail("unexpected second pool"), -1)
+        assert run([(int, ("2",), {})]) == [2]
+        with pytest.raises(ValueError, match="invalid literal"):
+            run([(int, ("bad input",), {})])
