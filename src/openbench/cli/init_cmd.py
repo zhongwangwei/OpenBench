@@ -15,6 +15,8 @@ from typing import Any
 import click
 import yaml
 
+from openbench.cli._options import UNRESOLVED_ENV_RE as _UNRESOLVED_ENV_RE
+from openbench.cli._options import ensure_reference_directory, reference_directory
 from openbench.cli._wizard import BackRequested, navigation_hint, prompt_fields, prompt_steps
 from openbench.cli._wizard import confirm as _wizard_confirm
 from openbench.cli._wizard import prompt as _base_wizard_prompt
@@ -36,7 +38,6 @@ def _wizard_prompt(text: str, **kwargs):
 
 
 _SEED_MANIFEST_NAME = ".seeded_defaults.yaml"
-_UNRESOLVED_ENV_RE = re.compile(r"(\$\{?[A-Za-z_][A-Za-z0-9_]*\}?|%[A-Za-z_][A-Za-z0-9_]*%)")
 
 DEFAULT_METRICS = ["bias", "RMSE", "correlation"]
 DEFAULT_SCORES = ["Overall_Score"]
@@ -344,13 +345,6 @@ def _warn_simulation_case_year_coverage(cases: list, project_years: tuple[int, i
         )
 
 
-def _expand_existing_directory(value: str | Path, label: str) -> Path:
-    path = Path(os.path.expandvars(os.path.expanduser(str(value))))
-    if not path.exists() or not path.is_dir():
-        raise click.ClickException(f"{label} does not exist: {path}")
-    return path
-
-
 def _reference_catalog_status(user_dir: str | Path | None = None) -> ReferenceCatalogStatus:
     from openbench.config.user_settings import get_user_config_dir
 
@@ -380,7 +374,7 @@ def _resolve_reference_root(ref_root: str | Path | None = None) -> Path:
     from openbench.config.user_settings import resolve_reference_root
 
     if ref_root:
-        return _expand_existing_directory(ref_root, "Reference data root")
+        return reference_directory(_pasted_path(str(ref_root)))
 
     env_root = resolve_reference_root()
     default = None
@@ -399,8 +393,7 @@ def _resolve_reference_root(ref_root: str | Path | None = None) -> Path:
         if local_reference.exists() and local_reference.is_dir():
             default = str(local_reference)
 
-    value = _wizard_prompt("  Reference data root", default=default)
-    return _expand_existing_directory(_pasted_path(value), "Reference data root")
+    return reference_directory(_pasted_path(_wizard_prompt("  Reference data root", default=default)))
 
 
 def _scan_reference_variants(ref_root: Path) -> list:
@@ -564,10 +557,10 @@ def _choose_reference_root(ref_root: str | Path | None) -> Path:
     from openbench.data.path_guidance import suggest_reference_root
 
     click.echo("  Choose the directory above Grid/{LowRes,MidRes,HigRes} and Station, e.g. /data/Reference.")
-    click.echo("  An existing empty directory also works for on-demand Zenodo downloads.")
+    click.echo("  You can create a new folder here for on-demand Zenodo downloads.")
     while True:
         try:
-            root = _resolve_reference_root(ref_root).resolve()
+            root = _resolve_reference_root(ref_root)
         except click.ClickException as exc:
             if ref_root or not sys.stdin.isatty():
                 raise
@@ -588,8 +581,18 @@ def _choose_reference_root(ref_root: str | Path | None) -> Path:
             click.secho(f"  {message}", fg="yellow")
             if not _wizard_confirm("  Use OPENBENCH_REF_ROOT instead?", default=True):
                 continue
-            return _expand_existing_directory(resolve_reference_root(), "OPENBENCH_REF_ROOT")
-        return root
+            root = reference_directory(resolve_reference_root())
+        try:
+            if ensure_reference_directory(root):
+                return root
+        except click.ClickException as exc:
+            if ref_root or not sys.stdin.isatty():
+                raise
+            click.secho(f"  {exc.format_message()}", fg="yellow")
+            continue
+        if not sys.stdin.isatty():
+            raise click.ClickException("Reference data root was not created.")
+        ref_root = None
 
 
 def _init_reference_registry_preflight(
@@ -2060,7 +2063,7 @@ def _render_init_config_template(config: dict, *, all_refs: list, all_vars: list
     "--ref-root",
     type=str,
     default=None,
-    help="Directory above Grid and Station to use and remember. An existing empty folder is fine for Zenodo.",
+    help="Directory above Grid and Station to use and remember. If missing, init asks before creating it.",
 )
 @click.option(
     "--refresh-ref",

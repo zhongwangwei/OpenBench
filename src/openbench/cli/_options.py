@@ -21,6 +21,7 @@ TIM_RES_VALUES = (
 )
 _TIM_RES_CANONICAL = {value.lower(): value for value in TIM_RES_VALUES}
 _MULTI_MONTH_RE = re.compile(r"[1-9]\d*month")
+UNRESOLVED_ENV_RE = re.compile(r"(\$\{?[A-Za-z_][A-Za-z0-9_]*\}?|%[A-Za-z_][A-Za-z0-9_]*%)")
 
 
 class TimResParamType(click.ParamType):
@@ -50,6 +51,40 @@ def expand_existing_directory(value: str | Path, label: str) -> Path:
     if not path.is_dir():
         raise click.ClickException(f"{label} must be a directory: {path}")
     return path
+
+
+def reference_directory(value: str | Path) -> Path:
+    """Validate the chosen location before asking to create it."""
+    if not str(value).strip() or str(value) == "/path/to/reference/root":
+        raise click.ClickException("Enter a reference data root directory.")
+    path = expand_path(value)
+    if UNRESOLVED_ENV_RE.search(str(path)):
+        raise click.ClickException(f"Reference data root contains unresolved environment variable: {value}")
+    if str(path).startswith("~"):
+        raise click.ClickException(f"Cannot expand home directory: {value}")
+    try:
+        if (path.exists() or path.is_symlink()) and not path.is_dir():
+            raise click.ClickException(f"Reference data root must be a directory: {path}")
+        return path.resolve()
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise click.ClickException(f"Cannot access reference data root {path}: {exc}") from exc
+
+
+def ensure_reference_directory(root: Path) -> bool:
+    """Return False when the user declines creation."""
+    from openbench.cli._wizard import confirm
+
+    try:
+        if root.is_dir():
+            return True
+        click.echo(f"  Reference data root does not exist: {root}")
+        if not confirm("  Create this directory?", default=False):
+            return False
+        root.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise click.ClickException(f"Could not create reference data root {root}: {exc}") from exc
+    click.echo(f"  Created reference data root: {root}")
+    return True
 
 
 def remote_not_implemented_message(profile: str | None = None) -> str:

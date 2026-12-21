@@ -160,6 +160,19 @@ def _infer_ref_data_root(general_section, selected_vars, registry=None) -> str:
     return infer_common_scan_root(roots)
 
 
+def _confirm_create_root(parent, path: str, *, remote: bool = False) -> bool:
+    language = get_language_manager().language
+    question = "This remote folder does not exist. Create it?" if remote else "This folder does not exist. Create it?"
+    answer = QMessageBox.question(
+        parent,
+        translate_text("Create Reference Folder", language),
+        translate_text(question, language) + f"\n{path}",
+        QMessageBox.Yes | QMessageBox.No,
+        QMessageBox.No,
+    )
+    return answer == QMessageBox.Yes
+
+
 class PageRefData(BasePage):
     """Reference Data configuration page."""
 
@@ -225,8 +238,8 @@ class PageRefData(BasePage):
 
         self.content_layout.addWidget(scan_group)
         hint = QLabel(
-            "Choose the parent of Grid and Station. For Zenodo downloads, scan an empty folder "
-            "and enable downloads below. An explicit project data root takes precedence."
+            "Choose the parent of Grid and Station. If it is missing, Scan asks before creating it. "
+            "Enable Zenodo downloads below. An explicit project data root takes precedence."
         )
         hint.setWordWrap(True)
         self.content_layout.addWidget(hint)
@@ -432,12 +445,44 @@ class PageRefData(BasePage):
             if worker_kwargs is None:
                 return
 
+            import os
+
+            from openbench.config.adapter import UNRESOLVED_ENV_RE
+
+            if not worker_kwargs:
+                data_root = os.path.expanduser(os.path.expandvars(data_root))
+            if not data_root.strip() or UNRESOLVED_ENV_RE.search(data_root):
+                QMessageBox.warning(
+                    self, "Invalid Path", "Please enter a reference directory without unresolved variables."
+                )
+                return
+
             if worker_kwargs:
                 from openbench.gui.path_utils import _remote_directory_exists
+                from openbench.gui.widgets.remote_config import _safe_remote_path
                 from openbench.remote.ssh import SSHConnectionError
 
+                ssh = worker_kwargs["ssh_manager"]
                 try:
-                    exists = _remote_directory_exists(worker_kwargs["ssh_manager"], data_root)
+                    if not _remote_directory_exists(ssh, data_root):
+                        quoted = _safe_remote_path(data_root)
+                        if data_root.startswith("~") and not data_root.startswith("~/"):
+                            raise ValueError(f"Invalid remote directory: {data_root}")
+                        absolute = quoted if data_root.startswith(("/", "~/")) else f'"$PWD"/{quoted}'
+                        stdout, stderr, status = execute_responsive(
+                            ssh, f"test ! -e {quoted} && test ! -L {quoted} && printf '%s\\n' {absolute}", timeout=10
+                        )
+                        path = stdout.rstrip("\n")
+                        if status or not posixpath.isabs(path) or "\n" in path:
+                            raise OSError(stderr.strip() or f"Cannot use remote directory: {data_root}")
+                        if not _confirm_create_root(self, path, remote=True):
+                            return
+                        _, stderr, status = execute_responsive(ssh, f"mkdir -p -- {quoted}", timeout=30)
+                        if status:
+                            raise OSError(stderr.strip() or f"Cannot create remote directory: {data_root}")
+                except (OSError, ValueError) as exc:
+                    QMessageBox.warning(self, "Invalid Path", str(exc))
+                    return
                 except SSHConnectionError:
                     QMessageBox.warning(
                         self,
@@ -445,21 +490,25 @@ class PageRefData(BasePage):
                         "The SSH session dropped. Reconnect on the Runtime Environment page and try again.",
                     )
                     return
-                if not exists:
-                    QMessageBox.warning(self, "Invalid Path", f"Remote directory not found: {data_root}")
-                    return
             else:
-                import os
-
-                data_root = os.path.abspath(os.path.expanduser(data_root))
-                if not os.path.isdir(data_root):
-                    QMessageBox.warning(self, "Invalid Path", f"Directory not found: {data_root}")
-                    return
-                data_root = self._confirm_local_root(data_root)
-                if not data_root:
-                    return
                 from openbench.config.user_settings import remember_reference_root
 
+                if data_root.startswith("~"):
+                    QMessageBox.warning(self, "Invalid Path", f"Cannot expand home directory: {data_root}")
+                    return
+                data_root = self._confirm_local_root(os.path.abspath(data_root))
+                if not data_root:
+                    return
+                try:
+                    if not os.path.isdir(data_root):
+                        if os.path.lexists(data_root):
+                            raise NotADirectoryError(f"Not a directory: {data_root}")
+                        if not _confirm_create_root(self, data_root):
+                            return
+                        Path(data_root).mkdir(parents=True, exist_ok=True)
+                except (ValueError, OSError) as exc:
+                    QMessageBox.warning(self, "Invalid Path", str(exc))
+                    return
                 try:
                     remember_reference_root(data_root)
                 except OSError as exc:

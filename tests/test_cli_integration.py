@@ -328,11 +328,17 @@ def test_zenodo_catalog_downloads_missing_year_and_uses_local_files_offline(tmp_
     assert run.exit_code == 0, run.output
     assert lookups == ["10.5281/zenodo.24989112"] * 2
     assert downloads == ["https://zenodo.org/api/records/24991909/files/Rnmm1997.nc/content"]
+    assert f"{dataset}/{variable}" in run.output
+    assert f"[1/1] Downloading {missing.name}" in run.output
+    assert run.output.count(downloads[0]) == 1
+    assert f"Verified and saved {missing}" in run.output
+    assert "Downloading" not in dry_run.output
     lookups.clear()
     downloads.clear()
     offline = runner.invoke(cli, ["run", str(config)])
     assert offline.exit_code == 0, offline.output
     assert not lookups and not downloads
+    assert "Downloading" not in offline.output and "Connecting to" not in offline.output
 
 
 def test_zenodo_catalog_reuses_mswep_archive_for_legacy_reference(tmp_path, monkeypatch):

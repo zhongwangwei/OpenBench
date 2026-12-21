@@ -4,14 +4,21 @@ from __future__ import annotations
 
 import json
 import re
-import time
 from http.client import HTTPException, IncompleteRead
 from typing import TYPE_CHECKING
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, OpenerDirector, Request, build_opener
 
-from openbench.data.zenodo import _USER_AGENT, _open_rate_limited, _rate_limit_delay, _retry_deadline, _retry_delay
+from openbench.data.zenodo import (
+    _USER_AGENT,
+    _open_rate_limited,
+    _rate_limit_delay,
+    _retry_deadline,
+    _retry_delay,
+    _wait_to_retry,
+    progress,
+)
 from openbench.util.exceptions import DataProcessingError
 
 if TYPE_CHECKING:
@@ -47,6 +54,7 @@ def _lookup(opener: OpenerDirector, url: str, read, *, deadline: float, accept_j
     headers = {"User-Agent": _USER_AGENT}
     if accept_json:
         headers["Accept"] = "application/json"
+    progress.info("Connecting to %s", url)
     for attempt, timeout in enumerate(_LOOKUP_TIMEOUTS):
         delay: float = attempt + 1
         try:
@@ -58,6 +66,7 @@ def _lookup(opener: OpenerDirector, url: str, read, *, deadline: float, accept_j
             # Rate limits already have their own retry budget in _open_rate_limited.
             if attempt == len(_LOOKUP_TIMEOUTS) - 1 or exc.code not in (408, 500, 502, 503, 504):
                 raise
+            retry_reason = f"HTTP {exc.code}"
             if exc.headers and (exc.headers.get("Retry-After") or exc.headers.get("X-RateLimit-Reset")):
                 delay = _rate_limit_delay(exc)
         except (URLError, TimeoutError, ConnectionError, IncompleteRead) as exc:
@@ -66,7 +75,8 @@ def _lookup(opener: OpenerDirector, url: str, read, *, deadline: float, accept_j
                 reason, (TimeoutError, ConnectionError, IncompleteRead)
             ):
                 raise
-        time.sleep(_retry_delay(delay, deadline))
+            retry_reason = type(reason).__name__
+        _wait_to_retry(_retry_delay(delay, deadline), retry_reason)
 
 
 def _resolve_record_id(opener: OpenerDirector, concept_doi: str, deadline: float) -> int:

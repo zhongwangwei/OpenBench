@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+- Offer to create a missing reference root in the setup wizard and interactive reference scans, including GUI scans.
+- Show Zenodo connection URLs, file progress, retry delays and verified download paths in the terminal and GUI log.
+
 ### Fixed
 - Accept mixed-case Gregorian calendar names and surrounding whitespace when decoding station month offsets and CDO absolute dates.
 

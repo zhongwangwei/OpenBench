@@ -269,6 +269,8 @@ def scan(ref_root, auto, dry_run, rescan=False, only_pattern=None, allow_skip=Fa
     Preview uses directory and file names where possible. Unclear layouts
     and grids without a resolution label may require sample headers.
     Registration checks metadata after confirmation.
+    If the root is missing, interactive scans offer to create it.
+    --auto and --dry-run require an existing directory.
 
         REF_ROOT is the reference data root (e.g., /Volumes/work/Reference).
         Expected structures:
@@ -293,7 +295,6 @@ def scan(ref_root, auto, dry_run, rescan=False, only_pattern=None, allow_skip=Fa
         only_pattern=only_pattern,
         allow_skip=allow_skip,
         pick_first=pick_first,
-        expand_existing_directory_fn=_expand_existing_directory,
         filter_scan_groups_fn=_filter_scan_groups,
         filter_scan_skips_fn=_filter_scan_skips,
         print_scan_skip_report_fn=_print_scan_skip_report,

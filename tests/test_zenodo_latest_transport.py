@@ -55,14 +55,17 @@ def zenodo_service(monkeypatch):
     return record, manifest, opener
 
 
-def test_resolves_public_concept_to_pinned_file_manifest(zenodo_service):
+def test_resolves_public_concept_to_pinned_file_manifest(zenodo_service, caplog):
     _, manifest, opener = zenodo_service
+    caplog.set_level("INFO", logger="openbench.zenodo")
 
     assert zenodo_latest.resolve_zenodo_manifest(CONCEPT_DOI) == (RECORD_ID, manifest)
 
     requests = [call.args[0] for call in opener.open.call_args_list]
     assert [request.full_url for request in requests] == [DOI_URL, RECORD_URL, MANIFEST_URL]
     assert all(not request.has_header("Authorization") for request in requests)
+    for url in (DOI_URL, RECORD_URL, MANIFEST_URL):
+        assert f"Connecting to {url}" in caplog.text
 
 
 @pytest.mark.parametrize("invalid", [None, "missing", "size", "total", "unexpected-key"])

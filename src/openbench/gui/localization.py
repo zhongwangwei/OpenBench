@@ -212,12 +212,15 @@ ZH_CN = {
     "Name:": "名称：",
     "Description:": "描述：",
     "Variables:": "变量：",
-    "Choose the parent of Grid and Station. For Zenodo downloads, scan an empty folder "
-    "and enable downloads below. An explicit project data root takes precedence.": (
-        "请选择 Grid 和 Station 的上级目录。使用 Zenodo 时，可扫描空目录并勾选下方的下载选项。"
+    "Choose the parent of Grid and Station. If it is missing, Scan asks before creating it. "
+    "Enable Zenodo downloads below. An explicit project data root takes precedence.": (
+        "请选择 Grid 和 Station 的上级目录。若目录不存在，扫描时会询问是否创建。可在下方启用 Zenodo 下载。"
         "项目中明确指定的数据根目录优先。"
     ),
     "Use the parent of Grid and Station instead?": "改用 Grid 和 Station 的上级目录吗？",
+    "Create Reference Folder": "创建参考数据目录",
+    "This folder does not exist. Create it?": "此目录不存在，是否创建？",
+    "This remote folder does not exist. Create it?": "此远程目录不存在，是否创建？",
     "Candidate folders": "候选数据集目录数",
     "Choose a folder containing several cases, one case, or its history folder with NetCDF output.": (
         "可选择包含多个案例的目录、单个案例目录，或存放 NetCDF 输出的 history 目录。"

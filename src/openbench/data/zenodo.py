@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 import math
 import os
 import re
@@ -31,6 +32,20 @@ _RANGE_WORKERS = 6
 _RETRY_BUDGET_SECONDS = 300
 _RANGE_THRESHOLD = 32 * _CHUNK_SIZE
 _USER_AGENT = "OpenBench (+https://github.com/CoLM-SYSU/OpenBench)"
+progress = logging.getLogger("openbench.zenodo")
+
+
+def _wait_to_retry(delay: float, reason: str) -> None:
+    progress.info("%s, retrying in %g s", reason, delay)
+    time.sleep(delay)
+
+
+def _report_transfer(received: int, total: int, last_update: float) -> float:
+    now = time.monotonic()
+    if now - last_update < 5 or received >= total:
+        return last_update
+    progress.info("  %d%% (%s of %s bytes)", 100 * received // total, f"{received:,}", f"{total:,}")
+    return now
 
 
 class _ZenodoRedirect(HTTPRedirectHandler):
@@ -93,7 +108,7 @@ def _open_rate_limited(opener, request: Request, *, timeout: int, deadline: floa
             exc.close()
             if attempt == 2:
                 raise
-            time.sleep(_rate_limit_delay(exc, deadline=deadline))
+            _wait_to_retry(_rate_limit_delay(exc, deadline=deadline), "HTTP 429")
 
 
 def _local_file_exists(destination: Path) -> bool:
@@ -139,7 +154,8 @@ def _retry_download(error: OSError | HTTPException, attempt: int, deadline: floa
         delay = _rate_limit_delay(error, deadline=deadline)
     else:
         delay = _retry_delay(delay, deadline)
-    time.sleep(delay)
+    reason = f"HTTP {error.code}" if isinstance(error, HTTPError) else type(error).__name__
+    _wait_to_retry(delay, reason)
     return True
 
 
@@ -178,6 +194,7 @@ def _download_ranges(url: str, staged: Path, total: int, *, range_size: int) -> 
     digest = hashlib.sha256()
     read_range = partial(_download_range, url, total, range_size=range_size)
     batch_size = range_size * _RANGE_WORKERS
+    last_update = time.monotonic()
     with staged.open("wb") as stream, ThreadPoolExecutor(max_workers=_RANGE_WORKERS) as pool:
         for batch in range(0, total, batch_size):
             starts = range(batch, min(batch + batch_size, total), range_size)
@@ -186,6 +203,7 @@ def _download_ranges(url: str, staged: Path, total: int, *, range_size: int) -> 
                     return None
                 digest.update(data)
                 stream.write(data)
+                last_update = _report_transfer(stream.tell(), total, last_update)
     return digest.hexdigest()
 
 
@@ -196,6 +214,7 @@ def _download_whole(url: str, staged: Path, expected_size: int) -> str:
     for attempt in range(3):
         digest = hashlib.sha256()
         size = 0
+        last_update = time.monotonic()
         try:
             with (
                 _open_rate_limited(opener, request, timeout=(45, 60, 120)[attempt], deadline=deadline) as response,
@@ -209,6 +228,7 @@ def _download_whole(url: str, staged: Path, expected_size: int) -> str:
                         )
                     digest.update(chunk)
                     stream.write(chunk)
+                    last_update = _report_transfer(size, expected_size, last_update)
         except IncompleteRead as exc:
             size += len(exc.partial)
         except (URLError, TimeoutError, ConnectionError, HTTPException) as exc:
@@ -219,7 +239,7 @@ def _download_whole(url: str, staged: Path, expected_size: int) -> str:
             if size == expected_size:
                 return digest.hexdigest()
         if attempt < 2:
-            time.sleep(_retry_delay(attempt + 1, deadline))
+            _wait_to_retry(_retry_delay(attempt + 1, deadline), "Incomplete response")
     raise DataProcessingError(f"Zenodo file size mismatch at {url}: expected {expected_size}, received {size}")
 
 
@@ -246,6 +266,7 @@ def _validate_download_source(source: ZenodoFile) -> None:
 def _download_content(source: ZenodoFile, staged: Path, *, range_size: int) -> None:
     filename = quote(source.filename, safe="")
     url = f"https://zenodo.org/api/records/{source.record_id:d}/files/{filename}/content"
+    progress.info("Connecting to %s", url)
     checksum = (
         _download_ranges(url, staged, source.size, range_size=range_size) if source.size > _RANGE_THRESHOLD else None
     )
@@ -262,7 +283,8 @@ def _assemble_parts(source: ZenodoFile, staged: Path) -> None:
     part_path = staged.with_name("object.part")
     digest = hashlib.sha256()
     with staged.open("wb") as target:
-        for part in source.parts:
+        for index, part in enumerate(source.parts, 1):
+            progress.info("  Part %d/%d  %s (%s bytes)", index, len(source.parts), part.filename, f"{part.size:,}")
             _download_content(part, part_path, range_size=_PART_RANGE_SIZE)
             with part_path.open("rb") as stream:
                 while chunk := stream.read(_CHUNK_SIZE):

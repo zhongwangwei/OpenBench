@@ -1389,6 +1389,23 @@ def test_ref_scan_dry_run_previews_profile_rescue(tmp_path, monkeypatch):
     assert not (home / ".openbench" / "references" / "reference_profiles.yaml").exists()
 
 
+@pytest.mark.parametrize("args, answer", [([], "y"), ([], "n"), ([], "b"), (["--dry-run"], "y"), (["--auto"], "y")])
+def test_ref_scan_only_creates_missing_root_after_confirmation(tmp_path, monkeypatch, args, answer):
+    from openbench.config.user_settings import get_persisted_reference_root
+
+    monkeypatch.setenv("OPENBENCH_HOME", str(tmp_path / "home"))
+    root = tmp_path.resolve() / "新 目录" / "Reference"
+    result = runner.invoke(cli, ["ref", "scan", str(root), *args], input=answer + "\n")
+    assert ("Create this directory?" in result.output) == (not args)
+    assert str(root) in result.output
+    if not args and answer == "y":
+        assert result.exit_code == 0, result.output
+        assert root.is_dir() and get_persisted_reference_root() == str(root)
+    else:
+        assert result.exit_code == 1 and isinstance(result.exception, SystemExit)
+        assert not root.parent.exists() and get_persisted_reference_root() is None
+
+
 def test_ref_scan_rejects_file_before_scanning(tmp_path):
     ref_file = tmp_path / "reference.yaml"
     ref_file.write_text("{}\n")
@@ -3729,12 +3746,14 @@ def test_init_requires_reference_root_on_fresh_empty_overlay(tmp_path, monkeypat
     monkeypatch.delenv("OPENBENCH_REF_ROOT", raising=False)
 
     # Older Click runners return a blank line forever at EOF. Follow an
-    # empty answer with a missing directory so the prompt can finish.
-    result = runner.invoke(cli, ["init", "-o", str(output)], input=f"\n{tmp_path / 'missing'}\n")
+    # empty answer with a regular file so the prompt can finish.
+    invalid = tmp_path / "not-a-directory"
+    invalid.touch()
+    result = runner.invoke(cli, ["init", "-o", str(output)], input=f"\n{invalid}\n")
 
     assert result.exit_code != 0
     assert "bundled reference catalog is still available" in result.output
-    assert "does not exist" in result.output
+    assert "must be a directory" in result.output
     assert "Reference data root" in result.output
     assert not output.exists()
 
@@ -3777,14 +3796,16 @@ def test_init_recovers_from_wrong_root_levels_without_reading_reference_files(tm
     directory.mkdir(parents=True)
     (directory / "SMAPL3_05deg_monthly_2016_2020.nc").touch()
     out = tmp_path / "project.yaml"
+    missing = tmp_path / "missing"
     answers = (
-        f"\n\n2016\n2017\nSurface_Soil_Moisture\n{tmp_path / 'missing'}\n{nested}\ny\nSMAPL3_LowRes\n"
+        f"\n\n2016\n2017\nSurface_Soil_Moisture\n{missing}\nn\n{nested}\ny\nSMAPL3_LowRes\n"
         f"{tmp_path / 'missing-sim'}\n\nCoLM2024\n{tmp_path}\n\n\n" + _init_options_input()
     )
     result = runner.invoke(cli, ["init", "-o", str(out)], input=_TerminalInput(answers))
     assert result.exit_code == 0, result.output
     assert result.output.index("3. Reference Data Sources") < result.output.index("Reference data root")
     assert "Suggested root" in result.output and get_persisted_reference_root() == str(root.resolve())
+    assert "Create this directory?" in result.output and not missing.exists()
     assert "SMAPL3_LowRes [Local]" in result.output
     assert "Simulation data root does not exist" in result.output
     assert result.output.count("1. Project Settings") == 1
@@ -3798,9 +3819,50 @@ def test_init_does_not_save_an_overridden_reference_root(tmp_path, monkeypatch):
     monkeypatch.setenv("OPENBENCH_HOME", str(tmp_path / "home"))
     monkeypatch.setenv("OPENBENCH_REF_ROOT", str(tmp_path))
     other = tmp_path / "elsewhere"
-    other.mkdir()
     result = runner.invoke(cli, ["init", "--ref-root", str(other), "-o", str(tmp_path / "test.yaml")])
     assert result.exit_code != 0 and "OPENBENCH_REF_ROOT points to" in result.output
+    assert not other.exists()
+    assert get_persisted_reference_root() is None
+
+
+@pytest.mark.parametrize("answer", ["n\n", "\n", "", "b\n"])
+def test_init_requires_confirmation_for_new_reference_root(tmp_path, monkeypatch, answer):
+    from openbench.config.user_settings import get_persisted_reference_root
+
+    monkeypatch.delenv("OPENBENCH_REF_ROOT", raising=False)
+    root = tmp_path / "new" / "Reference"
+    args = ["init", "--ref-root", str(root), "--download-missing", "-o", str(tmp_path / "test.yaml")]
+    result = runner.invoke(cli, args, input=answer)
+    assert result.exit_code == 1 and "Create this directory?" in result.output
+    assert str(root.resolve()) in result.output
+    assert not root.parent.exists()
+    assert get_persisted_reference_root() is None
+
+
+def test_init_rejects_unexpanded_reference_root(tmp_path, monkeypatch):
+    monkeypatch.delenv("OPENBENCH_REF_ROOT", raising=False)
+    monkeypatch.delenv("UNKNOWN_REF_BASE", raising=False)
+    root = tmp_path / "${UNKNOWN_REF_BASE}" / "Reference"
+    result = runner.invoke(cli, ["init", "--ref-root", str(root), "-o", str(tmp_path / "test.yaml")])
+    assert result.exit_code == 1 and "unresolved environment variable" in result.output
+    assert not root.parent.exists()
+
+
+def test_init_reports_unwritable_reference_root(tmp_path, monkeypatch):
+    from openbench.config.user_settings import get_persisted_reference_root
+
+    monkeypatch.delenv("OPENBENCH_REF_ROOT", raising=False)
+    root = tmp_path.resolve() / "readonly" / "Reference"
+    mkdir = Path.mkdir
+
+    def guarded(path, *args, **kwargs):
+        if path == root:
+            raise PermissionError("permission denied")
+        return mkdir(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "mkdir", guarded)
+    result = runner.invoke(cli, ["init", "--ref-root", str(root), "-o", str(tmp_path / "test.yaml")], input="y\n")
+    assert result.exit_code == 1 and "permission denied" in result.output and str(root) in result.output
     assert get_persisted_reference_root() is None
 
 
@@ -4492,8 +4554,9 @@ def test_init_zenodo_is_opt_in_and_never_contacts_zenodo(tmp_path, monkeypatch, 
     monkeypatch.setenv("OPENBENCH_HOME", str(tmp_path / "home"))
     monkeypatch.delenv("OPENBENCH_REF_ROOT", raising=False)
     monkeypatch.setattr(zenodo_latest, "resolve_zenodo_manifest", lambda *_: pytest.fail("init must stay offline"))
-    root = tmp_path / "Reference"
-    root.mkdir()
+    root = tmp_path / "新 目录" / "Reference"
+    if mode not in ("flag", "prompt"):
+        root.mkdir(parents=True)
     if mode == "complete":
         target = root / "Grid/LowRes/Water/Surface_Soil_Moisture/SMAPL3/SMAPL3_05deg_monthly_2016_2020.nc"
         target.parent.mkdir(parents=True)
@@ -4502,7 +4565,12 @@ def test_init_zenodo_is_opt_in_and_never_contacts_zenodo(tmp_path, monkeypatch, 
     args = ["init", "--ref-root", str(root), "-o", str(output)]
     if mode == "flag":
         args.append("--download-missing")
-    answers = "\n\n2016\n2017\nSurface_Soil_Moisture\nSMAPL3_LowRes\n"
+    answers = "y\n" if mode == "flag" else ""
+    answers += "\n\n2016\n2017\nSurface_Soil_Moisture\n"
+    if mode == "prompt":
+        args = ["init", "-o", str(output)]
+        answers += f'"{root}"\ny\n'
+    answers += "SMAPL3_LowRes\n"
     if mode in ("prompt", "decline"):
         answers += "y\n" if mode == "prompt" else "n\n"
     if mode == "decline":
@@ -4513,12 +4581,15 @@ def test_init_zenodo_is_opt_in_and_never_contacts_zenodo(tmp_path, monkeypatch, 
         answers += "\nCoLM2024\n" + str(tmp_path) + "\n\n\n" + _init_options_input()
     terminal = mode in ("prompt", "decline", "complete")
     result = runner.invoke(cli, args, input=_TerminalInput(answers) if terminal else answers)
+    assert ("Create this directory?" in result.output) == (mode in ("flag", "prompt"))
     if mode == "complete":
         assert result.exit_code == 0, result.output
         assert "Download missing references" not in result.output
         assert "zenodo" not in yaml.safe_load(output.read_text())["reference"]
         assert target.read_bytes() == b"local"
         return
+    if mode in ("flag", "prompt"):
+        assert "Created reference data root" in result.output
     assert not list(root.iterdir())
     if mode in ("local", "decline"):
         assert result.exit_code != 0 and not output.exists(), result.output

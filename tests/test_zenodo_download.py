@@ -39,6 +39,15 @@ def _stub_zenodo(monkeypatch, payload=_PAYLOAD):
     return opener
 
 
+def test_progress_reports_intermediate_bytes_without_spamming_or_claiming_success(caplog, monkeypatch):
+    caplog.set_level("INFO", logger="openbench.zenodo")
+    monkeypatch.setattr(zenodo.time, "monotonic", lambda: 10)
+    last = zenodo._report_transfer(1024, 4096, 0)
+    zenodo._report_transfer(2048, 4096, last)
+    zenodo._report_transfer(4096, 4096, 0)
+    assert [line.strip() for line in caplog.messages] == ["25% (1,024 of 4,096 bytes)"]
+
+
 def test_download_validates_and_reuses_local_file(tmp_path, monkeypatch):
     opener = _stub_zenodo(monkeypatch)
     destination = tmp_path / "nested" / _SOURCE.filename
@@ -163,7 +172,8 @@ def test_split_download_uses_larger_ranges_and_assembles_in_order(tmp_path, monk
         ({"Retry-After": "invalid", "X-RateLimit-Reset": "29"}, 60, False),
     ],
 )
-def test_download_respects_zenodo_rate_limit(tmp_path, monkeypatch, headers, delay, ranged):
+def test_download_respects_zenodo_rate_limit(tmp_path, monkeypatch, headers, delay, ranged, caplog):
+    caplog.set_level("INFO", logger="openbench.zenodo")
     message = HTTPMessage()
     for key, value in headers.items():
         message[key] = value
@@ -189,6 +199,7 @@ def test_download_respects_zenodo_rate_limit(tmp_path, monkeypatch, headers, del
     assert zenodo.download_missing_file(_SOURCE, destination)
     assert destination.read_bytes() == _PAYLOAD
     assert waits == [delay]
+    assert f"HTTP 429, retrying in {delay} s" in caplog.text
     assert requests == [f"bytes=0-{len(_PAYLOAD) - 1}" if ranged else None] * 2
 
 

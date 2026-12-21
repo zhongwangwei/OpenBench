@@ -8,11 +8,11 @@ from typing import Callable
 
 import click
 
+from openbench.cli._options import ensure_reference_directory, expand_existing_directory, reference_directory
 from openbench.cli._wizard import BackRequested, navigation_hint
 from openbench.cli._wizard import confirm as wizard_confirm
 from openbench.cli._wizard import prompt as wizard_prompt
 
-ExpandDirectory = Callable[[str | Path, str], str]
 SkipHandler = Callable[[object], None]
 
 
@@ -25,7 +25,6 @@ def run_scan(
     only_pattern=None,
     allow_skip=False,
     pick_first=False,
-    expand_existing_directory_fn: ExpandDirectory,
     filter_scan_groups_fn: Callable,
     filter_scan_skips_fn: Callable,
     print_scan_skip_report_fn: Callable,
@@ -52,8 +51,16 @@ def run_scan(
     def _progress(msg):
         click.echo(msg)
 
-    ref_root = expand_existing_directory_fn(ref_root, "Reference root")
-    ref_root_path = Path(ref_root)
+    if auto or dry_run:
+        ref_root_path = expand_existing_directory(ref_root, "Reference root")
+    else:
+        ref_root_path = reference_directory(ref_root)
+        try:
+            if not ensure_reference_directory(ref_root_path):
+                raise click.ClickException("Reference scan cancelled.")
+        except BackRequested:
+            raise click.ClickException("Reference scan cancelled.") from None
+    ref_root = str(ref_root_path)
 
     def _save_root():
         try:
@@ -156,9 +163,7 @@ def run_scan(
             click.echo()
 
         if not new_groups:
-            message = (
-                "No datasets found to rescan." if rescan else "No new datasets found. All datasets already registered."
-            )
+            message = "No datasets found to rescan." if rescan else "No new datasets found."
             click.secho(message, fg="yellow")
             if not dry_run:
                 _save_root()

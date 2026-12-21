@@ -1288,7 +1288,8 @@ def test_registration_cancel_button_is_remote_only(monkeypatch):
     assert cancel_labels == [None, "Cancel", None, "Cancel"]
 
 
-def test_ref_scan_starts_remote_worker(monkeypatch):
+@pytest.mark.parametrize("existing", [True, False])
+def test_ref_scan_starts_remote_worker(monkeypatch, existing):
     from openbench.gui.pages import page_ref_data
     from openbench.gui.pages.page_ref_data import PageRefData
     from tests.gui_fakes import FakeLineEdit
@@ -1312,17 +1313,37 @@ def test_ref_scan_starts_remote_worker(monkeypatch):
             pass
 
     monkeypatch.setattr(page_ref_data, "QProgressDialog", FakeProgress)
-    monkeypatch.setattr("openbench.gui.path_utils._remote_directory_exists", lambda ssh, path: True)
+    monkeypatch.setattr("openbench.gui.path_utils._remote_directory_exists", lambda ssh, path: existing)
     monkeypatch.setattr("openbench.gui.pages._scan_worker.FindDatasetsWorker", FakeWorker)
+    root = "/remote/参考; test"
+    commands = []
+    prompts = []
 
+    def execute(ssh, cmd, timeout):
+        commands.append(cmd)
+        return root + "\n", "", 0
+
+    def answer(parent, title, message, buttons, default):
+        assert default == page_ref_data.QMessageBox.No
+        prompts.append(message)
+        return page_ref_data.QMessageBox.Yes
+
+    monkeypatch.setattr(page_ref_data, "execute_responsive", execute)
+    monkeypatch.setattr(page_ref_data.QMessageBox, "question", answer)
+    monkeypatch.setattr(page_ref_data.QMessageBox, "warning", lambda *args: pytest.fail(args[-1]))
     page = PageRefData.__new__(PageRefData)
     page.controller = RemoteController()
-    page.data_root_input = FakeLineEdit("/remote/ref")
+    page.data_root_input = FakeLineEdit(root)
     page.btn_scan = FakeButton()
 
     PageRefData._scan_data_root(page)
 
-    assert captured["args"] == ("/remote/ref",)
+    if existing:
+        assert not commands and not prompts
+    else:
+        assert len(prompts) == 1 and root in prompts[0]
+        assert commands[-1] == f"mkdir -p -- '{root}'"
+    assert captured["args"] == (root,)
     assert captured["kwargs"] == {
         "remember_root": True,
         "ssh_manager": page.controller.ssh_manager,
@@ -1361,9 +1382,11 @@ def test_ref_scan_disables_button_before_remote_existence_check(monkeypatch):
         # The existence check spins a nested event loop; the button must
         # already be disabled or a second click re-enters the handler.
         observed["button_enabled_during_check"] = page.btn_scan.enabled
-        return False  # then bail out without creating a worker
+        return False  # decline creation below
 
     monkeypatch.setattr("openbench.gui.path_utils._remote_directory_exists", fake_exists)
+    monkeypatch.setattr("openbench.gui.pages.page_ref_data.execute_responsive", lambda *a, **kw: ("/remote/ref", "", 0))
+    monkeypatch.setattr("PySide6.QtWidgets.QMessageBox.question", lambda *a: 0)
     monkeypatch.setattr("PySide6.QtWidgets.QMessageBox.warning", lambda *args: None)
 
     PageRefData._scan_data_root(page)
@@ -1373,7 +1396,8 @@ def test_ref_scan_disables_button_before_remote_existence_check(monkeypatch):
     assert page.btn_scan.enabled is True
 
 
-def test_local_ref_scan_remembers_root_before_worker_starts(tmp_path, monkeypatch):
+@pytest.mark.parametrize("existing", [False, True])
+def test_local_ref_scan_remembers_root_before_worker_starts(tmp_path, monkeypatch, existing):
     from openbench.gui.pages import page_ref_data
     from openbench.gui.pages.page_ref_data import PageRefData
     from tests.gui_fakes import FakeLineEdit
@@ -1417,13 +1441,23 @@ def test_local_ref_scan_remembers_root_before_worker_starts(tmp_path, monkeypatc
         def deleteLater(self):
             pass
 
-    ref_root = tmp_path / "Reference"
-    ref_root.mkdir()
+    ref_root = tmp_path / "参考" / "Reference"
+    if existing:
+        ref_root.mkdir(parents=True)
+    questions = []
+
+    def confirm(parent, title, message, buttons, default):
+        questions.append(message)
+        assert default == page_ref_data.QMessageBox.No
+        return page_ref_data.QMessageBox.Yes
+
+    monkeypatch.setattr(page_ref_data.QMessageBox, "question", confirm)
+    monkeypatch.setattr(page_ref_data.QMessageBox, "warning", lambda *args: pytest.fail(args[-1]))
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("USERPROFILE", str(tmp_path))
     page = PageRefData.__new__(PageRefData)
     page.controller = SimpleNamespace(storage=object())
-    page.data_root_input = FakeLineEdit("~/Reference")
+    page.data_root_input = FakeLineEdit("~/参考/Reference")
     page.btn_scan = FakeButton()
     page.save_to_config = lambda: captured.setdefault("saved", True)
     monkeypatch.setenv("OPENBENCH_REF_ROOT", "old-root")
@@ -1435,8 +1469,91 @@ def test_local_ref_scan_remembers_root_before_worker_starts(tmp_path, monkeypatc
     PageRefData._scan_data_root(page)
 
     root = str(ref_root.resolve())
+    assert ref_root.is_dir()
+    if existing:
+        assert not questions
+    else:
+        assert len(questions) == 1 and root in questions[0]
     assert remembered == [root]
     assert captured == {"saved": True, "root": root, "started": True}
+
+
+@pytest.mark.parametrize("remote", [False, True])
+def test_ref_scan_declined_creation_does_not_save_or_scan(tmp_path, monkeypatch, remote):
+    from openbench.gui.pages import page_ref_data
+    from tests.gui_fakes import FakeLineEdit
+
+    path = "/remote/ref" if remote else str(tmp_path / "ref")
+    page = page_ref_data.PageRefData.__new__(page_ref_data.PageRefData)
+    page.controller = RemoteController() if remote else SimpleNamespace(is_remote_mode=lambda: False)
+    page.data_root_input = FakeLineEdit(path)
+    page.btn_scan = FakeButton()
+    confirmations = []
+
+    def decline(*args):
+        confirmations.append(args[2])
+        return page_ref_data.QMessageBox.No
+
+    def probe(ssh, cmd, timeout):
+        assert "mkdir" not in cmd
+        return path, "", 0
+
+    monkeypatch.setattr(page_ref_data.QMessageBox, "question", decline)
+    monkeypatch.setattr(page_ref_data.QMessageBox, "warning", lambda *a: pytest.fail(a[-1]))
+    monkeypatch.setattr("openbench.gui.path_utils._remote_directory_exists", lambda *_: False)
+    monkeypatch.setattr(page_ref_data, "execute_responsive", probe)
+    monkeypatch.setattr("openbench.config.user_settings.remember_reference_root", lambda *_: pytest.fail("saved"))
+    page._scan_data_root()
+    assert len(confirmations) == 1 and path in confirmations[0]
+    assert not (tmp_path / "ref").exists() and page.btn_scan.enabled
+
+
+@pytest.mark.parametrize("remote", [False, True])
+@pytest.mark.parametrize("kind", ["file", "variable", "denied"])
+def test_ref_scan_cannot_create_invalid_root(tmp_path, monkeypatch, remote, kind):
+    from openbench.gui.pages import page_ref_data
+    from tests.gui_fakes import FakeLineEdit
+
+    root = tmp_path / "ref"
+    if kind == "file":
+        root.write_text("keep", encoding="utf-8")
+    elif kind == "variable":
+        monkeypatch.delenv("MISSING_REF_ROOT", raising=False)
+        root = tmp_path / "$MISSING_REF_ROOT"
+    elif not remote:
+
+        def denied(*args, **kwargs):
+            raise PermissionError("permission denied")
+
+        monkeypatch.setattr(Path, "mkdir", denied)
+
+    page = page_ref_data.PageRefData.__new__(page_ref_data.PageRefData)
+    page.controller = RemoteController() if remote else SimpleNamespace(is_remote_mode=lambda: False)
+    page.data_root_input = FakeLineEdit(root.as_posix())
+    page.btn_scan = FakeButton()
+    warnings = []
+
+    def answer(*args):
+        assert kind == "denied"
+        return page_ref_data.QMessageBox.Yes
+
+    def execute(ssh, cmd, timeout):
+        if cmd.startswith("mkdir"):
+            assert kind == "denied"
+            return "", "permission denied", 1
+        return "/remote/ref", "", int(kind == "file")
+
+    monkeypatch.setattr(page_ref_data.QMessageBox, "question", answer)
+    monkeypatch.setattr(page_ref_data.QMessageBox, "warning", lambda *a: warnings.append(a[-1]))
+    monkeypatch.setattr("openbench.gui.path_utils._remote_directory_exists", lambda *_: False)
+    monkeypatch.setattr(page_ref_data, "execute_responsive", execute)
+    monkeypatch.setattr("openbench.config.user_settings.remember_reference_root", lambda *_: pytest.fail("saved"))
+    page._scan_data_root()
+    assert warnings and page.btn_scan.enabled
+    if kind == "file":
+        assert root.read_text(encoding="utf-8") == "keep"
+    elif kind == "denied":
+        assert "permission denied" in warnings[0]
 
 
 def test_registry_scan_dialog_receives_registered_dataset_names(monkeypatch):

@@ -787,11 +787,14 @@ When supported files are missing, the wizard offers to enable downloads for
 this project. With downloads off, you can go back and select another source.
 The GUI has the same option on the **Reference Data** page.
 
-To enable downloads up front, give the wizard an existing reference root.
-It can be empty. The wizard saves this root in your OpenBench settings.
+Choose the parent directory for Grid and Station. If it does not exist,
+the wizard shows the full path and asks before creating it, including
+any missing parent directories. Press Enter to decline or type y to create
+and save the directory. Enabling downloads is a separate choice.
+The GUI Reference Data scan and interactive ref scan also ask before
+creating a missing folder. Automated scans and scan previews require an existing folder.
 
 ```bash
-mkdir -p ./Reference
 openbench init --ref-root ./Reference --download-missing -o openbench.yaml
 openbench check openbench.yaml
 openbench run openbench.yaml
@@ -799,7 +802,10 @@ openbench run openbench.yaml
 
 The wizard works offline. Both `openbench check` and `openbench run --dry-run`
 can query Zenodo for metadata. They list the planned downloads and total
-size without fetching the data. For existing files pinned by your project
+size without fetching the data. The terminal and GUI log show the dataset
+and URLs being contacted. During evaluation, each download shows the file
+number, name, size, progress on longer transfers, retry delays and the
+local path after verification. For existing files pinned by your project
 or managed by OpenBench, the default quick check and dry-run compare
 file sizes only. Add --deep to openbench check to verify SHA-256 as well.
 Before preprocessing, an evaluation verifies both size and SHA-256 for

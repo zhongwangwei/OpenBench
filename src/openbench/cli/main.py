@@ -5,6 +5,7 @@ Uses lazy command loading to avoid importing all submodules at startup.
 
 import importlib
 import io
+import logging
 import sys
 
 import click
@@ -100,6 +101,22 @@ def _may_compact_registry(argv: list[str]) -> bool:
 def cli():
     """OpenBench: Land Surface Model Benchmarking System."""
     ctx = click.get_current_context()
+    if ctx.invoked_subcommand in {"run", "check"}:
+        from openbench.data.zenodo import progress
+
+        # Show network activity even before run.log is attached, without enabling global INFO.
+        handler = logging.StreamHandler()
+        handler.setFormatter(logging.Formatter("[Zenodo] %(message)s"))
+        previous_level = progress.level
+        progress.setLevel(logging.INFO)
+        progress.addHandler(handler)
+
+        @ctx.call_on_close
+        def restore_progress():
+            progress.removeHandler(handler)
+            handler.close()
+            progress.setLevel(previous_level)
+
     if not _may_compact_registry(ctx.meta.get("openbench.argv", [])):
         # Help, dry runs and inspection observe the file as it is: no compaction
         # here or through get_registry() during this command.

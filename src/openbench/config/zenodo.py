@@ -484,6 +484,7 @@ def _pinned_catalog_concepts(previous: dict, available: list[str], label: str) -
 
 def _select_zenodo_record(dataset, variable, manifest_dataset, concept_doi, previous, fetched) -> ZenodoVersion:
     from openbench.config.loader import ConfigError, _validate_zenodo_years
+    from openbench.data.zenodo import progress
     from openbench.data.zenodo_latest import (
         _manifest_dataset_entries,
         _validate_whole_period_entry,
@@ -503,6 +504,7 @@ def _select_zenodo_record(dataset, variable, manifest_dataset, concept_doi, prev
         raw_entries = previous.get("file" if whole_file else "years")
     else:
         if concept_doi not in fetched:
+            progress.info("Checking the latest version for %s/%s", dataset, variable)
             record_id, manifest = resolve_zenodo_manifest(concept_doi)
             fetched[concept_doi] = (record_id, _manifest_dataset_entries(manifest, f"Zenodo record {record_id}"))
         record_id, datasets = fetched[concept_doi]
@@ -874,7 +876,7 @@ def download_configured_references(cfg: OpenBenchConfig) -> None:
     """Fetch missing configured references before starting preprocessing."""
     from openbench.config.resolver import resolve_all_references
     from openbench.data.registry.manager import get_registry
-    from openbench.data.zenodo import download_missing_file, verify_local_file
+    from openbench.data.zenodo import download_missing_file, progress, verify_local_file
 
     registry = get_registry()
     resolved = resolve_all_references(cfg, registry, strict=cfg.project.strict_reference)
@@ -913,11 +915,11 @@ def download_configured_references(cfg: OpenBenchConfig) -> None:
         record_install(path, dataset, variable, versions[dataset][variable])
     if versions and transfers:
         save_pending(cfg, versions, automatic)
-    if downloads:
+    if len(downloads) > 1:
         total = sum(source.size for source in downloads.values())
-        logger.info("Zenodo download: %d file(s), %s bytes", len(downloads), f"{total:,}")
-    for destination, (source, claims) in transfers.items():
-        logger.info("Downloading %s from Zenodo record %s to %s", source.filename, source.record_id, destination)
+        progress.info("Preparing to download %d files (%s bytes)", len(downloads), f"{total:,}")
+    for index, (destination, (source, claims)) in enumerate(transfers.items(), 1):
+        progress.info("[%d/%d] Downloading %s (%s bytes)", index, len(transfers), source.filename, f"{source.size:,}")
         validate = partial(_check_published_years, claims=claims, destination=destination)
         created = download_missing_file(source, destination, validate_staged=validate)
         if not created:
@@ -926,6 +928,7 @@ def download_configured_references(cfg: OpenBenchConfig) -> None:
             _check_published_years(destination, claims)
         for dataset, variable in automatic.pop(destination, []):
             record_install(destination, dataset, variable, versions[dataset][variable])
+        progress.info("Verified and saved %s" if created else "Verified existing file %s", destination)
     # Alias bindings share the transfer but keep their own provenance.
     for destination, bindings in automatic.items():
         for dataset, variable in bindings:
