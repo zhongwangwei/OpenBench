@@ -2802,7 +2802,7 @@ def test_parse_single_station_file_decodes_scalar_string_station_id(tmp_path: Pa
     nc_file = tmp_path / "filename_fallback_2015_2019.nc"
     with netCDF4.Dataset(nc_file, "w") as nc:
         station = nc.createVariable(id_name, str)
-        station[0] = "US_HRV"
+        station[...] = "US_HRV"
         lat = nc.createVariable("lat", "f4")
         lon = nc.createVariable("lon", "f4")
         lat.assignValue(42.0)
@@ -2830,7 +2830,7 @@ def test_single_station_source_id_and_station_id_priority(tmp_path, as_attribute
             if as_attribute:
                 nc.setncattr(name, value)
             else:
-                nc.createVariable(name, str)[0] = value
+                nc.createVariable(name, str)[...] = value
         nc.createVariable("lat", "f4").assignValue(42.0)
         nc.createVariable("lon", "f4").assignValue(-72.0)
 
