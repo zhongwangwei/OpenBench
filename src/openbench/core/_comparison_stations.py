@@ -370,7 +370,12 @@ def common_station_comparisons(handler, context, root, items, *, redraw=False, e
                     from openbench.core._comparison_lead_time import parse_lead_label
 
                     parsed_leads = [parse_lead_label(s) for s in sources]
-                    if all(info is not None for info in parsed_leads) and len({info[1] for info in parsed_leads}) > 1:
+                    if (
+                        not isinstance(exc, _CommonClockError)
+                        and "no common stations with shared finite time steps" in str(exc)
+                        and all(info is not None for info in parsed_leads)
+                        and len({info[1] for info in parsed_leads}) > 1
+                    ):
                         logging.warning(
                             "Disjoint forecast lead windows for %s/%s (%s); skipping common-station intersection "
                             "and using per-lead station frames",

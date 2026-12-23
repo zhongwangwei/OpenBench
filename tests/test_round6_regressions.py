@@ -414,3 +414,143 @@ def test_r7_p2_3_mpas_river_monthly_points_midmonth_date_range(tmp_path):
             assert months == [6, 7, 8]
             assert days == [15, 15, 15]
             np.testing.assert_allclose(ds["f_discharge"].values[:, 0, 0], [6.0, 7.0, 8.0])
+
+
+def test_r8_p2_1_forecast_version_and_source_fingerprint_in_digest(tmp_path):
+    assert forecast.FORECAST_VERSION == "forecast-v2"
+    f = tmp_path / "fc.nc"
+    f.write_bytes(b"data")
+    run = forecast.ForecastRun(init_time=pd.Timestamp("2026-12-20"), files=(f,))
+    d1 = forecast._cache_digest("file_per_init", [run], {"lead_hours": 24}, {})
+    orig = forecast.FORECAST_VERSION
+    try:
+        forecast.FORECAST_VERSION = "forecast-v1"
+        d_old = forecast._cache_digest("file_per_init", [run], {"lead_hours": 24}, {})
+    finally:
+        forecast.FORECAST_VERSION = orig
+    assert d1 != d_old
+
+
+def test_r8_p2_2_padded_incomplete_gregorian_ignored_and_noleap_lead_window(tmp_path):
+    # 1. file_per_init: out-of-window 2026122100.nc only has step 0 (missing lead 24h)
+    fpi = tmp_path / "fpi"
+    fpi.mkdir()
+    xr.Dataset(
+        {"t2m": (("time", "lat", "lon"), np.array([[[270.0]]]))},
+        coords={"time": [pd.Timestamp("2026-12-21 00:00")], "lat": [10.0], "lon": [100.0]},
+    ).to_netcdf(fpi / "fc_2026122100.nc")
+    xr.Dataset(
+        {"t2m": (("time", "lat", "lon"), np.array([[[280.0]], [[281.0]]]))},
+        coords={
+            "time": [pd.Timestamp("2026-12-22 00:00"), pd.Timestamp("2026-12-23 00:00")],
+            "lat": [10.0],
+            "lon": [100.0],
+        },
+    ).to_netcdf(fpi / "fc_2026122200.nc")
+
+    proj = SimpleNamespace(years=[2026, 2026], date_range=["2026-12-23", "2026-12-25"])
+    opts = {"lead_hours": 24}
+    binding = {"varname": "t2m", "varunit": "K"}
+    layout, runs = forecast.discover_forecast_runs(fpi, opts, proj)
+    by_name = {r.files[0].name: r.padded for r in runs}
+    assert by_name["fc_2026122100.nc"] is True
+    assert by_name["fc_2026122200.nc"] is False
+    out, _, _, vts = forecast._extract_variable_series(layout, runs, opts, binding, "T2M", proj)
+    assert vts == [pd.Timestamp("2026-12-23 00:00")]
+    assert out.sizes["time"] == 1
+
+    # 2. file_per_init_step: padded incomplete run with only step 0 is skipped cleanly
+    fis = tmp_path / "fis"
+    fis.mkdir()
+    xr.Dataset(
+        {"t2m": (("time", "lat", "lon"), np.array([[[270.0]]]))},
+        coords={"time": [pd.Timestamp("2026-12-21 00:00")], "lat": [10.0], "lon": [100.0]},
+    ).to_netcdf(fis / "20261221000000-0h-oper-fc.nc")
+    xr.Dataset(
+        {"t2m": (("time", "lat", "lon"), np.array([[[281.0]]]))},
+        coords={"time": [pd.Timestamp("2026-12-23 00:00")], "lat": [10.0], "lon": [100.0]},
+    ).to_netcdf(fis / "20261222000000-24h-oper-fc.nc")
+    layout_s, runs_s = forecast.discover_forecast_runs(fis, opts, proj)
+    out_s, _, _, vts_s = forecast._extract_variable_series(layout_s, runs_s, opts, binding, "T2M", proj)
+    assert vts_s == [pd.Timestamp("2026-12-23 00:00")]
+    assert out_s.sizes["time"] == 1
+
+    # 3. dir_per_init noleap lead_window=[0, 24] crossing Feb 28 -> Mar 1 stays inside Mar 1..5
+    import netCDF4
+
+    dpi = tmp_path / "dpi"
+    d = dpi / "2024022800"
+    d.mkdir(parents=True)
+    with netCDF4.Dataset(d / "fc.nc", "w") as nc:
+        nc.createDimension("time", 2)
+        nc.createDimension("lat", 1)
+        nc.createDimension("lon", 1)
+        tv = nc.createVariable("time", "f8", ("time",))
+        tv.units = "hours since 2024-02-28 00:00:00"
+        tv.calendar = "noleap"
+        tv[:] = [0.0, 24.0]
+        nc.createVariable("lat", "f4", ("lat",))[:] = [10.0]
+        nc.createVariable("lon", "f4", ("lon",))[:] = [100.0]
+        v = nc.createVariable("t2m", "f4", ("time", "lat", "lon"))
+        v.units = "K"
+        v[:] = [[[280.0]], [[282.0]]]
+    proj_nl = SimpleNamespace(years=[2024, 2024], date_range=["2024-03-01", "2024-03-05"])
+    opts_lw = {"lead_window": [0, 24]}
+    layout_d, runs_d = forecast.discover_forecast_runs(dpi, opts_lw, proj_nl)
+    out_d, _, _, vts_d = forecast._extract_variable_series(layout_d, runs_d, opts_lw, binding, "T2M", proj_nl)
+    assert out_d.sizes["time"] == 1
+    assert vts_d == [pd.Timestamp("2024-02-28 12:00:00")]
+
+
+def test_r8_p2_3_mpas_river_prepare_then_select_timerange_midmonth(tmp_path):
+    from openbench.data.mpas_river import prepare_river
+
+    src = tmp_path / "river_2026.nc"
+    xr.Dataset(
+        {
+            "f_discharge": (
+                ("time", "lat_ucat", "lon_ucat"),
+                np.arange(1, 13, dtype=float)[:, None, None] * np.ones((12, 2, 2)),
+            )
+        },
+        coords={
+            "time": pd.date_range("2026-01-01", periods=12, freq="MS") + pd.Timedelta(days=14),
+            "lat_ucat": [30.0, 31.0],
+            "lon_ucat": [110.0, 111.0],
+        },
+    ).assign(f_discharge=lambda d: d["f_discharge"].assign_attrs(units="m3 s-1")).to_netcdf(src)
+
+    class _Tr(ProcessingTransformMixin):
+        def __init__(self, dr, tim_res="Month"):
+            self.date_range = dr
+            self.compare_tim_res = tim_res
+
+    cases = [
+        (["2026-06-20", "2026-08-31"], (datetime(2026, 6, 20), datetime(2026, 9, 1)), [6, 7, 8]),
+        (["2026-06-20", "2026-06-30"], (datetime(2026, 6, 20), datetime(2026, 7, 1)), [6]),
+        (["2026-06-01", "2026-06-10"], (datetime(2026, 6, 1), datetime(2026, 6, 11)), [6]),
+        (["2026-06-01", "2026-08-10"], (datetime(2026, 6, 1), datetime(2026, 8, 11)), [6, 7, 8]),
+    ]
+    for idx, (dr, sb, expected_months) in enumerate(cases):
+        dest = tmp_path / f"case_{idx}"
+        dest.mkdir()
+        prepare_river(
+            [src],
+            2026,
+            2026,
+            dest,
+            tim_res="Month",
+            source_res="Month",
+            bounds_by_year={2026: sb},
+        )
+        with xr.open_dataset(dest / "riverlake_2026.nc") as ds:
+            sliced = _Tr(dr).select_timerange(ds, 2026, 2026)
+            assert list(pd.DatetimeIndex(sliced.time.values).month) == expected_months
+
+    # Daily data must NOT be expanded to full months.
+    daily_ds = xr.Dataset(
+        {"x": (("time",), np.arange(30, dtype=float))},
+        coords={"time": pd.date_range("2026-06-01", periods=30, freq="D")},
+    )
+    daily_sliced = _Tr(["2026-06-20", "2026-06-25"], tim_res="Day").select_timerange(daily_ds, 2026, 2026)
+    assert daily_sliced.sizes["time"] == 6

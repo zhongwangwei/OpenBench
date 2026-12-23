@@ -393,6 +393,30 @@ class ProcessingTransformMixin:
 
             raise KeyError(f"Variable '{var_to_extract}' not found in dataset")
 
+    def _is_monthly_dataset(self, ds: xr.Dataset, time_index) -> bool:
+        if time_index is not None and len(time_index) >= 2:
+            try:
+                if isinstance(time_index, xr.CFTimeIndex):
+                    diffs = [(time_index[i + 1] - time_index[i]).days for i in range(len(time_index) - 1)]
+                    return all(27 <= d <= 32 for d in diffs)
+                diffs = pd.Series(time_index).diff().dropna() / pd.Timedelta(days=1)
+                return bool((diffs >= 27.0).all() and (diffs <= 32.0).all())
+            except Exception:
+                return False
+        if time_index is not None and len(time_index) == 1:
+            for attr in ("compare_tim_res", "sim_tim_res", "ref_tim_res"):
+                val = str(getattr(self, attr, "") or "").strip().lower()
+                if val in {"m", "mon", "month", "monthly", "1m", "1me", "me"}:
+                    return True
+            if "time_bnds" in ds and ds["time_bnds"].ndim == 2 and ds["time_bnds"].shape[1] == 2:
+                try:
+                    b0, b1 = ds["time_bnds"].values[0]
+                    span_days = (pd.Timestamp(b1) - pd.Timestamp(b0)) / pd.Timedelta(days=1)
+                    return span_days >= 27.0
+                except Exception:
+                    return False
+        return False
+
     @performance_monitor
     def select_timerange(self, ds: xr.Dataset, syear: int, eyear: int) -> xr.Dataset:
         if eyear < syear:
@@ -404,6 +428,16 @@ class ProcessingTransformMixin:
             if start_ts is None or end_ts is None or start_ts > end_ts:
                 return ds.isel(time=slice(0, 0)) if "time" in ds.dims else ds
             time_index = ds.indexes.get("time") if "time" in ds.dims else None
+            if self._is_monthly_dataset(ds, time_index):
+                yr_start = pd.Timestamp(f"{syear:04d}-01-01 00:00:00")
+                yr_end = pd.Timestamp(f"{eyear:04d}-12-31 23:59:59.999999")
+                start_ts = max(yr_start, start_ts.replace(day=1, hour=0, minute=0, second=0, microsecond=0))
+                end_ts = min(
+                    yr_end,
+                    end_ts.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+                    + pd.DateOffset(months=1)
+                    - pd.Timedelta(microseconds=1),
+                )
             if isinstance(time_index, xr.CFTimeIndex) and len(time_index) > 0:
                 cf_cls = type(time_index[0])
 

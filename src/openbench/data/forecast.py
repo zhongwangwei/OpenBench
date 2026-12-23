@@ -49,7 +49,7 @@ from openbench.util.netcdf import write_file_atomic, write_netcdf_atomic
 
 logger = logging.getLogger(__name__)
 
-FORECAST_VERSION = "forecast-v1"
+FORECAST_VERSION = "forecast-v2"
 
 _INIT_STEP_PATTERNS: tuple[re.Pattern[str], ...] = (
     # ECMWF OpenData style: 20261222000000-24h-oper-fc.nc
@@ -93,6 +93,7 @@ class ForecastRun:
     init_time: pd.Timestamp
     files: tuple[Path, ...]
     step_files: dict[float, Path] | None = None
+    padded: bool = False
 
 
 def _is_nc_file(path: Path) -> bool:
@@ -126,6 +127,14 @@ def _is_cftime_value(value) -> bool:
     return all(hasattr(value, attr) for attr in ("year", "month", "day", "calendar")) and not isinstance(
         value, (pd.Timestamp, datetime, np.datetime64)
     )
+
+
+def _is_non_gregorian_cftime(value) -> bool:
+    return _is_cftime_value(value) and str(getattr(value, "calendar", "")).strip().lower() not in {
+        "standard",
+        "gregorian",
+        "proleptic_gregorian",
+    }
 
 
 def _time_deltas_hours(raw_times, init_time: pd.Timestamp) -> np.ndarray:
@@ -366,22 +375,27 @@ def discover_forecast_runs(root: Path, opts: dict[str, Any], project=None) -> tu
             win_start, win_end = _project_time_window(project)
             # Pad pre-open Gregorian filtering by 1 day so non-Gregorian calendars
             # (e.g. noleap crossing Feb 28 -> Mar 1) are not dropped before opening files.
+            # Mark pad-only runs so extraction skips non-cftime padded files before slicing.
             pad = pd.Timedelta(days=1)
+            kept_runs: list[ForecastRun] = []
             if "lead_window" in opts:
                 s_off, e_off = float(opts["lead_window"][0]), float(opts["lead_window"][1])
-                runs = [
-                    r
-                    for r in runs
-                    if (r.init_time + pd.Timedelta(hours=e_off)) >= (win_start - pad)
-                    and (r.init_time + pd.Timedelta(hours=s_off)) <= (win_end + pad)
-                ]
+                for r in runs:
+                    rs = r.init_time + pd.Timedelta(hours=s_off)
+                    re_ = r.init_time + pd.Timedelta(hours=e_off)
+                    if re_ >= win_start and rs <= win_end:
+                        kept_runs.append(r)
+                    elif re_ >= (win_start - pad) and rs <= (win_end + pad):
+                        kept_runs.append(replace(r, padded=True))
             else:
                 lead_off = _target_valid_offset_hours(opts)
-                runs = [
-                    r
-                    for r in runs
-                    if (win_start - pad) <= (r.init_time + pd.Timedelta(hours=lead_off)) <= (win_end + pad)
-                ]
+                for r in runs:
+                    rv = r.init_time + pd.Timedelta(hours=lead_off)
+                    if win_start <= rv <= win_end:
+                        kept_runs.append(r)
+                    elif (win_start - pad) <= rv <= (win_end + pad):
+                        kept_runs.append(replace(r, padded=True))
+            runs = kept_runs
         runs.sort(key=lambda r: r.init_time)
 
     if not runs:
@@ -549,6 +563,24 @@ def _shift_timestamp(init_ts: pd.Timestamp, offset_hours: float, *, init_cf: Any
 
         return _as_naive_timestamp(init_cf + timedelta(hours=float(offset_hours)))
     return init_ts + pd.Timedelta(hours=float(offset_hours))
+
+
+def _run_window_matches(
+    da: xr.DataArray,
+    step_dim: str,
+    init_ts: pd.Timestamp,
+    opts: dict[str, Any],
+    valid_ts: pd.Timestamp,
+    win_bounds: tuple[pd.Timestamp, pd.Timestamp],
+    *,
+    init_cf: Any = None,
+) -> bool:
+    win_start, win_end = win_bounds
+    if "lead_window" in opts:
+        w_start = _valid_timestamp(da, step_dim, init_ts, float(opts["lead_window"][0]), init_cf=init_cf)
+        w_end = _valid_timestamp(da, step_dim, init_ts, float(opts["lead_window"][1]), init_cf=init_cf)
+        return w_end >= win_start and w_start <= win_end
+    return win_start <= valid_ts <= win_end
 
 
 def _in_valid_window(
@@ -889,14 +921,19 @@ def _extract_variable_series(
                 if accum in ("run", "day"):
                     idx = _pick_step_index(avail, lead_h)
                     if idx is None:
+                        if run.padded:
+                            continue
                         raise ValueError(
                             f"Init {run.init_time}: missing lead step {lead_h:g}h (available={avail.tolist()})"
                         )
                     needed = [float(avail[idx - 1]), lead_h] if idx > 0 else [lead_h]
                 else:
                     needed = [lead_h]
+            if run.padded and any(_pick_step_index(avail, h) is None for h in needed):
+                continue
             parts = []
             used_steps = []
+            skip_padded = False
             for h in needed:
                 idx = _pick_step_index(avail, h)
                 if idx is None:
@@ -911,6 +948,14 @@ def _extract_variable_series(
                     drop_scalar_number=drop_scalar_number,
                 )
                 try:
+                    if run.padded:
+                        if (
+                            "time" not in ds.coords
+                            or ds.sizes.get("time", 0) == 0
+                            or not _is_non_gregorian_cftime(ds.coords["time"].values[0])
+                        ):
+                            skip_padded = True
+                            break
                     da, eff_unit = _extract_variable_from_ds(ds, binding, var_name, member)
                     step_time: Any = run.init_time + pd.Timedelta(hours=step_key)
                     if "time" in da.dims and da.sizes["time"] == 1:
@@ -921,11 +966,15 @@ def _extract_variable_series(
                     used_steps.append(step_key)
                 finally:
                     ds.close()
+            if skip_padded or not parts:
+                continue
             combined = xr.concat(parts, dim="time")
             piece, valid_ts, eff_unit, deaccumulated = _slice_one_series(
                 combined, np.array(used_steps, dtype=float), run.init_time, opts, binding, eff_unit, step_dim="time"
             )
-            if win_bounds is not None and not _in_valid_window(valid_ts, opts, *win_bounds):
+            if win_bounds is not None and not _run_window_matches(
+                combined, "time", run.init_time, opts, valid_ts, win_bounds
+            ):
                 continue
             valid_times.append(valid_ts)
             if sample_only:
@@ -942,6 +991,13 @@ def _extract_variable_series(
                 drop_scalar_number=drop_scalar_number,
             )
             try:
+                if run.padded:
+                    if (
+                        "time" not in ds.coords
+                        or ds.sizes.get("time", 0) == 0
+                        or not _is_non_gregorian_cftime(ds.coords["time"].values[0])
+                    ):
+                        continue
                 da, eff_unit = _extract_variable_from_ds(ds, binding, var_name, member)
                 if "time" not in da.dims:
                     raise ValueError(f"Forecast file(s) for init {run.init_time} have no 'time' dimension")
@@ -950,7 +1006,9 @@ def _extract_variable_series(
                 piece, valid_ts, eff_unit, deaccumulated = _slice_one_series(
                     da, steps, run.init_time, opts, binding, eff_unit, step_dim="time"
                 )
-                if win_bounds is not None and not _in_valid_window(valid_ts, opts, *win_bounds):
+                if win_bounds is not None and not _run_window_matches(
+                    da, "time", run.init_time, opts, valid_ts, win_bounds
+                ):
                     continue
                 if not sample_only:
                     piece = piece.load()
@@ -1028,6 +1086,8 @@ def _extract_mpas_forecast_series(
     active_mesh: MpasMesh | None = None
 
     for run in runs:
+        if run.padded:
+            continue
         mesh_path = _resolve_mpas_mesh_path(run.files, root, mpas_opts)
         mesh = mesh_cache.get(mesh_path)
         if mesh is None:
@@ -1165,8 +1225,11 @@ def _cache_digest(
     mesh_file: str | None = None,
     mpas_mesh_paths: list[Path] | None = None,
 ) -> str:
+    from openbench.runner.hashing import algorithm_source_fingerprint
+
     payload: dict[str, Any] = {
         "version": FORECAST_VERSION,
+        "source_fingerprint": algorithm_source_fingerprint(("openbench.data.forecast",)),
         "layout": layout,
         "opts": opts,
         "bindings": bindings,
