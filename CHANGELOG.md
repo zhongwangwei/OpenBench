@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [3.3.2] - 2026-12-23
+
+### Fixed
+- Preserve `PYTHONUSERBASE` (`site.getuserbase()`), existing `CARTOPY_DATA_DIR`, and headless `MPLBACKEND=Agg` when `openbench smoke-test` isolates `HOME` to a temporary directory, fixing `No module named openbench` on `pip install --user` installs as well as Cartopy S3 download hangs and X11 authentication errors on headless/SSH servers.
+- Always select the canonical first requested stream in `sim_scanner._build_netcdf_case` so Windows case-insensitive `list_nc_directory` ordering (`os.path.normcase`) does not leave a lower-resolution routing stream selected as the default grid resolution.
+
 ## [3.3.1] - 2026-12-23
 
 ### Fixed
