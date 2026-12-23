@@ -1,0 +1,33 @@
+# Run from the folder containing Simulation. Set OPENBENCH_REF_ROOT to the Reference directory.
+# The example uses UTC hours for 2011 and 2012, including leap day.
+project:
+  name: PuertoRico
+  output_dir: ./output
+  years: [2011, 2012]
+  tim_res: Hour
+  num_cores: 2
+  station_plots: false
+  generate_report: false
+evaluation:
+  variables: [Streamflow]
+reference:
+  Streamflow: USGS_PR_Hourly
+simulation:
+  NWM:
+    model: WRF-Hydro
+    root_dir: ./Simulation/WRF-Hydro/NWM-PR
+    tim_res: Hour
+    time_position: instant
+    data_groupby: Day
+    prefix: ''
+    suffix: .CHRTOUT_DOMAIN1
+    variables:
+      Streamflow:
+        varname: streamflow
+        station_mapping:
+          file: RouteLink_PRVI.nc
+          id_var: feature_id
+metrics: [RMSE, bias, correlation]
+scores: [nRMSEScore]
+comparison:
+  enabled: false

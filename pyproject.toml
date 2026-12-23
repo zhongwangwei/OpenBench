@@ -41,6 +41,10 @@ only-include = [
     "scripts/build_zenodo_manifest.py",
     "scripts/plot_diff_kde.py",
     "docs/hydrology_extreme_metrics.md",
+    "docs/manual/colm-resopsus.yaml",
+    "docs/manual/station-references.md",
+    "docs/manual/unstructured-validation.md",
+    "docs/manual/wrf-hydro-usgs-pr.yaml",
     "docs/manual/gpcpv32-zenodo.yaml",
     "docs/manual/gcp-models-zenodo.md",
     "docs/manual/zenodo",
@@ -107,6 +111,8 @@ dependencies = [
     "netCDF4>=1.5.7",
     "matplotlib>=3.4.0",
     "cartopy>=0.20.0",
+    "pyproj>=3.3.0",
+    "shapely>=2.0.0",
     "dask[distributed]>=2022.1.0",
     "joblib>=1.1.0",
     "PyYAML>=6.0",
@@ -136,6 +142,7 @@ gui = [
     "cryptography>=41.0.0",
 ]
 remote = ["paramiko>=3.0.0", "cryptography>=41.0.0"]
+grib = ["cfgrib>=0.9.10", "eccodes>=1.5.0"]
 # PDF reports were replaced by a self-contained HTML report, and
 # migration/statistics/plot are now in the base install; these extras are kept
 # (empty) for backward compatibility so e.g. `pip install colm-openbench[plot]`

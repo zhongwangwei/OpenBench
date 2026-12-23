@@ -2,11 +2,96 @@
 
 ## [Unreleased]
 
+### Performance
+- Cache curvilinear Delaunay interpolation weights in memory and on disk (`scratch/curvilinear_weights/`) and batch 2-D CSR matrix multiplication across all non-spatial dimensions in `convert_to_wgs84_scipy`.
+- Expand only requested variables and their compute/fallback dependencies when reading unstructured CWRF-coupled `CoLM` (`elmindex`) history files via `expand_elmindex_to_wrf_grid`.
+- Add a chunked Shapely 2.x vectorized fast path (`_overlaps_vectorized` with single-pixel bypass and `STRtree` intersection queries) plus single-pixel/vectorized overlap handling in `unstructured._overlaps` to accelerate initial conservative weight builds on large ICON/MPAS meshes.
+- Parallel grid evaluations using fork share NetCDF scheduler dependencies and, with the Agg backend, the map renderer. This reduces simultaneous imports from network storage.
+- Read only the requested field and its coordinates and time bounds from simple monthly grid files. Reuse the open dataset for automatic chunking when the layout is unambiguous and fits the memory budget.
+
+### Removed
+- Retire the bundled CH4_FluxnetANN, GEBA, HydroWeb, LAI_Yuan2011 and ResOpsUS filters. Select a registered station product or supply a user extension. The station reference guide lists available replacements.
+
 ### Added
+- Support multi-threshold and multi-window forecast verification (`project.forecast_threshold` and `project.fss_window` accept scalar or list values, writing `_thr<v>` / `_w<n>` suffixed extras; fixed `FSS` to honor configured `fss_window`), add a GUI `ForecastConfigDialog` on the Simulation Data page, add GRIB2 `filter_by_keys` pass-through to `cfgrib`, and add pure NumPy CF HEALPix cell-center coordinate generation (`RING`/`NESTED`).
+- Add combined `mpas:` + `forecast:` rolling-forecast preprocessing in `forecast.py` (with intra-init precipitation/runoff deaccumulation and conservative mesh remapping), dedicated `Lead_Time_Skill` comparison/plot (`comparison.py`, `only_drawing.py`, `Fig_Lead_Time_Skill.py`, GUI `page_comparisons.py`), ensemble probabilistic forecast evaluation (`forecast.member: "all"`, `CRPS`, `Spread_Skill_Ratio`, `Brier_Score`, `BSS`, mixed ensemble/deterministic `Evaluation_grid` dispatch), optional `[grib]` (`cfgrib`/`eccodes`) extra, `pressure_level` selection (`hPa`/`Pa`), `evaluation.climatology` for WMO `ACC`, a sequential `pandas` 2.x/3.x CI matrix job, and the host-agnostic `scripts/smoke_real_cases.py` smoke script.
+- Support `CAM6_CRESM_Guizhou` hindcast outputs with a new `CAM6` built-in model profile (37 built-in profiles total), expanded `CWRF` variables (27 total) with leading zero `DT_DIAG_AVG == 0` initial-step filtering, CESM hindcast filename date splitting and `cam.h1` leading zero-width `time_bnds` handling for instantaneous fields, unstructured CWRF-coupled `CoLM` (`element`/`elmindex`) auto-discovery and grid reconstruction via `mesh_file`, and `forecast.sub_dir`/`forecast.file_glob`/`noleap` cftime support for multi-component `dir_per_init` hindcasts.
+- Support ECMWF models with expanded `ERA5-Land` (28 variables) and new `ERA5`, `IFS`, `AIFS`, `GloFAS`, and `EC-Earth3` profiles (36 built-in profiles total). Normalize CDS v2 NetCDF coordinates (`valid_time`, `expver`, scalar `number`) and 1D cell axes (`values`, `rgrid`), add `accumulated: day` for daily-reset hourly accumulations, and add step-aware flux unit conversions. Note that `AIFS` OpenData encodes `tp`/`sf`/`rowe` in `kg m**-2` (mm) while `IFS` uses `m`.
+- Add model-agnostic rolling forecast preprocessing (`simulation.<name>.forecast`) supporting `dir_per_init`, `file_per_init`, `file_per_init_step`, and `multi_init_dataset` layouts, range/edge expansion (`lead_hours: {start, end, step}`, `lead_windows: {start, end, step[, width]}`, `lead_windows: {edges: [...]}`), intra-init deaccumulation, ensemble member reduction, duplicate `valid_time` protection, and hashed caching.
+- Add optional `project.date_range` for sub-annual and short forecast runs, allow partial-year/short-forecast inputs in native `MPAS` and `CaMa-Flood` readers, and default `project.min_year_threshold` to `0` (disabled unless explicitly set).
+- Add deterministic forecast verification metrics (`POD`, `FAR`, `CSI`, `ETS`, `HSS`, `FBI`, `Persistence_SS`, `FSS`, `ACC`), `Forecast_Score`, and optional `project.forecast_threshold` / `project.fss_window` settings with synchronized plotting scales, CLI preflight/init support, and GUI controls.
+- Score compatible station series in bounded batches when station plots are disabled. Preserve per-station time windows, missing samples and the full network for spatial scores.
+- Batch matched station observations into bounded NetCDF files. Preserve literal station IDs such as NA when reading CSV lists and reject missing IDs when selecting from a multi-station file.
+- Select MPAS winds with mpas.wind_level or reconstruct them in Python using the original mesh coefficients.
+- Reuse correlation and monthly statistics during station scoring and filter station map data by column.
+- Report finite station pairs and paired years after scoring. Batch compatible station formulas and fallback conversions.
+- Skip the intermediate annual NetCDF for eligible monthly and time-aggregated grids when the worker memory budget permits.
+- Reuse quick NetCDF header previews across commands. Inspect or clear them with the cache wizard.
+- Preview merged station fields and year coverage, reject ambiguous station IDs during registration and report paired station counts before scoring.
+- Batch direct station reads by native time chunk and reuse station metadata across variables. Skip unnecessary longitude sorting and single-worker grid probes.
+- Start OpenBench without arguments to select a task. Guided check and run share a project picker. Guided migration, model transfer, reference profiles, station list export, cache cleanup and registry maintenance preview changes before writing.
+- Guide reference registration, reference scans, simulation scans and model registration when called without arguments. Preview sample fields and confirm new model mappings before saving.
+- Accept quoted paths across CLI wizards, including directories copied from Windows File Explorer and station CSV filenames containing spaces.
+- Read standard merged station references without an input CSV. Cache valid years per field and station at runtime, preserve explicit CSV selections and continue to support separate station files.
+- Name station products after their NetCDF files and resolve old group names by variable. Prefer installed OpenBench methane, LAI and radiation products and consolidated ResOpsUS inflow, outflow and storage in new projects. Resolve station lists from the saved reference root.
+- Score long station time series in double precision for independent and common-station evaluations.
+- Read WRF-Hydro RouteLink gauge mappings directly and register USGS_PR_Hourly as a separate Puerto Rico streamflow reference for 2011–2012. Preserve the domain suffix when checking years in native CHRTOUT filenames.
+- Use Todays_Earth_Global for both land and river outputs of JAXA's Today's Earth - Global. Continue to read TE, TE-Global and TE-routing model names.
+- Flag paired CoLM reservoir inflow series that stay at zero despite positive observations. Keep the original data and scores.
+- Configure station mappings in the setup wizard and GUI. Detect reservoir IDs separately from gridded fields in mixed routing files.
+- Read large sets of channel snapshots in batches of 64 files and spill selected series to scratch when needed.
+- Recognize WRF-Hydro CHRTOUT snapshots and read streamflow by native reach ID using a verified station mapping.
+- Interpret MPAS-CoLM discharge times independently of atmospheric snapshots. Use CF bounds or CoLM history windows to weight discharge and include December intervals labelled in the next January file.
+- Match consolidated station references to simulation NetCDF files using a shared ID field. Report how many stations match, preserve station labels and require verified GRanD IDs for ResOpsUS.
+- Sample fixed mesh edge scalars at ordinary stations and grid points. Reject direct sampling of labelled normal velocities and arithmetic across mesh locations.
+- Recognize native reach, edge and reservoir ID series during scanning. Read only the selected series and time metadata from mixed routing files before combining them.
+- Read CWRF surface fields and diagnostic averages, including fixed Lambert grids that omit XLAT and XLONG. Detect CWRF separately from WRF in scan and setup.
+- Match individual stations to explicit outlet cell centres, river reach IDs or lake IDs in NetCDF fields. Resolve positions separately in each file to handle reordered cells.
+- Reduce complete subdaily grid files one calendar month at a time for daily and monthly comparisons. Carry running totals across month boundaries and keep the original time checks for irregular inputs.
+- Choose grid remapping or native station sampling separately for each simulation and reference pair. Validate CaMa-Flood allocation grids during checks and runs, and invalidate cached results when station matching settings change.
+- Use the same spatial geometry rules for scan previews, station sampling and grid processing. Keep paired station samples distinct from unstructured mesh cells.
+- Check and run MPAS cases using the same stream selection. Streamflow-only cases can skip atmospheric snapshots.
+- Share MPAS snapshot reads across grid and native station outputs and split large time aggregation arrays into smaller blocks.
+- Respect fixed unstructured cell masks in station and grid sampling, preserve station cell IDs and compute local spacing on demand for sparse targets.
+- Use an optional simulation mesh_file to conservatively remap fixed regional cell polygons, including ICON-D2, with cached overlap weights.
+- Split cell areas across the date line and handle polar cells in the shared conservative remapper. Keep MPAS nearest-cell masks across the date line.
+- Recognize fixed mesh nodes separately from cell centres, preserve node masks and IDs, and prevent direct arithmetic between node and cell fields.
+- Build conservative weights one polygon at a time and allocate sparse matrix rows only for the final target grid.
+- Read fixed ICON cell-centred NetCDF and WRF regional grids through the common simulation scanner. Match ordinary stations on the native grid and report the actual interpolation method for grid comparisons.
+- Derive wind speed from both horizontal components and calculate hourly precipitation rates from consecutive run totals at the recorded output interval.
+- Register model and reference timestamp conventions once and override them per run or variable. Resolve interval boundaries before clipping years, including end labels stored at the next midnight.
+- Compare multiple simulations on the same stations and finite time periods for each variable and reference. Keep full independent evaluations and save the matched tables in comparisons/Common_Stations. Redrawing pre-existing multi-model station outputs with `project.only_drawing: true` requires running `--comparison-only` once to create comparisons/Common_Stations/.
+- Choose among CoLM River & Lake Routing, CoLM-CaMa-Flood and standalone CaMa-Flood in the wizard, interactive scan and GUI. Unattended scans accept --routing-prefix. Existing CaMa configurations remain supported.
+- Read standalone CaMa-Flood annual NetCDF and binary grids directly. Sample native cells at stations and align skipped leap days with NaN under the default time alignment.
+- Detect dedicated CoLM River & Lake Routing and CaMa-Flood files in the wizard and GUI. Keep their grid and output frequency separate from the land history and exclude interpolated history copies from routing evaluations.
+- Scan and evaluate regional MPAS and MPAS-CoLM output from hourly to monthly intervals. Use conservative remapping for gridded comparisons, native cells for stations and the UnitCat grid for river discharge.
 - Offer to create a missing reference root in the setup wizard and interactive reference scans, including GUI scans.
 - Show Zenodo connection URLs, file progress, retry delays and verified download paths in the terminal and GUI log.
 
 ### Fixed
+- Fix `CoLM` `Surface_Soil_Moisture` `f_wliq_soisno` top-two-layer thickness divisor from `0.0626 m` to `0.0450918 m` (`dz1 + dz2 = 0.0175128 + 0.0275790 m`), matching the CoLM 10-layer soil grid and native `f_h2osoi`.
+- Keep direct fields and derived variables inside the selected stream during checks and runs. Reuse nested file inventories across years and keep grid inputs chunked through the annual write.
+- Resolve fallback fields and conversions separately for each file. Stop on failed calibrations and reject inconsistent time coverage in merged alternative fields.
+- Apply the same interval and gap checks to station and grid running totals. Reject missing legacy station fields instead of choosing the first variable.
+- Leave the custom directory for user extensions. Ignore unmodified legacy copies recorded by init while preserving edited filters.
+- Require verified outlets for legacy GLB025 river gauges. Decode each year's monthly coordinates before combining files.
+- Keep named-stream computations within the selected stream. Handle nonstandard calendar station labels, annual gaps and running totals across years.
+- Track native WRF-Hydro domain files in the evaluation cache. Protect native channel and binary files from scan output overwrites.
+- Preserve physical unit conversions when a scan selects a fallback field.
+- Align running totals across file and year boundaries and respect explicit time intervals at year end.
+- Keep common gaps in station comparisons and retain cached grid peers when recomputing a time intersection.
+- Read legacy TE-Global JRA-55 land and routing fields at their documented cell centres. Use the 15′ CaMa-Flood assignments embedded in the streamflow reference NetCDF for TE-routing GLB025.
+- Keep stations and grid points near a shared triangle vertex when six neighbouring centres surround the point. Respect explicit distance limits and masked cells. Refresh MPAS nearest-cell results when the selected cells change.
+- Resolve inherited stream settings when selecting a field. Check MPAS cadence and file grouping against the selected stream and inspect shared snapshots once during deep checks.
+- Use the selected years for native CaMa-Flood inputs in both preflight and evaluation. Identify half-cell offsets when checking station allocation grids.
+- Reuse fixed grid coordinates during station extraction and avoid reading the last chunk twice for in-memory monthly aggregation of cumulative fields.
+- Use the sampled grid's native spacing for station matching and reuse cell indices across batches on fixed grids. Reject invalid station and outlet coordinates before longitude normalization.
+- Preserve interval bounds in MPAS output and native CaMa-Flood reads, including gaps on skipped leap days. Reuse station indices across matching yearly grids and reject changes in grid, cadence or native point availability before combining series.
+- Ignore macOS metadata files during discovery and evaluation. Detect incomplete NetCDF transfers, missing months and overlapping CLM5 archives.
+- Recognize TE land and routing grids separately and read yearly files with scaled monthly time coordinates.
+- Keep instantaneous measurements on their own clock and preserve missing values when summing empty periods.
+- List CoLM once and accept CoLM2024 as a legacy alias in the CLI, GUI and existing configurations. Restore 13 verified CoLM output mappings, including f_rsub for subsurface runoff and f_totsomc for soil carbon.
+- Align station data to the centers of three-hour and six-hour comparison intervals.
 - Accept mixed-case Gregorian calendar names and surrounding whitespace when decoding station month offsets and CDO absolute dates.
 
 ## [3.2.4] - 2026-12-17
@@ -119,7 +204,7 @@
 ## [3.1.1] - 2026-10-31
 
 ### Fixed
-- Regenerate the bundled registry history so the OBRefGen station reference
+- Regenerate the bundled registry history so the OpenBench station reference
   entries are covered by runtime validation and the registry history test.
 - Preserve the station file encoding source path when loading merged NetCDF
   files directly, so fatal station compute errors still name the file.
@@ -131,7 +216,7 @@
 ## [3.1.0] - 2026-10-31
 
 ### Added
-- Register the OBRefGen station reference products delivered on 2026-10-31:
+- Register the OpenBench station reference products delivered on 2026-10-31:
   lake area/level (ReaLSAT, G-REALM), FLUX and Urban-PLUMBER tower products,
   soil moisture (CEMADEN, ISMN, SONTE-China), SWE, groundwater (USGS) and the
   composite FLUX products, together with their station lists and mapping rules.

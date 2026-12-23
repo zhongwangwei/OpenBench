@@ -203,25 +203,6 @@ CERES_EBAF_Ed4.2_LowRes:
     data_groupby: profile
     tim_res: nc
     grid_res: scan
-CH4_FluxnetANN:
-  name: CH4_FluxnetANN
-  description: FluxNet annual methane flux station data
-  category: Bio
-  data_type: stn
-  tim_res: Month
-  data_groupby: single
-  timezone: 0
-  root_dir: ${OPENBENCH_REF_ROOT}/Station/Bio/CH4_FluxnetANN
-  years:
-  - 1850
-  - 2020
-  variables:
-    Methane:
-      varname: FCH4
-      varunit: g C m-2 d-1
-  _provenance:
-    data_groupby: profile
-    tim_res: nc
 CLARA_3_LowRes:
   name: CLARA_3_LowRes
   description: CLARA_3 reference dataset (LowRes)
@@ -1380,39 +1361,6 @@ GDHY2019ver_SpringWheat_LowRes:
     data_groupby: profile
     tim_res: profile
     grid_res: profile
-GEBA:
-  name: GEBA
-  description: Global Energy Balance Archive station data
-  category: Heat
-  data_type: stn
-  tim_res: Month
-  data_groupby: single
-  timezone: 0
-  root_dir: ${OPENBENCH_REF_ROOT}/Station/Heat/GEBA
-  years:
-  - 1954
-  - 2022
-  variables:
-    Net_Radiation:
-      varname: Rn
-      varunit: W m-2
-    Latent_Heat:
-      varname: LE
-      varunit: W m-2
-    Sensible_Heat:
-      varname: H
-      varunit: W m-2
-    Surface_Downward_LW_Radiation:
-      sub_dir: ''
-      varname: LWin
-      varunit: W m-2
-      suffix: ''
-      prefix: ''
-      fulllist: ''
-      data_groupby: single
-  _provenance:
-    data_groupby: profile
-    tim_res: nc
 GGMSEUD_LowRes:
   name: GGMSEUD_LowRes
   description: GGMSEUD reference dataset (LowRes)
@@ -2572,25 +2520,6 @@ IMERG_v7_LowRes:
     data_groupby: scan
     tim_res: scan
     grid_res: scan
-LAI_Yuan2011:
-  name: LAI_Yuan2011
-  description: Yuan et al. 2011 station LAI observations
-  category: Bio
-  data_type: stn
-  tim_res: 8Day
-  data_groupby: single
-  timezone: 0
-  root_dir: ${OPENBENCH_REF_ROOT}/Station/Bio/Yuan2011
-  years:
-  - 2000
-  - 2021
-  variables:
-    Leaf_Area_Index:
-      varname: lai
-      varunit: unitless
-  _provenance:
-    data_groupby: profile
-    tim_res: nc
 LGS_Reco_LowRes:
   name: LGS_Reco_LowRes
   description: LGS-Reco daily ecosystem respiration (0.25°, −180–180° longitude)
@@ -2983,6 +2912,31 @@ OpenBench_Streamflow_Hourly:
   _provenance:
     data_groupby: profile
     tim_res: nc
+USGS_PR_Hourly:
+  name: USGS_PR_Hourly
+  data_type: stn
+  timezone: 0
+  root_dir: ${OPENBENCH_REF_ROOT}/Station/Water/StreamFlow/Hourly
+  description: USGS Puerto Rico instantaneous streamflow at UTC hours (2011–2012)
+  category: Water
+  tim_res: Hour
+  time_position: instant
+  data_groupby: single
+  years: [2011, 2012]
+  station_matching:
+    method: direct
+    dataset_file: USGS_PR_Hourly.nc
+    station_id_var: station
+    time_var: time
+    discharge_var: discharge
+    lat_var: lat
+    lon_var: lon
+    area_var: ''
+  variables:
+    Streamflow:
+      varname: discharge
+      varunit: m3 s-1
+
 OpenBench_Streamflow_Monthly:
   name: OpenBench_Streamflow_Monthly
   description: OpenBench consolidated monthly streamflow
@@ -3113,34 +3067,6 @@ R_ArcticNet_Monthly:
     Streamflow:
       varname: Disch
       varunit: m3 s-1
-  _provenance:
-    data_groupby: profile
-    tim_res: nc
-ResOpsUS:
-  name: ResOpsUS
-  description: ResOpsUS reference dataset (Station)
-  category: Urban
-  data_type: stn
-  tim_res: Day
-  data_groupby: single
-  timezone: 0
-  root_dir: ${OPENBENCH_REF_ROOT}/Station
-  years:
-  - 1908
-  - 1957
-  variables:
-    Dam_Inflow:
-      varname: inflow
-      varunit: m3 s-1
-    Dam_Outflow:
-      varname: outflow
-      varunit: m3 s-1
-    Dam_Water_Storage:
-      varname: storage
-      varunit: million cubic meters
-    Dam_Water_Elevation:
-      varname: elevation
-      varunit: m
   _provenance:
     data_groupby: profile
     tim_res: nc
@@ -4917,6 +4843,30 @@ WAD2M_v2.0_LowRes:
       varunit: fraction
       prefix: WAD2M_v2.0_fw
       suffix: ''
+OpenBench_Wetland_Methane_Emission_Monthly:
+  name: OpenBench_Wetland_Methane_Emission_Monthly
+  description: FLUXNET CH4 ANN • Published derived wetland monthly methane product, not purely measured flux;
+    original station names and measured/ANN fractions unavailable.
+  category: Bio
+  data_type: stn
+  tim_res: Month
+  data_groupby: single
+  timezone: 0
+  root_dir: ${OPENBENCH_REF_ROOT}/Station/Bio/Methane/FLUXNET-CH4_Monthly
+  years: &id019
+  - 2006
+  - 2018
+  variables:
+    Wetland_Methane_Emission:
+      varname: Wetland_Methane_Emission
+      varunit: gC m-2 day-1
+      prefix: OpenBench_Wetland_Methane_Emission_Monthly_full
+      years: *id019
+    Methane:
+      varname: Wetland_Methane_Emission
+      varunit: gC m-2 day-1
+      prefix: OpenBench_Wetland_Methane_Emission_Monthly_full
+      years: *id019
 FLUXNET-CH4_Monthly:
   name: FLUXNET-CH4_Monthly
   description: FLUXNET-CH4 v1.0 monthly CH4 flux at 79 towers
@@ -5107,18 +5057,17 @@ HSWUD_v8_MidRes:
       sub_dir: Anth/Water_Withdrawal/HSWUD_v8
       prefix: HSWUD_v8_ele_mm_day
 
-# OBRefGen received station integration (2026-10-31)
-OBRefGen_ReaLSAT_monthly:
-  name: OBRefGen_ReaLSAT_monthly
-  description: Satellite reconstructed lake area; upstream filling and water-pixel
-    diagnostics retained.
+# Station products indexed by delivered NetCDF filename.
+OpenBench_LakeArea_Monthly:
+  name: OpenBench_LakeArea_Monthly
+  description: ReaLSAT • Satellite reconstructed lake area; upstream filling and water-pixel diagnostics retained.
   category: Lake
   data_type: stn
   tim_res: Month
   data_groupby: single
   timezone: 0
   root_dir: ${OPENBENCH_REF_ROOT}/Station/Lake/Lake_Area/ReaLSAT/monthly
-  years:
+  years: &id001
   - 1984
   - 2020
   variables:
@@ -5126,21 +5075,18 @@ OBRefGen_ReaLSAT_monthly:
       varname: LakeArea
       varunit: m2
       prefix: OpenBench_LakeArea_Monthly_full
-      years:
-      - 1984
-      - 2020
-      fulllist: ${OPENBENCH_REF_ROOT}/Station/station_lists/openbench_station_new/OBRefGen_ReaLSAT_monthly_LakeArea.csv
-OBRefGen_G_REALM_daily:
-  name: OBRefGen_G_REALM_daily
-  description: Satellite altimetry lake levels on daily slots; irregular source samples
-    and datum metadata retained; no temporal filling.
+      years: *id001
+OpenBench_LakeLevel_Daily:
+  name: OpenBench_LakeLevel_Daily
+  description: G REALM • Satellite altimetry lake levels on daily slots; irregular source samples and datum
+    metadata retained; no temporal filling.
   category: Lake
   data_type: stn
   tim_res: Day
   data_groupby: single
   timezone: 0
   root_dir: ${OPENBENCH_REF_ROOT}/Station/Lake/Lake_Level/G_REALM/daily
-  years:
+  years: &id002
   - 1992
   - 2026
   variables:
@@ -5148,21 +5094,18 @@ OBRefGen_G_REALM_daily:
       varname: LakeLevel
       varunit: m
       prefix: OpenBench_LakeLevel_Daily_full
-      years:
-      - 1992
-      - 2026
-      fulllist: ${OPENBENCH_REF_ROOT}/Station/station_lists/openbench_station_new/OBRefGen_G_REALM_daily_LakeLevel.csv
-OBRefGen_WSE_EGM2008_daily:
-  name: OBRefGen_WSE_EGM2008_daily
-  description: EGM2008 water-surface elevation; unresolved source datums remain missing.
-    Configure geoid harmonization before comparing another height datum.
+      years: *id002
+OpenBench_Water_Surface_Elevation_Daily:
+  name: OpenBench_Water_Surface_Elevation_Daily
+  description: WSE EGM2008 • EGM2008 water-surface elevation; unresolved source datums remain missing. Configure
+    geoid harmonization before comparing another height datum.
   category: Water
   data_type: stn
   tim_res: Day
   data_groupby: single
   timezone: 0
   root_dir: ${OPENBENCH_REF_ROOT}/Station/Water/Water_Surface_Elevation/WSE_EGM2008/daily
-  years:
+  years: &id003
   - 1995
   - 2024
   variables:
@@ -5170,87 +5113,75 @@ OBRefGen_WSE_EGM2008_daily:
       varname: Water_Surface_Elevation
       varunit: m
       prefix: OpenBench_Water_Surface_Elevation_Daily_full
-      years:
-      - 1995
-      - 2024
-      fulllist: ${OPENBENCH_REF_ROOT}/Station/station_lists/openbench_station_new/OBRefGen_WSE_EGM2008_daily_Water_Surface_Elevation.csv
-OBRefGen_SAPFLUXNET_hourly:
-  name: OBRefGen_SAPFLUXNET_hourly
-  description: Sap-flux-derived canopy transpiration; daily totals may sum 18 or more
-    valid hours; no gap filling.
+      years: *id003
+OpenBench_Transpiration_Hourly:
+  name: OpenBench_Transpiration_Hourly
+  description: SAPFLUXNET • Sap-flux-derived canopy transpiration; daily totals may sum 18 or more valid hours;
+    no gap filling.
   category: Water
   data_type: stn
   tim_res: Hour
   data_groupby: single
   timezone: 0
   root_dir: ${OPENBENCH_REF_ROOT}/Station/Water/Transpiration/SAPFLUXNET/hourly
-  years:
-  - 1990
-  - 2020
+  years: &id004
+  - 1995
+  - 2018
   variables:
     Canopy_Transpiration:
       varname: Transpiration
       varunit: mm day-1
       prefix: OpenBench_Transpiration_Hourly_full
-      years:
-      - 1990
-      - 2020
-      fulllist: ${OPENBENCH_REF_ROOT}/Station/station_lists/openbench_station_new/OBRefGen_SAPFLUXNET_hourly_Transpiration.csv
-OBRefGen_SAPFLUXNET_daily:
-  name: OBRefGen_SAPFLUXNET_daily
-  description: Sap-flux-derived canopy transpiration; daily totals may sum 18 or more
-    valid hours; no gap filling.
+      years: *id004
+OpenBench_Transpiration_Daily:
+  name: OpenBench_Transpiration_Daily
+  description: SAPFLUXNET • Sap-flux-derived canopy transpiration; daily totals may sum 18 or more valid hours;
+    no gap filling.
   category: Water
   data_type: stn
   tim_res: Day
   data_groupby: single
   timezone: 0
   root_dir: ${OPENBENCH_REF_ROOT}/Station/Water/Transpiration/SAPFLUXNET/daily
-  years:
-  - 1990
-  - 2020
+  years: &id005
+  - 1995
+  - 2018
   variables:
     Canopy_Transpiration:
       varname: Transpiration
       varunit: mm day-1
       prefix: OpenBench_Transpiration_Daily_full
-      years:
-      - 1990
-      - 2020
-      fulllist: ${OPENBENCH_REF_ROOT}/Station/station_lists/openbench_station_new/OBRefGen_SAPFLUXNET_daily_Transpiration.csv
-OBRefGen_BEFED_daily:
-  name: OBRefGen_BEFED_daily
-  description: Publisher-processed ET, including publisher gap filling; source day
-    labels retained, physical day boundary unverified.
+      years: *id005
+OpenBench_Evapotranspiration_Daily:
+  name: OpenBench_Evapotranspiration_Daily
+  description: BEFED • Publisher-processed ET, including publisher gap filling; source day labels retained,
+    physical day boundary unverified.
   category: Water
   data_type: stn
   tim_res: Day
   data_groupby: single
   timezone: 0
   root_dir: ${OPENBENCH_REF_ROOT}/Station/Water/Evapotranspiration/BEFED/daily
-  years:
-  - 1990
+  years: &id006
+  - 1995
   - 2022
   variables:
     Evapotranspiration:
       varname: Evapotranspiration
       varunit: mm day-1
       prefix: OpenBench_Evapotranspiration_Daily_full
-      years:
-      - 1990
-      - 2022
-      fulllist: ${OPENBENCH_REF_ROOT}/Station/station_lists/openbench_station_new/OBRefGen_BEFED_daily_Evapotranspiration.csv
-OBRefGen_Filled_LE_daily:
-  name: OBRefGen_Filled_LE_daily
-  description: Published daily energy fluxes; source QC 0 observed / 1 reanalysis
-    or calculated / 2 gap-filled retained; day boundary unverified.
+      years: *id006
+OpenBench_Ground_Heat_Daily:
+  name: OpenBench_Ground_Heat_Daily
+  description: Filled LE • Published daily energy fluxes; source QC 0 observed / 1 reanalysis or calculated
+    / 2 gap-filled retained; day boundary unverified.
   category: Energy
   data_type: stn
   tim_res: Day
   data_groupby: single
   timezone: 0
   root_dir: ${OPENBENCH_REF_ROOT}/Station/Heat/Composite/Filled_LE/daily
-  years:
+  years: &id007
   - 1996
   - 2022
   variables:
@@ -5258,37 +5189,56 @@ OBRefGen_Filled_LE_daily:
       varname: Ground_Heat
       varunit: W m-2
       prefix: OpenBench_Ground_Heat_Daily_full
-      years:
-      - 1996
-      - 2022
-      fulllist: ${OPENBENCH_REF_ROOT}/Station/station_lists/openbench_station_new/OBRefGen_Filled_LE_daily_Ground_Heat.csv
+      years: *id007
+OpenBench_Latent_Heat_Daily:
+  name: OpenBench_Latent_Heat_Daily
+  description: Filled LE • Published daily energy fluxes; source QC 0 observed / 1 reanalysis or calculated
+    / 2 gap-filled retained; day boundary unverified.
+  category: Energy
+  data_type: stn
+  tim_res: Day
+  data_groupby: single
+  timezone: 0
+  root_dir: ${OPENBENCH_REF_ROOT}/Station/Heat/Composite/Filled_LE/daily
+  years: &id008
+  - 1996
+  - 2022
+  variables:
     Latent_Heat:
       varname: Latent_Heat
       varunit: W m-2
       prefix: OpenBench_Latent_Heat_Daily_full
-      years:
-      - 1996
-      - 2022
-      fulllist: ${OPENBENCH_REF_ROOT}/Station/station_lists/openbench_station_new/OBRefGen_Filled_LE_daily_Latent_Heat.csv
+      years: *id008
+OpenBench_Net_Radiation_Daily:
+  name: OpenBench_Net_Radiation_Daily
+  description: Filled LE • Published daily energy fluxes; source QC 0 observed / 1 reanalysis or calculated
+    / 2 gap-filled retained; day boundary unverified.
+  category: Energy
+  data_type: stn
+  tim_res: Day
+  data_groupby: single
+  timezone: 0
+  root_dir: ${OPENBENCH_REF_ROOT}/Station/Heat/Composite/Filled_LE/daily
+  years: &id009
+  - 1996
+  - 2022
+  variables:
     Net_Radiation:
       varname: Net_Radiation
       varunit: W m-2
       prefix: OpenBench_Net_Radiation_Daily_full
-      years:
-      - 1996
-      - 2022
-      fulllist: ${OPENBENCH_REF_ROOT}/Station/station_lists/openbench_station_new/OBRefGen_Filled_LE_daily_Net_Radiation.csv
-OBRefGen_Yuan2011_8day:
-  name: OBRefGen_Yuan2011_8day
-  description: Received Yuan2011 satellite LAI extraction; native time labels retained;
-    upstream version and extraction chain unverified.
+      years: *id009
+OpenBench_Leaf_Area_Index_8day:
+  name: OpenBench_Leaf_Area_Index_8day
+  description: Yuan2011 • Received Yuan2011 satellite LAI extraction; native time labels retained; upstream
+    version and extraction chain unverified.
   category: Bio
   data_type: stn
   tim_res: 8day
   data_groupby: single
   timezone: 0
   root_dir: ${OPENBENCH_REF_ROOT}/Station/Bio/Leaf_Area_Index/Yuan2011/8day
-  years:
+  years: &id010
   - 2000
   - 2021
   variables:
@@ -5296,21 +5246,18 @@ OBRefGen_Yuan2011_8day:
       varname: Leaf_Area_Index
       varunit: '1'
       prefix: OpenBench_Leaf_Area_Index_8day_full
-      years:
-      - 2000
-      - 2021
-      fulllist: ${OPENBENCH_REF_ROOT}/Station/station_lists/openbench_station_new/OBRefGen_Yuan2011_8day_Leaf_Area_Index.csv
-OBRefGen_Yuan2011_monthly:
-  name: OBRefGen_Yuan2011_monthly
-  description: Received Yuan2011 satellite LAI extraction; native time labels retained;
-    upstream version and extraction chain unverified.
+      years: *id010
+OpenBench_Leaf_Area_Index_Monthly:
+  name: OpenBench_Leaf_Area_Index_Monthly
+  description: Yuan2011 • Received Yuan2011 satellite LAI extraction; native time labels retained; upstream
+    version and extraction chain unverified.
   category: Bio
   data_type: stn
   tim_res: Month
   data_groupby: single
   timezone: 0
   root_dir: ${OPENBENCH_REF_ROOT}/Station/Bio/Leaf_Area_Index/Yuan2011/monthly
-  years:
+  years: &id011
   - 2000
   - 2021
   variables:
@@ -5318,75 +5265,108 @@ OBRefGen_Yuan2011_monthly:
       varname: Leaf_Area_Index
       varunit: '1'
       prefix: OpenBench_Leaf_Area_Index_Monthly_full
-      years:
-      - 2000
-      - 2021
-      fulllist: ${OPENBENCH_REF_ROOT}/Station/station_lists/openbench_station_new/OBRefGen_Yuan2011_monthly_Leaf_Area_Index.csv
-OBRefGen_GEBA_monthly:
-  name: OBRefGen_GEBA_monthly
-  description: Five qualified monthly radiation references; ambiguous H/LE/G flux
-    directions excluded.
+      years: *id011
+OpenBench_Net_Radiation_Monthly:
+  name: OpenBench_Net_Radiation_Monthly
+  description: GEBA • Five qualified monthly radiation references; ambiguous H/LE/G flux directions excluded.
   category: Energy
   data_type: stn
   tim_res: Month
   data_groupby: single
   timezone: 0
   root_dir: ${OPENBENCH_REF_ROOT}/Station/Heat/GEBA/monthly
-  years:
-  - 1922
-  - 2022
+  years: &id012
+  - 1954
+  - 2021
   variables:
     Net_Radiation:
       varname: Net_Radiation
       varunit: W m-2
       prefix: OpenBench_Net_Radiation_Monthly_full
-      years:
-      - 1922
-      - 2022
-      fulllist: ${OPENBENCH_REF_ROOT}/Station/station_lists/openbench_station_new/OBRefGen_GEBA_monthly_Net_Radiation.csv
+      years: *id012
+OpenBench_Surface_Downward_LW_Radiation_Monthly:
+  name: OpenBench_Surface_Downward_LW_Radiation_Monthly
+  description: GEBA • Five qualified monthly radiation references; ambiguous H/LE/G flux directions excluded.
+  category: Energy
+  data_type: stn
+  tim_res: Month
+  data_groupby: single
+  timezone: 0
+  root_dir: ${OPENBENCH_REF_ROOT}/Station/Heat/GEBA/monthly
+  years: &id013
+  - 1954
+  - 2022
+  variables:
     Surface_Downward_LW_Radiation:
       varname: Surface_Downward_LW_Radiation
       varunit: W m-2
       prefix: OpenBench_Surface_Downward_LW_Radiation_Monthly_full
-      years:
-      - 1922
-      - 2022
-      fulllist: ${OPENBENCH_REF_ROOT}/Station/station_lists/openbench_station_new/OBRefGen_GEBA_monthly_Surface_Downward_LW_Radiation.csv
+      years: *id013
+OpenBench_Surface_Downward_SW_Radiation_Monthly:
+  name: OpenBench_Surface_Downward_SW_Radiation_Monthly
+  description: GEBA • Five qualified monthly radiation references; ambiguous H/LE/G flux directions excluded.
+  category: Energy
+  data_type: stn
+  tim_res: Month
+  data_groupby: single
+  timezone: 0
+  root_dir: ${OPENBENCH_REF_ROOT}/Station/Heat/GEBA/monthly
+  years: &id014
+  - 1922
+  - 2022
+  variables:
     Surface_Downward_SW_Radiation:
       varname: Surface_Downward_SW_Radiation
       varunit: W m-2
       prefix: OpenBench_Surface_Downward_SW_Radiation_Monthly_full
-      years:
-      - 1922
-      - 2022
-      fulllist: ${OPENBENCH_REF_ROOT}/Station/station_lists/openbench_station_new/OBRefGen_GEBA_monthly_Surface_Downward_SW_Radiation.csv
+      years: *id014
+OpenBench_Surface_Net_LW_Radiation_Monthly:
+  name: OpenBench_Surface_Net_LW_Radiation_Monthly
+  description: GEBA • Five qualified monthly radiation references; ambiguous H/LE/G flux directions excluded.
+  category: Energy
+  data_type: stn
+  tim_res: Month
+  data_groupby: single
+  timezone: 0
+  root_dir: ${OPENBENCH_REF_ROOT}/Station/Heat/GEBA/monthly
+  years: &id015
+  - 1965
+  - 1994
+  variables:
     Surface_Net_LW_Radiation:
       varname: Surface_Net_LW_Radiation
       varunit: W m-2
       prefix: OpenBench_Surface_Net_LW_Radiation_Monthly_full
-      years:
-      - 1922
-      - 2022
-      fulllist: ${OPENBENCH_REF_ROOT}/Station/station_lists/openbench_station_new/OBRefGen_GEBA_monthly_Surface_Net_LW_Radiation.csv
+      years: *id015
+OpenBench_Surface_Upward_LW_Radiation_Monthly:
+  name: OpenBench_Surface_Upward_LW_Radiation_Monthly
+  description: GEBA • Five qualified monthly radiation references; ambiguous H/LE/G flux directions excluded.
+  category: Energy
+  data_type: stn
+  tim_res: Month
+  data_groupby: single
+  timezone: 0
+  root_dir: ${OPENBENCH_REF_ROOT}/Station/Heat/GEBA/monthly
+  years: &id016
+  - 1954
+  - 2008
+  variables:
     Surface_Upward_LW_Radiation:
       varname: Surface_Upward_LW_Radiation
       varunit: W m-2
       prefix: OpenBench_Surface_Upward_LW_Radiation_Monthly_full
-      years:
-      - 1922
-      - 2022
-      fulllist: ${OPENBENCH_REF_ROOT}/Station/station_lists/openbench_station_new/OBRefGen_GEBA_monthly_Surface_Upward_LW_Radiation.csv
-OBRefGen_USGS_WTD_daily:
-  name: OBRefGen_USGS_WTD_daily
-  description: Received USGS groundwater depth observations; well measurement references
-    and source metadata retained.
+      years: *id016
+OpenBench_Water_Table_Depth_Daily:
+  name: OpenBench_Water_Table_Depth_Daily
+  description: USGS WTD • Received USGS groundwater depth observations; well measurement references and source
+    metadata retained.
   category: Water
   data_type: stn
   tim_res: Day
   data_groupby: single
   timezone: 0
   root_dir: ${OPENBENCH_REF_ROOT}/Station/Water/Water_Table_Depth/USGS/daily
-  years:
+  years: &id017
   - 2000
   - 2025
   variables:
@@ -5394,21 +5374,18 @@ OBRefGen_USGS_WTD_daily:
       varname: Water_Table_Depth
       varunit: m
       prefix: OpenBench_Water_Table_Depth_Daily_full
-      years:
-      - 2000
-      - 2025
-      fulllist: ${OPENBENCH_REF_ROOT}/Station/station_lists/openbench_station_new/OBRefGen_USGS_WTD_daily_Water_Table_Depth.csv
-OBRefGen_USGS_WTD_monthly:
-  name: OBRefGen_USGS_WTD_monthly
-  description: Received USGS groundwater depth observations; well measurement references
-    and source metadata retained.
+      years: *id017
+OpenBench_Water_Table_Depth_Monthly:
+  name: OpenBench_Water_Table_Depth_Monthly
+  description: USGS WTD • Received USGS groundwater depth observations; well measurement references and source
+    metadata retained.
   category: Water
   data_type: stn
   tim_res: Month
   data_groupby: single
   timezone: 0
   root_dir: ${OPENBENCH_REF_ROOT}/Station/Water/Water_Table_Depth/USGS/monthly
-  years:
+  years: &id018
   - 2000
   - 2025
   variables:
@@ -5416,43 +5393,18 @@ OBRefGen_USGS_WTD_monthly:
       varname: Water_Table_Depth
       varunit: m
       prefix: OpenBench_Water_Table_Depth_Monthly_full
-      years:
-      - 2000
-      - 2025
-      fulllist: ${OPENBENCH_REF_ROOT}/Station/station_lists/openbench_station_new/OBRefGen_USGS_WTD_monthly_Water_Table_Depth.csv
-OBRefGen_FLUXNET_CH4_ANN_monthly:
-  name: OBRefGen_FLUXNET_CH4_ANN_monthly
-  description: Published derived wetland monthly methane product, not purely measured
-    flux; original station names and measured/ANN fractions unavailable.
-  category: Bio
-  data_type: stn
-  tim_res: Month
-  data_groupby: single
-  timezone: 0
-  root_dir: ${OPENBENCH_REF_ROOT}/Station/Bio/Methane/FLUXNET-CH4_Monthly
-  years:
-  - 2006
-  - 2018
-  variables:
-    Wetland_Methane_Emission:
-      varname: Wetland_Methane_Emission
-      varunit: gC m-2 day-1
-      prefix: OpenBench_Wetland_Methane_Emission_Monthly_full
-      years:
-      - 2006
-      - 2018
-      fulllist: ${OPENBENCH_REF_ROOT}/Station/station_lists/openbench_station_new/OBRefGen_FLUXNET_CH4_ANN_monthly_Wetland_Methane_Emission.csv
-OBRefGen_Urban_PLUMBER_30min:
-  name: OBRefGen_Urban_PLUMBER_30min
-  description: Urban-PLUMBER v1 source-QC-qualified data; original time bounds, QC
-    and derived aggregation retained.
+      years: *id018
+OpenBench_Precipitation_30min:
+  name: OpenBench_Precipitation_30min
+  description: Urban PLUMBER • Urban-PLUMBER v1 source-QC-qualified data; original time bounds, QC and derived
+    aggregation retained.
   category: Urban
   data_type: stn
   tim_res: 30min
   data_groupby: single
   timezone: 0
   root_dir: ${OPENBENCH_REF_ROOT}/Station/Anth/Urban/UrbanFlux/30min
-  years:
+  years: &id020
   - 2003
   - 2020
   variables:
@@ -5460,329 +5412,663 @@ OBRefGen_Urban_PLUMBER_30min:
       varname: Precipitation
       varunit: mm day-1
       prefix: OpenBench_Precipitation_30min_full
-      years:
-      - 2003
-      - 2020
-      fulllist: ${OPENBENCH_REF_ROOT}/Station/station_lists/openbench_station_new/OBRefGen_Urban_PLUMBER_30min_Precipitation.csv
+      years: *id020
+OpenBench_Sensible_Heat_30min:
+  name: OpenBench_Sensible_Heat_30min
+  description: Urban PLUMBER • Urban-PLUMBER v1 source-QC-qualified data; original time bounds, QC and derived
+    aggregation retained.
+  category: Urban
+  data_type: stn
+  tim_res: 30min
+  data_groupby: single
+  timezone: 0
+  root_dir: ${OPENBENCH_REF_ROOT}/Station/Anth/Urban/UrbanFlux/30min
+  years: &id021
+  - 2003
+  - 2020
+  variables:
     Sensible_Heat:
       varname: Sensible_Heat
       varunit: W m-2
       prefix: OpenBench_Sensible_Heat_30min_full
-      years:
-      - 2003
-      - 2020
-      fulllist: ${OPENBENCH_REF_ROOT}/Station/station_lists/openbench_station_new/OBRefGen_Urban_PLUMBER_30min_Sensible_Heat.csv
-    Snowfall:
-      varname: Snowfall
-      varunit: mm day-1
-      prefix: OpenBench_Snowfall_30min_full
-      years:
-      - 2003
-      - 2020
-      fulllist: ${OPENBENCH_REF_ROOT}/Station/station_lists/openbench_station_new/OBRefGen_Urban_PLUMBER_30min_Snowfall.csv
+      years: *id021
+OpenBench_Surface_Air_Temperature_30min:
+  name: OpenBench_Surface_Air_Temperature_30min
+  description: Urban PLUMBER • Urban-PLUMBER v1 source-QC-qualified data; original time bounds, QC and derived
+    aggregation retained.
+  category: Urban
+  data_type: stn
+  tim_res: 30min
+  data_groupby: single
+  timezone: 0
+  root_dir: ${OPENBENCH_REF_ROOT}/Station/Anth/Urban/UrbanFlux/30min
+  years: &id022
+  - 2003
+  - 2020
+  variables:
     Surface_Air_Temperature:
       varname: Surface_Air_Temperature
       varunit: K
       prefix: OpenBench_Surface_Air_Temperature_30min_full
-      years:
-      - 2003
-      - 2020
-      fulllist: ${OPENBENCH_REF_ROOT}/Station/station_lists/openbench_station_new/OBRefGen_Urban_PLUMBER_30min_Surface_Air_Temperature.csv
+      years: *id022
+OpenBench_Surface_Downward_LW_Radiation_30min:
+  name: OpenBench_Surface_Downward_LW_Radiation_30min
+  description: Urban PLUMBER • Urban-PLUMBER v1 source-QC-qualified data; original time bounds, QC and derived
+    aggregation retained.
+  category: Urban
+  data_type: stn
+  tim_res: 30min
+  data_groupby: single
+  timezone: 0
+  root_dir: ${OPENBENCH_REF_ROOT}/Station/Anth/Urban/UrbanFlux/30min
+  years: &id023
+  - 2003
+  - 2020
+  variables:
     Surface_Downward_LW_Radiation:
       varname: Surface_Downward_LW_Radiation
       varunit: W m-2
       prefix: OpenBench_Surface_Downward_LW_Radiation_30min_full
-      years:
-      - 2003
-      - 2020
-      fulllist: ${OPENBENCH_REF_ROOT}/Station/station_lists/openbench_station_new/OBRefGen_Urban_PLUMBER_30min_Surface_Downward_LW_Radiation.csv
+      years: *id023
+OpenBench_Surface_Downward_SW_Radiation_30min:
+  name: OpenBench_Surface_Downward_SW_Radiation_30min
+  description: Urban PLUMBER • Urban-PLUMBER v1 source-QC-qualified data; original time bounds, QC and derived
+    aggregation retained.
+  category: Urban
+  data_type: stn
+  tim_res: 30min
+  data_groupby: single
+  timezone: 0
+  root_dir: ${OPENBENCH_REF_ROOT}/Station/Anth/Urban/UrbanFlux/30min
+  years: &id024
+  - 2003
+  - 2020
+  variables:
     Surface_Downward_SW_Radiation:
       varname: Surface_Downward_SW_Radiation
       varunit: W m-2
       prefix: OpenBench_Surface_Downward_SW_Radiation_30min_full
-      years:
-      - 2003
-      - 2020
-      fulllist: ${OPENBENCH_REF_ROOT}/Station/station_lists/openbench_station_new/OBRefGen_Urban_PLUMBER_30min_Surface_Downward_SW_Radiation.csv
+      years: *id024
+OpenBench_Surface_Pressure_30min:
+  name: OpenBench_Surface_Pressure_30min
+  description: Urban PLUMBER • Urban-PLUMBER v1 source-QC-qualified data; original time bounds, QC and derived
+    aggregation retained.
+  category: Urban
+  data_type: stn
+  tim_res: 30min
+  data_groupby: single
+  timezone: 0
+  root_dir: ${OPENBENCH_REF_ROOT}/Station/Anth/Urban/UrbanFlux/30min
+  years: &id025
+  - 2003
+  - 2020
+  variables:
     Surface_Pressure:
       varname: Surface_Pressure
       varunit: Pa
       prefix: OpenBench_Surface_Pressure_30min_full
-      years:
-      - 2003
-      - 2020
-      fulllist: ${OPENBENCH_REF_ROOT}/Station/station_lists/openbench_station_new/OBRefGen_Urban_PLUMBER_30min_Surface_Pressure.csv
+      years: *id025
+OpenBench_Surface_Specific_Humidity_30min:
+  name: OpenBench_Surface_Specific_Humidity_30min
+  description: Urban PLUMBER • Urban-PLUMBER v1 source-QC-qualified data; original time bounds, QC and derived
+    aggregation retained.
+  category: Urban
+  data_type: stn
+  tim_res: 30min
+  data_groupby: single
+  timezone: 0
+  root_dir: ${OPENBENCH_REF_ROOT}/Station/Anth/Urban/UrbanFlux/30min
+  years: &id026
+  - 2003
+  - 2020
+  variables:
     Surface_Specific_Humidity:
       varname: Surface_Specific_Humidity
       varunit: kg kg-1
       prefix: OpenBench_Surface_Specific_Humidity_30min_full
-      years:
-      - 2003
-      - 2020
-      fulllist: ${OPENBENCH_REF_ROOT}/Station/station_lists/openbench_station_new/OBRefGen_Urban_PLUMBER_30min_Surface_Specific_Humidity.csv
+      years: *id026
+OpenBench_Surface_Upward_LW_Radiation_30min:
+  name: OpenBench_Surface_Upward_LW_Radiation_30min
+  description: Urban PLUMBER • Urban-PLUMBER v1 source-QC-qualified data; original time bounds, QC and derived
+    aggregation retained.
+  category: Urban
+  data_type: stn
+  tim_res: 30min
+  data_groupby: single
+  timezone: 0
+  root_dir: ${OPENBENCH_REF_ROOT}/Station/Anth/Urban/UrbanFlux/30min
+  years: &id027
+  - 2003
+  - 2020
+  variables:
     Surface_Upward_LW_Radiation:
       varname: Surface_Upward_LW_Radiation
       varunit: W m-2
       prefix: OpenBench_Surface_Upward_LW_Radiation_30min_full
-      years:
-      - 2003
-      - 2020
-      fulllist: ${OPENBENCH_REF_ROOT}/Station/station_lists/openbench_station_new/OBRefGen_Urban_PLUMBER_30min_Surface_Upward_LW_Radiation.csv
+      years: *id027
+OpenBench_Surface_Upward_SW_Radiation_30min:
+  name: OpenBench_Surface_Upward_SW_Radiation_30min
+  description: Urban PLUMBER • Urban-PLUMBER v1 source-QC-qualified data; original time bounds, QC and derived
+    aggregation retained.
+  category: Urban
+  data_type: stn
+  tim_res: 30min
+  data_groupby: single
+  timezone: 0
+  root_dir: ${OPENBENCH_REF_ROOT}/Station/Anth/Urban/UrbanFlux/30min
+  years: &id028
+  - 2003
+  - 2020
+  variables:
     Surface_Upward_SW_Radiation:
       varname: Surface_Upward_SW_Radiation
       varunit: W m-2
       prefix: OpenBench_Surface_Upward_SW_Radiation_30min_full
-      years:
-      - 2003
-      - 2020
-      fulllist: ${OPENBENCH_REF_ROOT}/Station/station_lists/openbench_station_new/OBRefGen_Urban_PLUMBER_30min_Surface_Upward_SW_Radiation.csv
+      years: *id028
+OpenBench_Surface_Wind_Speed_30min:
+  name: OpenBench_Surface_Wind_Speed_30min
+  description: Urban PLUMBER • Urban-PLUMBER v1 source-QC-qualified data; original time bounds, QC and derived
+    aggregation retained.
+  category: Urban
+  data_type: stn
+  tim_res: 30min
+  data_groupby: single
+  timezone: 0
+  root_dir: ${OPENBENCH_REF_ROOT}/Station/Anth/Urban/UrbanFlux/30min
+  years: &id029
+  - 2003
+  - 2020
+  variables:
     Surface_Wind_Speed:
       varname: Surface_Wind_Speed
       varunit: m s-1
       prefix: OpenBench_Surface_Wind_Speed_30min_full
-      years:
-      - 2003
-      - 2020
-      fulllist: ${OPENBENCH_REF_ROOT}/Station/station_lists/openbench_station_new/OBRefGen_Urban_PLUMBER_30min_Surface_Wind_Speed.csv
+      years: *id029
+OpenBench_Urban_Latent_Heat_Flux_30min:
+  name: OpenBench_Urban_Latent_Heat_Flux_30min
+  description: Urban PLUMBER • Urban-PLUMBER v1 source-QC-qualified data; original time bounds, QC and derived
+    aggregation retained.
+  category: Urban
+  data_type: stn
+  tim_res: 30min
+  data_groupby: single
+  timezone: 0
+  root_dir: ${OPENBENCH_REF_ROOT}/Station/Anth/Urban/UrbanFlux/30min
+  years: &id030
+  - 2003
+  - 2020
+  variables:
     Urban_Latent_Heat_Flux:
       varname: Urban_Latent_Heat_Flux
       varunit: W m-2
       prefix: OpenBench_Urban_Latent_Heat_Flux_30min_full
-      years:
-      - 2003
-      - 2020
-      fulllist: ${OPENBENCH_REF_ROOT}/Station/station_lists/openbench_station_new/OBRefGen_Urban_PLUMBER_30min_Urban_Latent_Heat_Flux.csv
-OBRefGen_Urban_PLUMBER_hourly:
-  name: OBRefGen_Urban_PLUMBER_hourly
-  description: Urban-PLUMBER v1 source-QC-qualified data; original time bounds, QC
-    and derived aggregation retained.
+      years: *id030
+OpenBench_Precipitation_Hourly_Urban_PLUMBER:
+  name: OpenBench_Precipitation_Hourly_Urban_PLUMBER
+  description: Urban PLUMBER • Urban-PLUMBER v1 source-QC-qualified data; original time bounds, QC and derived
+    aggregation retained.
   category: Urban
   data_type: stn
   tim_res: Hour
   data_groupby: single
   timezone: 0
   root_dir: ${OPENBENCH_REF_ROOT}/Station/Anth/Urban/UrbanFlux/hourly
-  years:
-  - 2002
+  years: &id031
+  - 2003
   - 2020
   variables:
     Precipitation:
       varname: Precipitation
       varunit: mm day-1
       prefix: OpenBench_Precipitation_Hourly_full
-      years:
-      - 2002
-      - 2020
-      fulllist: ${OPENBENCH_REF_ROOT}/Station/station_lists/openbench_station_new/OBRefGen_Urban_PLUMBER_hourly_Precipitation.csv
+      years: *id031
+OpenBench_Sensible_Heat_Hourly_Urban_PLUMBER:
+  name: OpenBench_Sensible_Heat_Hourly_Urban_PLUMBER
+  description: Urban PLUMBER • Urban-PLUMBER v1 source-QC-qualified data; original time bounds, QC and derived
+    aggregation retained.
+  category: Urban
+  data_type: stn
+  tim_res: Hour
+  data_groupby: single
+  timezone: 0
+  root_dir: ${OPENBENCH_REF_ROOT}/Station/Anth/Urban/UrbanFlux/hourly
+  years: &id032
+  - 2002
+  - 2020
+  variables:
     Sensible_Heat:
       varname: Sensible_Heat
       varunit: W m-2
       prefix: OpenBench_Sensible_Heat_Hourly_full
-      years:
-      - 2002
-      - 2020
-      fulllist: ${OPENBENCH_REF_ROOT}/Station/station_lists/openbench_station_new/OBRefGen_Urban_PLUMBER_hourly_Sensible_Heat.csv
+      years: *id032
+OpenBench_Snowfall_Hourly:
+  name: OpenBench_Snowfall_Hourly
+  description: Urban PLUMBER • Urban-PLUMBER v1 source-QC-qualified data; original time bounds, QC and derived
+    aggregation retained.
+  category: Urban
+  data_type: stn
+  tim_res: Hour
+  data_groupby: single
+  timezone: 0
+  root_dir: ${OPENBENCH_REF_ROOT}/Station/Anth/Urban/UrbanFlux/hourly
+  years: &id033
+  - 2016
+  - 2020
+  variables:
     Snowfall:
       varname: Snowfall
       varunit: mm day-1
       prefix: OpenBench_Snowfall_Hourly_full
-      years:
-      - 2002
-      - 2020
-      fulllist: ${OPENBENCH_REF_ROOT}/Station/station_lists/openbench_station_new/OBRefGen_Urban_PLUMBER_hourly_Snowfall.csv
+      years: *id033
+OpenBench_Surface_Air_Temperature_Hourly_Urban_PLUMBER:
+  name: OpenBench_Surface_Air_Temperature_Hourly_Urban_PLUMBER
+  description: Urban PLUMBER • Urban-PLUMBER v1 source-QC-qualified data; original time bounds, QC and derived
+    aggregation retained.
+  category: Urban
+  data_type: stn
+  tim_res: Hour
+  data_groupby: single
+  timezone: 0
+  root_dir: ${OPENBENCH_REF_ROOT}/Station/Anth/Urban/UrbanFlux/hourly
+  years: &id034
+  - 2002
+  - 2020
+  variables:
     Surface_Air_Temperature:
       varname: Surface_Air_Temperature
       varunit: K
       prefix: OpenBench_Surface_Air_Temperature_Hourly_full
-      years:
-      - 2002
-      - 2020
-      fulllist: ${OPENBENCH_REF_ROOT}/Station/station_lists/openbench_station_new/OBRefGen_Urban_PLUMBER_hourly_Surface_Air_Temperature.csv
+      years: *id034
+OpenBench_Surface_Downward_LW_Radiation_Hourly_Urban_PLUMBER:
+  name: OpenBench_Surface_Downward_LW_Radiation_Hourly_Urban_PLUMBER
+  description: Urban PLUMBER • Urban-PLUMBER v1 source-QC-qualified data; original time bounds, QC and derived
+    aggregation retained.
+  category: Urban
+  data_type: stn
+  tim_res: Hour
+  data_groupby: single
+  timezone: 0
+  root_dir: ${OPENBENCH_REF_ROOT}/Station/Anth/Urban/UrbanFlux/hourly
+  years: &id035
+  - 2002
+  - 2020
+  variables:
     Surface_Downward_LW_Radiation:
       varname: Surface_Downward_LW_Radiation
       varunit: W m-2
       prefix: OpenBench_Surface_Downward_LW_Radiation_Hourly_full
-      years:
-      - 2002
-      - 2020
-      fulllist: ${OPENBENCH_REF_ROOT}/Station/station_lists/openbench_station_new/OBRefGen_Urban_PLUMBER_hourly_Surface_Downward_LW_Radiation.csv
+      years: *id035
+OpenBench_Surface_Downward_SW_Radiation_Hourly_Urban_PLUMBER:
+  name: OpenBench_Surface_Downward_SW_Radiation_Hourly_Urban_PLUMBER
+  description: Urban PLUMBER • Urban-PLUMBER v1 source-QC-qualified data; original time bounds, QC and derived
+    aggregation retained.
+  category: Urban
+  data_type: stn
+  tim_res: Hour
+  data_groupby: single
+  timezone: 0
+  root_dir: ${OPENBENCH_REF_ROOT}/Station/Anth/Urban/UrbanFlux/hourly
+  years: &id036
+  - 2002
+  - 2020
+  variables:
     Surface_Downward_SW_Radiation:
       varname: Surface_Downward_SW_Radiation
       varunit: W m-2
       prefix: OpenBench_Surface_Downward_SW_Radiation_Hourly_full
-      years:
-      - 2002
-      - 2020
-      fulllist: ${OPENBENCH_REF_ROOT}/Station/station_lists/openbench_station_new/OBRefGen_Urban_PLUMBER_hourly_Surface_Downward_SW_Radiation.csv
+      years: *id036
+OpenBench_Surface_Pressure_Hourly_Urban_PLUMBER:
+  name: OpenBench_Surface_Pressure_Hourly_Urban_PLUMBER
+  description: Urban PLUMBER • Urban-PLUMBER v1 source-QC-qualified data; original time bounds, QC and derived
+    aggregation retained.
+  category: Urban
+  data_type: stn
+  tim_res: Hour
+  data_groupby: single
+  timezone: 0
+  root_dir: ${OPENBENCH_REF_ROOT}/Station/Anth/Urban/UrbanFlux/hourly
+  years: &id037
+  - 2002
+  - 2020
+  variables:
     Surface_Pressure:
       varname: Surface_Pressure
       varunit: Pa
       prefix: OpenBench_Surface_Pressure_Hourly_full
-      years:
-      - 2002
-      - 2020
-      fulllist: ${OPENBENCH_REF_ROOT}/Station/station_lists/openbench_station_new/OBRefGen_Urban_PLUMBER_hourly_Surface_Pressure.csv
+      years: *id037
+OpenBench_Surface_Specific_Humidity_Hourly_Urban_PLUMBER:
+  name: OpenBench_Surface_Specific_Humidity_Hourly_Urban_PLUMBER
+  description: Urban PLUMBER • Urban-PLUMBER v1 source-QC-qualified data; original time bounds, QC and derived
+    aggregation retained.
+  category: Urban
+  data_type: stn
+  tim_res: Hour
+  data_groupby: single
+  timezone: 0
+  root_dir: ${OPENBENCH_REF_ROOT}/Station/Anth/Urban/UrbanFlux/hourly
+  years: &id038
+  - 2002
+  - 2020
+  variables:
     Surface_Specific_Humidity:
       varname: Surface_Specific_Humidity
       varunit: kg kg-1
       prefix: OpenBench_Surface_Specific_Humidity_Hourly_full
-      years:
-      - 2002
-      - 2020
-      fulllist: ${OPENBENCH_REF_ROOT}/Station/station_lists/openbench_station_new/OBRefGen_Urban_PLUMBER_hourly_Surface_Specific_Humidity.csv
+      years: *id038
+OpenBench_Surface_Upward_LW_Radiation_Hourly_Urban_PLUMBER:
+  name: OpenBench_Surface_Upward_LW_Radiation_Hourly_Urban_PLUMBER
+  description: Urban PLUMBER • Urban-PLUMBER v1 source-QC-qualified data; original time bounds, QC and derived
+    aggregation retained.
+  category: Urban
+  data_type: stn
+  tim_res: Hour
+  data_groupby: single
+  timezone: 0
+  root_dir: ${OPENBENCH_REF_ROOT}/Station/Anth/Urban/UrbanFlux/hourly
+  years: &id039
+  - 2002
+  - 2020
+  variables:
     Surface_Upward_LW_Radiation:
       varname: Surface_Upward_LW_Radiation
       varunit: W m-2
       prefix: OpenBench_Surface_Upward_LW_Radiation_Hourly_full
-      years:
-      - 2002
-      - 2020
-      fulllist: ${OPENBENCH_REF_ROOT}/Station/station_lists/openbench_station_new/OBRefGen_Urban_PLUMBER_hourly_Surface_Upward_LW_Radiation.csv
+      years: *id039
+OpenBench_Surface_Upward_SW_Radiation_Hourly_Urban_PLUMBER:
+  name: OpenBench_Surface_Upward_SW_Radiation_Hourly_Urban_PLUMBER
+  description: Urban PLUMBER • Urban-PLUMBER v1 source-QC-qualified data; original time bounds, QC and derived
+    aggregation retained.
+  category: Urban
+  data_type: stn
+  tim_res: Hour
+  data_groupby: single
+  timezone: 0
+  root_dir: ${OPENBENCH_REF_ROOT}/Station/Anth/Urban/UrbanFlux/hourly
+  years: &id040
+  - 2002
+  - 2020
+  variables:
     Surface_Upward_SW_Radiation:
       varname: Surface_Upward_SW_Radiation
       varunit: W m-2
       prefix: OpenBench_Surface_Upward_SW_Radiation_Hourly_full
-      years:
-      - 2002
-      - 2020
-      fulllist: ${OPENBENCH_REF_ROOT}/Station/station_lists/openbench_station_new/OBRefGen_Urban_PLUMBER_hourly_Surface_Upward_SW_Radiation.csv
+      years: *id040
+OpenBench_Surface_Wind_Speed_Hourly_Urban_PLUMBER:
+  name: OpenBench_Surface_Wind_Speed_Hourly_Urban_PLUMBER
+  description: Urban PLUMBER • Urban-PLUMBER v1 source-QC-qualified data; original time bounds, QC and derived
+    aggregation retained.
+  category: Urban
+  data_type: stn
+  tim_res: Hour
+  data_groupby: single
+  timezone: 0
+  root_dir: ${OPENBENCH_REF_ROOT}/Station/Anth/Urban/UrbanFlux/hourly
+  years: &id041
+  - 2002
+  - 2020
+  variables:
     Surface_Wind_Speed:
       varname: Surface_Wind_Speed
       varunit: m s-1
       prefix: OpenBench_Surface_Wind_Speed_Hourly_full
-      years:
-      - 2002
-      - 2020
-      fulllist: ${OPENBENCH_REF_ROOT}/Station/station_lists/openbench_station_new/OBRefGen_Urban_PLUMBER_hourly_Surface_Wind_Speed.csv
+      years: *id041
+OpenBench_Urban_Latent_Heat_Flux_Hourly:
+  name: OpenBench_Urban_Latent_Heat_Flux_Hourly
+  description: Urban PLUMBER • Urban-PLUMBER v1 source-QC-qualified data; original time bounds, QC and derived
+    aggregation retained.
+  category: Urban
+  data_type: stn
+  tim_res: Hour
+  data_groupby: single
+  timezone: 0
+  root_dir: ${OPENBENCH_REF_ROOT}/Station/Anth/Urban/UrbanFlux/hourly
+  years: &id042
+  - 2002
+  - 2020
+  variables:
     Urban_Latent_Heat_Flux:
       varname: Urban_Latent_Heat_Flux
       varunit: W m-2
       prefix: OpenBench_Urban_Latent_Heat_Flux_Hourly_full
-      years:
-      - 2002
-      - 2020
-      fulllist: ${OPENBENCH_REF_ROOT}/Station/station_lists/openbench_station_new/OBRefGen_Urban_PLUMBER_hourly_Urban_Latent_Heat_Flux.csv
-OBRefGen_Urban_PLUMBER_daily:
-  name: OBRefGen_Urban_PLUMBER_daily
-  description: Urban-PLUMBER v1 source-QC-qualified data; original time bounds, QC
-    and derived aggregation retained.
+      years: *id042
+OpenBench_Precipitation_Daily:
+  name: OpenBench_Precipitation_Daily
+  description: Urban PLUMBER • Urban-PLUMBER v1 source-QC-qualified data; original time bounds, QC and derived
+    aggregation retained.
   category: Urban
   data_type: stn
   tim_res: Day
   data_groupby: single
   timezone: 0
   root_dir: ${OPENBENCH_REF_ROOT}/Station/Anth/Urban/UrbanFlux/daily
-  years:
-  - 2002
+  years: &id043
+  - 2003
   - 2020
   variables:
     Precipitation:
       varname: Precipitation
       varunit: mm day-1
       prefix: OpenBench_Precipitation_Daily_full
-      years:
-      - 2002
-      - 2020
-      fulllist: ${OPENBENCH_REF_ROOT}/Station/station_lists/openbench_station_new/OBRefGen_Urban_PLUMBER_daily_Precipitation.csv
+      years: *id043
+OpenBench_Sensible_Heat_Daily:
+  name: OpenBench_Sensible_Heat_Daily
+  description: Urban PLUMBER • Urban-PLUMBER v1 source-QC-qualified data; original time bounds, QC and derived
+    aggregation retained.
+  category: Urban
+  data_type: stn
+  tim_res: Day
+  data_groupby: single
+  timezone: 0
+  root_dir: ${OPENBENCH_REF_ROOT}/Station/Anth/Urban/UrbanFlux/daily
+  years: &id044
+  - 2002
+  - 2020
+  variables:
     Sensible_Heat:
       varname: Sensible_Heat
       varunit: W m-2
       prefix: OpenBench_Sensible_Heat_Daily_full
-      years:
-      - 2002
-      - 2020
-      fulllist: ${OPENBENCH_REF_ROOT}/Station/station_lists/openbench_station_new/OBRefGen_Urban_PLUMBER_daily_Sensible_Heat.csv
+      years: *id044
+OpenBench_Snowfall_Daily:
+  name: OpenBench_Snowfall_Daily
+  description: Urban PLUMBER • Urban-PLUMBER v1 source-QC-qualified data; original time bounds, QC and derived
+    aggregation retained.
+  category: Urban
+  data_type: stn
+  tim_res: Day
+  data_groupby: single
+  timezone: 0
+  root_dir: ${OPENBENCH_REF_ROOT}/Station/Anth/Urban/UrbanFlux/daily
+  years: &id045
+  - 2016
+  - 2020
+  variables:
     Snowfall:
       varname: Snowfall
       varunit: mm day-1
       prefix: OpenBench_Snowfall_Daily_full
-      years:
-      - 2002
-      - 2020
-      fulllist: ${OPENBENCH_REF_ROOT}/Station/station_lists/openbench_station_new/OBRefGen_Urban_PLUMBER_daily_Snowfall.csv
+      years: *id045
+OpenBench_Surface_Air_Temperature_Daily:
+  name: OpenBench_Surface_Air_Temperature_Daily
+  description: Urban PLUMBER • Urban-PLUMBER v1 source-QC-qualified data; original time bounds, QC and derived
+    aggregation retained.
+  category: Urban
+  data_type: stn
+  tim_res: Day
+  data_groupby: single
+  timezone: 0
+  root_dir: ${OPENBENCH_REF_ROOT}/Station/Anth/Urban/UrbanFlux/daily
+  years: &id046
+  - 2002
+  - 2020
+  variables:
     Surface_Air_Temperature:
       varname: Surface_Air_Temperature
       varunit: K
       prefix: OpenBench_Surface_Air_Temperature_Daily_full
-      years:
-      - 2002
-      - 2020
-      fulllist: ${OPENBENCH_REF_ROOT}/Station/station_lists/openbench_station_new/OBRefGen_Urban_PLUMBER_daily_Surface_Air_Temperature.csv
+      years: *id046
+OpenBench_Surface_Downward_LW_Radiation_Daily:
+  name: OpenBench_Surface_Downward_LW_Radiation_Daily
+  description: Urban PLUMBER • Urban-PLUMBER v1 source-QC-qualified data; original time bounds, QC and derived
+    aggregation retained.
+  category: Urban
+  data_type: stn
+  tim_res: Day
+  data_groupby: single
+  timezone: 0
+  root_dir: ${OPENBENCH_REF_ROOT}/Station/Anth/Urban/UrbanFlux/daily
+  years: &id047
+  - 2002
+  - 2020
+  variables:
     Surface_Downward_LW_Radiation:
       varname: Surface_Downward_LW_Radiation
       varunit: W m-2
       prefix: OpenBench_Surface_Downward_LW_Radiation_Daily_full
-      years:
-      - 2002
-      - 2020
-      fulllist: ${OPENBENCH_REF_ROOT}/Station/station_lists/openbench_station_new/OBRefGen_Urban_PLUMBER_daily_Surface_Downward_LW_Radiation.csv
+      years: *id047
+OpenBench_Surface_Downward_SW_Radiation_Daily:
+  name: OpenBench_Surface_Downward_SW_Radiation_Daily
+  description: Urban PLUMBER • Urban-PLUMBER v1 source-QC-qualified data; original time bounds, QC and derived
+    aggregation retained.
+  category: Urban
+  data_type: stn
+  tim_res: Day
+  data_groupby: single
+  timezone: 0
+  root_dir: ${OPENBENCH_REF_ROOT}/Station/Anth/Urban/UrbanFlux/daily
+  years: &id048
+  - 2002
+  - 2020
+  variables:
     Surface_Downward_SW_Radiation:
       varname: Surface_Downward_SW_Radiation
       varunit: W m-2
       prefix: OpenBench_Surface_Downward_SW_Radiation_Daily_full
-      years:
-      - 2002
-      - 2020
-      fulllist: ${OPENBENCH_REF_ROOT}/Station/station_lists/openbench_station_new/OBRefGen_Urban_PLUMBER_daily_Surface_Downward_SW_Radiation.csv
+      years: *id048
+OpenBench_Surface_Pressure_Daily:
+  name: OpenBench_Surface_Pressure_Daily
+  description: Urban PLUMBER • Urban-PLUMBER v1 source-QC-qualified data; original time bounds, QC and derived
+    aggregation retained.
+  category: Urban
+  data_type: stn
+  tim_res: Day
+  data_groupby: single
+  timezone: 0
+  root_dir: ${OPENBENCH_REF_ROOT}/Station/Anth/Urban/UrbanFlux/daily
+  years: &id049
+  - 2002
+  - 2020
+  variables:
     Surface_Pressure:
       varname: Surface_Pressure
       varunit: Pa
       prefix: OpenBench_Surface_Pressure_Daily_full
-      years:
-      - 2002
-      - 2020
-      fulllist: ${OPENBENCH_REF_ROOT}/Station/station_lists/openbench_station_new/OBRefGen_Urban_PLUMBER_daily_Surface_Pressure.csv
+      years: *id049
+OpenBench_Surface_Specific_Humidity_Daily:
+  name: OpenBench_Surface_Specific_Humidity_Daily
+  description: Urban PLUMBER • Urban-PLUMBER v1 source-QC-qualified data; original time bounds, QC and derived
+    aggregation retained.
+  category: Urban
+  data_type: stn
+  tim_res: Day
+  data_groupby: single
+  timezone: 0
+  root_dir: ${OPENBENCH_REF_ROOT}/Station/Anth/Urban/UrbanFlux/daily
+  years: &id050
+  - 2002
+  - 2020
+  variables:
     Surface_Specific_Humidity:
       varname: Surface_Specific_Humidity
       varunit: kg kg-1
       prefix: OpenBench_Surface_Specific_Humidity_Daily_full
-      years:
-      - 2002
-      - 2020
-      fulllist: ${OPENBENCH_REF_ROOT}/Station/station_lists/openbench_station_new/OBRefGen_Urban_PLUMBER_daily_Surface_Specific_Humidity.csv
+      years: *id050
+OpenBench_Surface_Upward_LW_Radiation_Daily:
+  name: OpenBench_Surface_Upward_LW_Radiation_Daily
+  description: Urban PLUMBER • Urban-PLUMBER v1 source-QC-qualified data; original time bounds, QC and derived
+    aggregation retained.
+  category: Urban
+  data_type: stn
+  tim_res: Day
+  data_groupby: single
+  timezone: 0
+  root_dir: ${OPENBENCH_REF_ROOT}/Station/Anth/Urban/UrbanFlux/daily
+  years: &id051
+  - 2002
+  - 2020
+  variables:
     Surface_Upward_LW_Radiation:
       varname: Surface_Upward_LW_Radiation
       varunit: W m-2
       prefix: OpenBench_Surface_Upward_LW_Radiation_Daily_full
-      years:
-      - 2002
-      - 2020
-      fulllist: ${OPENBENCH_REF_ROOT}/Station/station_lists/openbench_station_new/OBRefGen_Urban_PLUMBER_daily_Surface_Upward_LW_Radiation.csv
+      years: *id051
+OpenBench_Surface_Upward_SW_Radiation_Daily:
+  name: OpenBench_Surface_Upward_SW_Radiation_Daily
+  description: Urban PLUMBER • Urban-PLUMBER v1 source-QC-qualified data; original time bounds, QC and derived
+    aggregation retained.
+  category: Urban
+  data_type: stn
+  tim_res: Day
+  data_groupby: single
+  timezone: 0
+  root_dir: ${OPENBENCH_REF_ROOT}/Station/Anth/Urban/UrbanFlux/daily
+  years: &id052
+  - 2011
+  - 2013
+  variables:
     Surface_Upward_SW_Radiation:
       varname: Surface_Upward_SW_Radiation
       varunit: W m-2
       prefix: OpenBench_Surface_Upward_SW_Radiation_Daily_full
-      years:
-      - 2002
-      - 2020
-      fulllist: ${OPENBENCH_REF_ROOT}/Station/station_lists/openbench_station_new/OBRefGen_Urban_PLUMBER_daily_Surface_Upward_SW_Radiation.csv
+      years: *id052
+OpenBench_Surface_Wind_Speed_Daily:
+  name: OpenBench_Surface_Wind_Speed_Daily
+  description: Urban PLUMBER • Urban-PLUMBER v1 source-QC-qualified data; original time bounds, QC and derived
+    aggregation retained.
+  category: Urban
+  data_type: stn
+  tim_res: Day
+  data_groupby: single
+  timezone: 0
+  root_dir: ${OPENBENCH_REF_ROOT}/Station/Anth/Urban/UrbanFlux/daily
+  years: &id053
+  - 2002
+  - 2020
+  variables:
     Surface_Wind_Speed:
       varname: Surface_Wind_Speed
       varunit: m s-1
       prefix: OpenBench_Surface_Wind_Speed_Daily_full
-      years:
-      - 2002
-      - 2020
-      fulllist: ${OPENBENCH_REF_ROOT}/Station/station_lists/openbench_station_new/OBRefGen_Urban_PLUMBER_daily_Surface_Wind_Speed.csv
+      years: *id053
+OpenBench_Urban_Latent_Heat_Flux_Daily:
+  name: OpenBench_Urban_Latent_Heat_Flux_Daily
+  description: Urban PLUMBER • Urban-PLUMBER v1 source-QC-qualified data; original time bounds, QC and derived
+    aggregation retained.
+  category: Urban
+  data_type: stn
+  tim_res: Day
+  data_groupby: single
+  timezone: 0
+  root_dir: ${OPENBENCH_REF_ROOT}/Station/Anth/Urban/UrbanFlux/daily
+  years: &id054
+  - 2002
+  - 2020
+  variables:
     Urban_Latent_Heat_Flux:
       varname: Urban_Latent_Heat_Flux
       varunit: W m-2
       prefix: OpenBench_Urban_Latent_Heat_Flux_Daily_full
-      years:
-      - 2002
-      - 2020
-      fulllist: ${OPENBENCH_REF_ROOT}/Station/station_lists/openbench_station_new/OBRefGen_Urban_PLUMBER_daily_Urban_Latent_Heat_Flux.csv
-OBRefGen_SWE_daily:
-  name: OBRefGen_SWE_daily
-  description: Qualified SWE reference; direct measurements and snow-depth-derived
-    estimates remain distinguished.
+      years: *id054
+OpenBench_Snow_Water_Equivalent_Daily:
+  name: OpenBench_Snow_Water_Equivalent_Daily
+  description: SWE • Qualified SWE reference; direct measurements and snow-depth-derived estimates remain distinguished.
   category: Water
   data_type: stn
   tim_res: Day
   data_groupby: single
   timezone: 0
   root_dir: ${OPENBENCH_REF_ROOT}/Station/Water/Snow_Water_Equivalent/Daily
-  years:
+  years: &id055
   - 1950
   - 2022
   variables:
@@ -5790,21 +6076,18 @@ OBRefGen_SWE_daily:
       varname: Snow_Water_Equivalent
       varunit: mm
       prefix: OpenBench_Snow_Water_Equivalent_Daily_full
-      years:
-      - 1950
-      - 2022
-      fulllist: ${OPENBENCH_REF_ROOT}/Station/station_lists/openbench_station_new/OBRefGen_SWE_daily_Snow_Water_Equivalent.csv
-OBRefGen_C3S_2011_hourly:
-  name: OBRefGen_C3S_2011_hourly
-  description: Only 2011 has passed independent value/source/coordinate audit; nearest-hour
-    observations, not hourly means. Remaining years are still being processed.
+      years: *id055
+OpenBench_Sea_Level_Pressure_Hourly:
+  name: OpenBench_Sea_Level_Pressure_Hourly
+  description: C3S 2011 • Only 2011 has passed independent value/source/coordinate audit; nearest-hour observations,
+    not hourly means. Remaining years are still being processed.
   category: Atmospheric
   data_type: stn
   tim_res: Hour
   data_groupby: single
   timezone: 0
   root_dir: ${OPENBENCH_REF_ROOT}/Station/Meteo/C3S/hourly/2011
-  years:
+  years: &id056
   - 2011
   - 2011
   variables:
@@ -5812,449 +6095,968 @@ OBRefGen_C3S_2011_hourly:
       varname: Sea_Level_Pressure
       varunit: Pa
       prefix: OpenBench_Sea_Level_Pressure_Hourly_full
-      years:
-      - 2011
-      - 2011
-      fulllist: ${OPENBENCH_REF_ROOT}/Station/station_lists/openbench_station_new/OBRefGen_C3S_2011_hourly_Sea_Level_Pressure.csv
+      years: *id056
+OpenBench_Surface_Air_Temperature_Hourly_C3S_2011:
+  name: OpenBench_Surface_Air_Temperature_Hourly_C3S_2011
+  description: C3S 2011 • Only 2011 has passed independent value/source/coordinate audit; nearest-hour observations,
+    not hourly means. Remaining years are still being processed.
+  category: Atmospheric
+  data_type: stn
+  tim_res: Hour
+  data_groupby: single
+  timezone: 0
+  root_dir: ${OPENBENCH_REF_ROOT}/Station/Meteo/C3S/hourly/2011
+  years: &id057
+  - 2011
+  - 2011
+  variables:
     Surface_Air_Temperature:
       varname: Surface_Air_Temperature
       varunit: K
       prefix: OpenBench_Surface_Air_Temperature_Hourly_full
-      years:
-      - 2011
-      - 2011
-      fulllist: ${OPENBENCH_REF_ROOT}/Station/station_lists/openbench_station_new/OBRefGen_C3S_2011_hourly_Surface_Air_Temperature.csv
+      years: *id057
+OpenBench_Surface_Dew_Point_Temperature_Hourly:
+  name: OpenBench_Surface_Dew_Point_Temperature_Hourly
+  description: C3S 2011 • Only 2011 has passed independent value/source/coordinate audit; nearest-hour observations,
+    not hourly means. Remaining years are still being processed.
+  category: Atmospheric
+  data_type: stn
+  tim_res: Hour
+  data_groupby: single
+  timezone: 0
+  root_dir: ${OPENBENCH_REF_ROOT}/Station/Meteo/C3S/hourly/2011
+  years: &id058
+  - 2011
+  - 2011
+  variables:
     Surface_Dew_Point_Temperature:
       varname: Surface_Dew_Point_Temperature
       varunit: K
       prefix: OpenBench_Surface_Dew_Point_Temperature_Hourly_full
-      years:
-      - 2011
-      - 2011
-      fulllist: ${OPENBENCH_REF_ROOT}/Station/station_lists/openbench_station_new/OBRefGen_C3S_2011_hourly_Surface_Dew_Point_Temperature.csv
+      years: *id058
+OpenBench_Surface_Pressure_Hourly_C3S_2011:
+  name: OpenBench_Surface_Pressure_Hourly_C3S_2011
+  description: C3S 2011 • Only 2011 has passed independent value/source/coordinate audit; nearest-hour observations,
+    not hourly means. Remaining years are still being processed.
+  category: Atmospheric
+  data_type: stn
+  tim_res: Hour
+  data_groupby: single
+  timezone: 0
+  root_dir: ${OPENBENCH_REF_ROOT}/Station/Meteo/C3S/hourly/2011
+  years: &id059
+  - 2011
+  - 2011
+  variables:
     Surface_Pressure:
       varname: Surface_Pressure
       varunit: Pa
       prefix: OpenBench_Surface_Pressure_Hourly_full
-      years:
-      - 2011
-      - 2011
-      fulllist: ${OPENBENCH_REF_ROOT}/Station/station_lists/openbench_station_new/OBRefGen_C3S_2011_hourly_Surface_Pressure.csv
+      years: *id059
+OpenBench_Surface_Wind_Speed_Hourly_C3S_2011:
+  name: OpenBench_Surface_Wind_Speed_Hourly_C3S_2011
+  description: C3S 2011 • Only 2011 has passed independent value/source/coordinate audit; nearest-hour observations,
+    not hourly means. Remaining years are still being processed.
+  category: Atmospheric
+  data_type: stn
+  tim_res: Hour
+  data_groupby: single
+  timezone: 0
+  root_dir: ${OPENBENCH_REF_ROOT}/Station/Meteo/C3S/hourly/2011
+  years: &id060
+  - 2011
+  - 2011
+  variables:
     Surface_Wind_Speed:
       varname: Surface_Wind_Speed
       varunit: m s-1
       prefix: OpenBench_Surface_Wind_Speed_Hourly_full
-      years:
-      - 2011
-      - 2011
-      fulllist: ${OPENBENCH_REF_ROOT}/Station/station_lists/openbench_station_new/OBRefGen_C3S_2011_hourly_Surface_Wind_Speed.csv
-OBRefGen_FLUX_hourly:
-  name: OBRefGen_FLUX_hourly
-  description: Accepted hourly/half-hourly tower synthesis; source QC and provenance
-    retained. Daily/monthly reprocessing not included.
+      years: *id060
+OpenBench_Ecosystem_Respiration_Hourly:
+  name: OpenBench_Ecosystem_Respiration_Hourly
+  description: FLUX • Accepted hourly/half-hourly tower synthesis; source QC and provenance retained. Daily/monthly
+    reprocessing not included.
   category: Composite
   data_type: stn
   tim_res: Hour
   data_groupby: single
   timezone: 0
   root_dir: ${OPENBENCH_REF_ROOT}/Station/Composite/OpenBench_FLUX/hourly
-  years:
-  - 1990
+  years: &id061
+  - 1991
   - 2025
   variables:
     Ecosystem_Respiration:
       varname: Ecosystem_Respiration
       varunit: gC m-2 day-1
       prefix: OpenBench_Ecosystem_Respiration_Hourly_full
-      years:
-      - 1990
-      - 2025
-      fulllist: ${OPENBENCH_REF_ROOT}/Station/station_lists/openbench_station_new/OBRefGen_FLUX_hourly_Ecosystem_Respiration.csv
+      years: *id061
+OpenBench_Gross_Primary_Productivity_Hourly:
+  name: OpenBench_Gross_Primary_Productivity_Hourly
+  description: FLUX • Accepted hourly/half-hourly tower synthesis; source QC and provenance retained. Daily/monthly
+    reprocessing not included.
+  category: Composite
+  data_type: stn
+  tim_res: Hour
+  data_groupby: single
+  timezone: 0
+  root_dir: ${OPENBENCH_REF_ROOT}/Station/Composite/OpenBench_FLUX/hourly
+  years: &id062
+  - 1991
+  - 2025
+  variables:
     Gross_Primary_Productivity:
       varname: Gross_Primary_Productivity
       varunit: gC m-2 day-1
       prefix: OpenBench_Gross_Primary_Productivity_Hourly_full
-      years:
-      - 1990
-      - 2025
-      fulllist: ${OPENBENCH_REF_ROOT}/Station/station_lists/openbench_station_new/OBRefGen_FLUX_hourly_Gross_Primary_Productivity.csv
+      years: *id062
+OpenBench_Ground_Heat_Hourly:
+  name: OpenBench_Ground_Heat_Hourly
+  description: FLUX • Accepted hourly/half-hourly tower synthesis; source QC and provenance retained. Daily/monthly
+    reprocessing not included.
+  category: Composite
+  data_type: stn
+  tim_res: Hour
+  data_groupby: single
+  timezone: 0
+  root_dir: ${OPENBENCH_REF_ROOT}/Station/Composite/OpenBench_FLUX/hourly
+  years: &id063
+  - 1999
+  - 2025
+  variables:
     Ground_Heat:
       varname: Ground_Heat
       varunit: W m-2
       prefix: OpenBench_Ground_Heat_Hourly_full
-      years:
-      - 1990
-      - 2025
-      fulllist: ${OPENBENCH_REF_ROOT}/Station/station_lists/openbench_station_new/OBRefGen_FLUX_hourly_Ground_Heat.csv
+      years: *id063
+OpenBench_Latent_Heat_Hourly:
+  name: OpenBench_Latent_Heat_Hourly
+  description: FLUX • Accepted hourly/half-hourly tower synthesis; source QC and provenance retained. Daily/monthly
+    reprocessing not included.
+  category: Composite
+  data_type: stn
+  tim_res: Hour
+  data_groupby: single
+  timezone: 0
+  root_dir: ${OPENBENCH_REF_ROOT}/Station/Composite/OpenBench_FLUX/hourly
+  years: &id064
+  - 1991
+  - 2025
+  variables:
     Latent_Heat:
       varname: Latent_Heat
       varunit: W m-2
       prefix: OpenBench_Latent_Heat_Hourly_full
-      years:
-      - 1990
-      - 2025
-      fulllist: ${OPENBENCH_REF_ROOT}/Station/station_lists/openbench_station_new/OBRefGen_FLUX_hourly_Latent_Heat.csv
+      years: *id064
+OpenBench_Leaf_Area_Index_Hourly:
+  name: OpenBench_Leaf_Area_Index_Hourly
+  description: FLUX • Accepted hourly/half-hourly tower synthesis; source QC and provenance retained. Daily/monthly
+    reprocessing not included.
+  category: Composite
+  data_type: stn
+  tim_res: Hour
+  data_groupby: single
+  timezone: 0
+  root_dir: ${OPENBENCH_REF_ROOT}/Station/Composite/OpenBench_FLUX/hourly
+  years: &id065
+  - 1992
+  - 2017
+  variables:
     Leaf_Area_Index:
       varname: Leaf_Area_Index
       varunit: '1'
       prefix: OpenBench_Leaf_Area_Index_Hourly_full
-      years:
-      - 1991
-      - 2018
-      fulllist: ${OPENBENCH_REF_ROOT}/Station/station_lists/openbench_station_new/OBRefGen_FLUX_hourly_Leaf_Area_Index.csv
+      years: *id065
+OpenBench_Net_Ecosystem_Exchange_Hourly:
+  name: OpenBench_Net_Ecosystem_Exchange_Hourly
+  description: FLUX • Accepted hourly/half-hourly tower synthesis; source QC and provenance retained. Daily/monthly
+    reprocessing not included.
+  category: Composite
+  data_type: stn
+  tim_res: Hour
+  data_groupby: single
+  timezone: 0
+  root_dir: ${OPENBENCH_REF_ROOT}/Station/Composite/OpenBench_FLUX/hourly
+  years: &id066
+  - 1991
+  - 2025
+  variables:
     Net_Ecosystem_Exchange:
       varname: Net_Ecosystem_Exchange
       varunit: gC m-2 day-1
       prefix: OpenBench_Net_Ecosystem_Exchange_Hourly_full
-      years:
-      - 1990
-      - 2025
-      fulllist: ${OPENBENCH_REF_ROOT}/Station/station_lists/openbench_station_new/OBRefGen_FLUX_hourly_Net_Ecosystem_Exchange.csv
+      years: *id066
+OpenBench_Net_Radiation_Hourly:
+  name: OpenBench_Net_Radiation_Hourly
+  description: FLUX • Accepted hourly/half-hourly tower synthesis; source QC and provenance retained. Daily/monthly
+    reprocessing not included.
+  category: Composite
+  data_type: stn
+  tim_res: Hour
+  data_groupby: single
+  timezone: 0
+  root_dir: ${OPENBENCH_REF_ROOT}/Station/Composite/OpenBench_FLUX/hourly
+  years: &id067
+  - 1991
+  - 2025
+  variables:
     Net_Radiation:
       varname: Net_Radiation
       varunit: W m-2
       prefix: OpenBench_Net_Radiation_Hourly_full
-      years:
-      - 1990
-      - 2025
-      fulllist: ${OPENBENCH_REF_ROOT}/Station/station_lists/openbench_station_new/OBRefGen_FLUX_hourly_Net_Radiation.csv
+      years: *id067
+OpenBench_Precipitation_Hourly_FLUX:
+  name: OpenBench_Precipitation_Hourly_FLUX
+  description: FLUX • Accepted hourly/half-hourly tower synthesis; source QC and provenance retained. Daily/monthly
+    reprocessing not included.
+  category: Composite
+  data_type: stn
+  tim_res: Hour
+  data_groupby: single
+  timezone: 0
+  root_dir: ${OPENBENCH_REF_ROOT}/Station/Composite/OpenBench_FLUX/hourly
+  years: &id068
+  - 1991
+  - 2025
+  variables:
     Precipitation:
       varname: Precipitation
       varunit: mm day-1
       prefix: OpenBench_Precipitation_Hourly_full
-      years:
-      - 1990
-      - 2025
-      fulllist: ${OPENBENCH_REF_ROOT}/Station/station_lists/openbench_station_new/OBRefGen_FLUX_hourly_Precipitation.csv
+      years: *id068
+OpenBench_Sensible_Heat_Hourly_FLUX:
+  name: OpenBench_Sensible_Heat_Hourly_FLUX
+  description: FLUX • Accepted hourly/half-hourly tower synthesis; source QC and provenance retained. Daily/monthly
+    reprocessing not included.
+  category: Composite
+  data_type: stn
+  tim_res: Hour
+  data_groupby: single
+  timezone: 0
+  root_dir: ${OPENBENCH_REF_ROOT}/Station/Composite/OpenBench_FLUX/hourly
+  years: &id069
+  - 1991
+  - 2025
+  variables:
     Sensible_Heat:
       varname: Sensible_Heat
       varunit: W m-2
       prefix: OpenBench_Sensible_Heat_Hourly_full
-      years:
-      - 1990
-      - 2025
-      fulllist: ${OPENBENCH_REF_ROOT}/Station/station_lists/openbench_station_new/OBRefGen_FLUX_hourly_Sensible_Heat.csv
+      years: *id069
+OpenBench_Surface_Air_Temperature_Hourly_FLUX:
+  name: OpenBench_Surface_Air_Temperature_Hourly_FLUX
+  description: FLUX • Accepted hourly/half-hourly tower synthesis; source QC and provenance retained. Daily/monthly
+    reprocessing not included.
+  category: Composite
+  data_type: stn
+  tim_res: Hour
+  data_groupby: single
+  timezone: 0
+  root_dir: ${OPENBENCH_REF_ROOT}/Station/Composite/OpenBench_FLUX/hourly
+  years: &id070
+  - 1991
+  - 2025
+  variables:
     Surface_Air_Temperature:
       varname: Surface_Air_Temperature
       varunit: K
       prefix: OpenBench_Surface_Air_Temperature_Hourly_full
-      years:
-      - 1990
-      - 2025
-      fulllist: ${OPENBENCH_REF_ROOT}/Station/station_lists/openbench_station_new/OBRefGen_FLUX_hourly_Surface_Air_Temperature.csv
+      years: *id070
+OpenBench_Surface_Downward_LW_Radiation_Hourly_FLUX:
+  name: OpenBench_Surface_Downward_LW_Radiation_Hourly_FLUX
+  description: FLUX • Accepted hourly/half-hourly tower synthesis; source QC and provenance retained. Daily/monthly
+    reprocessing not included.
+  category: Composite
+  data_type: stn
+  tim_res: Hour
+  data_groupby: single
+  timezone: 0
+  root_dir: ${OPENBENCH_REF_ROOT}/Station/Composite/OpenBench_FLUX/hourly
+  years: &id071
+  - 1999
+  - 2025
+  variables:
     Surface_Downward_LW_Radiation:
       varname: Surface_Downward_LW_Radiation
       varunit: W m-2
       prefix: OpenBench_Surface_Downward_LW_Radiation_Hourly_full
-      years:
-      - 1990
-      - 2025
-      fulllist: ${OPENBENCH_REF_ROOT}/Station/station_lists/openbench_station_new/OBRefGen_FLUX_hourly_Surface_Downward_LW_Radiation.csv
+      years: *id071
+OpenBench_Surface_Downward_SW_Radiation_Hourly_FLUX:
+  name: OpenBench_Surface_Downward_SW_Radiation_Hourly_FLUX
+  description: FLUX • Accepted hourly/half-hourly tower synthesis; source QC and provenance retained. Daily/monthly
+    reprocessing not included.
+  category: Composite
+  data_type: stn
+  tim_res: Hour
+  data_groupby: single
+  timezone: 0
+  root_dir: ${OPENBENCH_REF_ROOT}/Station/Composite/OpenBench_FLUX/hourly
+  years: &id072
+  - 1991
+  - 2025
+  variables:
     Surface_Downward_SW_Radiation:
       varname: Surface_Downward_SW_Radiation
       varunit: W m-2
       prefix: OpenBench_Surface_Downward_SW_Radiation_Hourly_full
-      years:
-      - 1990
-      - 2025
-      fulllist: ${OPENBENCH_REF_ROOT}/Station/station_lists/openbench_station_new/OBRefGen_FLUX_hourly_Surface_Downward_SW_Radiation.csv
+      years: *id072
+OpenBench_Surface_Friction_Velocity_Hourly:
+  name: OpenBench_Surface_Friction_Velocity_Hourly
+  description: FLUX • Accepted hourly/half-hourly tower synthesis; source QC and provenance retained. Daily/monthly
+    reprocessing not included.
+  category: Composite
+  data_type: stn
+  tim_res: Hour
+  data_groupby: single
+  timezone: 0
+  root_dir: ${OPENBENCH_REF_ROOT}/Station/Composite/OpenBench_FLUX/hourly
+  years: &id073
+  - 1991
+  - 2025
+  variables:
     Surface_Friction_Velocity:
       varname: Surface_Friction_Velocity
       varunit: m s-1
       prefix: OpenBench_Surface_Friction_Velocity_Hourly_full
-      years:
-      - 1990
-      - 2025
-      fulllist: ${OPENBENCH_REF_ROOT}/Station/station_lists/openbench_station_new/OBRefGen_FLUX_hourly_Surface_Friction_Velocity.csv
+      years: *id073
+OpenBench_Surface_Pressure_Hourly_FLUX:
+  name: OpenBench_Surface_Pressure_Hourly_FLUX
+  description: FLUX • Accepted hourly/half-hourly tower synthesis; source QC and provenance retained. Daily/monthly
+    reprocessing not included.
+  category: Composite
+  data_type: stn
+  tim_res: Hour
+  data_groupby: single
+  timezone: 0
+  root_dir: ${OPENBENCH_REF_ROOT}/Station/Composite/OpenBench_FLUX/hourly
+  years: &id074
+  - 1992
+  - 2025
+  variables:
     Surface_Pressure:
       varname: Surface_Pressure
       varunit: Pa
       prefix: OpenBench_Surface_Pressure_Hourly_full
-      years:
-      - 1990
-      - 2025
-      fulllist: ${OPENBENCH_REF_ROOT}/Station/station_lists/openbench_station_new/OBRefGen_FLUX_hourly_Surface_Pressure.csv
+      years: *id074
+OpenBench_Surface_Relative_Humidity_Hourly:
+  name: OpenBench_Surface_Relative_Humidity_Hourly
+  description: FLUX • Accepted hourly/half-hourly tower synthesis; source QC and provenance retained. Daily/monthly
+    reprocessing not included.
+  category: Composite
+  data_type: stn
+  tim_res: Hour
+  data_groupby: single
+  timezone: 0
+  root_dir: ${OPENBENCH_REF_ROOT}/Station/Composite/OpenBench_FLUX/hourly
+  years: &id075
+  - 1991
+  - 2025
+  variables:
     Surface_Relative_Humidity:
       varname: Surface_Relative_Humidity
       varunit: '%'
       prefix: OpenBench_Surface_Relative_Humidity_Hourly_full
-      years:
-      - 1990
-      - 2025
-      fulllist: ${OPENBENCH_REF_ROOT}/Station/station_lists/openbench_station_new/OBRefGen_FLUX_hourly_Surface_Relative_Humidity.csv
+      years: *id075
+OpenBench_Surface_Soil_Moisture_Hourly:
+  name: OpenBench_Surface_Soil_Moisture_Hourly
+  description: FLUX • Accepted hourly/half-hourly tower synthesis; source QC and provenance retained. Daily/monthly
+    reprocessing not included.
+  category: Composite
+  data_type: stn
+  tim_res: Hour
+  data_groupby: single
+  timezone: 0
+  root_dir: ${OPENBENCH_REF_ROOT}/Station/Composite/OpenBench_FLUX/hourly
+  years: &id076
+  - 1996
+  - 2025
+  variables:
     Surface_Soil_Moisture:
       varname: Surface_Soil_Moisture
       varunit: m3 m-3
       prefix: OpenBench_Surface_Soil_Moisture_Hourly_full
-      years:
-      - 1990
-      - 2025
-      fulllist: ${OPENBENCH_REF_ROOT}/Station/station_lists/openbench_station_new/OBRefGen_FLUX_hourly_Surface_Soil_Moisture.csv
+      years: *id076
+OpenBench_Surface_Soil_Temperature_Hourly:
+  name: OpenBench_Surface_Soil_Temperature_Hourly
+  description: FLUX • Accepted hourly/half-hourly tower synthesis; source QC and provenance retained. Daily/monthly
+    reprocessing not included.
+  category: Composite
+  data_type: stn
+  tim_res: Hour
+  data_groupby: single
+  timezone: 0
+  root_dir: ${OPENBENCH_REF_ROOT}/Station/Composite/OpenBench_FLUX/hourly
+  years: &id077
+  - 1999
+  - 2025
+  variables:
     Surface_Soil_Temperature:
       varname: Surface_Soil_Temperature
       varunit: K
       prefix: OpenBench_Surface_Soil_Temperature_Hourly_full
-      years:
-      - 1990
-      - 2025
-      fulllist: ${OPENBENCH_REF_ROOT}/Station/station_lists/openbench_station_new/OBRefGen_FLUX_hourly_Surface_Soil_Temperature.csv
+      years: *id077
+OpenBench_Surface_Specific_Humidity_Hourly_FLUX:
+  name: OpenBench_Surface_Specific_Humidity_Hourly_FLUX
+  description: FLUX • Accepted hourly/half-hourly tower synthesis; source QC and provenance retained. Daily/monthly
+    reprocessing not included.
+  category: Composite
+  data_type: stn
+  tim_res: Hour
+  data_groupby: single
+  timezone: 0
+  root_dir: ${OPENBENCH_REF_ROOT}/Station/Composite/OpenBench_FLUX/hourly
+  years: &id078
+  - 1992
+  - 2025
+  variables:
     Surface_Specific_Humidity:
       varname: Surface_Specific_Humidity
       varunit: kg kg-1
       prefix: OpenBench_Surface_Specific_Humidity_Hourly_full
-      years:
-      - 1990
-      - 2025
-      fulllist: ${OPENBENCH_REF_ROOT}/Station/station_lists/openbench_station_new/OBRefGen_FLUX_hourly_Surface_Specific_Humidity.csv
+      years: *id078
+OpenBench_Surface_Upward_LW_Radiation_Hourly_FLUX:
+  name: OpenBench_Surface_Upward_LW_Radiation_Hourly_FLUX
+  description: FLUX • Accepted hourly/half-hourly tower synthesis; source QC and provenance retained. Daily/monthly
+    reprocessing not included.
+  category: Composite
+  data_type: stn
+  tim_res: Hour
+  data_groupby: single
+  timezone: 0
+  root_dir: ${OPENBENCH_REF_ROOT}/Station/Composite/OpenBench_FLUX/hourly
+  years: &id079
+  - 1999
+  - 2025
+  variables:
     Surface_Upward_LW_Radiation:
       varname: Surface_Upward_LW_Radiation
       varunit: W m-2
       prefix: OpenBench_Surface_Upward_LW_Radiation_Hourly_full
-      years:
-      - 1990
-      - 2025
-      fulllist: ${OPENBENCH_REF_ROOT}/Station/station_lists/openbench_station_new/OBRefGen_FLUX_hourly_Surface_Upward_LW_Radiation.csv
+      years: *id079
+OpenBench_Surface_Upward_SW_Radiation_Hourly_FLUX:
+  name: OpenBench_Surface_Upward_SW_Radiation_Hourly_FLUX
+  description: FLUX • Accepted hourly/half-hourly tower synthesis; source QC and provenance retained. Daily/monthly
+    reprocessing not included.
+  category: Composite
+  data_type: stn
+  tim_res: Hour
+  data_groupby: single
+  timezone: 0
+  root_dir: ${OPENBENCH_REF_ROOT}/Station/Composite/OpenBench_FLUX/hourly
+  years: &id080
+  - 1998
+  - 2025
+  variables:
     Surface_Upward_SW_Radiation:
       varname: Surface_Upward_SW_Radiation
       varunit: W m-2
       prefix: OpenBench_Surface_Upward_SW_Radiation_Hourly_full
-      years:
-      - 1990
-      - 2025
-      fulllist: ${OPENBENCH_REF_ROOT}/Station/station_lists/openbench_station_new/OBRefGen_FLUX_hourly_Surface_Upward_SW_Radiation.csv
+      years: *id080
+OpenBench_Surface_Wind_Speed_Hourly_FLUX:
+  name: OpenBench_Surface_Wind_Speed_Hourly_FLUX
+  description: FLUX • Accepted hourly/half-hourly tower synthesis; source QC and provenance retained. Daily/monthly
+    reprocessing not included.
+  category: Composite
+  data_type: stn
+  tim_res: Hour
+  data_groupby: single
+  timezone: 0
+  root_dir: ${OPENBENCH_REF_ROOT}/Station/Composite/OpenBench_FLUX/hourly
+  years: &id081
+  - 1991
+  - 2025
+  variables:
     Surface_Wind_Speed:
       varname: Surface_Wind_Speed
       varunit: m s-1
       prefix: OpenBench_Surface_Wind_Speed_Hourly_full
-      years:
-      - 1990
-      - 2025
-      fulllist: ${OPENBENCH_REF_ROOT}/Station/station_lists/openbench_station_new/OBRefGen_FLUX_hourly_Surface_Wind_Speed.csv
+      years: *id081
+OpenBench_Vapor_Pressure_Deficit_Hourly:
+  name: OpenBench_Vapor_Pressure_Deficit_Hourly
+  description: FLUX • Accepted hourly/half-hourly tower synthesis; source QC and provenance retained. Daily/monthly
+    reprocessing not included.
+  category: Composite
+  data_type: stn
+  tim_res: Hour
+  data_groupby: single
+  timezone: 0
+  root_dir: ${OPENBENCH_REF_ROOT}/Station/Composite/OpenBench_FLUX/hourly
+  years: &id082
+  - 1991
+  - 2025
+  variables:
     Vapor_Pressure_Deficit:
       varname: Vapor_Pressure_Deficit
       varunit: Pa
       prefix: OpenBench_Vapor_Pressure_Deficit_Hourly_full
-      years:
-      - 1990
-      - 2025
-      fulllist: ${OPENBENCH_REF_ROOT}/Station/station_lists/openbench_station_new/OBRefGen_FLUX_hourly_Vapor_Pressure_Deficit.csv
-OBRefGen_FLUX_30min:
-  name: OBRefGen_FLUX_30min
-  description: Accepted hourly/half-hourly tower synthesis; source QC and provenance
-    retained. Daily/monthly reprocessing not included.
+      years: *id082
+OpenBench_Ecosystem_Respiration_Native:
+  name: OpenBench_Ecosystem_Respiration_Native
+  description: FLUX • Accepted hourly/half-hourly tower synthesis; source QC and provenance retained. Daily/monthly
+    reprocessing not included.
   category: Composite
   data_type: stn
   tim_res: 30min
   data_groupby: single
   timezone: 0
   root_dir: ${OPENBENCH_REF_ROOT}/Station/Composite/OpenBench_FLUX/30min
-  years:
-  - 1990
+  years: &id083
+  - 1994
   - 2026
   variables:
     Ecosystem_Respiration:
       varname: Ecosystem_Respiration
       varunit: gC m-2 day-1
       prefix: OpenBench_Ecosystem_Respiration_Native_full
-      years:
-      - 1990
-      - 2026
-      fulllist: ${OPENBENCH_REF_ROOT}/Station/station_lists/openbench_station_new/OBRefGen_FLUX_30min_Ecosystem_Respiration.csv
+      years: *id083
+OpenBench_Gross_Primary_Productivity_Native:
+  name: OpenBench_Gross_Primary_Productivity_Native
+  description: FLUX • Accepted hourly/half-hourly tower synthesis; source QC and provenance retained. Daily/monthly
+    reprocessing not included.
+  category: Composite
+  data_type: stn
+  tim_res: 30min
+  data_groupby: single
+  timezone: 0
+  root_dir: ${OPENBENCH_REF_ROOT}/Station/Composite/OpenBench_FLUX/30min
+  years: &id084
+  - 1994
+  - 2026
+  variables:
     Gross_Primary_Productivity:
       varname: Gross_Primary_Productivity
       varunit: gC m-2 day-1
       prefix: OpenBench_Gross_Primary_Productivity_Native_full
-      years:
-      - 1990
-      - 2026
-      fulllist: ${OPENBENCH_REF_ROOT}/Station/station_lists/openbench_station_new/OBRefGen_FLUX_30min_Gross_Primary_Productivity.csv
+      years: *id084
+OpenBench_Ground_Heat_Native:
+  name: OpenBench_Ground_Heat_Native
+  description: FLUX • Accepted hourly/half-hourly tower synthesis; source QC and provenance retained. Daily/monthly
+    reprocessing not included.
+  category: Composite
+  data_type: stn
+  tim_res: 30min
+  data_groupby: single
+  timezone: 0
+  root_dir: ${OPENBENCH_REF_ROOT}/Station/Composite/OpenBench_FLUX/30min
+  years: &id085
+  - 1990
+  - 2026
+  variables:
     Ground_Heat:
       varname: Ground_Heat
       varunit: W m-2
       prefix: OpenBench_Ground_Heat_Native_full
-      years:
-      - 1990
-      - 2026
-      fulllist: ${OPENBENCH_REF_ROOT}/Station/station_lists/openbench_station_new/OBRefGen_FLUX_30min_Ground_Heat.csv
+      years: *id085
+OpenBench_Latent_Heat_Native:
+  name: OpenBench_Latent_Heat_Native
+  description: FLUX • Accepted hourly/half-hourly tower synthesis; source QC and provenance retained. Daily/monthly
+    reprocessing not included.
+  category: Composite
+  data_type: stn
+  tim_res: 30min
+  data_groupby: single
+  timezone: 0
+  root_dir: ${OPENBENCH_REF_ROOT}/Station/Composite/OpenBench_FLUX/30min
+  years: &id086
+  - 1994
+  - 2026
+  variables:
     Latent_Heat:
       varname: Latent_Heat
       varunit: W m-2
       prefix: OpenBench_Latent_Heat_Native_full
-      years:
-      - 1990
-      - 2026
-      fulllist: ${OPENBENCH_REF_ROOT}/Station/station_lists/openbench_station_new/OBRefGen_FLUX_30min_Latent_Heat.csv
+      years: *id086
+OpenBench_Leaf_Area_Index_Native:
+  name: OpenBench_Leaf_Area_Index_Native
+  description: FLUX • Accepted hourly/half-hourly tower synthesis; source QC and provenance retained. Daily/monthly
+    reprocessing not included.
+  category: Composite
+  data_type: stn
+  tim_res: 30min
+  data_groupby: single
+  timezone: 0
+  root_dir: ${OPENBENCH_REF_ROOT}/Station/Composite/OpenBench_FLUX/30min
+  years: &id087
+  - 1995
+  - 2018
+  variables:
     Leaf_Area_Index:
       varname: Leaf_Area_Index
       varunit: '1'
       prefix: OpenBench_Leaf_Area_Index_Native_full
-      years:
-      - 1995
-      - 2019
-      fulllist: ${OPENBENCH_REF_ROOT}/Station/station_lists/openbench_station_new/OBRefGen_FLUX_30min_Leaf_Area_Index.csv
+      years: *id087
+OpenBench_Net_Ecosystem_Exchange_Native:
+  name: OpenBench_Net_Ecosystem_Exchange_Native
+  description: FLUX • Accepted hourly/half-hourly tower synthesis; source QC and provenance retained. Daily/monthly
+    reprocessing not included.
+  category: Composite
+  data_type: stn
+  tim_res: 30min
+  data_groupby: single
+  timezone: 0
+  root_dir: ${OPENBENCH_REF_ROOT}/Station/Composite/OpenBench_FLUX/30min
+  years: &id088
+  - 1994
+  - 2026
+  variables:
     Net_Ecosystem_Exchange:
       varname: Net_Ecosystem_Exchange
       varunit: gC m-2 day-1
       prefix: OpenBench_Net_Ecosystem_Exchange_Native_full
-      years:
-      - 1990
-      - 2026
-      fulllist: ${OPENBENCH_REF_ROOT}/Station/station_lists/openbench_station_new/OBRefGen_FLUX_30min_Net_Ecosystem_Exchange.csv
+      years: *id088
+OpenBench_Net_Radiation_Native:
+  name: OpenBench_Net_Radiation_Native
+  description: FLUX • Accepted hourly/half-hourly tower synthesis; source QC and provenance retained. Daily/monthly
+    reprocessing not included.
+  category: Composite
+  data_type: stn
+  tim_res: 30min
+  data_groupby: single
+  timezone: 0
+  root_dir: ${OPENBENCH_REF_ROOT}/Station/Composite/OpenBench_FLUX/30min
+  years: &id089
+  - 1990
+  - 2026
+  variables:
     Net_Radiation:
       varname: Net_Radiation
       varunit: W m-2
       prefix: OpenBench_Net_Radiation_Native_full
-      years:
-      - 1990
-      - 2026
-      fulllist: ${OPENBENCH_REF_ROOT}/Station/station_lists/openbench_station_new/OBRefGen_FLUX_30min_Net_Radiation.csv
+      years: *id089
+OpenBench_Precipitation_Native:
+  name: OpenBench_Precipitation_Native
+  description: FLUX • Accepted hourly/half-hourly tower synthesis; source QC and provenance retained. Daily/monthly
+    reprocessing not included.
+  category: Composite
+  data_type: stn
+  tim_res: 30min
+  data_groupby: single
+  timezone: 0
+  root_dir: ${OPENBENCH_REF_ROOT}/Station/Composite/OpenBench_FLUX/30min
+  years: &id090
+  - 1994
+  - 2026
+  variables:
     Precipitation:
       varname: Precipitation
       varunit: mm day-1
       prefix: OpenBench_Precipitation_Native_full
-      years:
-      - 1990
-      - 2026
-      fulllist: ${OPENBENCH_REF_ROOT}/Station/station_lists/openbench_station_new/OBRefGen_FLUX_30min_Precipitation.csv
+      years: *id090
+OpenBench_Sensible_Heat_Native:
+  name: OpenBench_Sensible_Heat_Native
+  description: FLUX • Accepted hourly/half-hourly tower synthesis; source QC and provenance retained. Daily/monthly
+    reprocessing not included.
+  category: Composite
+  data_type: stn
+  tim_res: 30min
+  data_groupby: single
+  timezone: 0
+  root_dir: ${OPENBENCH_REF_ROOT}/Station/Composite/OpenBench_FLUX/30min
+  years: &id091
+  - 1994
+  - 2026
+  variables:
     Sensible_Heat:
       varname: Sensible_Heat
       varunit: W m-2
       prefix: OpenBench_Sensible_Heat_Native_full
-      years:
-      - 1990
-      - 2026
-      fulllist: ${OPENBENCH_REF_ROOT}/Station/station_lists/openbench_station_new/OBRefGen_FLUX_30min_Sensible_Heat.csv
+      years: *id091
+OpenBench_Snow_Depth_Native:
+  name: OpenBench_Snow_Depth_Native
+  description: FLUX • Accepted hourly/half-hourly tower synthesis; source QC and provenance retained. Daily/monthly
+    reprocessing not included.
+  category: Composite
+  data_type: stn
+  tim_res: 30min
+  data_groupby: single
+  timezone: 0
+  root_dir: ${OPENBENCH_REF_ROOT}/Station/Composite/OpenBench_FLUX/30min
+  years: &id092
+  - 2022
+  - 2023
+  variables:
     Snow_Depth:
       varname: Snow_Depth
       varunit: m
       prefix: OpenBench_Snow_Depth_Native_full
-      years:
-      - 2021
-      - 2023
-      fulllist: ${OPENBENCH_REF_ROOT}/Station/station_lists/openbench_station_new/OBRefGen_FLUX_30min_Snow_Depth.csv
+      years: *id092
+OpenBench_Surface_Air_Temperature_Native:
+  name: OpenBench_Surface_Air_Temperature_Native
+  description: FLUX • Accepted hourly/half-hourly tower synthesis; source QC and provenance retained. Daily/monthly
+    reprocessing not included.
+  category: Composite
+  data_type: stn
+  tim_res: 30min
+  data_groupby: single
+  timezone: 0
+  root_dir: ${OPENBENCH_REF_ROOT}/Station/Composite/OpenBench_FLUX/30min
+  years: &id093
+  - 1990
+  - 2026
+  variables:
     Surface_Air_Temperature:
       varname: Surface_Air_Temperature
       varunit: K
       prefix: OpenBench_Surface_Air_Temperature_Native_full
-      years:
-      - 1990
-      - 2026
-      fulllist: ${OPENBENCH_REF_ROOT}/Station/station_lists/openbench_station_new/OBRefGen_FLUX_30min_Surface_Air_Temperature.csv
+      years: *id093
+OpenBench_Surface_Downward_LW_Radiation_Native:
+  name: OpenBench_Surface_Downward_LW_Radiation_Native
+  description: FLUX • Accepted hourly/half-hourly tower synthesis; source QC and provenance retained. Daily/monthly
+    reprocessing not included.
+  category: Composite
+  data_type: stn
+  tim_res: 30min
+  data_groupby: single
+  timezone: 0
+  root_dir: ${OPENBENCH_REF_ROOT}/Station/Composite/OpenBench_FLUX/30min
+  years: &id094
+  - 1995
+  - 2026
+  variables:
     Surface_Downward_LW_Radiation:
       varname: Surface_Downward_LW_Radiation
       varunit: W m-2
       prefix: OpenBench_Surface_Downward_LW_Radiation_Native_full
-      years:
-      - 1990
-      - 2026
-      fulllist: ${OPENBENCH_REF_ROOT}/Station/station_lists/openbench_station_new/OBRefGen_FLUX_30min_Surface_Downward_LW_Radiation.csv
+      years: *id094
+OpenBench_Surface_Downward_SW_Radiation_Native:
+  name: OpenBench_Surface_Downward_SW_Radiation_Native
+  description: FLUX • Accepted hourly/half-hourly tower synthesis; source QC and provenance retained. Daily/monthly
+    reprocessing not included.
+  category: Composite
+  data_type: stn
+  tim_res: 30min
+  data_groupby: single
+  timezone: 0
+  root_dir: ${OPENBENCH_REF_ROOT}/Station/Composite/OpenBench_FLUX/30min
+  years: &id095
+  - 1990
+  - 2026
+  variables:
     Surface_Downward_SW_Radiation:
       varname: Surface_Downward_SW_Radiation
       varunit: W m-2
       prefix: OpenBench_Surface_Downward_SW_Radiation_Native_full
-      years:
-      - 1990
-      - 2026
-      fulllist: ${OPENBENCH_REF_ROOT}/Station/station_lists/openbench_station_new/OBRefGen_FLUX_30min_Surface_Downward_SW_Radiation.csv
+      years: *id095
+OpenBench_Surface_Friction_Velocity_Native:
+  name: OpenBench_Surface_Friction_Velocity_Native
+  description: FLUX • Accepted hourly/half-hourly tower synthesis; source QC and provenance retained. Daily/monthly
+    reprocessing not included.
+  category: Composite
+  data_type: stn
+  tim_res: 30min
+  data_groupby: single
+  timezone: 0
+  root_dir: ${OPENBENCH_REF_ROOT}/Station/Composite/OpenBench_FLUX/30min
+  years: &id096
+  - 1990
+  - 2026
+  variables:
     Surface_Friction_Velocity:
       varname: Surface_Friction_Velocity
       varunit: m s-1
       prefix: OpenBench_Surface_Friction_Velocity_Native_full
-      years:
-      - 1990
-      - 2026
-      fulllist: ${OPENBENCH_REF_ROOT}/Station/station_lists/openbench_station_new/OBRefGen_FLUX_30min_Surface_Friction_Velocity.csv
+      years: *id096
+OpenBench_Surface_Pressure_Native:
+  name: OpenBench_Surface_Pressure_Native
+  description: FLUX • Accepted hourly/half-hourly tower synthesis; source QC and provenance retained. Daily/monthly
+    reprocessing not included.
+  category: Composite
+  data_type: stn
+  tim_res: 30min
+  data_groupby: single
+  timezone: 0
+  root_dir: ${OPENBENCH_REF_ROOT}/Station/Composite/OpenBench_FLUX/30min
+  years: &id097
+  - 1994
+  - 2026
+  variables:
     Surface_Pressure:
       varname: Surface_Pressure
       varunit: Pa
       prefix: OpenBench_Surface_Pressure_Native_full
-      years:
-      - 1990
-      - 2026
-      fulllist: ${OPENBENCH_REF_ROOT}/Station/station_lists/openbench_station_new/OBRefGen_FLUX_30min_Surface_Pressure.csv
+      years: *id097
+OpenBench_Surface_Relative_Humidity_Native:
+  name: OpenBench_Surface_Relative_Humidity_Native
+  description: FLUX • Accepted hourly/half-hourly tower synthesis; source QC and provenance retained. Daily/monthly
+    reprocessing not included.
+  category: Composite
+  data_type: stn
+  tim_res: 30min
+  data_groupby: single
+  timezone: 0
+  root_dir: ${OPENBENCH_REF_ROOT}/Station/Composite/OpenBench_FLUX/30min
+  years: &id098
+  - 1990
+  - 2026
+  variables:
     Surface_Relative_Humidity:
       varname: Surface_Relative_Humidity
       varunit: '%'
       prefix: OpenBench_Surface_Relative_Humidity_Native_full
-      years:
-      - 1990
-      - 2026
-      fulllist: ${OPENBENCH_REF_ROOT}/Station/station_lists/openbench_station_new/OBRefGen_FLUX_30min_Surface_Relative_Humidity.csv
+      years: *id098
+OpenBench_Surface_Soil_Moisture_Native:
+  name: OpenBench_Surface_Soil_Moisture_Native
+  description: FLUX • Accepted hourly/half-hourly tower synthesis; source QC and provenance retained. Daily/monthly
+    reprocessing not included.
+  category: Composite
+  data_type: stn
+  tim_res: 30min
+  data_groupby: single
+  timezone: 0
+  root_dir: ${OPENBENCH_REF_ROOT}/Station/Composite/OpenBench_FLUX/30min
+  years: &id099
+  - 1996
+  - 2026
+  variables:
     Surface_Soil_Moisture:
       varname: Surface_Soil_Moisture
       varunit: m3 m-3
       prefix: OpenBench_Surface_Soil_Moisture_Native_full
-      years:
-      - 1990
-      - 2026
-      fulllist: ${OPENBENCH_REF_ROOT}/Station/station_lists/openbench_station_new/OBRefGen_FLUX_30min_Surface_Soil_Moisture.csv
+      years: *id099
+OpenBench_Surface_Soil_Temperature_Native:
+  name: OpenBench_Surface_Soil_Temperature_Native
+  description: FLUX • Accepted hourly/half-hourly tower synthesis; source QC and provenance retained. Daily/monthly
+    reprocessing not included.
+  category: Composite
+  data_type: stn
+  tim_res: 30min
+  data_groupby: single
+  timezone: 0
+  root_dir: ${OPENBENCH_REF_ROOT}/Station/Composite/OpenBench_FLUX/30min
+  years: &id100
+  - 1991
+  - 2026
+  variables:
     Surface_Soil_Temperature:
       varname: Surface_Soil_Temperature
       varunit: K
       prefix: OpenBench_Surface_Soil_Temperature_Native_full
-      years:
-      - 1990
-      - 2026
-      fulllist: ${OPENBENCH_REF_ROOT}/Station/station_lists/openbench_station_new/OBRefGen_FLUX_30min_Surface_Soil_Temperature.csv
+      years: *id100
+OpenBench_Surface_Specific_Humidity_Native:
+  name: OpenBench_Surface_Specific_Humidity_Native
+  description: FLUX • Accepted hourly/half-hourly tower synthesis; source QC and provenance retained. Daily/monthly
+    reprocessing not included.
+  category: Composite
+  data_type: stn
+  tim_res: 30min
+  data_groupby: single
+  timezone: 0
+  root_dir: ${OPENBENCH_REF_ROOT}/Station/Composite/OpenBench_FLUX/30min
+  years: &id101
+  - 1994
+  - 2026
+  variables:
     Surface_Specific_Humidity:
       varname: Surface_Specific_Humidity
       varunit: kg kg-1
       prefix: OpenBench_Surface_Specific_Humidity_Native_full
-      years:
-      - 1993
-      - 2026
-      fulllist: ${OPENBENCH_REF_ROOT}/Station/station_lists/openbench_station_new/OBRefGen_FLUX_30min_Surface_Specific_Humidity.csv
+      years: *id101
+OpenBench_Surface_Upward_LW_Radiation_Native:
+  name: OpenBench_Surface_Upward_LW_Radiation_Native
+  description: FLUX • Accepted hourly/half-hourly tower synthesis; source QC and provenance retained. Daily/monthly
+    reprocessing not included.
+  category: Composite
+  data_type: stn
+  tim_res: 30min
+  data_groupby: single
+  timezone: 0
+  root_dir: ${OPENBENCH_REF_ROOT}/Station/Composite/OpenBench_FLUX/30min
+  years: &id102
+  - 1995
+  - 2026
+  variables:
     Surface_Upward_LW_Radiation:
       varname: Surface_Upward_LW_Radiation
       varunit: W m-2
       prefix: OpenBench_Surface_Upward_LW_Radiation_Native_full
-      years:
-      - 1990
-      - 2026
-      fulllist: ${OPENBENCH_REF_ROOT}/Station/station_lists/openbench_station_new/OBRefGen_FLUX_30min_Surface_Upward_LW_Radiation.csv
+      years: *id102
+OpenBench_Surface_Upward_SW_Radiation_Native:
+  name: OpenBench_Surface_Upward_SW_Radiation_Native
+  description: FLUX • Accepted hourly/half-hourly tower synthesis; source QC and provenance retained. Daily/monthly
+    reprocessing not included.
+  category: Composite
+  data_type: stn
+  tim_res: 30min
+  data_groupby: single
+  timezone: 0
+  root_dir: ${OPENBENCH_REF_ROOT}/Station/Composite/OpenBench_FLUX/30min
+  years: &id103
+  - 1993
+  - 2026
+  variables:
     Surface_Upward_SW_Radiation:
       varname: Surface_Upward_SW_Radiation
       varunit: W m-2
       prefix: OpenBench_Surface_Upward_SW_Radiation_Native_full
-      years:
-      - 1990
-      - 2026
-      fulllist: ${OPENBENCH_REF_ROOT}/Station/station_lists/openbench_station_new/OBRefGen_FLUX_30min_Surface_Upward_SW_Radiation.csv
+      years: *id103
+OpenBench_Surface_Wind_Speed_Native:
+  name: OpenBench_Surface_Wind_Speed_Native
+  description: FLUX • Accepted hourly/half-hourly tower synthesis; source QC and provenance retained. Daily/monthly
+    reprocessing not included.
+  category: Composite
+  data_type: stn
+  tim_res: 30min
+  data_groupby: single
+  timezone: 0
+  root_dir: ${OPENBENCH_REF_ROOT}/Station/Composite/OpenBench_FLUX/30min
+  years: &id104
+  - 1990
+  - 2026
+  variables:
     Surface_Wind_Speed:
       varname: Surface_Wind_Speed
       varunit: m s-1
       prefix: OpenBench_Surface_Wind_Speed_Native_full
-      years:
-      - 1990
-      - 2026
-      fulllist: ${OPENBENCH_REF_ROOT}/Station/station_lists/openbench_station_new/OBRefGen_FLUX_30min_Surface_Wind_Speed.csv
+      years: *id104
+OpenBench_Vapor_Pressure_Deficit_Native:
+  name: OpenBench_Vapor_Pressure_Deficit_Native
+  description: FLUX • Accepted hourly/half-hourly tower synthesis; source QC and provenance retained. Daily/monthly
+    reprocessing not included.
+  category: Composite
+  data_type: stn
+  tim_res: 30min
+  data_groupby: single
+  timezone: 0
+  root_dir: ${OPENBENCH_REF_ROOT}/Station/Composite/OpenBench_FLUX/30min
+  years: &id105
+  - 1994
+  - 2026
+  variables:
     Vapor_Pressure_Deficit:
       varname: Vapor_Pressure_Deficit
       varunit: Pa
       prefix: OpenBench_Vapor_Pressure_Deficit_Native_full
-      years:
-      - 1993
-      - 2026
-      fulllist: ${OPENBENCH_REF_ROOT}/Station/station_lists/openbench_station_new/OBRefGen_FLUX_30min_Vapor_Pressure_Deficit.csv
+      years: *id105
+OpenBench_Wetland_Methane_Emission_Native:
+  name: OpenBench_Wetland_Methane_Emission_Native
+  description: FLUX • Accepted hourly/half-hourly tower synthesis; source QC and provenance retained. Daily/monthly
+    reprocessing not included.
+  category: Composite
+  data_type: stn
+  tim_res: 30min
+  data_groupby: single
+  timezone: 0
+  root_dir: ${OPENBENCH_REF_ROOT}/Station/Composite/OpenBench_FLUX/30min
+  years: &id106
+  - 2012
+  - 2018
+  variables:
     Wetland_Methane_Emission:
       varname: Wetland_Methane_Emission
       varunit: gC m-2 day-1
       prefix: OpenBench_Wetland_Methane_Emission_Native_full
-      years:
-      - 2012
-      - 2018
-      fulllist: ${OPENBENCH_REF_ROOT}/Station/station_lists/openbench_station_new/OBRefGen_FLUX_30min_Wetland_Methane_Emission.csv
-OBRefGen_CEMADEN_daily:
-  name: OBRefGen_CEMADEN_daily
-  description: Locked processed daily shallow soil moisture, source-specific depths;
-    no per-value QC companion.
+      years: *id106
+OpenBench_Surface_Soil_Moisture_Daily_CEMADEN:
+  name: OpenBench_Surface_Soil_Moisture_Daily_CEMADEN
+  description: CEMADEN • Locked processed daily shallow soil moisture, source-specific depths; no per-value
+    QC companion.
   category: Water
   data_type: stn
   tim_res: Day
   data_groupby: single
   timezone: 0
   root_dir: ${OPENBENCH_REF_ROOT}/Station/Water/Surface_Soil_Moisture/CEMADEN/daily
-  years:
+  years: &id107
   - 2015
   - 2019
   variables:
@@ -6262,43 +7064,37 @@ OBRefGen_CEMADEN_daily:
       varname: Surface_Soil_Moisture
       varunit: m3 m-3
       prefix: Surface_Soil_Moisture
-      years:
-      - 2015
-      - 2019
-      fulllist: ${OPENBENCH_REF_ROOT}/Station/station_lists/openbench_station_new/OBRefGen_CEMADEN_daily_Surface_Soil_Moisture.csv
-OBRefGen_ISMN_Root_daily:
-  name: OBRefGen_ISMN_Root_daily
-  description: Locked processed daily ISMN root-zone moisture admitted by 0-1m coverage
-    rules; no per-value QC companion.
+      years: *id107
+OpenBench_Root_Zone_Soil_Moisture_Daily:
+  name: OpenBench_Root_Zone_Soil_Moisture_Daily
+  description: ISMN Root • Locked processed daily ISMN root-zone moisture admitted by 0-1m coverage rules; no
+    per-value QC companion.
   category: Water
   data_type: stn
   tim_res: Day
   data_groupby: single
   timezone: 0
   root_dir: ${OPENBENCH_REF_ROOT}/Station/Water/Root_Zone_Soil_Moisture/ISMN/daily
-  years:
-  - 1952
+  years: &id108
+  - 1960
   - 2026
   variables:
     Root_Zone_Soil_Moisture:
       varname: Root_Zone_Soil_Moisture
       varunit: m3 m-3
       prefix: Root_Zone_Soil_Moisture
-      years:
-      - 1952
-      - 2026
-      fulllist: ${OPENBENCH_REF_ROOT}/Station/station_lists/openbench_station_new/OBRefGen_ISMN_Root_daily_Root_Zone_Soil_Moisture.csv
-OBRefGen_ISMN_Surface_daily:
-  name: OBRefGen_ISMN_Surface_daily
-  description: Locked processed daily ISMN shallow soil moisture; source-specific
-    depths, no per-value QC companion.
+      years: *id108
+OpenBench_Surface_Soil_Moisture_Daily_ISMN:
+  name: OpenBench_Surface_Soil_Moisture_Daily_ISMN
+  description: ISMN Surface • Locked processed daily ISMN shallow soil moisture; source-specific depths, no
+    per-value QC companion.
   category: Water
   data_type: stn
   tim_res: Day
   data_groupby: single
   timezone: 0
   root_dir: ${OPENBENCH_REF_ROOT}/Station/Water/Surface_Soil_Moisture/ISMN/daily
-  years:
+  years: &id109
   - 1952
   - 2026
   variables:
@@ -6306,21 +7102,17 @@ OBRefGen_ISMN_Surface_daily:
       varname: Surface_Soil_Moisture
       varunit: m3 m-3
       prefix: Surface_Soil_Moisture
-      years:
-      - 1952
-      - 2026
-      fulllist: ${OPENBENCH_REF_ROOT}/Station/station_lists/openbench_station_new/OBRefGen_ISMN_Surface_daily_Surface_Soil_Moisture.csv
-OBRefGen_SONTE_daily:
-  name: OBRefGen_SONTE_daily
-  description: Locked processed daily SONTE-China shallow soil moisture; no per-value
-    QC companion.
+      years: *id109
+OpenBench_Surface_Soil_Moisture_Daily_SONTE:
+  name: OpenBench_Surface_Soil_Moisture_Daily_SONTE
+  description: SONTE • Locked processed daily SONTE-China shallow soil moisture; no per-value QC companion.
   category: Water
   data_type: stn
   tim_res: Day
   data_groupby: single
   timezone: 0
   root_dir: ${OPENBENCH_REF_ROOT}/Station/Water/Surface_Soil_Moisture/SONTE-China/daily
-  years:
+  years: &id110
   - 2018
   - 2020
   variables:
@@ -6328,7 +7120,4 @@ OBRefGen_SONTE_daily:
       varname: Surface_Soil_Moisture
       varunit: m3 m-3
       prefix: Surface_Soil_Moisture
-      years:
-      - 2018
-      - 2020
-      fulllist: ${OPENBENCH_REF_ROOT}/Station/station_lists/openbench_station_new/OBRefGen_SONTE_daily_Surface_Soil_Moisture.csv
+      years: *id110

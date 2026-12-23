@@ -40,6 +40,7 @@ _FORBIDDEN = [
     re.compile(r"\.DS_Store$"),
     re.compile(r"data/custom/output(/|$)"),
     re.compile(r"data/custom/cache(/|$)"),
+    re.compile(r"data/custom/[^/]+_filter[.]py$"),
 ]
 
 # The archive-specific prefix is checked too: a copy under tests/ or scratch/
@@ -83,7 +84,12 @@ def test_explicit_artifact_directory_cannot_skip_missing_artifacts(tmp_path, mon
 
 @pytest.mark.parametrize(
     "member",
-    ["openbench/dataset/unexpected.nc", "openbench/dataset/unexpected.NC4", "openbench/data/registry/catalog.yaml.bak"],
+    [
+        "openbench/data/custom/Example_filter.py",
+        "openbench/dataset/unexpected.nc",
+        "openbench/dataset/unexpected.NC4",
+        "openbench/data/registry/catalog.yaml.bak",
+    ],
 )
 def test_archive_guard_rejects_unapproved_data_and_scratch_files(member):
     assert _violations([member, "openbench/dataset/IGBP.nc"]) == [member]
@@ -195,6 +201,10 @@ def test_sdist_contains_only_release_inputs() -> None:
         "scripts/build_zenodo_manifest.py",
         "scripts/plot_diff_kde.py",
         "docs/hydrology_extreme_metrics.md",
+        "docs/manual/colm-resopsus.yaml",
+        "docs/manual/station-references.md",
+        "docs/manual/unstructured-validation.md",
+        "docs/manual/wrf-hydro-usgs-pr.yaml",
         "docs/manual/gpcpv32-zenodo.yaml",
         "docs/manual/gcp-models-zenodo.md",
         "docs/manual/zenodo/era5-land.md",

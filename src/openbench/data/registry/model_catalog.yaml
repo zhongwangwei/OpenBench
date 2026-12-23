@@ -360,6 +360,104 @@ CABLE:
     Water_Table_Depth:
       varname: WatTable
       varunit: m
+CAM6:
+  data_type: grid
+  description: Community Atmosphere Model version 6 (CESM2)
+  name: CAM6
+  tim_res: Month
+  time_position: auto
+  variables:
+    Diurnal_Max_Temperature:
+      varname: TSMX
+      varunit: K
+      fallbacks:
+        - varname: TREFHTMX
+          varunit: K
+    Diurnal_Min_Temperature:
+      varname: TSMN
+      varunit: K
+      fallbacks:
+        - varname: TREFHTMN
+          varunit: K
+    Evapotranspiration:
+      varname: QFLX
+      varunit: kg m-2 s-1
+    Latent_Heat:
+      varname: LHFLX
+      varunit: W m-2
+    Model_Level_Eastward_Wind:
+      varname: UBOT
+      varunit: m s-1
+    Model_Level_Northward_Wind:
+      varname: VBOT
+      varunit: m s-1
+    Model_Level_Wind_Speed:
+      compute: "(ds['UBOT']**2 + ds['VBOT']**2)**0.5"
+      varname: Model_Level_Wind_Speed
+      varunit: m s-1
+    Net_Radiation:
+      compute: "ds['FSNS'] - ds['FLNS']"
+      varname: Net_Radiation
+      varunit: W m-2
+    Precipitation:
+      compute: "(ds['PRECC'] + ds['PRECL']) * 1000.0"
+      varname: Precipitation
+      varunit: mm s-1
+      fallbacks:
+        - varname: PRECT
+          varunit: m s-1
+          convert: "value * 1000.0"
+    Sea_Level_Pressure:
+      varname: PSL
+      varunit: Pa
+    Sensible_Heat:
+      varname: SHFLX
+      varunit: W m-2
+    Snow_Water_Equivalent:
+      compute: "ds['SNOWHLND'] * 1000.0"
+      varname: Snow_Water_Equivalent
+      varunit: mm
+    Snowfall:
+      compute: "(ds['PRECSC'] + ds['PRECSL']) * 1000.0"
+      varname: Snowfall
+      varunit: mm s-1
+    Surface_Air_Temperature:
+      varname: TREFHT
+      varunit: K
+    Surface_Albedo:
+      compute: "(ds['FSDS'] - ds['FSNS']) / ds['FSDS'].where(ds['FSDS'] > 0)"
+      varname: Surface_Albedo
+      varunit: unitless
+    Surface_Downward_LW_Radiation:
+      varname: FLDS
+      varunit: W m-2
+    Surface_Downward_SW_Radiation:
+      varname: FSDS
+      varunit: W m-2
+    Surface_Net_LW_Radiation:
+      compute: "-ds['FLNS']"
+      varname: Surface_Net_LW_Radiation
+      varunit: W m-2
+    Surface_Net_SW_Radiation:
+      varname: FSNS
+      varunit: W m-2
+    Surface_Pressure:
+      varname: PS
+      varunit: Pa
+    Surface_Specific_Humidity:
+      varname: QREFHT
+      varunit: kg kg-1
+    Surface_Upward_LW_Radiation:
+      compute: "ds['FLDS'] + ds['FLNS']"
+      varname: Surface_Upward_LW_Radiation
+      varunit: W m-2
+    Surface_Upward_SW_Radiation:
+      compute: "ds['FSDS'] - ds['FSNS']"
+      varname: Surface_Upward_SW_Radiation
+      varunit: W m-2
+    Surface_Wind_Speed:
+      varname: U10
+      varunit: m s-1
 CLM5:
   data_type: grid
   description: Community Land Model version 5
@@ -1131,13 +1229,14 @@ CaMa:
       compute: "lat = ds['lat'] if 'lat' in ds else ds['lat_cama']; lon = ds['lon'] if 'lon' in ds else ds['lon_cama']; lat_step = lat.diff(lat.dims[0]).mean(); lon_step = lon.diff(lon.dims[0]).mean(); lat_step = lat_step if lat_step > 0 else -lat_step; lon_step = lon_step if lon_step > 0 else -lon_step; ds['runoff'] * 86400.0 * 1000.0 / (6371000.0 ** 2 * lon_step * np.pi / 180.0 * (np.sin((lat + lat_step / 2.0) * np.pi / 180.0) - np.sin((lat - lat_step / 2.0) * np.pi / 180.0)))"
       varname: runoff
       varunit: mm day-1
-CoLM2024:
+CoLM:
   data_groupby: month
   data_type: grid
-  description: Common Land Model 2024
+  description: Common Land Model
   grid_res: 0.5
-  name: CoLM2024
+  name: CoLM
   tim_res: Month
+  time_position: auto
 
   time_offset:
     # Match the actual history filename, not the evaluation variable name.
@@ -1168,13 +1267,22 @@ CoLM2024:
       Month: '0'
       Year: '0'
   variables:
+    Canopy_Assimilation_Rate:
+      varname: f_assim
+      varunit: mol m-2 s-1
     Canopy_Evaporation:
       compute: ds['f_fevpl'] - ds['f_etr']
       varname: Canopy_Evaporation
       varunit: mm s-1
+    Canopy_Evaporation_Canopy_Transpiration:
+      varname: f_fevpl
+      varunit: mm s-1
     Canopy_Transpiration:
       varname: f_etr
       varunit: mm s-1
+    Crop_Phase:
+      varname: f_cphase
+      varunit: unitless
     Crop_Yield_Corn:
       compute: total_area = ds['maiarea'].fillna(0); irrigated_area = ds['mai_irarea'].fillna(0).where(ds['mai_irarea'].fillna(0) <= total_area, total_area); rainfed_area = total_area - irrigated_area; rainfed_production = ds['f_cropprodc_rainfed_temp_corn'].fillna(0) + ds['f_cropprodc_rainfed_trop_corn'].fillna(0); irrigated_production = ds['f_cropprodc_irrigated_temp_corn'].fillna(0) + ds['f_cropprodc_irrigated_trop_corn'].fillna(0); ((rainfed_production * rainfed_area + irrigated_production * irrigated_area) * 1e6 * 2.5e-6 / total_area.where(total_area > 0) * 3600 * 24 * 365) / 100
       varname: Crop_Yield_Corn
@@ -1237,6 +1345,9 @@ CoLM2024:
     Evapotranspiration:
       varname: f_fevpa
       varunit: mm s-1
+    Grain_To_Crop_Seed_Carbon:
+      varname: f_grainc_to_seed
+      varunit: gC m-2 s-1
     Gross_Primary_Productivity:
       fallbacks:
         - convert: value * 12.011
@@ -1257,6 +1368,15 @@ CoLM2024:
       prefix_fallback: *id013
       varname: flddph
       varunit: m
+    Ground_Sensible_Heat:
+      varname: f_fseng
+      varunit: w m-2
+    Groundwater_Recharge_Rate:
+      varname: f_qcharge
+      varunit: mm s-1
+    Infiltration Excess Surface Runoff:
+      varname: f_rsur_ie
+      varunit: mm s-1
     Inundation_Area:
       fallbacks:
         - varname: f_floodarea
@@ -1284,6 +1404,9 @@ CoLM2024:
     Leaf_Greenness:
       varname: f_green
       varunit: m2 m-2
+    Leaf_Sensible_Heat:
+      varname: f_fsenl
+      varunit: w m-2
     Net_Ecosystem_Exchange:
       fallbacks:
         - convert: value * 12.011 - f_assim * 12.011
@@ -1311,6 +1434,9 @@ CoLM2024:
       compute: (ds['f_wliq_soisno'].isel(soilsnow=5) + ds['f_wliq_soisno'].isel(soilsnow=6) + ds['f_wliq_soisno'].isel(soilsnow=7) + ds['f_wliq_soisno'].isel(soilsnow=8) + ds['f_wliq_soisno'].isel(soilsnow=9) + ds['f_wliq_soisno'].isel(soilsnow=10) + ds['f_wliq_soisno'].isel(soilsnow=11) + ds['f_wliq_soisno'].isel(soilsnow=12) * 0.31) / 1000.0 if 'f_wliq_soisno' in ds else (ds['f_h2osoi'].isel(soil=0) * 0.0175 + ds['f_h2osoi'].isel(soil=1) * 0.0276 + ds['f_h2osoi'].isel(soil=2) * 0.0455 + ds['f_h2osoi'].isel(soil=3) * 0.0749 + ds['f_h2osoi'].isel(soil=4) * 0.1236 + ds['f_h2osoi'].isel(soil=5) * 0.2038) / 0.4929
       varname: Root_Zone_Soil_Moisture
       varunit: m3 m-3
+    Saturation_Excess_Surface_Runoff:
+      varname: f_rsur_se
+      varunit: mm s-1
     Sensible_Heat:
       varname: f_fsena
       varunit: W m-2
@@ -1321,6 +1447,9 @@ CoLM2024:
       compute: (ds['f_t_soisno'] * xr.DataArray([0, 0, 0, 0, 0, 0.017512817916255204, 0.027578969259676255, 0.045470033242413194, 0.07496741098620857, 0.12360036510228051, 0.20378255101043175, 0.3359806264484327, 0.17110722603430184, 0, 0], dims=['soilsnow'], coords=[ds['f_t_soisno']['soilsnow']])).isel(soilsnow=[5, 6, 7, 8, 9, 10, 11, 12]).sum('soilsnow', skipna=False)
       varname: Root_Zone_Soil_Temperature
       varunit: K
+    Soil_Carbon:
+      varname: f_totsomc
+      varunit: g C m-2
     Soil_Temperature_5cm:
       # CoLM2024.1 fixed 15-slot profile: linear interpolation of bracketing soil nodes.
       # Point-depth approximation, not native f_t_soisno_5cm (a layer mean).
@@ -1366,6 +1495,9 @@ CoLM2024:
       prefix_fallback: *id013
       varname: outflw_ocean
       varunit: m3 s-1
+    Subsurface_Runoff:
+      varname: f_rsub
+      varunit: mm s-1
     Surface_Air_Temperature:
       varname: f_tref
       varunit: K
@@ -1387,8 +1519,12 @@ CoLM2024:
       compute: ds['f_xy_solarin'] - ds['f_sr']
       varname: Surface_Net_SW_Radiation
       varunit: W m-2
+    Surface_Snow_Cover_In_Fraction:
+      varname: f_fsno
+      varunit: m2 m-2
     Surface_Soil_Moisture:
-      compute: (ds['f_wliq_soisno'].isel(soilsnow=5) + ds['f_wliq_soisno'].isel(soilsnow=6)) / 0.0626 / 1000.0 if 'f_wliq_soisno' in ds else (ds['f_h2osoi'].isel(soil=0) * 0.0175 + ds['f_h2osoi'].isel(soil=1) * 0.0276 + ds['f_h2osoi'].isel(soil=2) * 0.0455) / 0.0906
+      # Top 2 CoLM soil layers: dz1 (0.0175128 m) + dz2 (0.0275790 m) = 0.0450918 m.
+      compute: (ds['f_wliq_soisno'].isel(soilsnow=5) + ds['f_wliq_soisno'].isel(soilsnow=6)) / 0.04509178717593146 / 1000.0 if 'f_wliq_soisno' in ds else (ds['f_h2osoi'].isel(soil=0) * 0.0175 + ds['f_h2osoi'].isel(soil=1) * 0.0276 + ds['f_h2osoi'].isel(soil=2) * 0.0455) / 0.0906
       varname: Surface_Soil_Moisture
       varunit: m3 m-3
     Surface_Soil_Temperature:
@@ -1434,6 +1570,9 @@ CoLM2024:
     Veg_Cover_In_Fraction:
       varname: f_sigf
       varunit: m2 m-2
+    Water_Storage_In_Aquifer:
+      varname: f_wa
+      varunit: mm
     Water_Table_Depth:
       varname: f_zwt
       varunit: m
@@ -1495,6 +1634,9 @@ ERA5-Land:
   name: ERA5-Land
   tim_res: Month
   variables:
+    Albedo:
+      varname: fal
+      varunit: unitless
     Evapotranspiration:
       # ERA5 vertical fluxes are positive downward, so evaporation is negative.
       compute: -ds['e']
@@ -1505,9 +1647,26 @@ ERA5-Land:
       compute: -ds['slhf']
       varname: Latent_Heat
       varunit: J m-2 day-1
+    Leaf_Area_Index:
+      compute: ds['lai_hv'] + ds['lai_lv']
+      varname: Leaf_Area_Index
+      varunit: m2 m-2
+    Net_Radiation:
+      compute: ds['ssr'] + ds['str']
+      varname: Net_Radiation
+      varunit: J m-2 day-1
     Precipitation:
       varname: tp
       varunit: m day-1
+    Root_Zone_Soil_Moisture:
+      # Weighted average of ERA5-Land layers 1-3 (0-7, 7-28, 28-100 cm -> 1 m root zone).
+      compute: 0.07 * ds['swvl1'] + 0.21 * ds['swvl2'] + 0.72 * ds['swvl3']
+      varname: Root_Zone_Soil_Moisture
+      varunit: m3 m-3
+    Root_Zone_Soil_Temperature:
+      compute: 0.07 * ds['stl1'] + 0.21 * ds['stl2'] + 0.72 * ds['stl3']
+      varname: Root_Zone_Soil_Temperature
+      varunit: K
     Sensible_Heat:
       # Monthly means of daily accumulations, positive downward.
       compute: -ds['sshf']
@@ -1519,24 +1678,426 @@ ERA5-Land:
     Snow_Water_Equivalent:
       varname: sd
       varunit: m of water equivalent
+    Snowfall:
+      varname: sf
+      varunit: m day-1
+    Subsurface_Runoff:
+      varname: ssro
+      varunit: m day-1
     Surface_Air_Temperature:
       varname: t2m
       varunit: K
+    Surface_Downward_LW_Radiation:
+      varname: strd
+      varunit: J m-2 day-1
+    Surface_Downward_SW_Radiation:
+      varname: ssrd
+      varunit: J m-2 day-1
     Surface_Net_LW_Radiation:
       varname: str
       varunit: J m-2 day-1
     Surface_Net_SW_Radiation:
       varname: ssr
       varunit: J m-2 day-1
+    Surface_Pressure:
+      varname: sp
+      varunit: Pa
+    Surface_Runoff:
+      varname: sro
+      varunit: m day-1
     Surface_Soil_Moisture:
       varname: swvl1
       varunit: m3 m-3
     Surface_Soil_Temperature:
       varname: stl1
       varunit: K
+    Surface_Upward_LW_Radiation:
+      compute: ds['strd'] - ds['str']
+      varname: Surface_Upward_LW_Radiation
+      varunit: J m-2 day-1
+    Surface_Upward_SW_Radiation:
+      compute: ds['ssrd'] - ds['ssr']
+      varname: Surface_Upward_SW_Radiation
+      varunit: J m-2 day-1
+    Surface_Wind_Speed:
+      compute: (ds['u10']**2 + ds['v10']**2)**0.5
+      varname: Surface_Wind_Speed
+      varunit: m s-1
+    Surface_Wind_Speed_U10:
+      varname: u10
+      varunit: m s-1
+    Surface_Wind_Speed_V10:
+      varname: v10
+      varunit: m s-1
     Total_Runoff:
       varname: ro
       varunit: m day-1
+ERA5:
+  data_type: grid
+  description: ECMWF ERA5 Single-Level Reanalysis
+  grid_res: 0.25
+  name: ERA5
+  tim_res: Month
+  variables:
+    Albedo:
+      varname: fal
+      varunit: unitless
+    Evapotranspiration:
+      compute: -ds['e']
+      varname: Evapotranspiration
+      varunit: m day-1
+    Latent_Heat:
+      compute: -ds['slhf']
+      varname: Latent_Heat
+      varunit: J m-2 day-1
+    Net_Radiation:
+      compute: ds['ssr'] + ds['str']
+      varname: Net_Radiation
+      varunit: J m-2 day-1
+    Precipitation:
+      varname: tp
+      varunit: m day-1
+    Root_Zone_Soil_Moisture:
+      compute: 0.07 * ds['swvl1'] + 0.21 * ds['swvl2'] + 0.72 * ds['swvl3']
+      varname: Root_Zone_Soil_Moisture
+      varunit: m3 m-3
+    Sea_Level_Pressure:
+      varname: msl
+      varunit: Pa
+    Sensible_Heat:
+      compute: -ds['sshf']
+      varname: Sensible_Heat
+      varunit: J m-2 day-1
+    Snow_Depth:
+      varname: sde
+      varunit: m
+    Snow_Water_Equivalent:
+      varname: sd
+      varunit: m of water equivalent
+    Snowfall:
+      varname: sf
+      varunit: m day-1
+    Subsurface_Runoff:
+      varname: ssro
+      varunit: m day-1
+    Surface_Air_Temperature:
+      varname: t2m
+      varunit: K
+      fallbacks:
+        - varname: 2t
+          varunit: K
+    Surface_Downward_LW_Radiation:
+      varname: strd
+      varunit: J m-2 day-1
+    Surface_Downward_SW_Radiation:
+      varname: ssrd
+      varunit: J m-2 day-1
+    Surface_Net_LW_Radiation:
+      varname: str
+      varunit: J m-2 day-1
+    Surface_Net_SW_Radiation:
+      varname: ssr
+      varunit: J m-2 day-1
+    Surface_Pressure:
+      varname: sp
+      varunit: Pa
+    Surface_Runoff:
+      varname: sro
+      varunit: m day-1
+    Surface_Soil_Moisture:
+      varname: swvl1
+      varunit: m3 m-3
+    Surface_Soil_Temperature:
+      varname: stl1
+      varunit: K
+    Surface_Wind_Speed:
+      compute: "(ds['u10']**2 + ds['v10']**2)**0.5 if 'u10' in ds else (ds['10u']**2 + ds['10v']**2)**0.5"
+      varname: Surface_Wind_Speed
+      varunit: m s-1
+    Surface_Wind_Speed_U10:
+      varname: u10
+      varunit: m s-1
+      fallbacks:
+        - varname: 10u
+          varunit: m s-1
+    Surface_Wind_Speed_V10:
+      varname: v10
+      varunit: m s-1
+      fallbacks:
+        - varname: 10v
+          varunit: m s-1
+    Total_Runoff:
+      varname: ro
+      varunit: m day-1
+IFS:
+  data_type: grid
+  description: ECMWF Integrated Forecasting System (HRES / OpenData / DestinE)
+  grid_res: 0.25
+  name: IFS
+  tim_res: 6Hour
+  time_position: instant
+  variables:
+    Evapotranspiration:
+      compute: -ds['e']
+      varname: Evapotranspiration
+      varunit: m hr-1
+      accumulated: run
+      time_position: end
+    Latent_Heat:
+      compute: -ds['slhf']
+      varname: Latent_Heat
+      varunit: J m-2 hr-1
+      accumulated: run
+      time_position: end
+    Precipitation:
+      varname: tp
+      varunit: m hr-1
+      accumulated: run
+      time_position: end
+    Sea_Level_Pressure:
+      varname: msl
+      varunit: Pa
+    Sensible_Heat:
+      compute: -ds['sshf']
+      varname: Sensible_Heat
+      varunit: J m-2 hr-1
+      accumulated: run
+      time_position: end
+    Snow_Water_Equivalent:
+      varname: sd
+      varunit: m of water equivalent
+    Snowfall:
+      varname: sf
+      varunit: m hr-1
+      accumulated: run
+      time_position: end
+    Surface_Air_Temperature:
+      varname: t2m
+      varunit: K
+      fallbacks:
+        - varname: 2t
+          varunit: K
+    Surface_Downward_LW_Radiation:
+      varname: strd
+      varunit: J m-2 hr-1
+      accumulated: run
+      time_position: end
+    Surface_Downward_SW_Radiation:
+      varname: ssrd
+      varunit: J m-2 hr-1
+      accumulated: run
+      time_position: end
+    Surface_Net_LW_Radiation:
+      varname: str
+      varunit: J m-2 hr-1
+      accumulated: run
+      time_position: end
+    Surface_Net_SW_Radiation:
+      varname: ssr
+      varunit: J m-2 hr-1
+      accumulated: run
+      time_position: end
+    Surface_Pressure:
+      varname: sp
+      varunit: Pa
+    Surface_Soil_Moisture:
+      varname: swvl1
+      varunit: m3 m-3
+      fallbacks:
+        - varname: vsw
+          varunit: m3 m-3
+    Surface_Soil_Temperature:
+      varname: stl1
+      varunit: K
+      fallbacks:
+        - varname: sot
+          varunit: K
+    Surface_Wind_Speed:
+      compute: "(ds['u10']**2 + ds['v10']**2)**0.5 if 'u10' in ds else (ds['10u']**2 + ds['10v']**2)**0.5"
+      varname: Surface_Wind_Speed
+      varunit: m s-1
+    Surface_Wind_Speed_U10:
+      varname: u10
+      varunit: m s-1
+      fallbacks:
+        - varname: 10u
+          varunit: m s-1
+    Surface_Wind_Speed_V10:
+      varname: v10
+      varunit: m s-1
+      fallbacks:
+        - varname: 10v
+          varunit: m s-1
+    Total_Runoff:
+      varname: ro
+      varunit: m hr-1
+      accumulated: run
+      time_position: end
+AIFS:
+  data_type: grid
+  description: ECMWF Artificial Intelligence Forecasting System (OpenData Single / ENS)
+  grid_res: 0.25
+  name: AIFS
+  tim_res: 6Hour
+  time_position: instant
+  variables:
+    Precipitation:
+      # ECMWF AIFS OpenData encodes tp/sf/rowe in kg m-2 (mm), unlike IFS which uses m.
+      varname: tp
+      varunit: mm hr-1
+      accumulated: run
+      time_position: end
+    Sea_Level_Pressure:
+      varname: msl
+      varunit: Pa
+    Snowfall:
+      varname: sf
+      varunit: mm hr-1
+      accumulated: run
+      time_position: end
+    Surface_Air_Temperature:
+      varname: t2m
+      varunit: K
+      fallbacks:
+        - varname: 2t
+          varunit: K
+    Surface_Downward_LW_Radiation:
+      varname: strd
+      varunit: J m-2 hr-1
+      accumulated: run
+      time_position: end
+    Surface_Downward_SW_Radiation:
+      varname: ssrd
+      varunit: J m-2 hr-1
+      accumulated: run
+      time_position: end
+    Surface_Pressure:
+      varname: sp
+      varunit: Pa
+    Surface_Snow_Cover_In_Fraction:
+      varname: fscov
+      varunit: unitless
+    Surface_Soil_Moisture:
+      varname: swvl1
+      varunit: m3 m-3
+      fallbacks:
+        - varname: vsw
+          varunit: m3 m-3
+    Surface_Soil_Temperature:
+      varname: stl1
+      varunit: K
+      fallbacks:
+        - varname: sot
+          varunit: K
+    Surface_Wind_Speed:
+      compute: "(ds['u10']**2 + ds['v10']**2)**0.5 if 'u10' in ds else (ds['10u']**2 + ds['10v']**2)**0.5"
+      varname: Surface_Wind_Speed
+      varunit: m s-1
+    Surface_Wind_Speed_U10:
+      varname: u10
+      varunit: m s-1
+      fallbacks:
+        - varname: 10u
+          varunit: m s-1
+    Surface_Wind_Speed_V10:
+      varname: v10
+      varunit: m s-1
+      fallbacks:
+        - varname: 10v
+          varunit: m s-1
+    Total_Runoff:
+      varname: rowe
+      varunit: mm hr-1
+      accumulated: run
+      time_position: end
+      fallbacks:
+        - varname: ro
+          varunit: m hr-1
+GloFAS:
+  data_type: grid
+  description: Copernicus Global Flood Awareness System (ECMWF/CEMS)
+  grid_res: 0.05
+  name: GloFAS
+  tim_res: Day
+  variables:
+    Streamflow:
+      varname: dis24
+      varunit: m3 s-1
+EC-Earth3:
+  data_type: grid
+  description: EC-Earth3 Earth System Model (CMIP6 standard naming)
+  name: EC-Earth3
+  tim_res: Month
+  variables:
+    Evapotranspiration:
+      varname: evspsbl
+      varunit: kg m-2 s-1
+    Latent_Heat:
+      varname: hfls
+      varunit: W m-2
+    Leaf_Area_Index:
+      varname: lai
+      varunit: m2 m-2
+    Precipitation:
+      varname: pr
+      varunit: kg m-2 s-1
+    Root_Zone_Soil_Moisture:
+      varname: mrso
+      varunit: kg m-2
+    Sea_Level_Pressure:
+      varname: psl
+      varunit: Pa
+    Sensible_Heat:
+      varname: hfss
+      varunit: W m-2
+    Snow_Depth:
+      varname: snd
+      varunit: m
+    Snow_Water_Equivalent:
+      varname: snw
+      varunit: kg m-2
+    Surface_Air_Temperature:
+      varname: tas
+      varunit: K
+    Surface_Downward_LW_Radiation:
+      varname: rlds
+      varunit: W m-2
+    Surface_Downward_SW_Radiation:
+      varname: rsds
+      varunit: W m-2
+    Surface_Pressure:
+      varname: ps
+      varunit: Pa
+    Surface_Relative_Humidity:
+      varname: hurs
+      varunit: percentage
+    Surface_Runoff:
+      varname: mrros
+      varunit: kg m-2 s-1
+    Surface_Soil_Moisture:
+      varname: mrsos
+      varunit: kg m-2
+    Surface_Specific_Humidity:
+      varname: huss
+      varunit: kg kg-1
+    Surface_Upward_LW_Radiation:
+      varname: rlus
+      varunit: W m-2
+    Surface_Upward_SW_Radiation:
+      varname: rsus
+      varunit: W m-2
+    Surface_Wind_Speed:
+      varname: sfcWind
+      varunit: m s-1
+    Surface_Wind_Speed_U10:
+      varname: uas
+      varunit: m s-1
+    Surface_Wind_Speed_V10:
+      varname: vas
+      varunit: m s-1
+    Total_Runoff:
+      varname: mrro
+      varunit: kg m-2 s-1
 FLUXCOM:
   data_type: grid
   description: FLUXCOM Carbon and Energy Fluxes
@@ -1561,7 +2122,7 @@ FLUXCOM:
       varunit: MJ m-2 day-1
 GLDAS:
   data_type: grid
-  description: GLDAS-2.2 Noah Model
+  description: GLDAS Noah Model
   grid_res: 0.25
   name: GLDAS
   tim_res: 3Hour
@@ -1658,6 +2219,34 @@ GLDAS:
     Snowfall:
       varname: Snowf_tavg
       varunit: kg m-2 s-1
+ICON:
+  name: ICON
+  description: ICON cell-centred NetCDF with static latitude and longitude on the cell dimension
+  data_type: grid
+  tim_res: Hour
+  time_position: instant
+  variables:
+    Surface_Air_Temperature:
+      varname: T_2M
+      varunit: K
+    Surface_Relative_Humidity:
+      varname: RELHUM_2M
+      varunit: percentage
+    Surface_Pressure:
+      varname: PS
+      varunit: Pa
+    Surface_Wind_Speed:
+      compute: (ds['U_10M']**2 + ds['V_10M']**2)**0.5
+      varname: Surface_Wind_Speed
+      varunit: m s-1
+    Snow_Depth:
+      varname: H_SNOW
+      varunit: m
+    Precipitation:
+      varname: TOT_PREC
+      varunit: mm hr-1
+      accumulated: run
+      time_position: end
 JRA3Q:
   data_type: grid
   description: JRA-3Q Reanalysis Forcing
@@ -2357,6 +2946,73 @@ MATSIRO:
     Surface_Air_Temperature:
       varname: ''
       varunit: ''
+MPAS:
+  name: MPAS
+  description: Normalized MPAS fields on a regular grid. Native snapshots require the mpas configuration block.
+  data_type: grid
+  tim_res: Month
+  variables: &mpas_monthly_fields
+    Surface_Air_Temperature:
+      varname: Surface_Air_Temperature
+      varunit: "K"
+    Surface_Specific_Humidity:
+      varname: Surface_Specific_Humidity
+      varunit: "kg kg-1"
+    Sensible_Heat:
+      varname: Sensible_Heat
+      varunit: "W m-2"
+    Latent_Heat:
+      varname: Latent_Heat
+      varunit: "W m-2"
+    Surface_Albedo:
+      varname: Surface_Albedo
+      varunit: "1"
+    Snow_Water_Equivalent:
+      varname: Snow_Water_Equivalent
+      varunit: "mm"
+    Snow_Depth:
+      varname: Snow_Depth
+      varunit: "m"
+    Surface_Wind_Speed:
+      varname: Surface_Wind_Speed
+      varunit: "m s-1"
+    Model_Level_Eastward_Wind:
+      varname: Model_Level_Eastward_Wind
+      varunit: "m s-1"
+    Model_Level_Northward_Wind:
+      varname: Model_Level_Northward_Wind
+      varunit: "m s-1"
+    Model_Level_Wind_Speed:
+      varname: Model_Level_Wind_Speed
+      varunit: "m s-1"
+    Sea_Level_Pressure:
+      varname: Sea_Level_Pressure
+      varunit: "Pa"
+    Surface_Pressure:
+      varname: Surface_Pressure
+      varunit: "Pa"
+    Surface_Net_SW_Radiation:
+      varname: Surface_Net_SW_Radiation
+      varunit: "W m-2"
+    Surface_Downward_LW_Radiation:
+      varname: Surface_Downward_LW_Radiation
+      varunit: "W m-2"
+    Precipitation:
+      varname: Precipitation
+      varunit: "mm day-1"
+    Total_Runoff:
+      varname: Total_Runoff
+      varunit: "mm day-1"
+MPAS_CoLM:
+  name: MPAS_CoLM
+  description: Normalized MPAS fields and CoLM discharge on regular grids. Native snapshots require the mpas configuration block.
+  data_type: grid
+  tim_res: Month
+  variables:
+    <<: *mpas_monthly_fields
+    Streamflow:
+      varname: f_discharge
+      varunit: m3 s-1
 NoahMP5:
   data_type: grid
   description: Noah-MP Land Surface Model v5
@@ -2588,10 +3244,10 @@ SMAP_L4:
     Surface_Soil_Moisture:
       varname: sm_surface
       varunit: m3 m-3
-TE:
+Todays_Earth_Global:
   data_type: grid
-  description: Terrestrial Ecosystem Model
-  name: TE
+  description: JAXA Today's Earth - Global (MATSIRO and CaMa-Flood)
+  name: Todays_Earth_Global
   tim_res: Month
   variables:
     Albedo:
@@ -2830,6 +3486,7 @@ VIC5:
   description: Variable Infiltration Capacity Model v5
   name: VIC5
   tim_res: Day
+  time_position: start
   # VIC sums fluxes over each output step, so with daily output mm per step is mm day-1.
   variables:
     Albedo:
@@ -3039,11 +3696,124 @@ VIC5:
     Surface_Specific_Humidity:
       varname: ''
       varunit: ''
+CWRF:
+  data_type: grid
+  description: Climate extension of the Weather Research and Forecasting Model
+  name: CWRF
+  tim_res: Day
+  time_position: instant
+  variables:
+    Baseflow:
+      varname: XRBAS
+      varunit: mm h2o/s
+    Ground_Heat:
+      varname: AGFX
+      varunit: W m-2
+      time_position: end
+    Latent_Heat:
+      varname: LH
+      varunit: W m-2
+    Net_Radiation:
+      compute: ds['SWDNS'] - ds['SWUPS'] + ds['LWDNS'] - ds['LWUPS']
+      varname: Net_Radiation
+      varunit: W m-2
+    Precipitation:
+      # PRAVG is already a rate over the preceding diagnostic interval.
+      varname: PRAVG
+      varunit: mm s-1
+      time_position: end
+    Sensible_Heat:
+      varname: HFX
+      varunit: W m-2
+    Snow_Depth:
+      varname: SNOWH
+      varunit: m
+    Surface_Air_Temperature:
+      varname: T2M
+      varunit: K
+    Surface_Albedo:
+      varname: ALBEDO
+      varunit: '1'
+    Surface_Downward_LW_Radiation:
+      varname: LWDNS
+      varunit: W m-2
+    Surface_Downward_SW_Radiation:
+      varname: SWDNS
+      varunit: W m-2
+    Surface_Net_LW_Radiation:
+      compute: ds['LWDNS'] - ds['LWUPS']
+      varname: Surface_Net_LW_Radiation
+      varunit: W m-2
+    Surface_Net_SW_Radiation:
+      compute: ds['SWDNS'] - ds['SWUPS']
+      varname: Surface_Net_SW_Radiation
+      varunit: W m-2
+    Surface_Pressure:
+      varname: PSFC
+      varunit: Pa
+    Surface_Specific_Humidity:
+      varname: Q2M
+      varunit: kg kg-1
+    Surface_Upward_LW_Radiation:
+      varname: LWUPS
+      varunit: W m-2
+    Surface_Upward_SW_Radiation:
+      varname: SWUPS
+      varunit: W m-2
+    Surface_Wind_Speed:
+      varname: WSAVG
+      varunit: m s-1
+      time_position: end
+    Diurnal_Max_Temperature:
+      varname: T2MAX
+      varunit: K
+    Diurnal_Min_Temperature:
+      varname: T2MIN
+      varunit: K
+    Evapotranspiration:
+      varname: QFX
+      varunit: kg m-2 s-1
+      fallbacks:
+        - varname: LH
+          varunit: W m-2
+          convert: "value / 2.501e6"
+    Snow_Water_Equivalent:
+      varname: SNOW
+      varunit: kg m-2
+    Surface_Runoff:
+      varname: XRSUR
+      varunit: mm s-1
+    Surface_Wind_Speed_U10:
+      varname: U10
+      varunit: m s-1
+    Surface_Wind_Speed_V10:
+      varname: V10
+      varunit: m s-1
+    Total_Runoff:
+      compute: "ds['XRSUR'] + ds['XRBAS']"
+      varname: Total_Runoff
+      varunit: mm s-1
+    Water_Table_Depth:
+      varname: XZWT
+      varunit: m
+WRF-Hydro:
+  data_type: grid
+  description: WRF-Hydro channel routing output on native reach IDs
+  name: WRF-Hydro
+  tim_res: Hour
+  time_position: instant
+  variables:
+    Streamflow:
+      varname: streamflow
+      varunit: m3 s-1
+      suffix: .CHRTOUT_DOMAIN1
+      data_groupby: Day
 WRF:
   data_type: grid
   description: Weather Research and Forecasting Model
   name: WRF
   tim_res: Hour
+  time_position: instant
   variables:
     Diurnal_Max_Temperature:
       varname: T2
@@ -3074,6 +3844,7 @@ WRF:
       varname: Precipitation
       varunit: mm hr-1
       accumulated: run
+      time_position: end
     Sensible_Heat:
       varname: HFX
       varunit: W m-2
@@ -3107,7 +3878,8 @@ WRF:
       varname: Surface_Soil_Temperature
       varunit: K
     Surface_Specific_Humidity:
-      varname: Q2
+      compute: ds['Q2'] / (1 + ds['Q2'])
+      varname: Surface_Specific_Humidity
       varunit: kg kg-1
     Surface_Upward_LW_Radiation:
       varname: LWUPB
@@ -3115,9 +3887,9 @@ WRF:
     Surface_Upward_SW_Radiation:
       varname: SWUPB
       varunit: W m-2
-    Wind_Speed_10m:
+    Surface_Wind_Speed:
       compute: (ds['U10']**2 + ds['V10']**2)**0.5
-      varname: Wind_Speed_10m
+      varname: Surface_Wind_Speed
       varunit: m s-1
 CaMaFlood:
   data_type: grid
@@ -3152,227 +3924,6 @@ CaMaFlood:
     River_Water_Level:
       varname: sfcelv
       varunit: m
-CoLM:
-  data_type: grid
-  description: Common Land Model legacy model profile
-  name: CoLM
-  tim_res: Month
-  variables:
-    Sensible_Heat:
-      varname: f_fsena
-      varunit: w m-2
-    Leaf_Sensible_Heat:
-      varname: f_fsenl
-      varunit: w m-2
-    Ground_Sensible_Heat:
-      varname: f_fseng
-      varunit: w m-2
-    Latent_Heat:
-      varname: f_lfevpa
-      varunit: w m-2
-    Net_Radiation:
-      varname: f_rnet
-      varunit: w m-2
-    Ground_Heat:
-      varname: f_fgrnd
-      varunit: w m-2
-    Surface_Upward_SW_Radiation:
-      varname: f_sr
-      varunit: w m-2
-    Surface_Upward_LW_Radiation:
-      varname: f_olrg
-      varunit: w m-2
-    Surface_Net_SW_Radiation:
-      varname: ''
-      varunit: w m-2
-    Surface_Net_LW_Radiation:
-      varname: ''
-      varunit: w m-2
-    Surface_Albedo:
-      varname: ''
-      varunit: unitless
-    Gross_Primary_Productivity:
-      varname: f_gpp
-      varunit: g m-2 s-1
-    Canopy_Assimilation_Rate:
-      varname: f_assim
-      varunit: mol m-2 s-1
-    Ecosystem_Respiration:
-      varname: f_respc
-      varunit: mol m-2 s-1
-    Veg_Cover_In_Fraction:
-      varname: f_sigf
-      varunit: m2 m-2
-    Leaf_Greenness:
-      varname: f_green
-      varunit: m2 m-2
-    Leaf_Area_Index:
-      varname: f_lai
-      varunit: unitless
-    Soil_Carbon:
-      varname: f_totsom
-      varunit: g C m-2
-    Evapotranspiration:
-      varname: f_fevpa
-      varunit: mm s-1
-    Canopy_Evaporation_Canopy_Transpiration:
-      varname: f_fevpl
-      varunit: mm s-1
-    Canopy_Evaporation:
-      varname: ''
-      varunit: mm s-1
-    Ground_Evaporation:
-      varname: f_fevpg
-      varunit: mm s-1
-    Canopy_Transpiration:
-      varname: f_etr
-      varunit: mm s-1
-    Total_Runoff:
-      varname: f_rnof
-      varunit: mm s-1
-    Surface_Runoff:
-      varname: f_rsur
-      varunit: mm s-1
-    Saturation_Excess_Surface_Runoff:
-      varname: f_rsur_se
-      varunit: mm s-1
-    Infiltration Excess Surface Runoff:
-      varname: f_rsur_ie
-      varunit: mm s-1
-    Subsurface_Runoff:
-      varname: f_rsur
-      varunit: mm s-1
-    Groundwater_Recharge_Rate:
-      varname: f_qcharge
-      varunit: mm s-1
-    Snow_Water_Equivalent:
-      varname: f_scv
-      varunit: mm
-    Snow_Depth:
-      varname: f_snowdp
-      varunit: m
-    Surface_Snow_Cover_In_Fraction:
-      varname: f_fsno
-      varunit: m2 m-2
-    Water_Table_Depth:
-      varname: f_zwt
-      varunit: m
-    Depth_Of_Surface_Water:
-      varname: f_wdsrf
-      varunit: mm
-    Water_Storage_In_Aquifer:
-      varname: f_wa
-      varunit: mm
-    Surface_Soil_Moisture:
-      varname: f_wliq_soisno
-      varunit: m3 m-3
-    Root_Zone_Soil_Moisture:
-      varname: f_wliq_soisno
-      varunit: m3 m-3
-    Surface_Soil_Temperature:
-      varname: f_t_grnd
-      varunit: K
-    Terrestrial_Water_Storage_Change:
-      varname: ''
-      varunit: mm
-    Streamflow:
-      varname: f_discharge
-      varunit: m3 s-1
-    Inundation_Fraction:
-      varname: fldfrc
-      varunit: m2 m-2
-    Inundation_Area:
-      varname: fldare
-      varunit: m2
-    River_Water_Level:
-      varname: ??
-      varunit: m2
-    Lake_temperature:
-      varname: ''
-      varunit: m2
-    Lake_Ice_Fraction_Cover:
-      varname: f_lake_icefrac
-      varunit: m2 m-2
-    Lake_Water_Level:
-      varname: ''
-      varunit: m
-    Lake_Water_Area:
-      varname: ''
-      varunit: m2
-    Lake_Water_Volume:
-      varname: ''
-      varunit: m2
-    Lake_Surface_Water_Temperature:
-      varname: f_t_lake
-      varunit: K
-    Urban_Anthropogenic_Heat_Flux:
-      varname: ''
-      varunit: w m-2
-    Urban_Daytime_Surface_Temperature:
-      varname: f_t_grndday
-      varunit: K
-    Urban_Nittime_Surface_Temperature:
-      varname: f_t_grndnit
-      varunit: K
-    Urban_Air_Temperature_Max:
-      varname: f_tmax
-      varunit: K
-    Urban_Air_Temperature_Min:
-      varname: f_tmin
-      varunit: K
-    Urban_Latent_Heat_Flux:
-      varname: f_lfevpa
-      varunit: w m-2
-    Crop_Phase:
-      varname: f_cphase
-      varunit: unitless
-    Grain_To_Crop_Seed_Carbon:
-      varname: f_grainc_to_seed
-      varunit: gC m-2 s-1
-    Crop_Yield_Rice:
-      varname: ''
-      varunit: ''
-    Crop_Yield_Corn:
-      varname: ''
-      varunit: t ha-1
-    Crop_Yield_Rice_Major:
-      varname: f_grainc_to_cropprodc
-      varunit: g m-2 s-1
-    Total_Irrigation_Amount:
-      # f_sum_irrig accumulates from 1 Jan (MOD_Irrigation.F90); accumulated: year turns it into monthly amounts.
-      varname: f_sum_irrig
-      varunit: mm month-1
-      accumulated: year
-    Dam_Inflow:
-      varname: daminf
-      varunit: m3 s-1
-    Dam_Outflow:
-      varname: damouf
-      varunit: m3 s-1
-    Dam_Water_Elevation:
-      varname: sfcelv
-      varunit: m
-    Dam_Water_Storage:
-      varname: damsto
-      varunit: m3
-    Surface_Downward_SW_Radiation:
-      varname: f_xy_solarin
-      varunit: w m-2
-    Surface_Downward_LW_Radiation:
-      varname: f_xy_frl
-      varunit: w m-2
-    Surface_Specific_Humidity:
-      varname: f_qref
-      varunit: unitless
-    Precipitation:
-      varname: ''
-      varunit: mm s-1
-    Surface_Air_Temperature:
-      varname: f_tref
-      varunit: K
-    Surface_Wind_Speed:
-      varname: ''
-      varunit: m s-1 wind
 GLDAS2:
   data_type: grid
   description: GLDAS2 legacy model profile

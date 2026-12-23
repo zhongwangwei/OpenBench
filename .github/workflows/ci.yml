@@ -84,6 +84,34 @@ jobs:
           path: coverage.xml
           if-no-files-found: warn
 
+  pandas-compat:
+    runs-on: ubuntu-latest
+    env:
+      QT_QPA_PLATFORM: offscreen
+      HDF5_USE_FILE_LOCKING: "FALSE"
+    strategy:
+      fail-fast: false
+      matrix:
+        pandas-spec: ["pandas>=2.2,<3", "pandas>=3"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -e ".[dev]" "${{ matrix.pandas-spec }}"
+      - name: Sequential single-process compatibility regression tests
+        run: |
+          python -m pytest -q --tb=short -p no:cacheprovider \
+            tests/test_station_id_preservation.py \
+            tests/test_ecmwf_support.py \
+            tests/test_rolling_forecast.py \
+            tests/test_forecast_metrics.py \
+            tests/test_forecast_advanced.py \
+            tests/test_cam6_cresm_support.py \
+            tests/test_cwrf_read.py \
+            tests/test_cwrf_scan.py \
+            tests/test_interval_aggregation.py
+
   wheel-zip-smoke:
     runs-on: ubuntu-latest
     steps:
@@ -107,13 +135,15 @@ jobs:
           WHEEL=$(echo dist/*.whl)
           PYTHONPATH="$WHEEL" python -m openbench --help
           PYTHONPATH="$WHEEL" python -m openbench model list | tee /tmp/openbench-model-list.txt
-          grep -q "CoLM2024" /tmp/openbench-model-list.txt
+          grep -Eq '^CoLM[[:space:]]' /tmp/openbench-model-list.txt
+          PYTHONPATH="$WHEEL" python -m openbench model show CoLM2024 --format json |
+            python -c 'import json, sys; assert json.load(sys.stdin)["name"] == "CoLM"'
           PYTHONPATH="$WHEEL" python - <<'PY'
           import tempfile
 
           from openbench.cli.init_cmd import ensure_user_registry_overlays
           from openbench.config.adapter import build_fig_nml
-          from openbench.data.registry.scanner import _has_custom_station_filter, get_reference_profile
+          from openbench.data.registry.scanner import get_reference_profile
           from openbench.gui.app import _prepare_stylesheet
           from openbench.visualization import cmaps
 
@@ -122,10 +152,10 @@ jobs:
           assert get_reference_profile("GLEAM_v4.3b")
           assert get_reference_profile("GLEAM_v4.2a")  # Explicit older-version compatibility
           assert cmaps.N3gauss.name == "N3gauss"
-          assert _has_custom_station_filter("GEBA")
           with tempfile.TemporaryDirectory() as tmpdir:
               overlay = ensure_user_registry_overlays(tmpdir)
-              assert (overlay / "custom" / "GEBA_filter.py").is_file()
+              assert (overlay / "custom").is_dir()
+              assert not list((overlay / "custom").glob("*_filter.py"))
           stylesheet, stack = _prepare_stylesheet()
           try:
               assert "CHECKMARK_PATH" not in stylesheet

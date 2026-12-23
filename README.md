@@ -72,10 +72,10 @@ file changes. OpenBench turns that into one declarative config:
 
 - **Unified configuration** — a single `openbench.yaml` replaces the 4–6 file
   setup of earlier versions, with `_defaults` merging and `!include` splitting.
-- **Reference data registry** — **191** built-in reference datasets
-  (115 gridded and 76 station datasets). You can list, inspect, scan, and register data sources.
-- **Model profiles** — **27** built-in profiles (CoLM2024, CLM5, ECLand, LM4, NoahMP5,
-  JULES7, VIC5, ERA5-Land, GLDAS2, MATSIRO, CaMaFlood, WRF, …) supplying
+- **Reference data registry** — **274** built-in reference datasets
+  (115 gridded and 159 station datasets). You can list, inspect, scan, and register data sources.
+- **Model profiles** — **37** built-in profiles (CoLM, CLM5, CAM6, ECLand, LM4, NoahMP5,
+  JULES7, VIC5, ERA5, ERA5-Land, IFS, AIFS, GloFAS, EC-Earth3, GLDAS2, MATSIRO, CaMa-Flood, ICON, WRF, WRF-Hydro, CWRF, …) supplying
   variable name mappings and unit conversions automatically.
 - **Rich science suite** — 25+ point-wise metrics, 8 normalized skill scores, and
   17 statistical analysis modules.
@@ -225,8 +225,10 @@ is evaluated separately against each simulation. Enter keeps the default.
 
 Save YAML configurations and station lists as UTF-8. On Windows, paths can
 contain Chinese characters and spaces. For example, use
-**'D:/科研数据/模拟 输出'** in YAML. The wizard also accepts paths copied
-with double quotes from File Explorer. When a Windows NetCDF library needs
+**'D:/科研数据/模拟 输出'** in YAML. At path prompts, you can paste a path
+with its surrounding single or double quotes. For several simulation
+directories, quote each directory separately and use commas between them.
+When a Windows NetCDF library needs
 an ASCII path, OpenBench uses a short name or a temporary hard link. If
 neither is available, it copies the input to temporary storage and logs
 a warning. Keep enough free space in TEMP for these files.
@@ -237,10 +239,34 @@ to overwrite a settings file it cannot read.
 For **Reference**, choose the directory that contains `Grid` and/or `Station`.
 For example, if the data are under `/data/Reference/Grid/LowRes`, choose
 `/data/Reference`. The folder counts describe the directory layout. They
-do not certify dataset completeness. The wizard checks filenames for the
-selected years without opening reference NetCDF files. Large or nested
-directories and computed variables may show **Unknown** until checked.
+do not certify dataset completeness. The wizard checks grid filenames for the
+selected years. For standard merged station files it reads field names and
+the first and last time coordinates, including available interval bounds.
+It does not scan observations. Large or nested directories and computed
+variables may show **Unknown** until checked.
 Use `--refresh-ref` only to explicitly rescan metadata and update the registry.
+
+In the wizard and GUI, station products take their names from the NetCDF files.
+For example, OpenBench_LakeArea_Monthly_full.nc appears as OpenBench_LakeArea_Monthly.
+Products with the same filename include the source in the selection name.
+Select the OpenBench products for FLUXNET-CH4 ANN, Yuan2011 LAI and GEBA radiation.
+Merged OpenBench_*_full.nc station references can be registered without a CSV.
+Registration checks station IDs for duplicates before saving. Numeric IDs such
+as 001 and 1 match the same station. A mixed scan skips ambiguous products
+and retains any previous registration for them.
+At run time, OpenBench reads the station IDs and coordinates, skips stations
+without valid observations for the selected field, and caches each station's
+first and last valid years. Changes to the source file invalidate the cache.
+Before scoring, each station pair reports how many sites have both prepared
+inputs and the span of their selected years. The two series can still have
+gaps or lack overlapping valid observations.
+Use --fulllist to select stations explicitly or supply a list for separate station files.
+Choose the 8-day or monthly LAI product explicitly. The GEBA products cover
+radiation only. ResOpsUS provides daily inflow, outflow and storage.
+Projects using the former built-in filters for CH4_FluxnetANN, GEBA,
+LAI_Yuan2011, ResOpsUS or HydroWeb need a registered source or a user
+extension. OpenBench does not substitute a different variable or source.
+See the [station reference guide](docs/manual/station-references.md).
 
 For **Simulation**, enter a parent of several cases, a single case or its
 `history` directory. Separate paths with commas or leave the prompt empty
@@ -251,6 +277,16 @@ It reads at most three time coordinates per sampled grid file to infer
 the time interval, without loading model fields. An absent variable in a partial
 sample is **Unknown**. If the sample cannot confirm the file layouts of
 the selected variables, run openbench sim scan DIR --deep for a detailed inspection.
+
+Discovery ignores AppleDouble sidecars (._ files), .DS_Store, .AppleDouble
+and __MACOSX. **Today's Earth - Global** can supply 0.5° MATSIRO land
+fields and 0.25° CaMa-Flood routing fields in the same case directory.
+The scanner also accepts a directory containing only the routing output.
+For station comparisons, check the outlet mapping against the actual grid
+centers. A 0.25° grid starting at 0° longitude is half a cell away from
+the CaMA 15′ centers. Verify the native coordinates before assigning outlets.
+The scan report separates sampled or estimated counts from measured counts
+and lists gaps in dated files, damaged files and redundant merged files.
 
 After you select station cases, **openbench init** prepares their station
 CSVs and fills in **fulllist** in the YAML. The station workflow takes
@@ -285,6 +321,9 @@ By default, `openbench check openbench.yaml` checks file names for every
 required evaluation year and samples NetCDF headers for variable names,
 units and compute inputs. It uses dates in simulation filenames when
 possible. A successful quick check can miss a problem in an unsampled file.
+For station lists the quick check samples up to three file headers. A deep
+check inspects all listed files. A missing month in a dated series produces
+a warning by default and an error under strict time alignment.
 The report flags missing years and issues found in the sample. It does
 not list every year skipped by header sampling.
 
@@ -312,9 +351,12 @@ to a specific variable, add `--variable Net_Radiation`.
 
 The GUI shows availability for each reference and resolution, including
 sources missing from the last scan. Yearly filename checks apply to grid
-files. For stations, **Local** confirms a consolidated file exists without
-checking its time coverage. Station directories and computed variables
-can show **Unknown** until their inputs are checked.
+files. For standard combined station files, local previews check the selected
+field and the outer dates. Interior gaps can still occur. Station directories
+and computed variables can show **Unknown** until their inputs are checked.
+During a run, OpenBench first reports stations with both inputs. After
+scoring, it reports stations with finite pairs, the total paired time slots
+across aligned station series, and the first and last paired years.
 For selected simulation cases without a station list, confirming **Prepare
 station data** lets the GUI read and merge station files and write the
 prepared files and station CSV under the output directory.
@@ -385,7 +427,7 @@ reference:
 
 simulation:
   CoLM2024_test:
-    model: CoLM2024            # matches a built-in profile → auto var mapping
+    model: CoLM            # matches a built-in profile → auto var mapping
     root_dir: /data/simulations/colm2024
 ```
 
@@ -413,7 +455,7 @@ reference:
 
 simulation:
   CoLM2024:
-    model: CoLM2024
+    model: CoLM
     root_dir: /data/CoLM2024
     variables:
       Gross_Primary_Productivity:
@@ -507,13 +549,614 @@ Run `openbench <command> --help` for full options on any command.
 | `openbench gui` | Launch the GUI wizard (requires `[gui]` extra) |
 | `openbench version` / `--version` | Print version |
 
+#### Guided setup
+
+Run **openbench** to choose one task from the main menu. Each entry shows
+its command-line shortcut. Enter **0** to leave a submenu or exit at the top
+level. Type **back** to revisit a wizard step. A command completes and returns
+to the shell. Use **openbench --help** to print the command list directly.
+
+You can also start a wizard with any of the following commands. Existing
+commands with explicit arguments still work in scripts.
+For batch jobs, pass the project path to **openbench check** and
+**openbench run**. Pass a directory and **--auto** to **openbench ref scan**
+or **openbench sim scan** to write results without a confirmation prompt.
+Use **--dry-run** to preview a scan without writing.
+
+Quick previews in **init**, **ref scan**, **sim scan** and **check** can
+reuse file headers from **~/.openbench/cache/headers** across commands.
+OpenBench checks the file identity, size and timestamps before reuse.
+Changing a source file invalidates its preview. Deep checks read the source
+directly. Use **openbench cache status** to see disk usage or select
+**headers** in **openbench cache clear** to remove the previews.
+
+| Command | What to provide |
+|---|---|
+| openbench init | Project, evaluation variables, references and simulations |
+| openbench check | Project YAML, variable names or numbers, and quick, deep or comparison-only validation |
+| openbench run | Project YAML, variables, run mode and CPU cores. Review before starting. These selections apply only to this invocation |
+| openbench ref scan | A Reference root containing Grid or Station |
+| openbench ref register | One new source name and its NetCDF directory. For a standard merged station file, leave the CSV blank to use the file's station metadata or provide a subset CSV |
+| openbench ref register-profile | A sample directory and shared mappings for several resolutions |
+| openbench ref generate-station-list | Station NetCDF directory and a new CSV path for a legacy workflow |
+| openbench model register | A new model name and an optional simulation directory. Choose one sample case, verify the native resolution and timestamp position, then map raw fields to OpenBench variables. Enter ? at the variable prompt to see standard names |
+| openbench sim scan | Simulation directories, cases and any unresolved model or routing choices |
+| openbench model import / export | Source or destination YAML. Review profile conflicts and backups before writing |
+| openbench migrate | Legacy configuration and destination YAML |
+| openbench cache clear | Cache family, directory, file count and disk usage to review |
+| openbench registry reset | A local override to review and restore to bundled settings |
+
+Check and run list YAML candidates in the current directory by filename.
+You can enter another path. Only the selected file is parsed. A check or dry
+run may consult Zenodo for configured references. A normal run can download
+missing files when enabled.
+
+The model wizard reads sampled headers only. A saved profile contains mappings
+and model defaults, so the same profile can be used with different simulation
+directories. To edit an existing model, specify its name. For unattended
+scans, supply the data directory with **--auto** or **--dry-run**.
+
 The interactive **openbench sim scan DIR** starts with the same quick preview
-as **init**, sampling up to three NetCDF headers per case. The preview may
-miss variables. After confirmation, OpenBench checks all streams and asks
-again if the case summary changes. Possible climatologies are checked before
+as **init**, sampling up to three NetCDF headers per case (per stream for
+native MPAS). The preview may
+miss variables. After confirmation, OpenBench checks stream layouts and
+asks again if the case summary changes. For TE annual files named by variable
+and grid, export samples the primary stream and registered bindings.
+Use **--deep** for a full inventory of streams. Possible climatologies are checked before
 asking how to interpret them. **--auto** goes straight to the write checks.
 Use **--dry-run** for the preview alone or **--dry-run --deep** for detailed
 discovery. Both skip station list creation and merging.
+
+#### Time labels in model and reference profiles
+
+Set **Time Position** once when registering the model in the GUI or with
+**openbench model register**. Projects inherit that choice. For example,
+for a model that stamps most averages at the end of the interval and
+reports instantaneous air temperature, use these registration options.
+
+~~~bash
+openbench model register MyModel --data-type grid --grid-res 0.25 \
+  --tim-res Day --time-position end \
+  -v "Latent_Heat name=LE unit=W/m2" \
+  -v "Surface_Air_Temperature name=T2 unit=K time_position=instant"
+~~~
+
+| time_position | Interpretation |
+| --- | --- |
+| auto | Honor variable metadata such as time: point, then use interval bounds, CoLM history windows or agreement between file dates and the time axis. An incomplete series alone does not justify shifting every sample back one step. |
+| start | The label is the start of its interval. |
+| center | The label is inside its interval, such as noon for a daily mean. |
+| end | An exact boundary closes the previous interval. A final tick inside the interval stays there. |
+| instant | The label is a point measurement. Keep its timestamp until the usual comparison resampling. |
+
+The **native** output step determines the interval. For hourly output,
+00:59 and 01:00 can both label the first hour. For monthly output,
+January 31 at 23:59 and February 1 at 00:00 can both label January.
+A midnight timestamp alone cannot distinguish a daily mean from an
+instantaneous observation. Set the profile explicitly when necessary.
+
+For native three-hourly GLDAS data, auto treats the **_inst** suffix as instantaneous
+and **_acc** and **_tavg** as end labels. These rules do not apply to monthly
+GLDAS files. Missing periods remain missing, including sums of entirely
+missing intervals. OpenBench does not interpolate observations to fill gaps.
+
+A project may override the setting for one simulation or variable.
+The first specified value wins in this order — project variable,
+project stream, case, registered stream, registered variable, registered model, then auto.
+An explicit auto overrides inherited settings. Reference profiles and
+reference.overrides.SOURCE support both source and variable settings.
+
+~~~yaml
+simulation:
+  OlderRun:
+    model: CoLM
+    root_dir: ./history
+    time_position: end
+    variables:
+      Sensible_Heat:
+        time_position: center
+~~~
+
+The setup wizard accepts **--sim-time-position** and **--ref-time-position**.
+Both scan commands accept **--time-position**. Keep the case-wide setting
+at auto for native MPAS and standalone CaMa-Flood. For MPAS-CoLM discharge,
+set **streams.riverlake.time_position** or **variables.Streamflow.time_position**
+independently of the atmospheric snapshots.
+OpenBench assigns intervals before clipping years. When a grid file stores
+December's final value at the start of the next file, keep that file
+accessible as well. Missing samples are never copied from adjacent days.
+
+#### ICON, WRF and CWRF
+
+Use **openbench model show ICON --format yaml** or **openbench model show
+WRF --format yaml** to inspect the built-in mappings. Point **openbench init**
+or **openbench sim scan** at a case directory. These simulation entries
+illustrate a daily file with hourly ICON records and a single WRF file
+with three-hourly records. Adjust the paths, file patterns and cadence
+to match your files.
+
+~~~yaml
+simulation:
+  RegionalICON:
+    model: ICON
+    root_dir: ./Simulation/ICON/ICON-D2
+    prefix: icon_d2_
+    data_groupby: Day
+    tim_res: Hour
+  RegionalWRF:
+    model: WRF
+    root_dir: ./Simulation/WRF/WRF-Lambert-30km
+    prefix: wrfout_d01
+    data_groupby: Single
+    tim_res: 3Hour
+~~~
+
+Both profiles treat snapshots as instantaneous and accumulated precipitation
+as end-labelled. Omit a case-wide **time_position** to retain these variable
+defaults. Running totals require consecutive records. Gaps and decreases
+give missing increments. Use overlapping dates for comparisons.
+
+**ICON** expects NetCDF with a time axis and fixed positions, for example
+**clat(ncells)** and **clon(ncells)** with explicit degree or radian units.
+Include the coordinates in the data file in the same order as the fields.
+Convert GRIB2 first. The profile maps T_2M, RELHUM_2M, PS, H_SNOW, TOT_PREC
+and wind speed derived from U_10M and V_10M. Station sampling and remapping
+from centres use spherical nearest neighbours. This does not conserve area
+integrals. Routing stations require separate outlet assignments.
+
+For conservative grid comparisons, set **mesh_file** under the
+simulation, alongside **root_dir**, and use **openbench_conservative**.
+The path can be absolute or relative to the case root. Keep the static
+mesh outside the output file pattern. Supply the same ordered cell centres,
+their two-dimensional polygon bounds and **cell_area** in square metres.
+OpenBench checks the centres before applying overlap weights. It reports
+a mismatched mesh and leaves uncovered pixels missing. This option does
+not affect station sampling. Native MPAS cases keep **mpas.mesh_file**.
+
+Cell polygons may cross the date line or enclose a pole. The two parts
+of a split cell share its original area. Keep **lon_range** in ascending
+order within −180° to 180°. Use the full range for both sides of the
+date line, or select one side to process a smaller region.
+
+~~~yaml
+simulation:
+  RegionalICON:
+    model: ICON
+    root_dir: ./Simulation/ICON/ICON-D2
+    mesh_file: ../../../Mesh/ICON/icon_grid_0047_R19B07_L_cells.nc
+    prefix: icon_d2_
+    data_groupby: Day
+    tim_res: Hour
+~~~
+
+On a fixed unstructured grid, optional one-dimensional **valid** and
+**cellID** fields must follow the cell axis and stay consistent across
+files. A mask value of 1 enables a cell. A zero or missing mask entry
+excludes it. When the nearest cell is excluded, OpenBench skips that
+station or leaves the target pixel missing. Station samples retain the
+source cellID when supplied.
+
+For **node values**, use paired coordinates on the same node dimension,
+such as **vlat(nVertices)** and **vlon(nVertices)** with angular units.
+The scanner distinguishes nodes from cells using the dimensions of each
+field. An optional **nodeID** and **valid** mask follow the node axis.
+Ordinary stations and target pixels use spherical nearest-node sampling.
+The grid output records **nearest_node**. A simulation's **mesh_file**
+provides area weights only for cell values. Node values cannot represent
+cell totals. Align node and cell fields before using them in one formula.
+
+For **scalar edge values**, supply paired **latEdge** and **lonEdge**
+or **elat** and **elon** with angular units on an edge dimension such as
+**nEdges**. Ordinary stations retain **edgeID**, **edge_id** or
+**indexToEdgeID** when supplied. Grid sampling records **nearest_edge**.
+Select a vertical level and reconstruct directional components before
+sampling. Edge centres cannot supply cell areas or identify river outlets.
+
+**WRF** reads **Times** or CF-encoded **XTIME** from native wrfout files.
+It uses **XLAT** and **XLONG** to locate grid cells. Moving grids are
+unsupported. Daily temperature extremes use the available T2 snapshots.
+Choose a daily or coarser target for these two variables.
+
+For station-only evaluation, leave **project.grid_res** unset to sample
+native cells. For grid evaluation, specify the target spacing in degrees.
+WRF's projected DX is in metres. On a curved grid with only cell centres,
+the default backend warns and uses non-conservative linear interpolation.
+Select **basic_interpolation** explicitly for that method. Grid-cell totals
+require conservative weights and source areas.
+
+For three-dimensional U and V, select a level. OpenBench averages adjacent
+horizontal faces onto mass points. It does not rotate winds to geographic
+east and north or interpolate between vertical levels.
+
+**CWRF** shares the wrfout filename convention with WRF. OpenBench checks
+the 2 m fields T2M and Q2M together with CWRF diagnostic or land fields.
+It reads Q2M directly as specific humidity. With no XLAT or XLONG arrays,
+OpenBench can reconstruct a complete, fixed Lambert grid from MAP_PROJ=1,
+DX, DY, CEN_LAT, CEN_LON, STAND_LON and TRUELAT1/2. The default radius
+is 6,371.2 km, as in CWRF's CWPS geogrid. A global EARTH_RADIUS or
+earth_radius attribute overrides it in metres. Supply original coordinates for other
+projections or cropped domains.
+
+~~~yaml
+simulation:
+  RegionalCWRF:
+    model: CWRF
+    root_dir: ./Simulation/CWRF/CWRF-Lambert-15km
+    prefix: wrfout_d01_
+    data_groupby: Day
+    tim_res: Day
+~~~
+
+Day is the profile default. A single snapshot cannot establish output
+frequency. Set **tim_res** to the actual cadence of your series. PRAVG is
+a mean precipitation rate in mm/s. PRAVG, WSAVG and AGFX use the preceding
+diagnostic interval, given by DT_DIAG_AVG in seconds when present. T2M,
+Q2M, HFX and LH retain the recorded instant. Use **openbench model show
+CWRF --format yaml** to inspect all 18 mappings.
+
+#### Today's Earth - Global (JRA-55)
+
+Use **Todays_Earth_Global** as the YAML model name. Existing TE, TE-routing
+and TE-Global model names remain accepted. [JAXA describes both components](https://eolp.jaxa.jp/research/Todays_Earth_Global_3hourly_0.5deg.html)
+as parts of the same system. Keep the land and routing files together.
+A model alias does not redirect a path after a directory is moved.
+
+OpenBench reads annual YEE2 JRA-55 simulation files at their
+[documented cell centres](https://www.eorc.jaxa.jp/water/documents/TE-Global_20230802_e.pdf#page=6).
+For GLB050 land fields the first centre is 0.25°E, 89.75°S. For GLB025
+routing fields it is 0.125°E, 89.875°S. OpenBench corrects the coordinate
+labels in memory only when the product ID, spacing and both complete axes
+identify the legacy southwest-corner layout. It leaves values and files
+unchanged. Centred and cropped grids keep their input coordinates.
+
+For GLB025 river gauges, **check** and **run** reject generic 15′
+CaMa-Flood assignments. The centres can coincide while the channel
+networks differ. Set **station_mapping.file** to a verified outlet CSV
+with columns **reference,ID,outlet_lon,outlet_lat** for this product.
+Grid-to-grid comparisons do not require an outlet table.
+
+#### CoLM River & Lake Routing and CaMa-Flood
+
+Use **CoLM** for all CoLM cases. **CoLM2024** remains a compatible model
+alias. Case names and output directory names can still include the version.
+
+Point **openbench init** or **openbench sim scan** at the case or history
+directory. The CLI and GUI show **River & Lake Routing**, the measured grid
+spacing, the output frequency and the file grouping. Each stream can use its
+own grid and clock. A monthly file can contain daily or subdaily records.
+
+| Dedicated file pattern | Discharge | Grid axes |
+| --- | --- | --- |
+| **hist_unitcat** | f_discharge | lat_ucat, lon_ucat |
+| **hist_unitcat_setgrid** | f_discharge | lat_cama, lon_cama or lat_ucat, lon_ucat |
+| **hist_cama** (CaMa-Flood) | outflw | lat_cama, lon_cama |
+
+The main CoLM history can contain interpolated copies. OpenBench excludes
+these copies from routing comparisons, even when the dedicated stream lacks
+a requested year. Land variables such as Sensible_Heat still use land output.
+For an older CoLM configuration with a single history prefix, OpenBench
+looks for a dedicated stream in the same directory. Even without land history,
+**hist_cama** identifies **CoLM-CaMa-Flood** and uses the CoLM model profile.
+When several sources can supply discharge, the wizard, interactive scan and
+GUI ask which one to use. This includes a standalone CaMa-Flood run in the
+same directory. The selected source is saved in the simulation YAML.
+For an unattended scan, supply the exact prefix shown in the choices,
+for example **openbench sim scan DIR --auto --routing-prefix run_hist_cama_**.
+If several routing sources match, an unattended scan stops and lists the
+choices even with **--allow-unresolved**.
+For MPAS-CoLM, use **simulation.CASE.streams.riverlake.prefix**.
+
+For station-only comparisons, leave the target grid unset (**none** in
+the CLI, **Auto** in the GUI). The routing grid supplies the spacing for
+station matching. A numeric project grid sets the target for grid comparisons.
+
+River & Lake Routing identifies an output stream. The CoLM and CaMa-Flood
+routing examples use regular latitude and longitude grids. CaMA station
+allocations use native spacings of 1′, 3′, 5′, 6′ or 15′ (arcminutes).
+The reference must supply the corresponding allocation, and the cell centers
+must align. The allocation check uses the native grid for CoLM, coupled
+MPAS-CoLM routing and standalone CaMa-Flood NC or BIN. Direct station
+matching does not require this alignment. General station sampling on an
+unstructured mesh does not
+establish which river reach drains to a gauge.
+
+#### Station assignments by outlet cell
+
+For a direct NetCDF field on a rectilinear grid, specify the native cell
+centre for each gauge. Omit **id_var** in this mode. The CSV path is
+relative to the simulation root.
+
+~~~yaml
+variables:
+  Streamflow:
+    varname: outflw
+    varunit: m3 s-1
+    station_mapping:
+      file: outlets.csv
+~~~
+
+Example format with a fictional station and grid cell:
+
+~~~csv
+reference,ID,outlet_lon,outlet_lat
+OpenBench_Streamflow_Monthly,example_site,110.125,30.375
+~~~
+
+Use the resolved reference name and the exact station ID. The coordinates
+are degrees at the model outlet, which can differ from the gauge location.
+Only mapped stations participate. OpenBench matches longitude and latitude
+together in each file, allowing a rounding tolerance of 0.000001° and
+equivalent longitudes across the date line. Missing or ambiguous centres
+fail validation. Each station's simulation NetCDF records the assigned
+**outlet_lon** and **outlet_lat**. Check the river network independently
+before using a mapping for scientific comparisons.
+
+#### Station assignments by native reach or lake ID
+
+For a NetCDF field with time and one native dimension, supply an explicit
+mapping under the simulation variable. For example, this binding assumes
+q(time, reach) and reach_id(reach).
+
+~~~yaml
+variables:
+  Streamflow:
+    varname: q
+    varunit: m3 s-1
+    station_mapping:
+      file: gauges.csv
+      id_var: reach_id
+~~~
+
+Relative CSV paths start at the simulation root. Use the resolved reference
+name and exact textual identifiers, including any leading zeros.
+
+~~~csv
+reference,ID,native_id
+OpenBench_Streamflow_Daily,001,101
+OpenBench_Streamflow_Daily,002,102
+~~~
+
+Each selected reference must have a mapping. Only mapped stations participate.
+The reader verifies the IDs before combining files, so changes in array order
+are allowed. Duplicate IDs, missing targets and targets excluded by a native
+valid mask cause an error. This mode uses neither nearest neighbours nor
+CaMa-Flood angular allocation thresholds. Use direct fields and station
+references only. The same convention applies to lake and reservoir IDs.
+
+OpenBench checks the dimensions of each field. A file can contain both
+gridded discharge and reservoir time series. Only the reservoir series in
+this example use the reservoir ID. No station list is generated for them.
+
+After you accept the case, **openbench init** offers a mapping CSV or, for
+compatible station references, a shared NetCDF identifier. Choose **later**
+to save a template and supply the mapping before running. **sim scan** reports
+candidate IDs. In the GUI, edit the simulation variable to choose the same
+mapping and enter the ID fields. Verify that the identifiers refer to the
+same physical objects before joining two files.
+
+#### WRF-Hydro channel output
+
+For WRF-Hydro files such as 201202290000.CHRTOUT_DOMAIN1, OpenBench
+reads the snapshot time and selects streamflow by feature_id. Automatic
+identification requires a WRF-Hydro title and a compatible channel header.
+The profile defaults to hourly instantaneous discharge in m³/s. Set tim_res
+to the actual output interval if it differs.
+
+The [Puerto Rico example](docs/manual/wrf-hydro-usgs-pr.yaml) pairs NOAA
+NWM 3.0 channel output with USGS_PR_Hourly, a regional sample of approved
+[USGS discharge observations](https://api.waterdata.usgs.gov/ogcapi/v0/collections/continuous?f=html)
+on the UTC hour for 2011 and 2012. The two-year time axis has 17,544 hours,
+including 29 February. Observation gaps remain missing. Place USGS_PR_Hourly.nc under
+Station/Water/StreamFlow/Hourly in the reference root. This separate file
+can coexist with OpenBench_Streamflow_Hourly_full.nc.
+
+~~~yaml
+reference:
+  Streamflow: USGS_PR_Hourly
+simulation:
+  NWM:
+    model: WRF-Hydro
+    root_dir: ./Simulation/WRF-Hydro/NWM-PR
+    variables:
+      Streamflow:
+        varname: streamflow
+        station_mapping:
+          id_var: feature_id
+          file: RouteLink_PRVI.nc
+~~~
+
+OpenBench matches station IDs to **gages** in RouteLink, then finds the
+corresponding **link** in each snapshot's **feature_id**. Leading zeros
+matter. Use a RouteLink from the same network and one station reference
+per run. Check reports the match count. Gauges without a match are skipped.
+
+Place one RouteLink*.nc beside the CHRTOUT files for automatic discovery.
+The scan shows the candidate. For USGS_PR_Hourly, init offers it as the
+default after case selection. Confirm the mapping in the GUI or select
+the file manually when multiple tables exist. A verified CSV or a common
+reach ID in both NetCDF files also works. No angular resolution is needed.
+
+#### Matching identifiers in two NetCDF files
+
+For a consolidated routing station reference, set **reference_id_var**
+to the reference field containing the model's native IDs. Use **id_var**
+for the simulation field. Omit **file**. The reference's own station IDs
+remain the labels in the results.
+
+~~~yaml
+variables:
+  Dam_Inflow:
+    varname: qresv_in
+    varunit: m3 s-1
+    station_mapping:
+      reference_id_var: resops_grand_id
+      id_var: resv_GRAND_ID
+~~~
+
+OpenBench matches the first selected simulation file to each reference.
+It excludes missing reference IDs and IDs absent from that file. For
+ResOpsUS it accepts only **resops_grand_match_status** equal to **matched**.
+Check reports the ID overlap before geographic and time filters. Duplicate
+native IDs, an empty intersection or a missing selected ID in a subsequent
+file cause an error. Run **openbench check CONFIG --deep** to check all
+selected files up front.
+
+The [CoLM and ResOpsUS example](docs/manual/colm-resopsus.yaml) also
+compares **qresv_out** and **volresv**. Set **OPENBENCH_REF_ROOT** and
+run from the directory containing **Simulation**. Verify the definition
+of inflow for your CoLM version. Local runoff can enter storage directly,
+and older routing versions can omit upstream reservoir releases from
+**qresv_in**. OpenBench preserves measured and simulated values and
+reports **qresv_in_native_id** and **qresv_in_zero_with_positive_obs**.
+The latter flags a station if every paired simulated value is zero and
+some paired observation is positive. Comparison tables use their own
+common time window. Verify the definition before interpreting the scores.
+
+#### Comparing several simulations at stations
+
+For each variable and reference, OpenBench compares the stations present
+in every station-based evaluation. At each station, it uses only periods
+with finite observations and simulations in every model. Gaps remain
+missing for lagged metrics. If no station has shared data, the comparison
+reports an error. A single model and grid-to-grid comparisons are unaffected.
+
+For example, two routing grids at 0.1° and 0.25° can each use their native
+cells at the same gauges. **comparisons/Common_Stations/** holds one table
+per simulation with the common IDs, first and last shared times and valid
+period count (**common_time_count**). OpenBench recomputes affected metrics
+and network scores there. The independent **metrics/** and **scores/** tables
+retain each model's full evaluation. To rebuild the comparison from an
+existing run, keep its processed station files and run
+**openbench run CONFIG.yaml --comparison-only**. Redrawing pre-existing
+multi-model station outputs with **project.only_drawing: true** requires
+running **--comparison-only** once first to create
+**comparisons/Common_Stations/**.
+
+#### Standalone CaMa-Flood
+
+Select the output directory in the wizard or GUI, or run **openbench sim scan DIR**.
+OpenBench detects **CaMa-Flood** and reads annual regular grids directly, such as
+**o_totout2001.nc** or **totout2001.bin**. Within one format, automatic selection
+prefers **totout** over **outflw** for Streamflow and **totsto** over **storge**
+for Surface_Water_Storage (river and floodplain storage in m³). An explicit
+variable prefix takes precedence. It also maps **flddph**, **fldfrc**, **fldare**,
+**sfcelv**, **daminf** and **damsto**. Keep the output years of one stream
+in the same format. Native NetCDF takes priority when both formats exist.
+Restart files, land-only vectors and bifurcation channel files are excluded.
+Existing configurations using the **CaMa** profile remain valid.
+
+For binary output, retain **input_cmf.nam** with **IFRQ_OUT** (hours) and
+**LLEAPYR**, plus the grid definition referenced by **CDIMINFO**. When moving
+a case, include **params.txt** or **diminfo.txt** in the output directory.
+A global 2:1 grid can also use **mapdata.txt** with NX and NY. The reader
+expects little-endian float32 records in west-to-east, north-to-south order.
+Station evaluations sample the original cells before time aggregation.
+
+OpenBench maps end-of-interval timestamps to the corresponding periods.
+In leap years it preserves simulated February 29 values. When CaMa-Flood
+skips the day, the default alignment fills its time slots with NaN before
+aggregation and keeps March 1 on March 1. Strict time alignment rejects
+missing timestamps before filling. The original files remain unchanged.
+
+#### Regional MPAS and MPAS-CoLM
+
+Point **openbench init --sim-root DIR** at an experiment containing the mesh
+and native outputs. **openbench sim scan DIR --dry-run** previews up to
+three headers per stream. One simulation label can combine MPAS diagnostic
+and history fields with CoLM river discharge. **openbench check CONFIG --deep**
+checks the selected time axes, cell IDs and units. **openbench run CONFIG**
+prepares the selected fields and evaluates them against the configured references.
+
+Surface_Wind_Speed uses the 10 m components u10 and v10. To evaluate wind
+at a model level, set **mpas.wind_level** to its zero-based index and select
+Model_Level_Eastward_Wind, Model_Level_Northward_Wind or Model_Level_Wind_Speed.
+Supply a reference at the corresponding physical height. OpenBench reconstructs
+the horizontal components at each snapshot and averages the speed separately.
+See the [MPAS configuration and Python example](docs/manual/unstructured-validation.md).
+
+The reference determines how OpenBench uses the mesh.
+
+- **Grid** — set project.grid_res in degrees. The default remap setting
+  (auto) uses polygon overlaps when cell geometry is available. It warns
+  and uses nearest cells if geometry is absent. Set remap to conservative
+  to require overlaps, or nearest to request point sampling explicitly.
+  Conservative means use the valid area within each target pixel. A partly
+  covered pixel represents only its covered area. Nearest sampling does
+  not preserve area integrals.
+- **Station** — leave project.grid_res unset for station-only evaluations.
+  OpenBench locates the nearest native center on the sphere, checks the
+  distance and mask, and retains cellID. A masked center is skipped.
+  Selecting both station and grid references for a variable still uses
+  native cells for its stations.
+- **River & Lake Routing** — Streamflow station comparisons use the native
+  river grid. The scan previews spacing from the routing coordinates. Leave
+  project.grid_res unset for station-only comparisons. A 0.5° project grid
+  for other variables still uses 0.25° river cells if the routing output
+  has 0.25° spacing. CaMA allocations require matching cell centers.
+
+Here is a simulation entry for a coupled experiment. Use model MPAS for
+a standalone atmosphere case. The wizard fills in the stream layouts and
+variable bindings.
+
+```yaml
+simulation:
+  coupled:
+    model: MPAS_CoLM
+    root_dir: /data/experiment
+    mpas:
+      mesh_file: regional.init.nc
+      remap: auto
+      land_only: true
+      signed_udrunoff: false
+    streams:
+      diag: {prefix: "diag.", tim_res: 6Hour}
+      history: {prefix: "history.", tim_res: Day}
+      riverlake: {time_position: auto}
+    variables:
+      Surface_Air_Temperature: {stream: diag}
+      Surface_Pressure: {stream: history}
+      Streamflow: {stream: riverlake}
+```
+
+Choose **Hour**, **3Hour**, **6Hour**, **Day** or **Month** for project.tim_res.
+Each selected stream must supply that interval or a finer interval that
+divides it. File grouping and sampling frequency are independent.
+
+- Atmospheric files can contain one snapshot or multiple records.
+  OpenBench reads streams.atmosphere templates and xtime, and requires
+  complete Gregorian years including the next January 1 midnight endpoint.
+  It averages consecutive instantaneous values and differences cumulative
+  precipitation and runoff counters. A daily snapshot at one fixed hour
+  cannot resolve the radiation cycle. Check the averaging method before
+  interpreting shortwave or longwave scores.
+- The scanner allows signed udrunoff increments for sf_noahmp in
+  namelist.atmosphere. Verify this setting if the namelist is absent.
+  Check restarts and bucket resets before interpreting negative increments.
+- The regional mesh requires indexToCellID, latCell and lonCell in radians,
+  areaCell and bdyMaskCell. The default land filter also requires landmask.
+  Conservative mapping uses verticesOnCell, nEdgesOnCell, latVertex and
+  lonVertex. Across the date line the intermediate grid spans all
+  longitudes. Uncovered pixels stay missing. Allow extra storage for
+  high-resolution regional runs that cross this seam.
+- River discharge uses f_discharge or CaMa-Flood outflw in m³/s.
+  Omit riverlake and Streamflow if the case has no discharge output.
+  In auto mode, point measurements retain their timestamps. For interval
+  averages, CF time bounds or CoLM history windows supply the start and
+  duration of each sample. Without bounds, coupled CaMa-Flood defaults to
+  end labels. UnitCat uses the native time step and file dates.
+  Keep the next January file available when it holds December's last value.
+  A manual label setting bypasses interval metadata, so keep auto for
+  unequal windows. Deep checks and runs reject gaps, overlaps and windows
+  spanning multiple target intervals.
+- Grid and native station outputs share one pass through each year's MPAS
+  snapshots per stream. OpenBench reads only the fields needed to rebuild
+  missing or invalidated annual outputs.
+- OpenBench caches weights and annual files under **.openbench-mpas** in the
+  output directory. The native_statistics group contains areaCell-weighted
+  means over the valid native mesh before remapping. These are simulation
+  diagnostics over the full mesh, independent of project latitude and
+  longitude limits. Use **--force** to rebuild annual files. Source files
+  stay unchanged.
 
 Project names follow the same rules in **init**, the GUI and YAML files.
 Use letters, combining marks, numbers, underscores, hyphens and periods.
@@ -599,12 +1242,13 @@ Use **openbench ref scan DIR --dry-run** to preview reference datasets without
 registering them. Standard layouts with a resolution label usually need only
 directory and file names. For grids without a resolution label or ambiguous
 layouts, discovery may inspect up to three sample files per data directory.
-Registration checks for changed local samples and prepares station lists
-after the last selection. If a sample changed, scan again. Repair unreadable
+Registration checks for changed local samples and prepares station lists for
+legacy layouts after the last selection. Standard merged references defer indexing
+until evaluation. If a sample changed, scan again. Repair unreadable
 station files or missing coordinates in a merged station file before registering.
 If a dataset fails validation, the selected batch stays unregistered.
 Use **--only PATTERN** to retry with a subset.
-**ref scan DIR --rescan** updates automatic station lists when stations are
+**ref scan DIR --rescan** updates legacy automatic station lists when stations are
 added or removed. OpenBench preserves custom paths and compares each managed
 list with its saved SHA-256 digest before replacement. It keeps edited lists
 and older lists of uncertain origin and displays a notice. To replace one,
@@ -755,7 +1399,7 @@ CARE_LowRes                    Energy       grid   0.25°    2000-2020      1
 CARE_MidRes                    Energy       grid   0.25°    2000-2020      1
 CERES_EBAF_Ed4.2_LowRes        Energy       grid   1.0°     ?              7
 ...
-Total: 191 datasets
+Total: 274 datasets
 ```
 
 Many datasets come in multiple resolutions (`_LowRes`, `_MidRes`); a base name
@@ -767,8 +1411,7 @@ remains available under its original names for existing configurations.
 
 Select Dam_Water_Storage and OpenBench_ResOpsUS_Storage_Daily for the
 consolidated ResOpsUS station file. The storage field in this file and
-the CaMa and CaMaFlood damsto field are in cubic metres. The original
-per-station ResOpsUS reference remains available in its original units.
+the CaMa and CaMaFlood damsto field are in cubic metres.
 The consolidated file must contain the requested field. Use openbench
 check --deep to verify the field and check for conflicting units.
 
@@ -780,7 +1423,10 @@ Sources outside the download catalog still use local files. For example,
 GLEAM v4.3a and v4.3b require local data in this release. Selecting either
 version never substitutes a different GLEAM release.
 
-In the interactive wizard, **Local** and **Partial** indicate filename coverage.
+In the interactive wizard, **Local** and **Partial** describe estimated coverage
+from filenames or merged station metadata. Neither guarantees complete observations.
+**Missing variable**, **No overlapping years** and **Invalid file** identify
+a missing field, a disjoint time range or an unreadable or incompatible file.
 **Zenodo** and **Partial + Zenodo** indicate a matching catalog entry for
 missing files. Online availability for specific years is verified later.
 When supported files are missing, the wizard offers to enable downloads for
@@ -1469,7 +2115,7 @@ OpenBench processing and any further changes.
 
 ```bash
 openbench model list            # list built-in and locally registered profiles
-openbench model show CoLM2024   # variable mappings for a profile
+openbench model show CoLM   # variable mappings for a profile
 ```
 
 Example `openbench model list` output:
@@ -1477,15 +2123,15 @@ Example `openbench model list` output:
 ```
 Name                 Type   Res      Variables Complete
 ────────────────────────────────────────────────────────────────────
+AIFS                 grid   0.25°    14        ✓
 BCC_AVIM             grid   ?        69        ⚠ 40
 CABLE                grid   ?        38        ✓
+CAM6                 grid   ?        24        ✓
 CLM5                 grid   1.25°    75        ⚠ 14
+CWRF                 grid   ?        27        ✓
 CaMa                 grid   0.25°    9         ✓
-CaMaFlood            grid   ?        9         ✓
-CoLM                 grid   0.5°     73        ✓
-CoLM2024             grid   0.5°     73        ✓
 ...
-Total: 27 model profiles
+Total: 37 model profiles
 ```
 
 When `simulation.<name>.model` matches a known profile, variable file-name

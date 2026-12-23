@@ -84,7 +84,7 @@ Base name (without suffix) is used for auto-resolution only.
 
 ## Root-Zone Soil Temperature
 
-`CoLM2024` (including its `CoLM` alias) derives `Root_Zone_Soil_Temperature`
+`CoLM` (including its `CoLM2024` alias) derives `Root_Zone_Soil_Temperature`
 in kelvin from native `f_t_soisno`. It requires the default 15-position
 `soilsnow` dimension: five snow positions followed by ten soil layers, with
 `t_soisno` enabled in the history namelist. Weights are 0–1 m layer-thickness
@@ -116,7 +116,7 @@ for the following evaluation items; OpenBench does not invent these mappings.
   The existing surface 0 cm binding is unchanged; the alternate 0 cm file is not
   registered again. Model point depths require verified depth coordinates and
   an explicit mapping, not reuse of a top-layer or root-zone average.
-  The bundled CoLM2024 mapping is a derived point-temperature approximation:
+  The bundled CoLM mapping is a derived point-temperature approximation:
   bounded linear interpolation between soil centers from the standard
   [CoLM2024.1 grid](https://github.com/CoLM-SYSU/CoLM/blob/0db2bacfb863398074d57d680e0264e4907aaf4b/main/MOD_Vars_Global.F90#L137-L153),
   using native `f_t_soisno` in K with exactly 15 `soilsnow` slots (5 snow + 10 soil).

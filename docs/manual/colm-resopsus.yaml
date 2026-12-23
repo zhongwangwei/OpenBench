@@ -1,0 +1,51 @@
+# Run from the directory containing Simulation with OPENBENCH_REF_ROOT set.
+# The geographic window limits the example to a small set of reservoirs.
+project:
+  name: ResCheck
+  output_dir: ./output
+  years: [2004, 2005]
+  lat_range: [36, 39]
+  lon_range: [-98, -94]
+  min_year_threshold: 1
+  tim_res: Day
+  num_cores: 2
+
+evaluation:
+  variables: [Dam_Inflow, Dam_Outflow, Dam_Water_Storage]
+
+reference:
+  Dam_Inflow: OpenBench_ResOpsUS_Inflow_Daily
+  Dam_Outflow: OpenBench_ResOpsUS_Outflow_Daily
+  Dam_Water_Storage: OpenBench_ResOpsUS_Storage_Daily
+
+simulation:
+  Routing:
+    model: CoLM
+    root_dir: ./Simulation/River-test/colm-routing
+    tim_res: Day
+    time_position: center
+    data_groupby: Month
+    data_type: grid
+    prefix: Global_Grid_50km_IGBP_VG_hist_unitcat_setgrid_
+    suffix: ''
+    variables:
+      # Verify how the routing version treats local runoff and upstream dam releases.
+      Dam_Inflow:
+        varname: qresv_in
+        varunit: m3 s-1
+        station_mapping: &grand
+          reference_id_var: resops_grand_id
+          id_var: resv_GRAND_ID
+      Dam_Outflow:
+        varname: qresv_out
+        varunit: m3 s-1
+        station_mapping: *grand
+      Dam_Water_Storage:
+        varname: volresv
+        varunit: m3
+        station_mapping: *grand
+
+metrics: [bias, RMSE]
+scores: [nRMSEScore]
+comparison:
+  enabled: false

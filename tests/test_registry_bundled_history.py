@@ -608,16 +608,18 @@ def test_reset_refuses_a_linked_overlay(tmp_path, monkeypatch):
     assert shared.read_bytes() == before
 
 
-def test_reset_of_an_equivalent_alias_resets_its_profile(tmp_path, monkeypatch):
+@pytest.mark.parametrize("name", ["CoLM", "CoLM2024"])
+def test_reset_of_an_equivalent_alias_resets_its_profile(tmp_path, monkeypatch, name):
     from openbench.cli.main import cli
 
     runner, base = _cli_home(tmp_path, monkeypatch)
     _write_overlays(base, {}, {"CoLM2024": {"description": "mine"}})
 
-    result = runner.invoke(cli, ["registry", "reset", "CoLM", "--yes"])
+    result = runner.invoke(cli, ["registry", "reset", name, "--yes"])
 
     assert result.exit_code == 0, result.output
-    assert "resetting CoLM2024" in result.output
+    if name == "CoLM2024":
+        assert "resetting CoLM." in result.output
     assert RegistryManager(user_dir=base).get_model("CoLM2024").description != "mine"
 
 
