@@ -2,8 +2,19 @@
 
 ## [Unreleased]
 
+## [3.4.0] - 2026-12-24
+
 ### Added
 - Add six forecast-verification comparison plots (`Performance_Diagram`, `Threshold_Skill`, `FSS_Scale`, `Reliability_Diagram`, `Rank_Histogram`, `ROC_Curve`) with pooled domain contingency/probabilistic statistics, `only_drawing` redraw support, a new GUI **Forecast** comparison category, and `openbench init` options (alongside `Lead_Time_Skill`).
+- Register `Lead_Time_Skill` in `fignml/figlib.yaml` with `fignml/Lead_Time_Skill.yaml` so `comparison.items: [Lead_Time_Skill]` is accepted by `openbench check` and `openbench run`.
+
+### Performance
+- Prune filename-dated simulation files by `project.date_range` (with conservative ±1 day / ±1 month padding) in `check` and preprocessing. On `WRF-Hydro/NWM-PR`, `check --deep` dropped from 396 s to 62 s and `run` from 172 s to 27 s with identical metrics and scores.
+
+### Fixed
+- Ignore empty `varname: ''` profile placeholders in `sim scan`/`init` and report them clearly in `check`; probe requested streams first in quick scan; display reference sources one variable at a time in `openbench init` Step 3; and harden Windows `smoke-test` home isolation.
+- Guard the `time_bnds` membership check for single-step lazy `DataArray` inputs in `_is_monthly_dataset`, fixing single-timestep `CWRF` runs.
+- Reject bare `Basic` as a comparison item (preventing runtime `KeyError: 'key'`), add `prepared_aliases` / `comparison_only` variable mapping for `forecast:` entries under `only_drawing` and `--comparison-only`, and collapse simulation-only dimensions (e.g. ensemble `member`) in `unified_mask` so reference files are not broadcast to `member` and CLI `CRPS` works with `member: "all"`.
 
 ## [3.3.2] - 2026-12-23
 
