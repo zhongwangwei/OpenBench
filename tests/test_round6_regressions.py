@@ -554,3 +554,82 @@ def test_r8_p2_3_mpas_river_prepare_then_select_timerange_midmonth(tmp_path):
     )
     daily_sliced = _Tr(["2026-06-20", "2026-06-25"], tim_res="Day").select_timerange(daily_ds, 2026, 2026)
     assert daily_sliced.sizes["time"] == 6
+
+
+def test_r9_p2_1_padded_noleap_incomplete_and_missing_var(tmp_path):
+    pytest.importorskip("cftime")
+    import netCDF4
+
+    fpi = tmp_path / "fpi_r9"
+    fpi.mkdir()
+    # Padded noleap Feb 28 with only step 0 (missing lead 24h)
+    with netCDF4.Dataset(fpi / "fc_2024022800.nc", "w") as nc:
+        nc.createDimension("time", 1)
+        nc.createDimension("lat", 1)
+        nc.createDimension("lon", 1)
+        tv = nc.createVariable("time", "f8", ("time",))
+        tv.units = "hours since 2024-02-28 00:00:00"
+        tv.calendar = "noleap"
+        tv[:] = [0.0]
+        nc.createVariable("lat", "f4", ("lat",))[:] = [10.0]
+        nc.createVariable("lon", "f4", ("lon",))[:] = [100.0]
+        v = nc.createVariable("t2m", "f4", ("time", "lat", "lon"))
+        v.units = "K"
+        v[:] = [[[280.0]]]
+    # Valid in-window noleap Mar 1 -> valid Mar 2
+    with netCDF4.Dataset(fpi / "fc_2024030100.nc", "w") as nc:
+        nc.createDimension("time", 2)
+        nc.createDimension("lat", 1)
+        nc.createDimension("lon", 1)
+        tv = nc.createVariable("time", "f8", ("time",))
+        tv.units = "hours since 2024-03-01 00:00:00"
+        tv.calendar = "noleap"
+        tv[:] = [0.0, 24.0]
+        nc.createVariable("lat", "f4", ("lat",))[:] = [10.0]
+        nc.createVariable("lon", "f4", ("lon",))[:] = [100.0]
+        v = nc.createVariable("t2m", "f4", ("time", "lat", "lon"))
+        v.units = "K"
+        v[:] = [[[281.0]], [[282.0]]]
+    # Out-of-window padded noleap Mar 5 (+24h = Mar 6 > Mar 5) missing requested variable t2m
+    with netCDF4.Dataset(fpi / "fc_2024030500.nc", "w") as nc:
+        nc.createDimension("time", 2)
+        nc.createDimension("lat", 1)
+        nc.createDimension("lon", 1)
+        tv = nc.createVariable("time", "f8", ("time",))
+        tv.units = "hours since 2024-03-05 00:00:00"
+        tv.calendar = "noleap"
+        tv[:] = [0.0, 24.0]
+        nc.createVariable("lat", "f4", ("lat",))[:] = [10.0]
+        nc.createVariable("lon", "f4", ("lon",))[:] = [100.0]
+        v = nc.createVariable("other_var", "f4", ("time", "lat", "lon"))
+        v[:] = [[[1.0]], [[2.0]]]
+
+    proj = SimpleNamespace(years=[2024, 2024], date_range=["2024-03-01", "2024-03-05"])
+    opts = {"lead_hours": 24}
+    binding = {"varname": "t2m", "varunit": "K"}
+    layout, runs = forecast.discover_forecast_runs(fpi, opts, proj)
+    out, _, _, vts = forecast._extract_variable_series(layout, runs, opts, binding, "T2M", proj)
+    assert vts == [pd.Timestamp("2024-03-02 00:00:00")]
+    assert out.sizes["time"] == 1
+
+
+def test_r9_p2_2_select_timerange_monthly_midnight_first_of_month():
+    class _Tr(ProcessingTransformMixin):
+        def __init__(self, dr):
+            self.date_range = dr
+            self.compare_tim_res = "Month"
+
+    times = pd.date_range("2001-01-01", periods=24, freq="MS") + pd.Timedelta(days=14)
+    ds = xr.Dataset({"x": (("time",), np.arange(24, dtype=float))}, coords={"time": times})
+
+    # Half-open first-of-month midnight stops at prior month
+    s1 = _Tr(["2001-06-01", "2001-09-01 00:00:00"]).select_timerange(ds, 2001, 2002)
+    assert list(pd.DatetimeIndex(s1.time.values).month) == [6, 7, 8]
+
+    s2 = _Tr(["2001-01-01", "2002-01-01 00:00:00"]).select_timerange(ds, 2001, 2002)
+    assert s2.sizes["time"] == 12
+    assert set(pd.DatetimeIndex(s2.time.values).year) == {2001}
+
+    # Date-only closed range keeps September
+    s3 = _Tr(["2001-06-01", "2001-09-01"]).select_timerange(ds, 2001, 2002)
+    assert list(pd.DatetimeIndex(s3.time.values).month) == [6, 7, 8, 9]

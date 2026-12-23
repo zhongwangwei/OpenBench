@@ -998,6 +998,29 @@ def _extract_variable_series(
                         or not _is_non_gregorian_cftime(ds.coords["time"].values[0])
                     ):
                         continue
+                    pad_times = ds.coords["time"].values
+                    pad_steps = _time_deltas_hours(pad_times, run.init_time)
+                    if "lead_window" in opts:
+                        s_h, e_h = float(opts["lead_window"][0]), float(opts["lead_window"][1])
+                        has_step = bool(((pad_steps > s_h) & (pad_steps <= e_h)).any()) or bool(
+                            ((pad_steps >= s_h) & (pad_steps <= e_h)).any()
+                        )
+                        if not has_step:
+                            continue
+                        if win_bounds is not None and not _run_window_matches(
+                            ds["time"], "time", run.init_time, opts, run.init_time, win_bounds
+                        ):
+                            continue
+                    else:
+                        lead_h = float(opts["lead_hours"])
+                        pad_idx = _pick_step_index(pad_steps, lead_h)
+                        if pad_idx is None:
+                            continue
+                        pad_valid = _valid_timestamp(ds["time"], "time", run.init_time, lead_h, idx=pad_idx)
+                        if win_bounds is not None and not _run_window_matches(
+                            ds["time"], "time", run.init_time, opts, pad_valid, win_bounds
+                        ):
+                            continue
                 da, eff_unit = _extract_variable_from_ds(ds, binding, var_name, member)
                 if "time" not in da.dims:
                     raise ValueError(f"Forecast file(s) for init {run.init_time} have no 'time' dimension")

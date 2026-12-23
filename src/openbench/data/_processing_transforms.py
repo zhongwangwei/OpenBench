@@ -432,9 +432,21 @@ class ProcessingTransformMixin:
                 yr_start = pd.Timestamp(f"{syear:04d}-01-01 00:00:00")
                 yr_end = pd.Timestamp(f"{eyear:04d}-12-31 23:59:59.999999")
                 start_ts = max(yr_start, start_ts.replace(day=1, hour=0, minute=0, second=0, microsecond=0))
+                end_anchor = (
+                    end_ts - pd.Timedelta(microseconds=1)
+                    if (
+                        end_ts > start_ts
+                        and end_ts.day == 1
+                        and end_ts.hour == 0
+                        and end_ts.minute == 0
+                        and end_ts.second == 0
+                        and end_ts.microsecond == 0
+                    )
+                    else end_ts
+                )
                 end_ts = min(
                     yr_end,
-                    end_ts.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+                    end_anchor.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
                     + pd.DateOffset(months=1)
                     - pd.Timedelta(microseconds=1),
                 )

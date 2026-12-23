@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+- Skip incomplete or out-of-window `padded` non-Gregorian `cftime` forecast runs in `dir_per_init` / `file_per_init` before variable extraction and slicing (avoiding spurious `missing lead step` or `KeyError`).
+- Treat half-open first-of-month midnight upper bounds (e.g. `["2001-06-01", "2001-09-01 00:00:00"]`) as ending in the prior month during monthly `select_timerange` expansion.
+
 ## [3.3.0] - 2026-12-23
 
 ### Performance
