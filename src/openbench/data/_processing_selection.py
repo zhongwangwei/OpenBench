@@ -13,7 +13,7 @@ from typing import Callable, Iterable, List
 import xarray as xr
 
 from openbench.data.time_utils import decode_nonstandard_time
-from openbench.data.file_lookup import compute_input_files, select_data_files
+from openbench.data.file_lookup import compute_input_files, filter_files_by_date_range, select_data_files
 from openbench.util.converttype import Convert_Type
 from openbench.util.names import get_mapping_key_case_insensitive, get_xarray_key_case_insensitive
 from openbench.data.compute import (
@@ -759,6 +759,7 @@ class SelectionMixin:
         if datasource == "sim" and (fmt := getattr(self, f"{source}_cama_format", None)):
             path = os.path.join(dirx, f"{prefix}{year}.{fmt}")
             return ([path] if os.path.isfile(path) else []), False
+        grouping = getattr(self, f"{datasource}_data_groupby", None) or "year"
         files, used_compute = select_data_files(
             dirx,
             prefix,
@@ -766,11 +767,14 @@ class SelectionMixin:
             year,
             prefix_fallback=getattr(self, f"{source}_prefix_fallback", None),
             stream=getattr(self, f"{source}_stream", None) if datasource == "sim" else None,
-            data_groupby=getattr(self, f"{datasource}_data_groupby", None) or "year",
+            data_groupby=grouping,
             candidate_varnames=self._candidate_varnames_for_file_lookup(varname, datasource),
             dependencies=self._compute_dependency_varnames_for_file_lookup(datasource),
             **getattr(self, "_year_lookup", {}).get(year, {}),
         )
+        date_range = getattr(self, "date_range", None)
+        if date_range and str(grouping).strip().lower() != "single" and files:
+            files = filter_files_by_date_range(files, date_range)
         return files, used_compute
 
     def _find_single_file(

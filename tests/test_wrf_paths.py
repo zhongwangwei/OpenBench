@@ -60,3 +60,67 @@ def test_native_wrf_inputs_are_protected_and_invalidate_cache(tmp_path):
         validate_destinations(data, None, None, [tmp_path])
     data.write_bytes(b"modified")
     assert before != input_file_signature(section, "run")
+
+
+def test_filter_files_by_date_range_prunes_hourly_and_monthly_safely():
+    from openbench.data.file_lookup import filter_files_by_date_range
+
+    hourly = [
+        "/d/201201300000.CHRTOUT_DOMAIN1",
+        "/d/201201312300.CHRTOUT_DOMAIN1",
+        "/d/201202010000.CHRTOUT_DOMAIN1",
+        "/d/201202052300.CHRTOUT_DOMAIN1",
+        "/d/201202060000.CHRTOUT_DOMAIN1",
+        "/d/201202070000.CHRTOUT_DOMAIN1",
+    ]
+    assert filter_files_by_date_range(hourly, ["2012-02-01", "2012-02-05"]) == hourly[1:5]
+
+    monthly = [f"/d/sim_{month:02d}.nc" for month in range(1, 13)]  # no year token: kept unchanged
+    assert filter_files_by_date_range(monthly, ["2012-06-01", "2012-06-30"]) == monthly
+
+    year_month = [f"/d/sim_2012-{month:02d}.nc" for month in range(1, 13)]
+    assert filter_files_by_date_range(year_month, ["2012-06-10", "2012-06-20"]) == year_month[4:7]
+
+    # Range-named and annual files are always kept.
+    mixed = ["/d/sim_20120101-20121231.nc", "/d/sim_2012.nc", "/d/sim_20120201.nc"]
+    assert filter_files_by_date_range(mixed, ["2012-08-01", "2012-08-05"]) == mixed[:2]
+
+    # Empty-match fallback returns the original list unchanged.
+    only_jan = ["/d/sim_20120101.nc", "/d/sim_20120102.nc"]
+    assert filter_files_by_date_range(only_jan, ["2012-06-01", "2012-06-05"]) == only_jan
+
+
+def test_data_file_findings_deep_prunes_headers_with_date_range(tmp_path, monkeypatch):
+    from openbench.cli import _check_headers, check
+
+    files = []
+    for day in ("20120101", "20120131", "20120201", "20120205", "20120206", "20120815"):
+        path = tmp_path / f"{day}0000.CHRTOUT_DOMAIN1"
+        path.touch()
+        files.append(str(path))
+
+    opened = []
+
+    def fake_check_fields(kind, data_dir, data_groupby, selected, **kwargs):
+        opened.extend(selected.get(2012, []))
+        return [], []
+
+    monkeypatch.setattr(_check_headers, "check_fields", fake_check_fields)
+    errors, warnings = check.data_file_findings(
+        "Simulation",
+        str(tmp_path),
+        prefix="",
+        suffix=".CHRTOUT_DOMAIN1",
+        data_groupby="Day",
+        years=[2012],
+        inventory=files,
+        mode="deep",
+        date_range=["2012-02-01", "2012-02-05"],
+    )
+    assert errors == [] and warnings == []
+    assert [Path(p).name for p in opened] == [
+        "201201310000.CHRTOUT_DOMAIN1",
+        "201202010000.CHRTOUT_DOMAIN1",
+        "201202050000.CHRTOUT_DOMAIN1",
+        "201202060000.CHRTOUT_DOMAIN1",
+    ]

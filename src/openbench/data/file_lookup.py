@@ -586,3 +586,69 @@ def mixed_branches(
         if conflicting:
             mixed[year] = (tuple(sorted(conflicting)), repeated)
     return mixed
+
+
+def filter_files_by_date_range(paths: list[str], date_range) -> list[str]:
+    """Conservatively prune filename-dated NetCDF lists to a padded ``date_range``.
+
+    Adds ±1 day padding for day/hour-named files and ±1 month padding for
+    month-named files so interval-boundary timestamps (e.g. ``end``-labelled
+    records or UTC offsets) are never dropped. Year-named files, range-named
+    files (multiple date tokens), and undated files are always kept. Falls back
+    to the original list if pruning would leave no files.
+    """
+    if not date_range or len(date_range) != 2 or len(paths) <= 1:
+        return paths
+
+    import calendar
+    from datetime import date
+
+    import pandas as pd
+
+    from openbench.data.registry._filename_dates import _date_granularity, _most_specific_date_matches
+
+    try:
+        start_ts = pd.Timestamp(str(date_range[0]).strip())
+        end_ts = pd.Timestamp(str(date_range[1]).strip())
+    except (ValueError, TypeError):
+        return paths
+    if pd.isna(start_ts) or pd.isna(end_ts):
+        return paths
+    if start_ts.tzinfo is not None:
+        start_ts = start_ts.tz_convert("UTC").tz_localize(None)
+    if end_ts.tzinfo is not None:
+        end_ts = end_ts.tz_convert("UTC").tz_localize(None)
+    if end_ts < start_ts:
+        return paths
+
+    day_start = (start_ts - pd.Timedelta(days=1)).date()
+    day_end = (end_ts + pd.Timedelta(days=1)).date()
+    month_start = (start_ts.replace(day=1) - pd.DateOffset(months=1)).date()
+    month_end = (end_ts.replace(day=1) + pd.DateOffset(months=2) - pd.Timedelta(days=1)).date()
+
+    filtered: list[str] = []
+    for path in paths:
+        name = os.path.basename(path)
+        matches = _most_specific_date_matches(name)
+        if len(matches) != 1:
+            filtered.append(path)
+            continue
+        match = matches[0]
+        gran = _date_granularity(match)
+        try:
+            year = int(match.group("year"))
+            if gran == "day":
+                file_day = date(year, int(match.group("month")), int(match.group("day")))
+                if day_start <= file_day <= day_end:
+                    filtered.append(path)
+            elif gran == "month":
+                month = int(match.group("month"))
+                m_start = date(year, month, 1)
+                m_end = date(year, month, calendar.monthrange(year, month)[1])
+                if m_end >= month_start and m_start <= month_end:
+                    filtered.append(path)
+            else:
+                filtered.append(path)
+        except (TypeError, ValueError):
+            filtered.append(path)
+    return filtered or paths

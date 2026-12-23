@@ -536,12 +536,14 @@ def data_file_findings(
     strict: bool = False,
     allocation_res: float | tuple[str | None, tuple[str, ...]] | None = None,
     mesh_file: str | None = None,
+    date_range: Any = None,
 ) -> tuple[list[str], list[str]]:
     """Check the files runtime selects, including variable-aware compute fallback."""
     from openbench.cli._check_headers import check_fields, read_header, sample_paths
     from openbench.data.compute import compute_dependency_names, compute_inputs_known, compute_required_inputs
     from openbench.data.file_lookup import (
         annual_cache_prefix,
+        filter_files_by_date_range,
         inventory_branches,
         mixed_branches,
         prefix_candidates,
@@ -651,6 +653,8 @@ def data_file_findings(
             # when a fallback stream could not be located within the sample.
             uncertain.append(year)
             continue
+        if date_range and not single and files:
+            files = filter_files_by_date_range(files, date_range)
         selected[year] = files
         if used_compute:
             computed[year] = files
@@ -733,7 +737,7 @@ def data_file_findings(
                     f"{what}{span} are split across folders of {data_dir} ({folders}) and are read together; "
                     "check they belong to one dataset, or set sub_dir to choose one folder"
                 )
-    if mode and str(data_groupby).strip().lower() == "month":
+    if mode and not date_range and str(data_groupby).strip().lower() == "month":
         from openbench.data.sim_scanner import filename_coverage
 
         gaps = []
@@ -1263,6 +1267,7 @@ def _simulation_findings(
                     and getattr(cfg.project, "regrid_backend", "openbench_conservative") == "openbench_conservative"
                     else None
                 )
+                date_range = getattr(cfg.project, "date_range", None)
                 file_key = (
                     mesh_file,
                     allocation_res,
@@ -1281,12 +1286,13 @@ def _simulation_findings(
                     values["time_position"],
                     values["tim_res"],
                     entry.model,
+                    tuple(date_range) if date_range else None,
                     probe_years[var_name],
                 )
                 if file_key not in file_cache:
                     file_cache[file_key] = _simulation_file_findings(
                         layout,
-                        file_key[-1],
+                        probe_years[var_name],
                         mesh_file=mesh_file,
                         allocation_res=allocation_res,
                         inventory_cache=inventory_cache,
@@ -1295,6 +1301,7 @@ def _simulation_findings(
                         tim_res=values["tim_res"],
                         model=entry.model,
                         strict=getattr(cfg.project, "time_alignment", None) == "strict",
+                        date_range=date_range,
                     )
                 file_errors, file_warnings = file_cache[file_key]
                 for message in file_errors:
@@ -1350,6 +1357,7 @@ def _simulation_file_findings(
     strict=False,
     allocation_res=None,
     mesh_file=None,
+    date_range=None,
 ) -> tuple[list[str], list[str]]:
     """Check the simulation files preprocessing will read for one variable layout."""
     if layout.get("routing_error"):
@@ -1394,6 +1402,7 @@ def _simulation_file_findings(
         inventory=inventory,
         mode=mode,
         units=declared_units(layout.get("profile_var"), layout.get("inline_vars")) if mode else None,
+        date_range=date_range,
     )
 
 
