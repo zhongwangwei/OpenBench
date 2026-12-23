@@ -41,7 +41,11 @@ class BasicComparisonMixin:
         2. Calculate sum value for each input
         4. Plot the results
         """
-        basic_method = option["key"]
+        basic_method = (option or {}).get("key")
+        if not basic_method:
+            raise ValueError(
+                "Basic comparison requires a concrete aggregation method ('Mean', 'Median', 'Max', 'Min', or 'Sum')."
+            )
         dir_path = os.path.join(f"{basedir}", "comparisons", basic_method)
         if not os.path.exists(dir_path):
             os.makedirs(dir_path)

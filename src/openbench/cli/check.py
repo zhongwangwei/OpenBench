@@ -197,7 +197,7 @@ def _config_findings(cfg) -> tuple[list[str], list[str]]:
     errors.extend(comparison_type_errors)
     errors.extend(statistic_type_errors)
     if comparison_items:
-        valid = _figlib_names("comparison_nml") | _BASIC_ANALYSIS_ITEMS
+        valid = (_figlib_names("comparison_nml") - {"Basic"}) | (_BASIC_ANALYSIS_ITEMS - {"Basic"})
         errors.extend(_validate_names("comparison item", comparison_items, valid))
     if statistic_items:
         valid = _figlib_names("statistic_nml") | _BASIC_ANALYSIS_ITEMS | {"False_Discovery_Rate"}

@@ -1781,6 +1781,11 @@ def build_legacy_namelists(cfg: OpenBenchConfig, *, comparison_only: bool = Fals
                 prepared_aliases.setdefault(("simulation", var_name, prefix), set()).add("f_discharge")
                 if comparison_only and not cfg.project.only_drawing:
                     varname = "f_discharge"
+            if output_only and getattr(sim_entry, "forecast", None):
+                # forecast.prepare_entry() materializes prepared variables under the logical item name.
+                prepared_aliases.setdefault(("simulation", var_name, prefix), set()).add(var_name)
+                if comparison_only and not cfg.project.only_drawing:
+                    varname = var_name
             var_section[f"{prefix}_varname"] = varname
             var_section[f"{prefix}_varunit"] = varunit
             if convert_expr:

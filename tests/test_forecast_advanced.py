@@ -537,3 +537,190 @@ scores: []
         Evaluation_grid(info, {}).make_Evaluation()
     with xr.open_dataset(casedir / "metrics" / "Precipitation_ref_ERA5_sim_IFS_ACC.nc") as ds:
         np.testing.assert_allclose(ds["ACC"].values, -1.0, atol=1e-6)
+
+
+# ---------------------------------------------------------------------------
+# 5. Batch 5A real-data regressions
+# ---------------------------------------------------------------------------
+
+
+def test_lead_time_skill_validates_in_check_and_fig_nml_and_bare_basic_rejected(tmp_path: Path):
+    import json
+
+    from openbench.cli.check import _config_findings
+    from openbench.config.adapter import build_fig_nml
+    from openbench.core._comparison_basic import BasicComparisonMixin
+
+    fig_nml = build_fig_nml()
+    assert "Lead_Time_Skill" in fig_nml["Comparison"]
+
+    ref_dir = tmp_path / "ref"
+    sim_dir = tmp_path / "sim"
+    ref_dir.mkdir()
+    sim_dir.mkdir()
+    cfg_path = tmp_path / "cfg.yaml"
+    cfg_path.write_text(
+        json.dumps(
+            {
+                "project": {
+                    "name": "lead_check",
+                    "output_dir": str(tmp_path / "out"),
+                    "years": [2026, 2026],
+                    "tim_res": "Day",
+                    "grid_res": 1.0,
+                },
+                "evaluation": {"variables": ["Precipitation"]},
+                "reference": {"data_root": str(ref_dir), "Precipitation": "ERA5"},
+                "simulation": {"IFS_0h_24h": {"model": "IFS", "root_dir": str(sim_dir)}},
+                "metrics": ["RMSE"],
+                "scores": [],
+                "comparison": {"enabled": True, "items": ["Lead_Time_Skill", "Mean"]},
+            }
+        ),
+        encoding="utf-8",
+    )
+    ok_errors, _ = _config_findings(load_config(cfg_path))
+    assert not any("Lead_Time_Skill" in e for e in ok_errors), ok_errors
+    assert not any("Mean" in e for e in ok_errors), ok_errors
+
+    bad_cfg = load_config(cfg_path)
+    bad_cfg.comparison.items = ["Basic"]
+    bad_errors, _ = _config_findings(bad_cfg)
+    assert any("Unknown comparison item 'Basic'" in e for e in bad_errors), bad_errors
+
+    with pytest.raises(ValueError, match="concrete aggregation method"):
+        BasicComparisonMixin().scenarios_Basic_comparison(str(tmp_path), {}, {}, ["Precipitation"], [], ["RMSE"], {})
+
+
+def test_forecast_only_drawing_and_comparison_only_accept_prepared_varname(tmp_path: Path):
+    import json
+
+    from openbench.config.adapter import comparison_only_binding_context
+
+    ref_dir = tmp_path / "ref"
+    sim_dir = tmp_path / "sim"
+    out_root = tmp_path / "out"
+    case_dir = out_root / "fc_draw"
+    ref_dir.mkdir()
+    sim_dir.mkdir()
+    case_dir.mkdir(parents=True)
+
+    manifest = {
+        "schema_version": 1,
+        "resolved_runtime": {
+            "namelists": {
+                "reference": {"Precipitation": {"ERA5_varname": "Precipitation"}},
+                "simulation": {"Precipitation": {"IFS_0h_24h_varname": "Precipitation"}},
+            }
+        },
+    }
+    (case_dir / "run_manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+    cfg_path = tmp_path / "fc.yaml"
+    cfg_path.write_text(
+        f"""
+project:
+  name: fc_draw
+  output_dir: {out_root}
+  years: [2026, 2026]
+  tim_res: Day
+  grid_res: 1.0
+  only_drawing: false
+evaluation:
+  variables: [Precipitation]
+reference:
+  data_root: {ref_dir}
+  Precipitation: ERA5
+simulation:
+  IFS_0h_24h:
+    model: IFS
+    root_dir: {sim_dir}
+    forecast:
+      layout: file_per_init
+      lead_window: [0, 24]
+metrics: [RMSE]
+scores: []
+""",
+        encoding="utf-8",
+    )
+    cfg_comp = load_config(cfg_path)
+    with comparison_only_binding_context(True):
+        _, _, sim_nml_comp = build_legacy_namelists(cfg_comp, comparison_only=True)
+    assert sim_nml_comp["Precipitation"]["IFS_0h_24h_varname"] == "Precipitation"
+
+    cfg_draw = load_config(cfg_path)
+    cfg_draw.project.only_drawing = True
+    _, _, sim_nml_draw = build_legacy_namelists(cfg_draw)
+    assert sim_nml_draw["Precipitation"]["IFS_0h_24h_varname"] == "Precipitation"
+
+
+def test_apply_unified_mask_preserves_ref_dims_for_ensemble_sim(tmp_path: Path):
+    from openbench.runner.masking import apply_unified_mask
+
+    times = pd.date_range("2026-12-22", periods=2, freq="D")
+    lat = np.array([20.0, 21.0])
+    lon = np.array([100.0, 101.0])
+    members = np.array([0, 1, 2])
+
+    def _write_nc(da: xr.DataArray, path: str, compression: bool = False):
+        da.to_dataset(name=da.name or "Precipitation").to_netcdf(path)
+
+    for multi_sim in (False, True):
+        case_dir = tmp_path / ("multi" if multi_sim else "single")
+        data_dir = case_dir / "data"
+        data_dir.mkdir(parents=True)
+
+        ref_vals = np.array(
+            [
+                [[1.0, 2.0], [3.0, 4.0]],
+                [[5.0, 6.0], [7.0, 8.0]],
+            ],
+            dtype=np.float64,
+        )
+        xr.DataArray(
+            ref_vals, dims=("time", "lat", "lon"), coords={"time": times, "lat": lat, "lon": lon}, name="Precipitation"
+        ).to_netcdf(data_dir / "Precipitation_ref_Obs_Precipitation.nc")
+
+        sim_vals = np.ones((2, 3, 2, 2), dtype=np.float64)
+        # (0, 0, 0): all members NaN -> ref must be masked to NaN
+        sim_vals[0, :, 0, 0] = np.nan
+        # (0, 0, 1): one member finite, two NaN -> ref must be kept
+        sim_vals[0, 0, 0, 1] = np.nan
+        sim_vals[0, 1, 0, 1] = np.nan
+        xr.DataArray(
+            sim_vals,
+            dims=("time", "member", "lat", "lon"),
+            coords={"time": times, "member": members, "lat": lat, "lon": lon},
+            name="Precipitation",
+        ).to_netcdf(data_dir / "Precipitation_sim_ENS1_Precipitation.nc")
+
+        sim_arg = "ENS1"
+        if multi_sim:
+            sim2_vals = np.ones((2, 2, 2), dtype=np.float64)
+            sim2_vals[1, 1, 1] = np.nan
+            xr.DataArray(
+                sim2_vals,
+                dims=("time", "lat", "lon"),
+                coords={"time": times, "lat": lat, "lon": lon},
+                name="Precipitation",
+            ).to_netcdf(data_dir / "Precipitation_sim_DET2_Precipitation.nc")
+            sim_arg = [("ENS1", "Precipitation"), ("DET2", "Precipitation")]
+
+        info = {
+            "casedir": str(case_dir),
+            "ref_varname": "Precipitation",
+            "sim_varname": "Precipitation",
+            "time_alignment": "intersection",
+        }
+        apply_unified_mask(info, "Precipitation", "Obs", sim_arg, write_netcdf_atomic_fn=_write_nc)
+
+        with xr.open_dataset(data_dir / "Precipitation_ref_Obs_Precipitation.nc") as ds:
+            out = ds["Precipitation"]
+            assert out.dims == ("time", "lat", "lon")
+            assert "member" not in out.dims
+            assert np.isnan(out.values[0, 0, 0])
+            assert out.values[0, 0, 1] == 2.0
+            if multi_sim:
+                assert np.isnan(out.values[1, 1, 1])
+            else:
+                assert out.values[1, 1, 1] == 8.0

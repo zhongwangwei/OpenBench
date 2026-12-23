@@ -8,6 +8,7 @@ validation_nml:
   Climate_zone_groupby_source: ./nml/nml-yaml/fignml/CZ_groupby_source.yaml
 comparison_nml:
   HeatMap_source: ./nml/nml-yaml/fignml/HeatMap_source.yaml
+  Lead_Time_Skill_source: ./nml/nml-yaml/fignml/Lead_Time_Skill.yaml
   Taylor_Diagram_source: ./nml/nml-yaml/fignml/Taylor_Diagram.yaml
   Target_Diagram_source: ./nml/nml-yaml/fignml/Target_Diagram.yaml
   Kernel_Density_Estimate_source: ./nml/nml-yaml/fignml/Kernel_Density_Estimate.yaml

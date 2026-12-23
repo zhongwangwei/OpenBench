@@ -47,6 +47,17 @@ def _check_time_alignment(var_name: str, reference, simulation, time_alignment: 
     return same_values
 
 
+def _sim_finite_on_ref_dims(sim_aligned, ref_dims):
+    """Collapse simulation-only dimensions (e.g. ensemble member) before masking reference."""
+    import numpy as np
+
+    finite = np.isfinite(sim_aligned)
+    extra = [dim for dim in finite.dims if dim not in ref_dims]
+    if extra:
+        finite = finite.any(dim=extra)
+    return finite
+
+
 def _mask_intersection(reference, finite, var_name):
     """Reuse a bounded boolean mask for both time selection and output."""
     if "time" in finite.dims:
@@ -134,7 +145,11 @@ def apply_unified_mask(
                         if o_aligned.sizes.get("time", 0) == 0:
                             raise ValueError(f"Unified mask: no overlapping timestamps for {var_name}")
 
-                    finite_pairs = np.isfinite(s_aligned) & np.isfinite(o_aligned) if apply_spatial_mask else None
+                    finite_pairs = (
+                        _sim_finite_on_ref_dims(s_aligned, o_aligned.dims) & np.isfinite(o_aligned)
+                        if apply_spatial_mask
+                        else None
+                    )
                     if finite_pairs is None:
                         o = o_aligned if time_alignment == "intersection" else o
                     elif time_alignment == "intersection":
@@ -177,7 +192,7 @@ def apply_unified_mask(
                     else:
                         sim_aligned = sim_data
                     if apply_spatial_mask:
-                        sim_finite = np.isfinite(sim_aligned)
+                        sim_finite = _sim_finite_on_ref_dims(sim_aligned, aligned_ref.dims)
                         global_finite = sim_finite if global_finite is None else (global_finite & sim_finite)
 
                 if apply_spatial_mask:

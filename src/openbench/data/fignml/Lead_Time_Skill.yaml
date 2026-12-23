@@ -1,0 +1,11 @@
+general:
+  x_wise: 7.5
+  y_wise: 4.5
+  dpi: 300
+  saving_format: jpg
+  font_family: DejaVu Sans
+  font_size: 12
+  title: ''
+  titlesize: 14
+  linewidth: 2.0
+  markersize: 6
