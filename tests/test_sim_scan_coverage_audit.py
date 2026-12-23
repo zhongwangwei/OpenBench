@@ -93,6 +93,30 @@ def test_te_and_routing_discovery(tmp_path, options):
     assert mixed.grid_res == 0.5
 
 
+def test_te_stream_selection_prefers_land_over_routing_case_insensitively(tmp_path):
+    from pathlib import PureWindowsPath
+
+    from openbench.data.routing import is_routing_prefix
+
+    routing_path = PureWindowsPath(r"C:\data\TE\YEE2_JRA-55_outflw_M2000_GLB025.nc")
+    land_path = PureWindowsPath(r"C:\data\TE\YEE2_JRA-55_SENS_M2000_GLB050.nc")
+    # WindowsPath sorts case-insensitively (outflw < SENS), which would pick routing first.
+    assert sorted([routing_path, land_path])[0] == routing_path
+    assert sorted([routing_path, land_path], key=lambda p: (is_routing_prefix(p.name), p.as_posix()))[0] == land_path
+
+    for field, step in (("outflw", 0.25), ("SENS", 0.5)):
+        path = tmp_path / "TE" / f"YEE2_JRA-55_{field}_M2000_GLB{int(step * 100):03d}.nc"
+        _write_grid_nc(path, field)
+        with netCDF4.Dataset(path, "a") as nc:
+            nc["time"].units = "calendar months since 2000-01-01 00:00:00 ; "
+            nc["time"][:] = list(range(0, 36, 3))
+            nc["lat"][:] = [10 + step * i for i in range(3)]
+            nc["lon"][:] = [100 + step * i for i in range(4)]
+    (mixed,) = scan_simulation_roots([tmp_path], quick=True, quick_variables=["Streamflow", "Sensible_Heat"]).cases
+    assert mixed.grid_res == 0.5
+    assert mixed.variable_overrides["Streamflow"]["grid_res"] == 0.25
+
+
 def test_te_display_title_directory(tmp_path):
     root = tmp_path / "Today's Earth - Global"
     _write_grid_nc(root / "YEE2_JRA-55_outflw_M2000_GLB025.nc", "outflw")

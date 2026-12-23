@@ -178,7 +178,7 @@ def _write_elmindex_colm_file(path: Path, ny: int = 3, nx: int = 4) -> None:
 
 
 def test_expand_elmindex_selective_variables_and_fallback(tmp_path: Path):
-    wrf_path = tmp_path / "wrfout_d01_2022-03-01_00:00:00"
+    wrf_path = tmp_path / "wrfout_d01_2022-03-01_00.00.00"
     colm_path = tmp_path / "colm_hist.nc"
     _write_coupled_wrf_mesh(wrf_path)
     _write_elmindex_colm_file(colm_path)
@@ -203,7 +203,7 @@ def test_expand_elmindex_selective_variables_and_fallback(tmp_path: Path):
 
 
 def test_selection_mixin_select_var_selective_colm_compute(tmp_path: Path):
-    wrf_path = tmp_path / "wrfout_d01_2022-03-01_00:00:00"
+    wrf_path = tmp_path / "wrfout_d01_2022-03-01_00.00.00"
     colm_path = tmp_path / "colm_hist.nc"
     _write_coupled_wrf_mesh(wrf_path)
     _write_elmindex_colm_file(colm_path)

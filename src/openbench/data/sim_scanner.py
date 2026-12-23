@@ -666,7 +666,7 @@ def _build_netcdf_case(
         requested = _requested_streams(metadata_dir, model, quick_variables, stream_fields)
         cache = _SCAN_CACHE.get() or {}
         if info.get("_sample") not in requested:
-            for path in sorted(requested):
+            for path in sorted(requested, key=lambda p: (is_routing_prefix(p.name), p.as_posix())):
                 header = cache.get(("header", path))
                 if header:
                     info = dict(header, _sample=path)
@@ -808,7 +808,7 @@ def _build_netcdf_case(
             streams.unverified = True
         # Check the files used by the selection, including individual inputs
         # to derived variables. Other streams remain available as overrides.
-        for path in sorted(requested):
+        for path in sorted(requested, key=lambda p: p.as_posix()):
             key = ("header", path)
             if key not in cache:
                 unsampled.append(path.name)

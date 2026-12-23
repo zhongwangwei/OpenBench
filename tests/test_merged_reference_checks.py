@@ -37,9 +37,9 @@ def test_check_and_dry_run_need_the_exact_product_and_field(tmp_path, mode):
     product = _product(tmp_path)
     _write(tmp_path / "other.nc", "Net_Radiation")
     expected = tmp_path / (NAME + "_full.nc")
-    assert str(expected) in str(check.reference_data_findings(*product, mode=mode)[0])
+    assert str(expected) in "\n".join(check.reference_data_findings(*product, mode=mode)[0])
     _write(expected, "Other")
-    assert "Net_Radiation" in str(check.reference_data_findings(*product, mode=mode)[0])
+    assert "Net_Radiation" in "\n".join(check.reference_data_findings(*product, mode=mode)[0])
     _write(expected, "Net_Radiation")
     assert check.reference_data_findings(*product, mode=mode)[:2] == ([], [])
 

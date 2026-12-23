@@ -6,17 +6,19 @@ import pytest
 from openbench.cli._check_headers import header_cache, read_header
 from openbench.config.user_settings import get_user_config_dir
 from openbench.data.station_header_cache import _read_station_header, station_header
+from openbench.util._nc_paths import netcdf_write_path
 from tests.test_station_header_cache import _write
 
 
 def test_station_and_check_reuse_calendar_bounds_but_deep_reopens(tmp_path, monkeypatch):
     path = tmp_path / "站点.nc"
-    _write(path, "H")
-    with netCDF4.Dataset(path, "a") as nc:
-        nc["time"].calendar = "360_day"
-        nc["time"][:] = [59, 60, 61]
-        nc.createDimension("bnds", 2)
-        nc.createVariable("time_bnds", "i4", ("time", "bnds"))[:] = [[58, 59], [59, 60], [60, 61]]
+    with netcdf_write_path(path) as safe:
+        _write(safe, "H")
+        with netCDF4.Dataset(safe, "a") as nc:
+            nc["time"].calendar = "360_day"
+            nc["time"][:] = [59, 60, 61]
+            nc.createDimension("bnds", 2)
+            nc.createVariable("time_bnds", "i4", ("time", "bnds"))[:] = [[58, 59], [59, 60], [60, 61]]
 
     original = netCDF4.Dataset
     opens = []

@@ -25,7 +25,7 @@ def validate(monkeypatch, case, selected):
     "name,prefix,suffix,model,item",
     [
         ("201202290000.CHRTOUT_DOMAIN1", "", ".CHRTOUT_DOMAIN1", "WRF-Hydro", "Streamflow"),
-        ("wrfout_d01_2000-07-01_00:00:00", "wrfout_d01_", "", "WRF", "Surface_Air_Temperature"),
+        ("wrfout_d01_2000-07-01_00.00.00", "wrfout_d01_", "", "WRF", "Surface_Air_Temperature"),
     ],
 )
 def test_native_names(monkeypatch, tmp_path, name, prefix, suffix, model, item):
