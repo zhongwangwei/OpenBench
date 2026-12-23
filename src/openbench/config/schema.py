@@ -64,9 +64,10 @@ class ProjectConfig:
     name: str  # Project name; output subdirectory uses it
     output_dir: str  # Output root directory (relative to cwd or absolute)
     years: list[int]  # [start_year, end_year], inclusive — exactly 2 ints
+    date_range: Optional[list[str]] = None  # Optional [start_date, end_date] ISO bounds within years
 
     # --- Spatial-temporal bounds ---
-    min_year_threshold: int = 1  # Per-station filter: drop stations whose valid span < N years (stn ref only)
+    min_year_threshold: int = 0  # Per-station filter: drop stations whose valid span < N years (0 disables filtering)
     lat_range: list[float] = field(default_factory=lambda: [-90.0, 90.0])  # Spatial bounds, default global
     lon_range: list[float] = field(default_factory=lambda: [-180.0, 180.0])  # Spatial bounds, default global
     basin_mask: Optional[str] = None  # Optional NetCDF footprint used to mask station and grid-grid evaluations
@@ -99,6 +100,8 @@ class ProjectConfig:
     dask: DaskConfig = field(default_factory=DaskConfig)  # Optional dask.distributed runtime options
     io: IOConfig = field(default_factory=IOConfig)  # Optional high-volume IO performance options
     streamflow_max_hii: Optional[float] = None  # Maximum per-station Human Impact Index for Streamflow
+    forecast_threshold: Optional[float | list[float]] = None  # Exceedance threshold(s) for POD/FAR/CSI/ETS/HSS/FBI/FSS
+    fss_window: Optional[int | list[int]] = None  # Odd spatial neighborhood window(s) (grid cells) for FSS
     standalone_report: bool = False  # Also embed figures into a single HTML file
 
 
@@ -107,6 +110,7 @@ class EvaluationConfig:
     """Which variables to evaluate."""
 
     variables: list[str]  # Variable names to evaluate (must be non-empty)
+    climatology: Optional[dict[str, str]] = None  # Optional variable -> climatology NetCDF path for WMO ACC
 
 
 @dataclass
@@ -117,7 +121,7 @@ class SimulationEntry:
     resolved from the registry. Fields here override the profile.
     """
 
-    model: str  # Model profile name (e.g., CoLM2024); resolves variable mappings
+    model: str  # Model profile name (e.g., CoLM); resolves variable mappings
     root_dir: str  # Model output root directory
     data_type: Optional[str] = None  # grid | stn (overrides profile)
     grid_res: Optional[float] = None  # Spatial resolution; overrides profile
@@ -127,6 +131,11 @@ class SimulationEntry:
     suffix: Optional[str] = None  # File name suffix
     fulllist: Optional[str] = None  # Station list CSV path (optional for stn sim; auto-scan may populate)
     variables: Optional[dict[str, dict[str, Any]]] = None  # Per-variable overrides (varname, units, ...)
+    streams: Optional[dict[str, dict[str, Any]]] = None  # Shared file layouts expanded into variables at load time
+    mpas: dict[str, Any] | None = None
+    forecast: dict[str, Any] | None = None
+    time_position: Optional[str] = None  # None inherits profile, explicit auto resets it
+    mesh_file: str | None = None  # External fixed cell geometry relative to root_dir
 
 
 @dataclass(frozen=True)

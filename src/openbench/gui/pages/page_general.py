@@ -92,9 +92,10 @@ class PageGeneral(BasePage):
         st_layout.addWidget(QLabel("Min Year Threshold:"), 1, 0)
         self.min_year_spin = NoScrollDoubleSpinBox()
         self.min_year_spin.setRange(0.0, 100.0)
-        self.min_year_spin.setValue(1.0)
+        self.min_year_spin.setValue(0.0)
         self.min_year_spin.setSingleStep(0.5)
-        self.min_year_spin.setToolTip("Minimum number of years of valid data required")
+        self.min_year_spin.setSpecialValueText("Off (0)")
+        self.min_year_spin.setToolTip("Minimum years of valid station data required (0 disables filtering)")
         st_layout.addWidget(self.min_year_spin, 1, 1)
 
         # Latitude range
@@ -124,12 +125,19 @@ class PageGeneral(BasePage):
         # Resolution
         st_layout.addWidget(QLabel("Time Resolution:"), 4, 0)
         self.tim_res_combo = NoScrollComboBox()
-        self.tim_res_combo.addItems(["month", "day", "hour", "year", "Climatology-month", "Climatology-year"])
+        self.tim_res_combo.addItems(
+            ["month", "day", "hour", "3Hour", "6Hour", "8Day", "year", "Climatology-month", "Climatology-year"]
+        )
         st_layout.addWidget(self.tim_res_combo, 4, 1)
 
-        st_layout.addWidget(QLabel("Grid Resolution:"), 4, 2)
+        st_layout.addWidget(QLabel("Target Grid Resolution:"), 4, 2)
         self.grid_res_spin = NoScrollDoubleSpinBox()
-        self.grid_res_spin.setRange(0.01, 10.0)
+        self.grid_res_spin.setRange(0.0, 10.0)
+        self.grid_res_spin.setSpecialValueText("Auto")
+        self.grid_res_spin.setToolTip(
+            "Choose the target spacing in degrees for gridded evaluations. Use Auto for station-only runs. "
+            "River & Lake Routing stations use the native CoLM or CaMa-Flood grid."
+        )
         self.grid_res_spin.setValue(2.0)
         self.grid_res_spin.setSingleStep(0.1)
         self.grid_res_spin.setSuffix("°")
@@ -177,6 +185,44 @@ class PageGeneral(BasePage):
         self.cb_streamflow_hii.toggled.connect(self.streamflow_max_hii_spin.setEnabled)
         st_layout.addWidget(self.cb_streamflow_hii, 7, 0)
         st_layout.addWidget(self.streamflow_max_hii_spin, 7, 1)
+
+        # Optional exact date range (short / forecast evaluations)
+        self.cb_date_range = QCheckBox("Date Range (optional)")
+        self.date_start_input = QLineEdit()
+        self.date_start_input.setPlaceholderText("YYYY-MM-DD")
+        self.date_start_input.setEnabled(False)
+        self.date_end_input = QLineEdit()
+        self.date_end_input.setPlaceholderText("YYYY-MM-DD")
+        self.date_end_input.setEnabled(False)
+        self.date_range_to_label = QLabel("to")
+        self.cb_date_range.toggled.connect(self.date_start_input.setEnabled)
+        self.cb_date_range.toggled.connect(self.date_end_input.setEnabled)
+        st_layout.addWidget(self.cb_date_range, 8, 0)
+        st_layout.addWidget(self.date_start_input, 8, 1)
+        st_layout.addWidget(self.date_range_to_label, 8, 2)
+        st_layout.addWidget(self.date_end_input, 8, 3)
+
+        # Optional deterministic forecast verification settings
+        self.cb_forecast_opts = QCheckBox("Forecast Threshold / FSS")
+        self.forecast_threshold_spin = NoScrollDoubleSpinBox()
+        self.forecast_threshold_spin.setRange(-1e6, 1e6)
+        self.forecast_threshold_spin.setSingleStep(0.1)
+        self.forecast_threshold_spin.setDecimals(3)
+        self.forecast_threshold_spin.setValue(0.1)
+        self.forecast_threshold_spin.setEnabled(False)
+        self.forecast_threshold_spin.setToolTip("Exceedance threshold for POD/FAR/CSI/ETS/HSS/FBI/FSS")
+        self.fss_window_spin = NoScrollSpinBox()
+        self.fss_window_spin.setRange(1, 21)
+        self.fss_window_spin.setSingleStep(2)
+        self.fss_window_spin.setValue(3)
+        self.fss_window_spin.setEnabled(False)
+        self.fss_window_spin.setToolTip("Odd spatial neighborhood window (grid cells) for FSS")
+        self.cb_forecast_opts.toggled.connect(self.forecast_threshold_spin.setEnabled)
+        self.cb_forecast_opts.toggled.connect(self.fss_window_spin.setEnabled)
+        st_layout.addWidget(self.cb_forecast_opts, 9, 0)
+        st_layout.addWidget(self.forecast_threshold_spin, 9, 1)
+        st_layout.addWidget(QLabel("FSS window"), 9, 2)
+        st_layout.addWidget(self.fss_window_spin, 9, 3)
 
         self.content_layout.addWidget(st_group)
 
@@ -551,6 +597,12 @@ class PageGeneral(BasePage):
             self.min_year_spin,
             self.cb_streamflow_hii,
             self.streamflow_max_hii_spin,
+            self.cb_date_range,
+            self.date_start_input,
+            self.date_end_input,
+            self.cb_forecast_opts,
+            self.forecast_threshold_spin,
+            self.fss_window_spin,
             self.min_lat_spin,
             self.max_lat_spin,
             self.min_lon_spin,
@@ -631,22 +683,56 @@ class PageGeneral(BasePage):
 
             self.syear_spin.setValue(general.get("syear", 2000))
             self.eyear_spin.setValue(general.get("eyear", 2020))
-            self.min_year_spin.setValue(general.get("min_year", 1.0))
+            self.min_year_spin.setValue(general.get("min_year", 0.0))
             max_hii = general.get("streamflow_max_hii")
             self.cb_streamflow_hii.setChecked(max_hii is not None)
             self.streamflow_max_hii_spin.setEnabled(max_hii is not None)
             self.streamflow_max_hii_spin.setValue(max_hii if max_hii is not None else 10.0)
+            date_range = general.get("date_range")
+            has_date_range = isinstance(date_range, list) and len(date_range) == 2
+            self.cb_date_range.setChecked(has_date_range)
+            self.date_start_input.setEnabled(has_date_range)
+            self.date_end_input.setEnabled(has_date_range)
+            self.date_start_input.setText(str(date_range[0]) if has_date_range else "")
+            self.date_end_input.setText(str(date_range[1]) if has_date_range else "")
+            fc_thr = general.get("forecast_threshold")
+            fc_win = general.get("fss_window")
+            has_fc_opts = fc_thr is not None or fc_win is not None
+            self.cb_forecast_opts.setChecked(has_fc_opts)
+            self.forecast_threshold_spin.setEnabled(has_fc_opts)
+            self.fss_window_spin.setEnabled(has_fc_opts)
+            if isinstance(fc_thr, list) and fc_thr:
+                self._forecast_threshold_list = [float(v) for v in fc_thr]
+                self.forecast_threshold_spin.setValue(self._forecast_threshold_list[0])
+            else:
+                self._forecast_threshold_list = None
+                self.forecast_threshold_spin.setValue(float(fc_thr) if fc_thr is not None else 0.1)
+            if isinstance(fc_win, list) and fc_win:
+                self._fss_window_list = [int(v) for v in fc_win]
+                self.fss_window_spin.setValue(self._fss_window_list[0])
+            else:
+                self._fss_window_list = None
+                self.fss_window_spin.setValue(int(fc_win) if fc_win is not None else 3)
             self.min_lat_spin.setValue(general.get("min_lat", -90.0))
             self.max_lat_spin.setValue(general.get("max_lat", 90.0))
             self.min_lon_spin.setValue(general.get("min_lon", -180.0))
             self.max_lon_spin.setValue(general.get("max_lon", 180.0))
 
-            tim_res = general.get("compare_tim_res", "month")
-            idx = self.tim_res_combo.findText(tim_res)
-            if idx >= 0:
-                self.tim_res_combo.setCurrentIndex(idx)
+            tim_res = str(general.get("compare_tim_res", "month") or "month")
+            idx = next(
+                (
+                    i
+                    for i in range(self.tim_res_combo.count())
+                    if self.tim_res_combo.itemText(i).casefold() == tim_res.casefold()
+                ),
+                -1,
+            )
+            if idx < 0:
+                self.tim_res_combo.addItem(tim_res)
+                idx = self.tim_res_combo.count() - 1
+            self.tim_res_combo.setCurrentIndex(idx)
 
-            self.grid_res_spin.setValue(general.get("compare_grid_res", 2.0))
+            self.grid_res_spin.setValue(general.get("compare_grid_res", 2.0) or 0.0)
             self.timezone_spin.setValue(general.get("compare_tzone", 0.0))
 
             # Time alignment
@@ -849,6 +935,28 @@ class PageGeneral(BasePage):
             "local_openbench_path": existing_general.get("local_openbench_path", ""),
             "strict_reference": bool(existing_general.get("strict_reference", False)),
         }
+
+        cb_date_range = getattr(self, "cb_date_range", None)
+        if cb_date_range is not None and cb_date_range.isChecked():
+            start_str = self.date_start_input.text().strip()
+            end_str = self.date_end_input.text().strip()
+            if start_str and end_str:
+                general["date_range"] = [start_str, end_str]
+        cb_forecast_opts = getattr(self, "cb_forecast_opts", None)
+        if cb_forecast_opts is not None and cb_forecast_opts.isChecked():
+            thr_val = float(self.forecast_threshold_spin.value())
+            thr_list = getattr(self, "_forecast_threshold_list", None)
+            if isinstance(thr_list, list) and len(thr_list) > 1 and abs(thr_val - thr_list[0]) < 1e-12:
+                general["forecast_threshold"] = list(thr_list)
+            else:
+                general["forecast_threshold"] = thr_val
+            win_val = int(self.fss_window_spin.value())
+            win_val = win_val if win_val % 2 == 1 else win_val + 1
+            win_list = getattr(self, "_fss_window_list", None)
+            if isinstance(win_list, list) and len(win_list) > 1 and win_val == win_list[0]:
+                general["fss_window"] = list(win_list)
+            else:
+                general["fss_window"] = win_val
 
         io_config = self._collect_io_config(existing_general)
         if io_config:

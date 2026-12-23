@@ -119,6 +119,13 @@ def delete_reference(name, yes, *, load_catalog_for_cli_fn: Callable):
 
     catalog_path = get_writable_reference_catalog_path()
     catalog = load_catalog_for_cli_fn(catalog_path)
+    if name is None:
+        from openbench.cli._menu import choose_user_entry
+
+        name = choose_user_entry(catalog, "Reference", catalog_path)
+        if not name:
+            return
+        yes = True
     key = get_mapping_key_case_insensitive(catalog, name)
     if key is None:
         if RegistryManager().get_reference(name) is not None:
@@ -126,6 +133,9 @@ def delete_reference(name, yes, *, load_catalog_for_cli_fn: Callable):
                 f"'{name}' is a bundled reference entry. Delete only removes user entries/overlays."
             )
         raise click.ClickException(f"Reference not found in user catalog: {name}")
+    reviewed = catalog[key]
+    if not yes:
+        click.echo("Only the user entry will be removed. Bundled references and data files are preserved.")
     if not yes and not click.confirm(f"Delete reference entry '{key}' from {catalog_path}?"):
         return
     with _catalog_write_lock(catalog_path):
@@ -133,6 +143,8 @@ def delete_reference(name, yes, *, load_catalog_for_cli_fn: Callable):
         key = get_mapping_key_case_insensitive(catalog, name)
         if key is None:
             raise click.ClickException(f"Reference no longer exists in user catalog: {name}")
+        if catalog[key] != reviewed:
+            raise click.ClickException("Reference changed during review. Try again.")
         catalog.pop(key, None)
         backup_path = _backup_then_write(catalog_path, catalog)
     _invalidate_registry_caches()
@@ -144,11 +156,41 @@ def delete_reference(name, yes, *, load_catalog_for_cli_fn: Callable):
 def generate_station_list(dataset_dir, output, *, expand_existing_directory_fn: Callable, expand_path_fn: Callable):
     from openbench.data.registry.scanner import generate_station_list as gen_list
 
+    guided = dataset_dir is None
+    if guided:
+        from openbench.cli._reference_wizard import station_list_paths
+        from openbench.cli._wizard import require_bare
+
+        require_bare("DATASET_DIR")
+        paths = station_list_paths()
+        if not paths:
+            click.echo("Station list generation cancelled.")
+            return
+        dataset_dir, output = paths
     dataset_path = expand_existing_directory_fn(dataset_dir, "DATASET_DIR")
     output_path = expand_path_fn(output) if output else None
 
     try:
-        csv_path = gen_list(dataset_path, output_path)
+        if guided:
+            from tempfile import TemporaryDirectory
+
+            # Publish without replacing a file created after the confirmation.
+            output_path.parent.mkdir(parents=True, exist_ok=True)
+            with TemporaryDirectory(dir=output_path.parent) as staging:
+                staged = gen_list(dataset_path, Path(staging) / "station_list.csv")
+                try:
+                    output_path.hardlink_to(staged)
+                except FileExistsError:
+                    raise
+                except OSError:
+                    # Some network drives lack hard links. Exclusive creation still protects existing files.
+                    from shutil import copyfileobj
+
+                    with staged.open("rb") as src, output_path.open("xb") as dest:
+                        copyfileobj(src, dest)
+            csv_path = output_path
+        else:
+            csv_path = gen_list(dataset_path, output_path)
         import pandas as pd
 
         df = pd.read_csv(csv_path)

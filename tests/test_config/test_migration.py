@@ -18,6 +18,12 @@ from openbench.config.migration import migrate_config
 FIXTURES = Path(__file__).parent / "fixtures"
 
 
+def test_versioned_model_definition_migrates_to_colm():
+    from openbench.config.migration import _detect_model
+
+    assert _detect_model("./models/CoLM2024.nml") == _detect_model("./models/CoLM.yaml") == "CoLM"
+
+
 def test_migrate_json_config():
     """Migrate old JSON config set to new YAML format."""
     with tempfile.NamedTemporaryFile(suffix=".yaml", delete=False, mode="w") as f:

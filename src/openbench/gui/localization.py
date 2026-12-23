@@ -152,6 +152,14 @@ ZH_CN = {
     ): "保留人类影响指数不高于此值的径流站点。参考数据须含 HII，缺测和无效值会被排除。",
     "Latitude Range:": "纬度范围：",
     "Longitude Range:": "经度范围：",
+    "The native reader handles timestamps for this output.": "此类输出由原生读取器处理时间戳。",
+    "Time Position:": "时间戳位置：",
+    "Choose where the timestamp falls in the reporting interval. "
+    "Use end for the last tick of an interval or the start of the next hour, day, month or year. "
+    "Choose instant for a point measurement.": (
+        "选择时间戳在统计时段中的位置。start 为期初，center 为中间，end 为期末。"
+        "最后一分钟或下一小时、日、月、年的起点均可标记期末。瞬时观测选 instant。"
+    ),
     "Time Resolution:": "时间分辨率：",
     "Grid Resolution:": "网格分辨率：",
     "Time Alignment:": "时间对齐：",
@@ -165,6 +173,15 @@ ZH_CN = {
     "Only Drawing": "仅绘图",
     "Unified Mask": "统一掩膜",
     "Station Plots": "逐站点时序图",
+    "Grid (lon × lat)": "网格分辨率（经度 × 纬度）",
+    "Time steps": "时间步数",
+    "Time steps (estimated)": "时间步数（估算）",
+    "Time steps (sample)": "时间步数（抽样）",
+    "Time steps (measured)": "时间步数（实测）",
+    "File periods": "文件覆盖时段",
+    "Missing file periods": "缺失文件时段",
+    "Excluded from simulation outputs": "未作为模拟输出读取的文件",
+    "Damaged files": "损坏的文件",
     "Standalone HTML": "单文件 HTML",
     "Auto": "自动",
     "Also embed all figures in one shareable HTML file. Large station sets may take longer.": (
@@ -238,13 +255,16 @@ ZH_CN = {
     "Partial": "部分年份有数据",
     "Partial + Zenodo": "部分年份有数据 + Zenodo",
     "Unavailable": "不可用",
-    "Grid previews use filenames. Station and computed data may show Unknown because years are not verified. "
+    "No overlapping years": "年份无交集",
+    "Invalid file": "文件异常",
+    "Missing variable": "变量缺失",
+    "Grid previews use filenames. Merged station previews check fields and time endpoints. "
     "Zenodo indicates catalog support only.": (
-        "格点数据按文件名预览。站点数据和计算变量未核实年份，可能显示未知。Zenodo 仅表示内置清单支持下载。"
+        "格点数据按文件名预览。合并站点数据检查变量和起止时间。Zenodo 仅表示内置清单支持下载。"
     ),
-    "Grid previews use filenames. Station and computed data may show Unknown because years are not verified. "
+    "Grid previews use filenames. Merged station previews check fields and time endpoints. "
     "Zenodo indicates a project mapping only.": (
-        "格点数据按文件名预览。站点数据和计算变量未核实年份，可能显示未知。Zenodo 仅表示项目已配置下载来源。"
+        "格点数据按文件名预览。合并站点数据检查变量和起止时间。Zenodo 仅表示项目已配置下载来源。"
     ),
     "Remote OpenBench cannot preview custom Zenodo settings. Availability is unknown.": (
         "远端 OpenBench 无法预览自定义 Zenodo 配置，可用性未知。"
@@ -356,6 +376,9 @@ ZH_CN = {
     "Data Validation Results": "数据验证结果",
     "Reference Datasets Found": "发现参考数据集",
     "Confirm Scan Results": "确认扫描结果",
+    "Model / Routing source": "模型 / 汇流来源",
+    "Choose routing source...": "选择汇流来源…",
+    "Choose a routing source for this case.": "请为该案例选择汇流来源。",
     "Select cases to run and assign models:": "选择要运行的案例并分配模型：",
     "Variable Mapping": "变量映射",
     "Variable Mappings": "变量映射",
@@ -460,7 +483,17 @@ ZH_CN = {
     "Check that simulation files exist": "检查模拟文件是否存在",
     "Scan the data root directory for reference datasets and register new ones": "扫描参考数据根目录并注册或更新数据集",
     "Check files, variable names, time and spatial ranges for all data sources": "检查所有数据源的文件、变量名以及时间和空间范围",
-    "Edit per-variable varname, unit, prefix, and suffix": "编辑每个变量的变量名、单位、前缀和后缀",
+    "Edit variable names, units, file patterns and station mapping": "编辑变量名、单位、文件规则和站点映射",
+    "Native ID fields (verify station mapping)": "原生编号字段（请核实站点映射）",
+    "No explicit mapping": "不指定映射",
+    "Station CSV or RouteLink.nc": "站点对应表 CSV 或 RouteLink.nc",
+    "Verified shared IDs": "已核实两侧使用同一编号",
+    "Station mapping:": "站点映射：",
+    "Simulation ID field:": "模拟编号字段：",
+    "Mapping file:": "对应表文件：",
+    "Reference ID field:": "参考编号字段：",
+    "Leave blank for outlet coordinates in CSV": "CSV 使用出口格心坐标时留空",
+    "Absolute path or relative to simulation root": "绝对路径或相对于模拟根目录的路径",
 }
 
 
@@ -595,7 +628,7 @@ class LanguageManager(QObject):
                     source = widget.itemText(index)
                     widget.setItemData(index, source, source_role)
                 label = re.sub(
-                    r"\[(Local|Partial|Partial \+ Zenodo|Unknown|Unavailable)\]",
+                    r"\[(Local|Partial|Partial \+ Zenodo|Unknown|Unavailable|No overlapping years|Invalid file|Missing variable)\]",
                     lambda match: "[" + translate_text(match.group(1), self.language) + "]",
                     source,
                 )

@@ -34,7 +34,6 @@ def test_non_streamflow_reference_ignores_stale_station_matching(monkeypatch, ca
 
     reader = GeneralInfoReader.__new__(GeneralInfoReader)
     reader.ref_source = "OpenBench_FLUX_Daily"
-    reader._custom_filter_warnings_shown = set()
 
     with caplog.at_level(logging.WARNING):
         assert reader._get_custom_filter() is None
@@ -93,7 +92,6 @@ def _streamflow_matching_reader(monkeypatch, tmp_path, dataset_file, sim_grid_re
         max_lon=180,
         min_lat=-90,
         max_lat=90,
-        _custom_filter_warnings_shown=set(),
     )
     return reader
 
@@ -169,7 +167,6 @@ def test_missing_reference_fulllist_reports_only_when_runtime_cannot_generate_it
     reader = GeneralInfoReader.__new__(GeneralInfoReader)
     reader.item = item
     reader.ref_source = "RefA"
-    reader._custom_filter_warnings_shown = set()
     ref_nml = {"general": {}, item: {"RefA_data_type": "stn"}}
     sim_nml = {"general": {}, item: {"SimA_data_type": "grid"}}
 

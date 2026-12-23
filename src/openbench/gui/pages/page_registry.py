@@ -35,6 +35,7 @@ from PySide6.QtCore import Qt
 
 from openbench.gui.pages.base_page import BasePage
 from openbench.gui.path_utils import browse_directory
+from openbench.gui.widgets.time_position import TimePositionCombo
 from openbench.util.names import canonical_variable_name, get_mapping_key_case_insensitive
 
 logger = logging.getLogger(__name__)
@@ -110,14 +111,19 @@ def _merge_model_editor_profile(existing, edited):
             if original is not None
             else mapping
         )
-    return replace(edited, tim_res=existing.tim_res, time_offset=existing.time_offset, variables=variables)
+    return replace(
+        edited,
+        tim_res=existing.tim_res,
+        time_offset=existing.time_offset,
+        streams=existing.streams,
+        variables=variables,
+    )
 
 
 def _merge_reference_editor_dataset(existing, edited):
     """Apply visible editor fields without dropping hidden registry metadata."""
     if existing is None:
         return edited
-    schema = _schema()
 
     variables = {}
     for var_name, edited_var in edited.variables.items():
@@ -126,37 +132,29 @@ def _merge_reference_editor_dataset(existing, edited):
         if old_var is None:
             variables[var_name] = edited_var
             continue
-        variables[var_name] = schema.VariableMapping(
+        variables[var_name] = replace(
+            old_var,
             varname=edited_var.varname,
             varunit=edited_var.varunit,
             prefix=edited_var.prefix,
             suffix=edited_var.suffix,
             sub_dir=edited_var.sub_dir,
             fallbacks=edited_var.fallbacks,
-            fulllist=old_var.fulllist,
-            max_uparea=old_var.max_uparea,
-            min_uparea=old_var.min_uparea,
-            compute=old_var.compute,
-            prefix_fallback=old_var.prefix_fallback,
-            years=old_var.years,
-            vertical_datum=old_var.vertical_datum,
         )
 
-    return schema.ReferenceDataset(
+    return replace(
+        existing,
         name=edited.name,
         description=edited.description,
         category=edited.category,
         data_type=edited.data_type,
         tim_res=edited.tim_res,
+        time_position=edited.time_position,
         data_groupby=edited.data_groupby,
         timezone=edited.timezone,
-        years=existing.years,
         variables=variables,
         grid_res=edited.grid_res,
-        fulllist=existing.fulllist,
         root_dir=edited.root_dir,
-        station_matching=existing.station_matching,
-        _provenance=existing._provenance,
     )
 
 
@@ -356,6 +354,9 @@ class PageRegistry(BasePage):
         self.model_grid_res.setPlaceholderText("e.g. 0.5")
         self.model_grid_res.setMaximumWidth(100)
         form_row2.addWidget(self.model_grid_res)
+        form_row2.addWidget(QLabel("Time Position:"))
+        self.model_time_position = TimePositionCombo()
+        form_row2.addWidget(self.model_time_position)
         form_row2.addStretch()
         editor_form.addLayout(form_row2)
 
@@ -436,6 +437,7 @@ class PageRegistry(BasePage):
 
     def _populate_model_editor(self, model):
         self.model_name.setText(model.name)
+        self.model_time_position.set_position(model.time_position)
         self.model_desc.setText(model.description)
         idx = self.model_data_type.findText(model.data_type)
         if idx >= 0:
@@ -465,6 +467,7 @@ class PageRegistry(BasePage):
         self.model_desc.clear()
         self.model_data_type.setCurrentIndex(0)
         self.model_grid_res.clear()
+        self.model_time_position.set_position(None)
         self.model_var_table.setRowCount(0)
         _forget_current_item(self.model_list)
 
@@ -628,6 +631,7 @@ class PageRegistry(BasePage):
             name=name,
             description=self.model_desc.text().strip(),
             data_type=self.model_data_type.currentText(),
+            time_position=self.model_time_position.currentData(),
             grid_res=grid_res,
             variables=variables,
         )
@@ -749,6 +753,12 @@ class PageRegistry(BasePage):
         self.ds_timezone.setMaximumWidth(50)
         row3.addWidget(self.ds_timezone)
         editor_form.addLayout(row3)
+        position_row = QHBoxLayout()
+        position_row.addWidget(QLabel("Time Position:"))
+        self.ds_time_position = TimePositionCombo()
+        position_row.addWidget(self.ds_time_position)
+        position_row.addStretch()
+        editor_form.addLayout(position_row)
 
         # Variable table
         editor_form.addWidget(QLabel("Variables:"))
@@ -920,6 +930,7 @@ class PageRegistry(BasePage):
 
         self.ds_grid_res.setText(str(ref.grid_res) if ref.grid_res is not None else "")
         self.ds_root_dir.setText(ref.root_dir or "")
+        self.ds_time_position.set_position(ref.time_position)
 
         # data_groupby
         idx = self.ds_data_groupby.findText(ref.data_groupby)
@@ -958,6 +969,7 @@ class PageRegistry(BasePage):
         self.ds_data_type.setCurrentIndex(0)
         self.ds_tim_res.setCurrentIndex(0)
         self.ds_grid_res.clear()
+        self.ds_time_position.set_position(None)
         self.ds_root_dir.clear()
         self.ds_data_groupby.setCurrentIndex(0)
         self.ds_timezone.setText("0")
@@ -1110,7 +1122,7 @@ class PageRegistry(BasePage):
         worker = RegisterScannedDatasetsWorker(variants, **remote_register_kwargs)
         self._register_worker = worker
         self._register_progress = progress
-        worker.finished_with_result.connect(lambda _path: self._on_register_finished(len(variants)))
+        worker.finished_with_result.connect(lambda result: self._on_register_finished(len(variants), result))
         worker.failed.connect(self._on_register_failed)
         worker.finished.connect(worker.deleteLater)
         worker.start()
@@ -1121,19 +1133,13 @@ class PageRegistry(BasePage):
         QMessageBox.critical(self, "Scan Failed", f"Error registering scanned datasets:\n{message}")
         logger.error("Directory scan registration failed: %s", message)
 
-    def _on_register_finished(self, registered: int):
+    def _on_register_finished(self, selected: int, result):
         self._finish_register_worker()
         self._clear_registry_cache()
         self._refresh_dataset_list()
-        message = f"Registered/updated {registered} dataset(s)."
-        details = ""
-        if getattr(self, "_scan_was_remote", False):
-            from openbench.gui.pages._scan_worker import remote_scan_caveats
+        from openbench.gui.pages._scan_worker import show_registration_result
 
-            details = remote_scan_caveats(getattr(self, "_register_variants", []))
-        from openbench.gui.pages._scan_worker import show_scan_complete
-
-        show_scan_complete(self, message, details)
+        show_registration_result(self, selected, result)
 
     def _on_scan_directory_failed(self, message: str):
         self._finish_scan_worker()
@@ -1347,6 +1353,7 @@ class PageRegistry(BasePage):
             category=self.ds_category.currentText().strip(),
             data_type=data_type,
             tim_res=tim_res,
+            time_position=self.ds_time_position.currentData(),
             data_groupby=self.ds_data_groupby.currentText().strip(),
             timezone=timezone,
             years=[],

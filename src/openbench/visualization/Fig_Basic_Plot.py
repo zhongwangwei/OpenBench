@@ -181,8 +181,15 @@ def make_plot_index_grid(self):
                     "correlation",
                     "kappa_coeff",
                     "rSpearman",
+                    "ACC",
+                    "Persistence_SS",
+                    "ETS",
+                    "HSS",
+                    "BSS",
                 ]:
                     option["vmin"], option["vmax"] = -1, 1
+                elif metric in ["FBI", "Spread_Skill_Ratio"]:
+                    option["vmin"], option["vmax"] = 0, 2
                 elif metric in ["LNSE", "ubNSE", "rNSE", "wNSE", "wsNSE"]:
                     low = field.quantile(0.05, dim=["lat", "lon"])
                     option["vmin"], option["vmax"] = math.floor(low.values), 1
@@ -196,6 +203,7 @@ def make_plot_index_grid(self):
                     "ssq",
                     "ve",
                     "absolute_percent_bias",
+                    "CRPS",
                 ]:
                     high = field.quantile(0.95, dim=["lat", "lon"])
                     option["vmin"], option["vmax"] = 0, rounded_limits(0, float(high.values))[1]
@@ -712,31 +720,24 @@ def make_plot_index_stn(self):
     csv_path = next((path for path in csv_candidates if os.path.exists(path)), None)
     if csv_path is None:
         raise FileNotFoundError(f"Station evaluation CSV not found in metrics/ or scores/: {station_eval_name}")
-    df = pd.read_csv(csv_path, header=0)
-    df = Convert_Type.convert_Frame(df)
+    columns = {"ref_lon", "ref_lat", "sim_lon", "sim_lat", *self.metrics, *self.scores}
+    df = Convert_Type.convert_Frame(pd.read_csv(csv_path, usecols=columns.__contains__))
+    prefix = "ref" if {"ref_lon", "ref_lat"}.issubset(df) else "sim"
 
+    def station_values(name):
+        # Each field has its own valid rows. Avoid copying every column for every map.
+        values = df[name].to_numpy()
+        mask = (values > -999.0) & (values < 100000.0)
+        return df[f"{prefix}_lon"].to_numpy()[mask], df[f"{prefix}_lat"].to_numpy()[mask], values[mask]
+
+    display_unit = determine_display_unit(self) if self.metrics else None
     for metric in self.metrics:
         option = self.fig_nml["make_stn_plot_index"].copy()
         option["extend"] = self.fig_nml["make_geo_plot_index"].get("extend", "both")
         logger.info(f"plotting metric: {metric}")
-        # Determine the display unit with consistent handling (same logic as grid)
-        display_unit = determine_display_unit(self)
         option["colorbar_label"] = metric.replace("_", "\n") + "\n" + process_unit(display_unit, display_unit, metric)
-        min_metric = -999.0
-        max_metric = 100000.0
-        ind0 = df[df["%s" % (metric)] > min_metric].index
-        data_select0 = df.loc[ind0]
-        ind1 = data_select0[data_select0["%s" % (metric)] < max_metric].index
-        data_select = data_select0.loc[ind1]
-
-        try:
-            lon_select = data_select["ref_lon"].values
-            lat_select = data_select["ref_lat"].values
-        except Exception:
-            lon_select = data_select["sim_lon"].values
-            lat_select = data_select["sim_lat"].values
-        plotvar = data_select["%s" % (metric)].values
-        if not np.isfinite(plotvar).any():
+        lon_select, lat_select, plotvar = station_values(metric)
+        if not plotvar.size:
             logger.warning("skipping station map for metric %s: no finite data", metric)
             continue
         vmin, vmax = finite_min_max(plotvar, label=f"{metric} station map", percentile=(5, 95))
@@ -767,8 +768,15 @@ def make_plot_index_stn(self):
                     "correlation",
                     "kappa_coeff",
                     "rSpearman",
+                    "ACC",
+                    "Persistence_SS",
+                    "ETS",
+                    "HSS",
+                    "BSS",
                 ]:
                     option["vmin"], option["vmax"] = -1, 1
+                elif metric in ["FBI", "Spread_Skill_Ratio"]:
+                    option["vmin"], option["vmax"] = 0, 2
                 elif metric in ["LNSE", "ubNSE", "rNSE", "wNSE", "wsNSE"]:
                     option["vmin"], option["vmax"] = math.floor(vmin), 1
                 elif metric in [
@@ -781,6 +789,7 @@ def make_plot_index_stn(self):
                     "ssq",
                     "ve",
                     "absolute_percent_bias",
+                    "CRPS",
                 ]:
                     option["vmin"], option["vmax"] = 0, rounded_limits(0, vmax)[1]
                 else:
@@ -801,25 +810,8 @@ def make_plot_index_stn(self):
         option = self.fig_nml["make_stn_plot_index"].copy()
         logger.info(f"plotting score: {score}")
         option["colorbar_label"] = score.replace("_", "\n")
-        min_score = -999.0
-        max_score = 100000.0
-        ind0 = df[df["%s" % (score)] > min_score].index
-        data_select0 = df.loc[ind0]
-        ind1 = data_select0[data_select0["%s" % (score)] < max_score].index
-        data_select = data_select0.loc[ind1]
-        # if key=='discharge':
-        #    #ind2 = data_select[abs(data_select['err']) < 0.001].index
-        #    #data_select = data_select.loc[ind2]
-        #    ind3 = data_select[abs(data_select['area1']) > 1000.].index
-        #    data_select = data_select.loc[ind3]
-        try:
-            lon_select = data_select["ref_lon"].values
-            lat_select = data_select["ref_lat"].values
-        except Exception:
-            lon_select = data_select["sim_lon"].values
-            lat_select = data_select["sim_lat"].values
-        plotvar = data_select["%s" % (score)].values
-        if not np.isfinite(plotvar).any():
+        lon_select, lat_select, plotvar = station_values(score)
+        if not plotvar.size:
             logger.warning("skipping station map for score %s: no finite data", score)
             continue
 

@@ -17,9 +17,13 @@ from openbench.cli._reference_errors import emit_reference_resolution_error
 from openbench.cli._simulation_validation import simulation_root_errors
 from openbench.config.adapter import UNRESOLVED_ENV_RE
 from openbench.config.provenance import PROVENANCE_FIELDS
-from openbench.config.reference_coverage import probe_years, required_reference_years, station_year_span
+from openbench.config.reference_coverage import required_reference_years, simulation_probe_years
 from openbench.config.schema import ZenodoFile
+from openbench.data.file_lookup import file_candidate_names as _file_candidate_names
+from openbench.data.path_guidance import station_product_files
 from openbench.data.registry.schema import reference_years
+from openbench.data.routing import is_routing_prefix
+from openbench.data.simulation_inputs import native_input_plans, needs_preparation, reference_targets
 from openbench.util._nc_paths import open_nc_dataset, open_nc_header
 from openbench.util.names import get_mapping_key_case_insensitive
 from openbench.util.static_datasets import static_dataset_candidates, static_dataset_exists
@@ -361,6 +365,7 @@ def reference_data_findings(
     *,
     max_hii: float | None = None,
     check_station_fields: bool = True,
+    project_years=None,
     mode=None,
 ):
     """Common init/check directory and station-dataset validation."""
@@ -389,6 +394,37 @@ def reference_data_findings(
     if not dataset_file and path != direct_path:
         warnings.append(f"Reference data path uses fallback: {path}")
     dataset_path = None
+    if not dataset_file and getattr(ref_ds, "data_type", None) == "stn":
+        product = station_product_files(ref_ds, var_map, str(root_path), path)
+        if product:
+            missing = [f"Missing station input: {p}" for p in product if not p.is_file()]
+            if missing or not check_station_fields:
+                return missing, warnings, info
+            # Reading the header avoids decoding large ancillary text variables.
+            nc_path = product[-1]
+            required = _file_candidate_names(var_map.varname, getattr(var_map, "fallbacks", None))
+            try:
+                if mode == "deep" and len(product) == 1:
+                    from openbench.data.merged_station_index import checked_station_fields
+
+                    fields = checked_station_fields(nc_path, required)
+                else:
+                    from openbench.data.station_header_cache import station_header
+
+                    fields = station_header(nc_path, deep=mode == "deep").fields
+            except (OSError, RuntimeError, ValueError) as exc:
+                return [f"Could not validate station NetCDF {nc_path}: {exc}"], warnings, info
+            if not required or fields.isdisjoint(name.lower() for name in required):
+                return [f"Station file {nc_path} must contain one of: {', '.join(required)}."], warnings, info
+            if project_years and mode:
+                from openbench.data.path_guidance import station_product_status
+
+                status = station_product_status(nc_path, ref_ds, var_map, project_years, deep=mode == "deep")
+                if status in ("No overlapping years", "Invalid file"):
+                    return [f"{status} for {var_map.varname} in {nc_path} (project {project_years})"], warnings, info
+                if status == "Partial":
+                    warnings.append(f"Partial station file coverage for project {project_years}: {nc_path}")
+            return [], warnings, info
     if dataset_file and matching is not None:
         from openbench.data.station_matcher import resolve_station_dataset, station_dataset_candidates
 
@@ -396,6 +432,11 @@ def reference_data_findings(
         if dataset_path is None:
             tried = " or ".join(str(p) for p in station_dataset_candidates(root_path, dataset_file))
             return [f"Reference dataset file does not exist: {tried}"], warnings, info
+        if mode:
+            problems, alerts = _station_file_findings([dataset_path], "Reference", mode)
+            warnings.extend(alerts)
+            if problems:
+                return problems, warnings, info
         if check_station_fields:
             from openbench.data.station_matcher import RESERVOIR_STATION_MATCHED_ITEMS, validate_storage_unit
 
@@ -447,27 +488,13 @@ def _reference_data_findings(cfg, resolved_ref, *, mode=None) -> tuple[list[str]
     if resolved_ref.status != "ok" or resolved_ref.ref_ds is None:
         return [], [], []
     max_hii = cfg.project.streamflow_max_hii if resolved_ref.var_name.casefold() == "streamflow" else None
-    return reference_data_findings(*_effective_reference(cfg, resolved_ref), max_hii=max_hii, mode=mode)
+    return reference_data_findings(
+        *_effective_reference(cfg, resolved_ref), max_hii=max_hii, project_years=cfg.project.years, mode=mode
+    )
 
 
 def _simulation_probe_years(cfg, variable, resolved_refs):
-    """Grid-only preprocessing reads project years; station pairs read overlaps."""
-    required = set()
-    references = [ref for ref in resolved_refs if ref.var_name == variable and ref.status == "ok"]
-    if not references:
-        return probe_years(cfg.project.years, None)
-    for resolved in references:
-        ref, mapping, root, _directory = _effective_reference(cfg, resolved)
-        if str(getattr(ref, "data_type", "grid")).lower() != "stn":
-            return probe_years(cfg.project.years, None)
-        span = station_year_span(
-            getattr(mapping, "fulllist", None) or getattr(ref, "fulllist", None),
-            root,
-            reference_years(ref, mapping),
-            side="ref",
-        )
-        required.update(probe_years(cfg.project.years, span))
-    return sorted(required)
+    return simulation_probe_years(cfg, variable, resolved_refs, resolve_layout=_effective_reference)
 
 
 def _year_ranges(years: Iterable[int | None]) -> str:
@@ -495,6 +522,7 @@ def data_file_findings(
     years: list[int],
     prefix_fallback: Any = None,
     compute: Any = None,
+    stream: str | None = None,
     candidate_varnames: Any = (),
     standard_varname: str = "",
     fallback_varnames: Any = None,
@@ -502,12 +530,19 @@ def data_file_findings(
     mode: str | None = None,
     units: dict[str, str] | None = None,
     planned_files: tuple[str, ...] = (),
+    time_position: str = "auto",
+    tim_res: str | None = None,
+    model: str | None = None,
+    strict: bool = False,
+    allocation_res: float | tuple[str | None, tuple[str, ...]] | None = None,
+    mesh_file: str | None = None,
 ) -> tuple[list[str], list[str]]:
     """Check the files runtime selects, including variable-aware compute fallback."""
     from openbench.cli._check_headers import check_fields, read_header, sample_paths
     from openbench.data.compute import compute_dependency_names, compute_inputs_known, compute_required_inputs
     from openbench.data.file_lookup import (
         annual_cache_prefix,
+        inventory_branches,
         mixed_branches,
         prefix_candidates,
         select_data_files,
@@ -516,9 +551,15 @@ def data_file_findings(
 
     single = str(data_groupby).strip().lower() == "single"
     dependencies = compute_dependency_names(compute) if compute else []
+    if stream and dependencies and mode is None:
+        mode = "quick"
     candidates = list(dict.fromkeys([*candidate_varnames, *dependencies]))
     if inventory is None:
         inventory = _file_inventory(data_dir)
+    if stream:
+        inventory = inventory_branches(data_dir, inventory, stream=stream)
+        if compute and not prefix and not suffix:
+            stream = None  # Directory-only streams may use several operand filenames here.
     layout_errors, layout_warnings = [], []
     if not single and (unread := _unread_folders(data_dir)):
         layout_warnings.append(
@@ -539,7 +580,7 @@ def data_file_findings(
     pending = set(planned_files)
 
     def header_names(path):
-        if path in pending:
+        if not mode or path in pending:
             return None
         header = read_header(path, mode)
         return frozenset(header.units) if header is not None else None
@@ -574,20 +615,21 @@ def data_file_findings(
                 inspect = True
         pool = inventory
         limited_pool = False
-        if mode == "quick" and dependencies:
+        if mode == "quick" and dependencies and not is_routing_prefix(prefix):
             # Compute inputs can have unrelated prefixes. Test every required year
             # by name, but never let the fallback lookup open the whole inventory.
             if not inspect:
                 # Unsampled years are normal. Only report a gap if neither a
                 # named stream nor a possible compute input covers this year.
-                if not (named and any(named.values())) and not any(
-                    str(year) in os.path.basename(path) for path in inventory
+                if not (named and any(named.values())) and (
+                    stream or not any(str(year) in os.path.basename(path) for path in inventory)
                 ):
                     selected[year] = []
                 continue
-            year_files = inventory if single else [p for p in inventory if str(year) in os.path.basename(p)]
-            pool = sample_paths(year_files)
-            limited_pool = len(pool) < len(year_files)
+            if not stream:
+                year_files = inventory if single else [p for p in inventory if str(year) in os.path.basename(p)]
+                pool = sample_paths(year_files)
+                limited_pool = len(pool) < len(year_files)
             if named:
                 named = {key: sample_paths(paths) for key, paths in named.items()}
         files, used_compute = select_data_files(
@@ -601,6 +643,7 @@ def data_file_findings(
             dependencies=dependencies if inspect else (),
             inventory=pool,
             named_matches=named,
+            stream=stream,
             read_names=reader,
         )
         if limited_pool and not used_compute and not any(accepted.intersection(header_names(p) or ()) for p in files):
@@ -622,6 +665,25 @@ def data_file_findings(
         layout_warnings.append(
             f"{kind} sampled files lack the expected compute inputs for {span} in {data_dir}. Use --deep to verify."
         )
+    if mesh_file:
+        from openbench.data.cell_mesh import check_mesh
+
+        mesh_inputs = sorted({path for group in selected.values() for path in group if path not in pending})
+        try:
+            check_mesh(
+                mesh_file,
+                mesh_inputs if mode == "deep" else sample_paths(mesh_inputs),
+                deep=mode == "deep",
+                candidates=candidates,
+            )
+        except (OSError, ValueError, RuntimeError, IndexError, KeyError) as exc:
+            layout_errors.append(f"{kind} mesh_file {mesh_file}: {exc}")
+    if mode is None and str(model).casefold() in {"wrf", "cwrf"}:
+        paths = [path for group in selected.values() for path in group if path not in pending]
+        for path in sample_paths(paths):
+            header = read_header(path, "quick")
+            if header and header.coordinate_error:
+                layout_errors.append(f"{kind} {path}: {header.coordinate_error}")
     if mode or compute:
         errors, warnings = check_fields(
             kind,
@@ -629,6 +691,7 @@ def data_file_findings(
             data_groupby,
             selected,
             mode=mode,
+            allocation_res=allocation_res,
             compute=compute,
             dependencies=dependencies,
             fallback_order=[
@@ -639,6 +702,9 @@ def data_file_findings(
             units=units or {},
             pending=pending,
             years=years,
+            time_position=time_position,
+            tim_res=tim_res,
+            model=model,
         )
         layout_errors.extend(errors)
         layout_warnings.extend(warnings)
@@ -667,6 +733,26 @@ def data_file_findings(
                     f"{what}{span} are split across folders of {data_dir} ({folders}) and are read together; "
                     "check they belong to one dataset, or set sub_dir to choose one folder"
                 )
+    if mode and str(data_groupby).strip().lower() == "month":
+        from openbench.data.sim_scanner import filename_coverage
+
+        gaps = []
+        for year in years:
+            paths = selected.get(year, [])
+            if mode == "quick" and dependencies:
+                # Never infer a gap from a sample or an unverified compute fallback.
+                if year in computed or year in uncertain:
+                    continue
+                paths = next((matches[year] for matches in indexed.values() if matches[year]), [])
+            if paths:
+                gaps.extend(filename_coverage([Path(p) for p in paths], "Month", years=(year, year))[1])
+        if gaps:
+            summary = ", ".join(gaps[:8])
+            if len(gaps) > 8:
+                summary += f" and {len(gaps) - 8} more gaps"
+            (layout_errors if strict else layout_warnings).append(
+                f"{kind} monthly files missing in {data_dir} for {summary} (based on filenames)"
+            )
     missing_years = [year for year, files in selected.items() if not files]
     if not missing_years:
         return layout_errors, layout_warnings
@@ -695,15 +781,6 @@ def data_file_findings(
             return [*layout_errors, *findings], layout_warnings
         return layout_errors, [*layout_warnings, *findings]
     return [*messages, *layout_errors], layout_warnings
-
-
-def _file_candidate_names(varname, fallbacks=()) -> list[str]:
-    names = [varname] if isinstance(varname, str) else list(varname or [])
-    names.extend(
-        fallback.get("varname", "") if isinstance(fallback, dict) else getattr(fallback, "varname", "")
-        for fallback in fallbacks or []
-    )
-    return [name for name in dict.fromkeys(names) if name]
 
 
 def _naming_origin_hint(cfg, resolved_ref, var_map) -> str | None:
@@ -760,6 +837,7 @@ def _reference_file_findings(
         registry = get_registry()
     required_years = required_reference_years(cfg, registry, resolved_ref.var_name, ref_ds, var_map)
     from openbench.cli._check_headers import declared_units
+    from openbench.config.adapter import reference_time_position
 
     errors, warnings = data_file_findings(
         "Reference",
@@ -768,6 +846,9 @@ def _reference_file_findings(
         suffix=getattr(var_map, "suffix", ""),
         data_groupby=getattr(ref_ds, "data_groupby", "Year"),
         years=required_years,
+        strict=getattr(cfg.project, "time_alignment", None) == "strict",
+        time_position=reference_time_position(cfg, resolved_ref),
+        tim_res=getattr(ref_ds, "tim_res", None),
         prefix_fallback=getattr(var_map, "prefix_fallback", None),
         compute=getattr(var_map, "compute", None),
         standard_varname=resolved_ref.var_name,
@@ -826,7 +907,31 @@ def _years_findings(
     return [], []
 
 
-def _fulllist_path_findings(raw: str, label: str, root_dir: str | None = None) -> tuple[list[str], list[str]]:
+def _station_file_findings(files, label, mode):
+    from openbench.cli._check_headers import _examples, read_header, sample_paths
+    from openbench.data._nc_integrity import file_problem, file_problems
+    from openbench.data.coordinates import is_metadata_path
+
+    paths = list(
+        dict.fromkeys(
+            str(p) for p in files if str(p).lower().endswith((".nc", ".nc4")) and not is_metadata_path(Path(p))
+        )
+    )
+    sample = sample_paths(paths) if mode == "quick" else paths
+    issues = file_problems((p for p in paths if p not in sample), sample=True) if mode == "quick" else []
+    for path in sample:
+        if read_header(path, mode) is None:
+            reason = file_problem(path) or "unreadable or missing NetCDF"
+            issues.append(f"{path} ({reason})")
+    if not issues:
+        return [], []
+    messages = [f"{label} could not read station NetCDF headers: {_examples(issues)}"]
+    return (messages, []) if mode == "deep" else ([], messages)
+
+
+def _fulllist_path_findings(
+    raw: str, label: str, root_dir: str | None = None, *, mode=None, directory=None, side="sim"
+) -> tuple[list[str], list[str]]:
     from openbench.config.adapter import _resolve_root_relative_path
 
     resolved = _resolve_root_relative_path(raw, root_dir)
@@ -837,10 +942,25 @@ def _fulllist_path_findings(raw: str, label: str, root_dir: str | None = None) -
         return [f"Station fulllist does not exist: {path or resolved}"], []
     if not os.access(path, os.R_OK):
         return [f"Station fulllist is not readable: {path}"], []
+    if mode:
+        from openbench.config.runtime_info import GeneralInfoReader
+        from openbench.data.processing import StationDatasetProcessing
+        from openbench.util.station_ids import read_station_csv
+
+        try:
+            stations = StationDatasetProcessing._normalize_station_fulllist(read_station_csv(path), side)
+        except (OSError, ValueError) as exc:
+            return [f"Cannot read {label} {path}: {exc}"], []
+        column = f"{side}_dir"
+        if column in stations:
+            if mode == "quick" and len(stations) > 256:
+                stations = stations.iloc[[i * (len(stations) - 1) // 255 for i in range(256)]].copy()
+            GeneralInfoReader._resolve_relative_paths(stations, column, str(path), str(directory or root_dir or ""))
+            return _station_file_findings(stations[column].dropna(), label, mode)
     return [], []
 
 
-def _simulation_list_findings(label, var_name, layout, checked):
+def _simulation_list_findings(label, var_name, layout, checked, *, mode=None):
     """Validate each effective station CSV once per simulation case."""
     path = layout["fulllist"]
     if not path or path in checked:
@@ -849,7 +969,7 @@ def _simulation_list_findings(label, var_name, layout, checked):
     key = f"simulation.{label}"
     if "fulllist" in layout["inline_vars"]:
         key += f".variables.{var_name}"
-    return _fulllist_path_findings(path, f"{key}.fulllist")
+    return _fulllist_path_findings(path, f"{key}.fulllist", mode=mode, directory=layout.get("dir"))
 
 
 def _reference_metadata_findings(
@@ -858,6 +978,7 @@ def _reference_metadata_findings(
     target_tim_res: str | None,
     *,
     file_checks: bool = True,
+    mode=None,
 ) -> tuple[list[str], list[str]]:
     errors: list[str] = []
     warnings: list[str] = []
@@ -898,10 +1019,15 @@ def _reference_metadata_findings(
                 str(fulllist),
                 f"reference.{ref_name}.fulllist",
                 root_dir,
+                mode=mode,
+                directory=_directory,
+                side="ref",
             )
             errors.extend(list_errors)
             warnings.extend(list_warnings)
-        elif not getattr(ref_ds, "station_matching", None):
+        elif not getattr(ref_ds, "station_matching", None) and not station_product_files(
+            ref_ds, var_map, _root, _directory
+        ):
             warnings.append(
                 f"Station reference '{ref_name}' has no fulllist; "
                 "runtime will rely on station matching or custom filters"
@@ -910,75 +1036,42 @@ def _reference_metadata_findings(
     return errors, warnings
 
 
-def _effective_sim_values(entry, model_profile, var_name: str) -> dict[str, Any]:
+def _effective_sim_values(
+    entry, model_profile, var_name: str, *, native_years=(), deep=False, allocation=False
+) -> dict[str, Any]:
     from openbench.config.adapter import simulation_file_layout
 
-    layout = simulation_file_layout(entry, model_profile, var_name)
-    inline = layout["inline_vars"]
-    profile_var = layout["profile_var"]
+    layout = simulation_file_layout(
+        entry, model_profile, var_name, native_years=native_years, deep=deep, allocation=allocation
+    )
     return {
-        "inline": inline,
-        "data_type": inline.get("data_type")
-        or entry.data_type
-        or (getattr(model_profile, "data_type", None) if model_profile else "grid"),
-        "tim_res": inline.get("tim_res")
-        or entry.tim_res
-        or (getattr(model_profile, "tim_res", None) if model_profile else None),
-        "grid_res": inline.get("grid_res")
-        if inline.get("grid_res") is not None
-        else (
-            entry.grid_res
-            if entry.grid_res is not None
-            else (getattr(model_profile, "grid_res", None) if model_profile else None)
-        ),
-        "dir": layout["dir"],
-        "data_groupby": layout["data_groupby"],
-        "sub_dir": inline.get("sub_dir")
-        if inline.get("sub_dir") is not None
-        else getattr(profile_var, "sub_dir", None),
-        "prefix": layout["prefix"],
-        "suffix": layout["suffix"],
-        "prefix_fallback": layout["prefix_fallback"],
-        "compute": layout["compute"],
+        **layout,
+        "item": var_name,
+        "inline": layout["inline_vars"],
         "candidate_varnames": tuple(_simulation_candidate_names(layout)),
     }
 
 
-def _simulation_data_years(
-    entry, values: dict[str, Any], *, max_workers: int | None = None, mode: str | None = None
-) -> list[int] | None:
+def _simulation_data_years(entry, values: dict[str, Any], *, mode: str | None = None) -> list[int] | None:
+    """Use the same interval-aware probe for check and run --dry-run."""
+    from openbench.cli._check_time import simulation_years
+
     if str(values["data_type"]).lower() == "stn":
         return None
-
     root, error = _expanded_path(str(values["dir"]), "Simulation root")
     if error or root is None:
         return None
-    if mode is not None:
-        from openbench.cli._check_time import simulation_years
-
-        return simulation_years(root, _file_inventory(str(root)), values, mode=mode)
-    data_dir = root
-
-    from openbench.data.coordinates import glob_nc
-    from openbench.data.sim_scanner import _infer_time_coverage
-
-    prefix = values["prefix"] or ""
-    suffix = values["suffix"] or ""
-    files = [path for path in glob_nc(data_dir) if path.stem.startswith(prefix) and path.stem.endswith(suffix)]
-    if not files:
-        return None
-    return _infer_time_coverage(
-        data_dir,
-        files=files,
-        data_groupby=values["data_groupby"],
-        max_workers=max_workers,
-    ).get("years")
+    return simulation_years(
+        root, _file_inventory(str(root)), {**values, "model": getattr(entry, "model", None)}, mode=mode or "quick"
+    )
 
 
 def _append_simulation_model_findings(findings: dict[str, dict[str, list[str]]], cfg, registry) -> None:
     for label, entry in cfg.simulation.items():
         can_validate_model = hasattr(registry, "get_model")
         model_profile = registry.get_model(entry.model) if can_validate_model else None
+        if needs_preparation(entry):
+            continue
         if can_validate_model and model_profile is None:
             inline_variables = entry.variables or {}
             missing_inline = []
@@ -1037,8 +1130,10 @@ def _simulation_findings(
     }
 
     output_only = comparison_only or only_drawing
+    root_errors = set()
     if not output_only:
         for label, message in simulation_root_errors(cfg):
+            root_errors.add(label)
             findings[label]["errors"].append(message)
 
     _append_simulation_model_findings(findings, cfg, registry)
@@ -1047,7 +1142,7 @@ def _simulation_findings(
         return findings
 
     from openbench.cli._check_headers import declared_units
-    from openbench.config.adapter import simulation_file_layout
+    from openbench.config.adapter import simulation_mesh_file
     from openbench.config.resolver import resolve_all_references
 
     if resolved_refs is None:
@@ -1055,39 +1150,89 @@ def _simulation_findings(
             resolve_all_references(cfg, registry, strict=False) if hasattr(registry, "get_reference") else []
         )
 
+    targets = reference_targets(cfg, resolved_refs)
+    allocation_vars = targets.allocations
+    plans = native_input_plans(cfg, targets=targets)
     probe_years = {
         var_name: tuple(_simulation_probe_years(cfg, var_name, resolved_refs)) for var_name in cfg.evaluation.variables
     }
     year_cache: dict[tuple, list[int] | None] = {}
     file_cache: dict[tuple, tuple[list[str], list[str]]] = {}
     inventory_cache: dict[str, list[str]] = {}
-    root_errors = {label for label, _message in simulation_root_errors(cfg)}
     for label, entry in cfg.simulation.items():
         can_validate_model = hasattr(registry, "get_model")
         model_profile = registry.get_model(entry.model) if can_validate_model else None
+        if label in plans:
+            try:
+                plans[label](mode="deep" if mode == "deep" else "quick", warnings=findings[label]["warnings"])
+                kind = "Rolling forecast" if getattr(entry, "forecast", None) else "Native"
+                suffix_label = "lead slice" if getattr(entry, "forecast", None) else "streams"
+                findings[label]["info"].append(f"{kind} {entry.model} {suffix_label}, target {cfg.project.tim_res}")
+            except (OSError, ValueError, KeyError, RuntimeError) as exc:
+                findings[label]["errors"].append(str(exc))
+            continue
         checked_lists: set[str] = set()
         for var_name in cfg.evaluation.variables:
-            values = _effective_sim_values(entry, model_profile, var_name)
+            values = _effective_sim_values(
+                entry,
+                model_profile,
+                var_name,
+                native_years=probe_years[var_name],
+                deep=mode == "deep",
+                allocation=var_name in allocation_vars,
+            )
             values["required_years"] = probe_years[var_name]
+            if values["routing_error"]:
+                findings[label]["errors"].append(f"{var_name}: {values['routing_error']}")
+                continue
+            allocation_res = values["grid_res"] if var_name in allocation_vars else None
+            if values["inline"].get("station_mapping"):
+                from openbench.config.adapter import station_mapping_for_references
+
+                try:
+                    mapping = station_mapping_for_references(
+                        cfg, resolved_refs, var_name, values, info=findings[label]["info"]
+                    )
+                except ValueError as exc:
+                    findings[label]["errors"].append(f"{var_name}: {exc}")
+                    continue
+                if mapping:
+                    ids = {target for pairs in mapping["by_reference"].values() for target in pairs.values()}
+                    allocation_res = (mapping["id_var"], tuple(sorted(ids)))
+                    if var_name == "Dam_Inflow" and str(values["inline"].get("varname")).casefold() == "qresv_in":
+                        from openbench.data.routing import COLM_INFLOW_NOTE
+
+                        findings[label]["warnings"].append(f"{var_name}: {COLM_INFLOW_NOTE}")
+            if fmt := values["inline"].get("cama_format"):
+                findings[label]["info"].append(
+                    f"{var_name}: native CaMa-Flood {fmt}, {values['tim_res']}, {values['grid_res']}°"
+                )
+                continue
             cache_key = (
                 str(entry.root_dir),
                 str(values["sub_dir"] or ""),
+                values.get("stream"),
                 str(values["prefix"] or ""),
                 str(values["suffix"] or ""),
                 str(values["data_groupby"] or ""),
-                str(values["prefix_fallback"] or "") if mode else "",
+                str(values["prefix_fallback"] or ""),
                 (str(values["compute"]), values["candidate_varnames"], values["required_years"])
-                if mode and (values["compute"] or str(values["data_groupby"]).lower() == "single")
+                if values["compute"] or str(values["data_groupby"]).lower() == "single"
                 else None,
                 values["data_type"],
+                values["time_position"],
+                values["tim_res"],
+                entry.model,
+                var_name
+                if values["time_position"] == "auto" and (mode == "deep" or getattr(model_profile, "time_offset", None))
+                else None,
             )
             if cache_key not in year_cache:
-                year_cache[cache_key] = _simulation_data_years(
-                    entry,
-                    values,
-                    max_workers=getattr(cfg.project, "num_cores", None),
-                    mode=mode,
-                )
+                try:
+                    year_cache[cache_key] = _simulation_data_years(entry, values, mode=mode)
+                except (ValueError, OverflowError) as exc:
+                    findings[label]["errors"].append(f"{var_name}: {exc}")
+                    continue
             data_years = year_cache[cache_key]
             if data_years:
                 year_errors, year_warnings = _years_findings(
@@ -1103,10 +1248,19 @@ def _simulation_findings(
                 for message in year_warnings:
                     if message not in findings[label]["warnings"]:
                         findings[label]["warnings"].append(message)
-            layout = simulation_file_layout(entry, model_profile, var_name)
+            layout = values
             if label not in root_errors and str(layout["data_type"]).lower() != "stn":
+                mesh_file = (
+                    simulation_mesh_file(entry)
+                    if targets.stations.get(var_name) != "native"
+                    and getattr(cfg.project, "regrid_backend", "openbench_conservative") == "openbench_conservative"
+                    else None
+                )
                 file_key = (
+                    mesh_file,
+                    allocation_res,
                     str(layout["dir"]),
+                    layout.get("stream"),
                     str(layout["prefix"] or ""),
                     str(layout["suffix"] or ""),
                     str(layout["data_groupby"] or ""),
@@ -1115,13 +1269,25 @@ def _simulation_findings(
                     else tuple(layout["prefix_fallback"] or ()),
                     var_name,
                     str(layout["compute"] or ""),
-                    tuple(_simulation_candidate_names(layout)),
+                    values["candidate_varnames"],
                     tuple(declared_units(layout["profile_var"], layout["inline_vars"]).items()) if mode else (),
+                    values["time_position"],
+                    values["tim_res"],
+                    entry.model,
                     probe_years[var_name],
                 )
                 if file_key not in file_cache:
                     file_cache[file_key] = _simulation_file_findings(
-                        layout, file_key[-1], inventory_cache=inventory_cache, standard_varname=var_name, mode=mode
+                        layout,
+                        file_key[-1],
+                        mesh_file=mesh_file,
+                        allocation_res=allocation_res,
+                        inventory_cache=inventory_cache,
+                        standard_varname=var_name,
+                        mode=mode,
+                        tim_res=values["tim_res"],
+                        model=entry.model,
+                        strict=getattr(cfg.project, "time_alignment", None) == "strict",
                     )
                 file_errors, file_warnings = file_cache[file_key]
                 for message in file_errors:
@@ -1134,10 +1300,18 @@ def _simulation_findings(
                         findings[label]["warnings"].append(message)
             if str(values["data_type"]).lower() == "stn":
                 if layout["fulllist"]:
-                    list_errors, list_warnings = _simulation_list_findings(label, var_name, layout, checked_lists)
+                    list_errors, list_warnings = _simulation_list_findings(
+                        label, var_name, layout, checked_lists, mode=mode
+                    )
                     findings[label]["errors"].extend(list_errors)
                     findings[label]["warnings"].extend(list_warnings)
                 else:
+                    directory = str(layout["dir"])
+                    if mode and directory not in checked_lists and os.path.isdir(directory):
+                        checked_lists.add(directory)
+                        errors, warnings = _station_file_findings(_file_inventory(directory), label, mode)
+                        findings[label]["errors"].extend(errors)
+                        findings[label]["warnings"].extend(warnings)
                     findings[label]["warnings"].append(
                         f"Station simulation '{label}' variable '{var_name}' has no fulllist; "
                         "runtime will rely on station auto-scan or custom filters"
@@ -1149,6 +1323,8 @@ def _simulation_findings(
 def _simulation_candidate_names(layout) -> list[str]:
     profile_var = layout.get("profile_var")
     inline = layout.get("inline_vars", {})
+    if inline.get("station_mapping"):
+        return _file_candidate_names(inline.get("varname"))
     return [
         *_file_candidate_names(getattr(profile_var, "varname", None), getattr(profile_var, "fallbacks", None)),
         *_file_candidate_names(inline.get("varname"), inline.get("fallbacks")),
@@ -1162,8 +1338,15 @@ def _simulation_file_findings(
     inventory_cache: dict[str, list[str]] | None = None,
     standard_varname: str = "",
     mode=None,
+    tim_res=None,
+    model=None,
+    strict=False,
+    allocation_res=None,
+    mesh_file=None,
 ) -> tuple[list[str], list[str]]:
     """Check the simulation files preprocessing will read for one variable layout."""
+    if layout.get("routing_error"):
+        return [layout["routing_error"]], []
     path, error = _expanded_path(str(layout["dir"]), "Simulation data directory")
     if error or path is None:
         return [error] if error else [], []
@@ -1185,8 +1368,15 @@ def _simulation_file_findings(
         suffix=layout["suffix"],
         data_groupby=layout["data_groupby"],
         years=list(years),
+        mesh_file=mesh_file,
+        allocation_res=allocation_res,
+        strict=strict,
+        time_position=layout.get("time_position", "auto"),
+        tim_res=tim_res,
+        model=model,
         prefix_fallback=layout["prefix_fallback"],
         compute=layout["compute"],
+        stream=layout.get("stream"),
         candidate_varnames=_simulation_candidate_names(layout),
         standard_varname=standard_varname,
         fallback_varnames=_file_candidate_names(
@@ -1294,7 +1484,7 @@ def _format_optional_list(value: Any) -> str:
 @click.option(
     "--deep",
     is_flag=True,
-    help="Inspect all selected grid headers, compute inputs and simulation time axes. "
+    help="Inspect selected grid and station headers, compute inputs and simulation time axes. "
     "Verify existing Zenodo files against their declared checksums.",
 )
 @click.option(
@@ -1315,18 +1505,31 @@ def _format_optional_list(value: Any) -> str:
     multiple=True,
     help="Validate only specified evaluation variable (repeatable). --variables retained as alias.",
 )
-@click.argument("config", type=click.Path(exists=True, file_okay=True, dir_okay=False))
+@click.argument("config", required=False, type=click.Path(exists=True, file_okay=True, dir_okay=False))
 @_with_reference_resolution_cache
 def check(config, comparison_only=False, strict_reference=False, variables=(), deep=False):
-    """Validate config and check data files for every required evaluation year."""
+    """Validate config and check data files for every required evaluation year.
+
+    Omit CONFIG for guided project, variable and check mode selection.
+    """
     from openbench.cli.run import _expand_config_paths
     from openbench.config import ConfigError, load_config
 
-    try:
-        cfg = load_config(config)
-    except ConfigError as e:
-        click.secho(f"✗ Config error: {e}", fg="red", bold=True)
-        raise SystemExit(1) from e
+    if config is None:
+        from openbench.cli._project_wizard import choose_project
+
+        choice = choose_project(run=False)
+        if choice is None:
+            return
+        cfg, selected_mode = choice
+        comparison_only = selected_mode == "comparison"
+        deep = selected_mode == "deep"
+    else:
+        try:
+            cfg = load_config(config)
+        except ConfigError as e:
+            click.secho(f"✗ Config error: {e}", fg="red", bold=True)
+            raise SystemExit(1) from e
     _expand_config_paths(cfg)
     mode = "deep" if deep else "quick"
     if variables:
@@ -1335,7 +1538,7 @@ def check(config, comparison_only=False, strict_reference=False, variables=(), d
     click.secho("Config validation:", bold=True)
     if not (comparison_only or cfg.project.only_drawing):
         if deep:
-            click.echo("  Deep check · all selected grid file headers, simulation time axes and Zenodo checksums")
+            click.echo("  Deep check · selected grid and station headers, simulation time axes and Zenodo checksums")
         else:
             click.echo("  Quick check · all required years by filename, sampled headers. Use --deep for full checks.")
     click.secho("  ✓ YAML syntax valid", fg="green")
@@ -1383,7 +1586,7 @@ def check(config, comparison_only=False, strict_reference=False, variables=(), d
 
     downloads: dict[Path, ZenodoFile] = {}
     for r in resolved:
-        if r.status == "ok":
+        if r.status == "ok" and r.ref_ds is not None:
             if r.resolved_name != r.source_name:
                 click.secho(
                     f"  • {r.var_name} → {r.source_name} → {r.resolved_name} "
@@ -1430,6 +1633,7 @@ def check(config, comparison_only=False, strict_reference=False, variables=(), d
                 r,
                 target_tim_res,
                 file_checks=not (comparison_only or cfg.project.only_drawing),
+                mode=mode,
             )
             if comparison_only or cfg.project.only_drawing:
                 # Output-only modes read existing results, not the raw reference files.

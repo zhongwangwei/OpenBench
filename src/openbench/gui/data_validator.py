@@ -13,12 +13,13 @@ import shlex
 from dataclasses import dataclass, field
 from typing import List, Optional, Dict, Any
 
-from openbench.data.coordinates import NC_SUFFIXES
+from openbench.data.coordinates import NC_SUFFIXES, is_metadata_path, is_native_nc_name, is_nc_name, nc_stem
+from openbench.data.registry.station_names import is_station_product
 from openbench.gui.remote_python import quote_remote_path
 from openbench.gui.widgets._ssh_worker import execute_responsive
 from openbench.gui.path_utils import to_absolute_path, get_openbench_root
 
-from openbench.util._nc_paths import open_nc_dataset
+from openbench.util._nc_paths import open_nc_dataset, open_nc_header
 
 logger = logging.getLogger(__name__)
 
@@ -241,7 +242,7 @@ class FilePathGenerator:
 
     def _candidate_filenames(self) -> List[str]:
         base = f"{self.prefix}{self.suffix}"
-        if _has_nc_suffix(base):
+        if _has_nc_suffix(base) or is_native_nc_name(base):
             return [base]
         return [f"{base}{ext}" for ext in NC_SUFFIXES]
 
@@ -249,7 +250,19 @@ class FilePathGenerator:
         base = f"{self.prefix}*{self.suffix}"
         if _has_nc_suffix(base):
             return [base]
-        return [f"{base}{ext}" for ext in NC_SUFFIXES]
+        patterns = [f"{base}{ext}" for ext in NC_SUFFIXES]
+        if base == "*":
+            patterns.extend(["wrfout_d*", "*.CHRTOUT_DOMAIN*"])
+        elif self.prefix.startswith("wrfout_") or self.suffix.startswith(".CHRTOUT_DOMAIN"):
+            patterns.append(base)
+        return patterns
+
+    def matches_filename(self, path, prefix: str) -> bool:
+        """Match a name from a filtered NetCDF inventory, preserving native domain and clock tokens."""
+        value = path.name if _has_nc_suffix(prefix + self.suffix) else nc_stem(path)
+        if self.data_groupby.lower() == "single":
+            return value == prefix + self.suffix
+        return value.startswith(prefix) and value.endswith(self.suffix)
 
     def describe_pattern(self) -> str:
         patterns = self._candidate_patterns()
@@ -286,6 +299,13 @@ class FilePathGenerator:
                 matching_files.extend(glob.glob(full_pattern))
             matching_files = sorted(set(matching_files))
 
+        matching_files = [
+            path
+            for path in matching_files
+            if not is_metadata_path(path)
+            and is_nc_name(os.path.basename(path))
+            and (self._is_remote or os.path.isfile(path))
+        ]
         if matching_files:
             # Return first, middle, and last file as samples
             if len(matching_files) == 1:
@@ -345,6 +365,15 @@ class LocalNetCDFValidator:
     def _open_dataset(self, path: str):
         """Open dataset using safe_open."""
         return safe_open(path)
+
+    def inspect_station_fields(self, path: str) -> Dict[str, Any]:
+        import netCDF4
+
+        try:
+            with open_nc_header(netCDF4.Dataset, path, "r") as dataset:
+                return {"success": True, "variables": list(dataset.variables)}
+        except (OSError, RuntimeError, ValueError) as exc:
+            return {"success": False, "error": str(exc)}
 
     def inspect_file(self, path: str) -> Dict[str, Any]:
         """Read all metadata needed by validation while opening the file once."""
@@ -587,11 +616,19 @@ except Exception as e:
         except Exception as e:
             return ValidationCheck("file_exists", False, f"Remote check failed: {e}")
 
-    def _run_inspect_script(self, path: str) -> Optional[Dict[str, Any]]:
+    def inspect_station_fields(self, path: str) -> Dict[str, Any]:
+        script = """
+import json, os, netCDF4
+with netCDF4.Dataset(os.path.expanduser({path_json})) as ds:
+    print(json.dumps({{"success": True, "variables": list(ds.variables)}}))
+"""
+        return self._run_inspect_script(path, script) or {"success": False, "error": "Remote check failed"}
+
+    def _run_inspect_script(self, path: str, template: str = INSPECT_SCRIPT) -> Optional[Dict[str, Any]]:
         """Run inspection script on remote server."""
         from openbench.gui.remote_python import run_remote_python_json
 
-        script = self.INSPECT_SCRIPT.format(path_json=json.dumps(path))
+        script = template.format(path_json=json.dumps(path))
         try:
             return run_remote_python_json(
                 self._ssh,
@@ -790,6 +827,12 @@ class DataValidator:
                         )
                     )
 
+        if data_type == "stn":
+            fulllist = var_config.get("fulllist") or source_config.get("fulllist") or general.get("fulllist")
+            if fulllist:
+                path = self._resolve_aux_path(fulllist, root_dir)
+                checks.append(self._check_file_exists(path))
+
         # For station data without prefix/suffix, validate the reachable root
         # and station list rather than returning an empty successful result.
         if data_type == "stn" and not prefix and not suffix:
@@ -806,9 +849,6 @@ class DataValidator:
                 remote_openbench_root=self._remote_openbench_root,
             )._get_base_dir()
             checks.append(self._check_directory_exists(base_dir))
-            fulllist = general.get("fulllist") or source_config.get("fulllist") or var_config.get("fulllist")
-            if fulllist:
-                checks.append(self._check_file_exists(self._resolve_aux_path(fulllist, root_dir)))
             return SourceValidationResult(var_name, source_name, checks)
 
         path_gen = FilePathGenerator(
@@ -823,7 +863,10 @@ class DataValidator:
             ssh_manager=self._ssh_manager,
             remote_openbench_root=self._remote_openbench_root,
         )
-        sample_paths = path_gen.get_sample_paths()
+        station_product = data_type == "stn" and is_station_product(source_name, prefix)
+        sample_paths = (
+            [path_gen._build_path(f"{prefix}{suffix}.nc")] if station_product else path_gen.get_sample_paths()
+        )
 
         first_existing_path = None
         if not sample_paths:
@@ -856,11 +899,11 @@ class DataValidator:
         needs_spatial_check = data_type == "grid" and all(
             key in general_config for key in ("min_lat", "max_lat", "min_lon", "max_lon")
         )
-        inspection = (
-            self._validator.inspect_file(first_existing_path)
-            if varname or needs_time_check or needs_spatial_check
-            else None
-        )
+        inspection = None
+        if station_product and varname:
+            inspection = self._validator.inspect_station_fields(first_existing_path)
+        elif varname or needs_time_check or needs_spatial_check:
+            inspection = self._validator.inspect_file(first_existing_path)
 
         if varname:
             check = self._validator.check_variable(first_existing_path, varname, inspection)

@@ -15,6 +15,7 @@ from openbench.cli._options import TIM_RES_TYPE
 from openbench.cli._parsing import FALLBACK_OPTION_HELP, VARIABLE_OPTION_HELP, RegistrationCommand
 from openbench.cli._wizard import BackRequested, navigation_hint, prompt_fields
 from openbench.cli._wizard import prompt as wizard_prompt
+from openbench.data.time_position import TIME_POSITIONS
 from openbench.util.names import (
     AmbiguousNameError,
     canonical_variable_name,
@@ -24,7 +25,17 @@ from openbench.util.names import (
 
 _MODEL_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 _RESERVED_MODEL_NAMES = {"_defaults", "default", "general", "variables", "models", "aliases"}
-_VAR_ATTR_KEYS = {"varname", "varunit", "prefix", "suffix", "sub_dir", "compute", "accumulated", "prefix_fallback"}
+_VAR_ATTR_KEYS = {
+    "varname",
+    "varunit",
+    "prefix",
+    "suffix",
+    "sub_dir",
+    "compute",
+    "accumulated",
+    "prefix_fallback",
+    "time_position",
+}
 
 
 def _validate_model_name(name: str) -> str:
@@ -132,11 +143,12 @@ def _resolve_write_name(name: str, mgr) -> tuple[str, str | None]:
 
 
 def _load_catalog(path: Path) -> dict[str, Any]:
+    from openbench.data.registry.manager import canonical_model_overlays
     from openbench.data.registry.scanner import _safe_load_catalog
 
     try:
-        return _safe_load_catalog(path)
-    except RuntimeError as exc:
+        return canonical_model_overlays(_safe_load_catalog(path))
+    except (RuntimeError, ValueError) as exc:
         raise click.ClickException(str(exc)) from exc
 
 
@@ -256,7 +268,11 @@ def _parse_var_attrs(
         if target_key is None:
             target_key = existing_key or std_name
             target_vars[target_key] = deepcopy(existing_vars.get(existing_key, {"varname": target_key, "varunit": ""}))
-        if key == "prefix_fallback":
+        if key == "time_position":
+            target_vars[target_key][key] = (
+                click.Choice(TIME_POSITIONS, case_sensitive=False).convert(value, None, None) if value else None
+            )
+        elif key == "prefix_fallback":
             target_vars[target_key][key] = [part.strip() for part in value.split(",") if part.strip()]
         else:
             if key == "compute":
@@ -349,10 +365,10 @@ def _model_completeness_label(model_obj) -> str:
 
 
 def _model_source_label(name: str) -> str:
-    from openbench.data.registry.manager import get_writable_model_catalog_path
+    from openbench.data.registry.manager import canonical_model_overlays, get_writable_model_catalog_path
 
     catalog_path = get_writable_model_catalog_path()
-    catalog = _read_yaml_mapping(catalog_path, label="model catalog")
+    catalog = canonical_model_overlays(_read_yaml_mapping(catalog_path, label="model catalog"))
     key, _ = _case_insensitive_catalog_entry(catalog or {}, name)
     return f"user({catalog_path})" if key else "bundled"
 
@@ -595,6 +611,8 @@ def show(name, fmt, history):
     click.echo(f"Description: {m.description}")
     resolution = f"{m.grid_res}°" if m.grid_res is not None else "N/A"
     click.echo(f"Type: {m.data_type}, Resolution: {resolution}, Time: {m.tim_res}")
+    if getattr(m, "time_position", None):
+        click.echo(f"Time position: {m.time_position}")
     if m.time_offset:
         click.echo(f"Time offset: {m.time_offset}")
     click.echo(f"Source: {source}")
@@ -605,6 +623,8 @@ def show(name, fmt, history):
         vn_str = str(mapping.varname)
 
         notes_parts = []
+        if getattr(mapping, "time_position", None):
+            notes_parts.append(f"time_position={mapping.time_position}")
         if mapping.fallbacks:
             for fb in mapping.fallbacks:
                 conv = f", {fb.convert}" if fb.convert else ""
@@ -628,7 +648,7 @@ def show(name, fmt, history):
 
 
 @model.command(cls=RegistrationCommand)
-@click.argument("name")
+@click.argument("name", required=False)
 @click.option("--data-type", type=click.Choice(["grid", "stn"]), default=None, help="Model data type.")
 @click.option("--grid-res", type=float, default=None, help="Grid resolution in degrees.")
 @click.option("--tim-res", type=TIM_RES_TYPE, default=None, help="Time resolution (e.g. Day or Month).")
@@ -645,6 +665,11 @@ def show(name, fmt, history):
     multiple=True,
     help="Quote the complete 'StdName:key=value' when values contain spaces (repeatable).",
 )
+@click.option(
+    "--time-position",
+    type=click.Choice(TIME_POSITIONS, case_sensitive=False),
+    help="Default timestamp label. Override per variable with --var-attr StdName:time_position=end.",
+)
 @click.option("--time-offset", multiple=True, help="'Resolution=offset' or 'Resolution:Var1,Var2=offset' (repeatable).")
 @click.option("--append-only", is_flag=True, help="Only add new variables, skip existing ones.")
 def register(
@@ -657,9 +682,12 @@ def register(
     fallback,
     var_attr=(),
     time_offset=(),
+    time_position=None,
     append_only=False,
 ):
     """Register or update a model profile.
+
+Run without arguments to create a new profile from sampled headers or manual input.
 
 \b
 Examples:
@@ -667,12 +695,12 @@ openbench model register MyModel --data-type grid --grid-res 0.5 \\
   -v "Evapotranspiration:ET:mm day-1"
 
 \b
-openbench model register CoLM2024 \\
+openbench model register CoLM \\
   -v "Gross_Primary_Productivity:f_gpp:g m-2 s-1" \\
   -f "Gross_Primary_Productivity:f_assim:mol m-2 s-1:value * 12.011"
 
 \b
-openbench model register CoLM2024 -v "Snow_Depth:f_snowdp:m"
+openbench model register CoLM -v "Snow_Depth:f_snowdp:m"
     """
     from openbench.data.registry.manager import RegistryManager, get_writable_model_catalog_path
     from openbench.data.registry.scanner import (
@@ -680,6 +708,13 @@ openbench model register CoLM2024 -v "Snow_Depth:f_snowdp:m"
         _catalog_write_lock,
         _invalidate_registry_caches,
     )
+
+    if name is None:
+        from openbench.cli._model_wizard import register_new_model
+        from openbench.cli._wizard import require_bare
+
+        require_bare("NAME")
+        return register_new_model()
 
     if grid_res is not None and grid_res <= 0:
         raise click.ClickException("--grid-res must be a positive value")
@@ -765,11 +800,28 @@ openbench model register CoLM2024 -v "Snow_Depth:f_snowdp:m"
                 metadata_fields = []
                 if description is None:
                     metadata_fields.append(("description", "  Description", {"default": "", "show_default": False}))
-                if not time_offset:
+                if not time_offset and time_position is None:
                     metadata_fields.append(
-                        ("time_offset", "  Time offset (optional)", {"default": "", "show_default": False})
+                        (
+                            "clock",
+                            f"  Time position ({'/'.join(TIME_POSITIONS)}) or legacy Resolution=offset",
+                            {"default": "auto"},
+                        )
                     )
                 metadata = prompt_fields(metadata_fields)
+                parsed_clock_offset = time_offset
+                parsed_time_position = time_position
+                if clock := metadata.get("clock"):
+                    if "=" in clock:
+                        parsed_clock_offset = (clock,)
+                    else:
+                        try:
+                            parsed_time_position = click.Choice(TIME_POSITIONS, case_sensitive=False).convert(
+                                clock, None, None
+                            )
+                        except click.BadParameter as exc:
+                            click.secho(f"  Invalid time position: {exc.format_message()}", fg="red")
+                            continue
                 click.echo("\nAdd variables (empty name to finish):")
                 while True:
                     previous = candidate_entries[variable_index] if variable_index < len(candidate_entries) else None
@@ -836,8 +888,8 @@ openbench model register CoLM2024 -v "Snow_Depth:f_snowdp:m"
                     draft_names.pop(variable_index, None)
                     variable_index += 1
                 description = metadata.get("description") or description
-                if metadata.get("time_offset"):
-                    time_offset = (metadata["time_offset"],)
+                time_offset = parsed_clock_offset
+                time_position = parsed_time_position
                 new_vars = dict(candidate_entries)
                 break
             except BackRequested:
@@ -884,6 +936,8 @@ openbench model register CoLM2024 -v "Snow_Depth:f_snowdp:m"
                 profile["grid_res"] = bundled_grid_res
             else:
                 click.secho(f"  Note: '{catalog_name}' has no grid resolution; set one with --grid-res.", fg="yellow")
+        if time_position:
+            profile["time_position"] = time_position
         if tim_res:
             profile["tim_res"] = tim_res
         elif "tim_res" not in profile:
@@ -970,19 +1024,18 @@ openbench model register CoLM2024 -v "Snow_Depth:f_snowdp:m"
 def remove_var(name, variable_name):
     """Remove a variable from a model profile.
 
-    Example: openbench model remove-var CoLM2024 Snow_Depth
+    Example: openbench model remove-var CoLM Snow_Depth
     """
     from openbench.data.registry.manager import RegistryManager, get_writable_model_catalog_path
     from openbench.data.registry.scanner import (
         _backup_then_write,
         _catalog_write_lock,
         _invalidate_registry_caches,
-        _safe_load_catalog,
     )
 
     catalog_path = get_writable_model_catalog_path()
     with _catalog_write_lock(catalog_path):
-        catalog = _safe_load_catalog(catalog_path)
+        catalog = _load_catalog(catalog_path)
 
         write_name, alias_message = _resolve_write_name(name, RegistryManager())
         if alias_message:
@@ -1025,7 +1078,7 @@ def remove_var(name, variable_name):
 
 
 @model.command("delete")
-@click.argument("name")
+@click.argument("name", required=False)
 @click.option("--yes", "-y", is_flag=True, help="Delete without confirmation.")
 def delete(name, yes):
     """Delete a user model profile or user overlay."""
@@ -1034,12 +1087,20 @@ def delete(name, yes):
         _backup_then_write,
         _catalog_write_lock,
         _invalidate_registry_caches,
-        _safe_load_catalog,
     )
 
-    write_name, alias_message = _resolve_write_name(name, RegistryManager())
     catalog_path = get_writable_model_catalog_path()
-    catalog = _safe_load_catalog(catalog_path)
+    catalog = _load_catalog(catalog_path)
+    if name is None:
+        from openbench.cli._menu import choose_user_entry
+
+        name = choose_user_entry(catalog, "Model", catalog_path)
+        if not name:
+            return
+        yes = True
+        write_name, alias_message = name, None
+    else:
+        write_name, alias_message = _resolve_write_name(name, RegistryManager())
     key, _ = _case_insensitive_catalog_entry(catalog, write_name)
     if key is None:
         if RegistryManager().get_model(write_name) is not None:
@@ -1047,13 +1108,18 @@ def delete(name, yes):
                 f"'{write_name}' is a bundled model profile. Delete only removes user profiles/overlays."
             )
         raise click.ClickException(f"Model not found in user catalog: {name}")
+    if not yes:
+        click.echo("Only the user entry will be removed. Bundled profiles and simulation files are preserved.")
     if not yes and not click.confirm(f"Delete model profile '{key}' from {catalog_path}?"):
         return
+    reviewed = catalog[key]
     with _catalog_write_lock(catalog_path):
-        catalog = _safe_load_catalog(catalog_path)
+        catalog = _load_catalog(catalog_path)
         locked_key, _ = _case_insensitive_catalog_entry(catalog, key)
         if locked_key is None:
             raise click.ClickException(f"Model no longer exists in user catalog: {key}")
+        if catalog[locked_key] != reviewed:
+            raise click.ClickException("Model profile changed during review. Try again.")
         key = locked_key
         catalog.pop(key, None)
         backup_path = _backup_then_write(catalog_path, catalog)
@@ -1066,21 +1132,49 @@ def delete(name, yes):
 
 
 @model.command("export")
-@click.argument("name")
+@click.argument("name", required=False)
 @click.option("-o", "--output", type=click.Path(file_okay=True, dir_okay=False), default=None)
 def export_model(name, output):
-    """Export a resolved model profile as a standalone YAML file."""
+    """Export a model profile to YAML. Omit NAME to select a profile and output path."""
     from openbench.data.registry.manager import RegistryManager
 
-    model_obj = RegistryManager().get_model(name)
+    guided = name is None
+    registry = RegistryManager()
+    if guided:
+        from openbench.cli._transfer_wizard import output_path
+        from openbench.cli._wizard import BackRequested, choose_model, navigation_hint, require_bare
+
+        require_bare("NAME")
+        navigation_hint()
+        while True:
+            try:
+                model_obj = choose_model(registry)
+            except BackRequested:
+                return
+            try:
+                output = output_path(
+                    f"{model_obj.name}.yaml", f"Export {model_obj.name} ({len(model_obj.variables)} variables)"
+                )
+            except BackRequested:
+                continue
+            if output is None:
+                return
+            break
+    else:
+        model_obj = registry.get_model(name)
     if model_obj is None:
         raise click.ClickException(f"Model profile not found: {name}")
     data = yaml.safe_dump(model_obj.to_dict(), sort_keys=False)
     if output:
         path = Path(output).expanduser()
         try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(data, encoding="utf-8")
+            if guided:
+                from openbench.cli.init_cmd import _atomic_text_write
+
+                _atomic_text_write(path, data)
+            else:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(data, encoding="utf-8")
         except OSError as exc:
             raise click.ClickException(f"Failed to export model profile to {path}: {exc}") from exc
         click.secho(f"✓ Exported {model_obj.name} to {path}", fg="green")
@@ -1089,10 +1183,29 @@ def export_model(name, output):
 
 
 @model.command("import")
-@click.argument("path", type=click.Path(exists=True, file_okay=True, dir_okay=False))
+@click.argument("path", required=False, type=click.Path(exists=True, file_okay=True, dir_okay=False))
 @click.option("--yes", "-y", is_flag=True, help="Overwrite existing user profile without confirmation.")
 def import_model(path, yes):
-    """Import a standalone model profile YAML into the user catalog."""
+    """Import a model profile YAML. Omit PATH for guided selection and review."""
+    if path is not None:
+        return _import_profile(path, yes)
+    from openbench.cli._transfer_wizard import source_path
+    from openbench.cli._wizard import BackRequested, navigation_hint, require_bare
+
+    require_bare("PATH")
+    navigation_hint()
+    while True:
+        try:
+            source = source_path("Model profile YAML")
+        except BackRequested:
+            return
+        try:
+            return _import_profile(source, False, guided=True)
+        except BackRequested:
+            continue
+
+
+def _import_profile(path, yes, *, guided=False):
     from openbench.data.registry.manager import (
         REGISTRY_DIR,
         _build_model,
@@ -1125,7 +1238,21 @@ def import_model(path, yes):
     key, _ = _case_insensitive_catalog_entry(catalog, name)
     write_name = key or name
     existing = key or (name if RegistryManager().get_model(name) is not None else None)
-    if (
+    if guided:
+        from openbench.cli._wizard import confirm
+
+        click.echo(f"{src} -> {catalog_path}")
+        click.echo(
+            f"{write_name}  {imported_profile.data_type}  {imported_profile.tim_res}"
+            f"  {len(imported_profile.variables)} variables"
+        )
+        if existing:
+            click.echo("Variables missing from the imported file are removed.")
+        if not confirm(
+            f"Overwrite existing profile '{write_name}'?" if existing else "Import this profile?", default=False
+        ):
+            return
+    elif (
         existing is not None
         and not yes
         and not click.confirm(
@@ -1139,7 +1266,10 @@ def import_model(path, yes):
     data = model_snapshot_overlay(imported_profile, bundled)
     data["name"] = write_name
     with _catalog_write_lock(catalog_path):
-        catalog = _load_catalog(catalog_path)
+        latest = _load_catalog(catalog_path)
+        if guided and latest != catalog:
+            raise click.ClickException("Model catalog changed during confirmation. Review the import again.")
+        catalog = latest
         locked_key, _ = _case_insensitive_catalog_entry(catalog, write_name)
         final_name = locked_key or write_name
         data["name"] = final_name
@@ -1162,13 +1292,12 @@ def rename(old, new, yes):
         _backup_then_write,
         _catalog_write_lock,
         _invalidate_registry_caches,
-        _safe_load_catalog,
     )
 
     new_name = _validate_model_name(new)
     old, _alias_message = _resolve_write_name(old, RegistryManager())
     catalog_path = get_writable_model_catalog_path()
-    catalog = _safe_load_catalog(catalog_path)
+    catalog = _load_catalog(catalog_path)
     old_key, _profile = _case_insensitive_catalog_entry(catalog, old)
     if old_key is None:
         raise click.ClickException(f"Model not found in user catalog: {old}")
@@ -1186,7 +1315,7 @@ def rename(old, new, yes):
     if not yes and not click.confirm(f"Rename '{old_key}' to '{new_name}'?"):
         return
     with _catalog_write_lock(catalog_path):
-        catalog = _safe_load_catalog(catalog_path)
+        catalog = _load_catalog(catalog_path)
         old_key, profile = _case_insensitive_catalog_entry(catalog, old)
         if old_key is None:
             raise click.ClickException(f"Model not found in user catalog: {old}")
@@ -1226,12 +1355,14 @@ def alias(alias_name, canonical_name):
         return
     if not alias_name or not canonical_name:
         raise click.ClickException("Usage: openbench model alias ALIAS CANONICAL")
+    from openbench.data.registry.manager import canonical_model_key
+
     alias_key = normalize_name(_validate_model_name(alias_name))
     canonical = _validate_model_name(canonical_name)
     registry = RegistryManager()
     if registry.get_model(canonical) is None:
         raise click.ClickException(f"Canonical model not found: {canonical}")
-    if alias_key in registry._models:
+    if alias_key in registry._models or canonical_model_key(alias_key) != alias_key:
         # The profile would keep winning lookups, while edits under the name moved.
         raise click.ClickException(f"'{alias_name}' is already a model profile name; choose another alias.")
     with _catalog_write_lock(alias_path):

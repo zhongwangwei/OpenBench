@@ -6,6 +6,7 @@ import shutil
 import sys
 import tempfile
 from contextlib import ExitStack
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 from time import monotonic
@@ -15,6 +16,9 @@ import click
 from openbench.cli._options import expand_existing_directory, expand_path
 from openbench.cli._wizard import BackRequested, navigation_hint
 from openbench.cli._wizard import confirm as wizard_confirm
+from openbench.cli._wizard import prompt as wizard_prompt
+from openbench.data.time_position import TIME_POSITIONS
+from openbench.util.names import model_display_name
 
 _REGISTER_MODEL_EXISTS_HINT = (
     "Use `openbench model register` to update variable mappings, "
@@ -49,7 +53,7 @@ def _with_scan_progress(operation, *args, **kwargs):
         if sys.stderr.isatty() and sys.stdout.isatty():
             kwargs["progress"] = progress
         return operation(*args, **kwargs)
-    except (MixedStationLayout, OSError) as exc:
+    except (MixedStationLayout, OSError, ValueError) as exc:
         raise click.ClickException(str(exc)) from exc
     finally:
         if shown:
@@ -57,8 +61,17 @@ def _with_scan_progress(operation, *args, **kwargs):
 
 
 @sim.command()
-@click.argument("roots", nargs=-1, required=True)
+@click.argument("roots", nargs=-1)
 @click.option("--model", "model_name", default="auto", help="Model profile name, or 'auto'.")
+@click.option(
+    "--time-position",
+    type=click.Choice(TIME_POSITIONS, case_sensitive=False),
+    help="Timestamp label for simulations. Use end for the last tick or the next boundary.",
+)
+@click.option(
+    "--routing-prefix",
+    help="Choose the exact file prefix or full choice label when multiple routing sources are found.",
+)
 @click.option("--case-depth", type=click.IntRange(0, 10), default=5, show_default=True)
 @click.option("--case-pattern", default=None, help="Only include case labels matching this glob.")
 @click.option("--exclude", multiple=True, help="Directory name or glob to exclude. Repeatable.")
@@ -95,6 +108,8 @@ def _with_scan_progress(operation, *args, **kwargs):
 def scan(
     roots,
     model_name,
+    routing_prefix,
+    time_position,
     case_depth,
     case_pattern,
     exclude,
@@ -111,31 +126,56 @@ def scan(
     register_model,
     overwrite_model,
 ):
-    """Scan directories for simulation cases and generate config fragments."""
+    """Scan directories for simulation cases. Omit ROOTS for guided case and model selection."""
     from openbench.data.sim_scanner import materialize_station_cases, scan_simulation_roots
 
     model_name = str(model_name).strip()
     if model_name.casefold() == "auto":
         model_name = "auto"
+    guided = not roots
+    if guided:
+        from openbench.cli._wizard import require_bare
+
+        require_bare("ROOTS")
     roots = tuple(str(expand_existing_directory(root, "Simulation root")) for root in roots)
 
     preview = (dry_run or not auto) and not deep and not register_model
 
-    def discover(model, *, quick=False):
+    routing_selections = {}
+
+    def inspect(paths, model, *, quick=False, selected=False):
         return _with_scan_progress(
             scan_simulation_roots,
-            list(roots),
+            list(paths),
             model_name=model,
-            case_depth=case_depth,
-            case_pattern=case_pattern,
+            case_depth=0 if selected else case_depth,
+            case_pattern=None if selected else case_pattern,
             exclude=exclude,
             climatology=climatology,
+            **({"time_position": time_position} if time_position else {}),
             quick=quick,
             sample_files=not (quick or dry_run or deep or register_model),
         )
 
-    result = discover(model_name, quick=preview)
+    def discover(model, *, quick=False):
+        result = inspect(roots, model, quick=quick)
+        try:
+            _select_routing_sources(
+                result, routing_selections, interactive=not (auto or dry_run), prefix=routing_prefix
+            )
+        except BackRequested:
+            raise click.Abort() from None
+        return result
+
     confirmed = False
+    if guided:
+        result, confirmed = _guided_scan(inspect, model_name, routing_prefix, allow_unresolved, register_model)
+        if result is None:
+            return
+        roots = [case.root_dir for case in result.cases]
+        preview = False
+    else:
+        result = discover(model_name, quick=preview)
     if preview and dry_run:
         click.echo("[DRY RUN] " + _PREVIEW_NOTICE, err=True)
     elif preview:
@@ -174,6 +214,11 @@ def scan(
         if not dry_run:
             _ensure_model_profile_can_register(register_model_name, overwrite=overwrite_model)
 
+    if any("ambiguous_routing" in case.unresolved for case in result.cases):
+        _print_scan_summary(result, dry_run=dry_run)
+        raise click.ClickException(
+            "Choose a River & Lake Routing source interactively or pass --routing-prefix PREFIX."
+        )
     if result.unresolved and not allow_unresolved:
         _print_scan_summary(result, dry_run=dry_run)
         raise click.ClickException(_unresolved_message_for_cases(result.unresolved, sampled=preview and dry_run))
@@ -258,6 +303,10 @@ def scan(
             allow_partial=allow_partial_stations,
         )
 
+        for case in result.cases:
+            if case.station_layout and getattr(case, "damaged_files", None):
+                click.secho(f"  {case.label}", fg="yellow")
+                _show_scan_details({"damaged_files": case.damaged_files})
         partial_station_cases = [case for case in result.cases if case.station_dropped_sites]
         if partial_station_cases and not allow_partial_stations:
             labels = ", ".join(case.label for case in partial_station_cases)
@@ -294,8 +343,74 @@ def scan(
                 )
                 click.secho(f"Wrote draft model profile {catalog_path}", fg="green", bold=True)
 
+    from openbench.data._preview_cache import commit_previews
+
+    commit_previews()
     click.secho(f"Wrote {sim_path}", fg="green", bold=True)
     click.secho(f"Wrote {report_path}", fg="green", bold=True)
+
+
+def _choose_registered_model(label):
+    from openbench.cli._wizard import choose_model
+    from openbench.data.registry.manager import get_registry
+
+    click.echo(f"  Could not identify the model for {label}. Use openbench model register to add a new model.")
+    return choose_model(get_registry()).name
+
+
+def _guided_scan(inspect, model_name, routing_prefix, allow_unresolved, register_model):
+    from openbench.cli.init_cmd import _choose_simulation_cases, _parse_simulation_roots
+
+    navigation_hint()
+    click.echo("  Choose a parent of cases, one case or its history folder.")
+    while True:
+        try:
+            roots = _parse_simulation_roots(wizard_prompt("  Simulation directories (comma-separated)"))
+        except BackRequested:
+            return None, False
+        except click.ClickException as exc:
+            click.secho(exc.format_message(), fg="yellow")
+            continue
+        preview = inspect(list(dict.fromkeys(Path(root).resolve() for root in roots)), model_name, quick=True)
+        if not preview.cases:
+            click.secho("  No simulation cases found. Try another directory.", fg="yellow")
+            continue
+        click.echo(_PREVIEW_NOTICE)
+        while True:
+            try:
+                selected = _choose_simulation_cases(preview.cases, for_scan=True)
+            except BackRequested:
+                break
+            if not selected:
+                return None, False
+            try:
+                result = inspect([case.root_dir for case in selected], model_name, selected=True)
+                checked = {case.root_dir: case for case in result.cases}
+                result.roots = preview.roots
+                result.cases = []
+                for original in selected:
+                    case = checked.get(original.root_dir)
+                    if case is None:
+                        raise click.ClickException(f"Case layout changed for {original.label}. Scan again.")
+                    if not (allow_unresolved or register_model) and "model" in case.unresolved:
+                        name = _choose_registered_model(original.label)
+                        retry = inspect([case.root_dir], name, selected=True)
+                        if len(retry.cases) != 1 or retry.cases[0].root_dir != case.root_dir:
+                            raise click.ClickException(f"Cannot resolve {original.label} with {name}.")
+                        case = retry.cases[0]
+                    result.cases.append(
+                        replace(case, label=original.label, source_root=original.source_root, depth=original.depth)
+                    )
+                result.unresolved = [case for case in result.cases if case.unresolved]
+                _select_routing_sources(result, {}, prefix=routing_prefix)
+                if register_model or result.unresolved or any(c.temporal_kind_candidate for c in result.cases):
+                    return result, False
+                _print_scan_summary(result, dry_run=False)
+                if not wizard_confirm(f"Write simulation config for {len(result.cases)} case(s)?", default=False):
+                    return None, False
+                return result, True
+            except BackRequested:
+                click.echo("  Returning to case selection.")
 
 
 def _rebase_station_artifacts(result, old_root: Path, new_root: Path) -> None:
@@ -407,12 +522,25 @@ _UNRESOLVED_REASONS: dict[str, tuple[str, str]] = {
         "--model NewModel --register-model, or re-run with --allow-unresolved. "
         "For exact mappings, use `openbench model register NewModel -v StdName:nc_var:unit`.",
     ),
+    "damaged_files": (
+        "damaged simulation files",
+        "Restore the damaged files or select an intact case before running the evaluation.",
+    ),
     "multi_undated_files": (
         "multiple NetCDF files without a date token",
         "OpenBench's single-file lookup needs `prefix + suffix.nc` to be unique. "
         "Either rename the files to include a date stamp, split them into "
         "subdirectories, or filter via --case-pattern. The longest common "
         "prefix is reported in YAML so you can validate manually.",
+    ),
+    "ambiguous_routing": (
+        "multiple River & Lake Routing sources for the same variable",
+        "Select the dedicated hist_unitcat, hist_unitcat_setgrid or hist_cama prefix in simulation variables.",
+    ),
+    "missing_routing": (
+        "missing River & Lake Routing inputs",
+        "Choose the CoLM hist_unitcat, hist_unitcat_setgrid or hist_cama outputs. "
+        "Main history fields may be interpolated and are excluded.",
     ),
     "variable_stream_inconsistent": (
         "variables that span multiple file streams with different tim_res / data_type / data_groupby",
@@ -491,6 +619,8 @@ def _draft_model_profile_from_scan(name: str, result) -> dict:
         "tim_res": _required_common_case_value(result.cases, "tim_res") or "Month",
         "variables": _draft_model_variables(result),
     }
+    if any(getattr(case, "time_position", None) for case in result.cases):
+        profile["time_position"] = _required_common_case_value(result.cases, "time_position")
     grid_res = _required_common_case_value(result.cases, "grid_res")
     if grid_res is not None:
         profile["grid_res"] = grid_res
@@ -614,9 +744,28 @@ def _confirm_preview(count: int) -> bool:
 def _review_summary(result):
     """Everything the user confirmed, including which directories were discovered."""
     return [
-        (c.root_dir, c.label, c.model, c.data_type, c.tim_res, c.grid_res, c.data_groupby, c.unresolved)
+        (
+            c.root_dir,
+            c.label,
+            c.model,
+            c.data_type,
+            c.tim_res,
+            c.grid_res,
+            c.data_groupby,
+            c.unresolved,
+            getattr(c, "coverage_gaps", ()),
+            getattr(c, "damaged_files", ()),
+            getattr(c, "excluded_files", ()),
+        )
         for c in result.cases
     ]
+
+
+def _show_scan_details(case) -> None:
+    from openbench.data.sim_availability import scan_details
+
+    for label, value in scan_details(case):
+        click.echo(f"    {label}: {value}")
 
 
 def _show_station_preview_note(case) -> None:
@@ -624,18 +773,145 @@ def _show_station_preview_note(case) -> None:
         click.echo("      Station grouping is provisional. Only a sample of subdirectories was checked.")
 
 
+def _routing_options(case):
+    click.echo(f"  River & Lake Routing sources for {case.label}:")
+    for number, label in enumerate(case.routing_choices, 1):
+        click.echo(f"    [{number}] {label}")
+        _show_scan_details(case.routing_choices[label])
+
+
+def _select_routing_sources(result, selections, *, interactive=True, prefix=None):
+    """Bind the same source across preview and validation, even when file order changes."""
+    found = False
+    for index, case in enumerate(result.cases):
+        choices = getattr(case, "routing_choices", {})
+        selected = selections.get(case.root_dir)
+        if selected is not None:
+            if selected not in choices:
+                raise click.ClickException(f"Routing source changed for {case.label}. Scan again.")
+        elif not choices:
+            continue
+        elif prefix:
+            matches = [
+                name
+                for name, fields in choices.items()
+                if name == prefix or fields["provenance"]["routing_prefix"] == prefix
+            ]
+            if len(matches) != 1:
+                _routing_options(case)
+                raise click.ClickException(f"No unique routing prefix or choice label {prefix!r} for {case.label}.")
+            selected = matches[0]
+        elif interactive:
+            _routing_options(case)
+            number = wizard_prompt("  Select routing source", type=click.IntRange(1, len(choices)))
+            selected = list(choices)[number - 1]
+            click.echo(f"  Selected {selected}")
+        else:
+            continue
+        found = True
+        selections[case.root_dir] = selected
+        result.cases[index] = replace(case, **choices[selected], routing_choices={})
+    if prefix and not found:
+        raise click.ClickException("--routing-prefix requires a case with multiple routing sources.")
+    if found:
+        result.unresolved = [case for case in result.cases if case.unresolved]
+
+
+def _show_native_streams(case) -> None:
+    from openbench.data.routing import colm_routing_preview, routing_label
+
+    if fmt := getattr(case, "provenance", {}).get("cama_format"):
+        from openbench.data.sim_scanner import cama_preview
+
+        click.echo(f"    {cama_preview(fmt, case.grid_res)}")
+        return
+    for line in colm_routing_preview(
+        vars(case), getattr(case, "prefix", ""), getattr(case, "variable_overrides", None)
+    ):
+        click.echo(f"    {line}")
+    provenance = getattr(case, "provenance", {})
+    if link := provenance.get("routelink"):
+        click.echo(f"    RouteLink candidate: {link} (verify station IDs before use)")
+    for name, stream in getattr(case, "streams", {}).items():
+        grouping = (
+            "one snapshot per file"
+            if provenance.get(f"{name}_layout") == "snapshot"
+            else f"groupby={stream['data_groupby']}"
+        )
+        if name == "riverlake":
+            name = routing_label(provenance.get("riverlake_grid"), stream.get("prefix", ""))
+        click.echo(f"    {name}: time={stream['tim_res']} {grouping} ({stream['prefix']}*, {stream['sub_dir']})")
+
+
+def _native_clock(case) -> bool:
+    return bool(getattr(case, "mpas", None) or getattr(case, "provenance", {}).get("cama_format"))
+
+
+def _show_position_hint(cases, flag: str) -> None:
+    from openbench.data.sim_scanner import case_time_position
+
+    if any(not _native_clock(case) and case_time_position(case) == "auto" for case in cases):
+        click.echo(f"  Use {flag} end when a boundary labels the preceding hour, day, month or year.")
+
+
+def _show_time_position(case) -> None:
+    if _native_clock(case):
+        click.echo("    time_position=auto (native clock)")
+        return
+    from openbench.data.sim_scanner import case_time_position
+
+    position = case_time_position(case)
+    if not getattr(case, "time_position", None):
+        position += " (profile default)"
+    sample = getattr(case, "sampled_timestamp", None)
+    if not sample and getattr(case, "provenance", {}).get("time_coverage") == "nc":
+        sample = getattr(case, "time_start", None)
+    detail = f" (sample timestamp {sample})" if sample else ""
+    click.echo(f"    time_position={position}{detail}")
+
+
+def _grid_label(case, unit):
+    geometry = getattr(case, "provenance", {}).get("geometry")
+    if geometry == "indexed":
+        return "native IDs"
+    if geometry == "curvilinear":
+        return "2-D lat/lon"
+    if geometry == "unstructured":
+        labels = {
+            "node": "nodes",
+            "edge": "edges",
+            "mixed": "cells and nodes",
+            "cell+edge": "cells and edges",
+            "node+edge": "nodes and edges",
+            "cell+node+edge": "cells, nodes and edges",
+        }
+        return "unstructured " + labels.get(case.provenance.get("mesh_location", ""), "cells")
+    label = f"{case.grid_res}{unit}" if case.grid_res is not None else "?"
+    return label + " lat" if getattr(case, "lon_res", None) is not None else label
+
+
 def _print_scan_summary(result, *, dry_run: bool) -> None:
     header = "[DRY RUN] " if dry_run else ""
     click.secho(f"{header}Found {len(result.cases)} simulation case(s):", bold=True)
     for case in result.cases:
+        if getattr(case, "routing_choices", None):
+            _routing_options(case)
+            continue
         unresolved = " unresolved" if case.unresolved else ""
-        res = f"{case.grid_res} deg" if case.grid_res is not None else "?"
-        click.echo(
-            f"  {case.label:<24} model={case.model:<16} "
-            f"type={case.data_type or '?':<4} time={case.tim_res or '?':<6} "
-            f"grid={res:<8} groupby={case.data_groupby or '?'}{unresolved}"
-        )
+        res = _grid_label(case, " deg")
+        heading = f"  {case.label:<24} model={model_display_name(case.model):<16} "
+        if getattr(case, "mpas", None):
+            click.echo(heading + "native MPAS")
+        else:
+            click.echo(
+                heading + f"type={case.data_type or '?':<4} time={case.tim_res or '?':<6} "
+                f"grid={res:<8} groupby={case.data_groupby or '?'}{unresolved}"
+            )
+        _show_native_streams(case)
+        _show_time_position(case)
+        _show_scan_details(case)
         _show_station_preview_note(case)
+    _show_position_hint(result.cases, "--time-position")
     if result.unresolved:
         click.secho(
             f"Unresolved cases: {', '.join(case.label for case in result.unresolved)}",
@@ -729,6 +1005,10 @@ def _case_simulation_entry(case) -> dict:
         entry["data_type"] = case.data_type
     if case.tim_res:
         entry["tim_res"] = case.tim_res
+    if getattr(case, "time_position", None):
+        if case.time_position != "auto" and _native_clock(case):
+            raise click.ClickException(f"{case.label}: native MPAS and CaMa-Flood require time_position=auto")
+        entry["time_position"] = case.time_position
     if case.grid_res is not None:
         entry["grid_res"] = case.grid_res
     if case.data_groupby:
@@ -737,6 +1017,12 @@ def _case_simulation_entry(case) -> dict:
         entry["prefix"] = case.prefix
     if case.data_type != "stn" and case.suffix and _case_prefix_is_safe_to_write(case):
         entry["suffix"] = case.suffix
+    if getattr(case, "mpas", None):
+        entry["mpas"] = case.mpas
+    if getattr(case, "mesh_file", None):
+        entry["mesh_file"] = case.mesh_file
+    if getattr(case, "streams", None):
+        entry["streams"] = case.streams
     if getattr(case, "variable_overrides", None):
         entry["variables"] = case.variable_overrides
     if getattr(case, "fulllist", None):
@@ -783,6 +1069,8 @@ def _common_defaults(entries: dict[str, dict]) -> dict:
 
 
 def _report_yaml(result, *, case_depth: int) -> dict:
+    from openbench.data.sim_availability import scan_diagnostics
+
     return {
         "summary": {
             "roots": [str(root) for root in result.roots],
@@ -798,6 +1086,7 @@ def _report_yaml(result, *, case_depth: int) -> dict:
                 "model": case.model,
                 "data_type": case.data_type,
                 "tim_res": case.tim_res,
+                **({"time_position": case.time_position} if getattr(case, "time_position", None) else {}),
                 "grid_res": case.grid_res,
                 "data_groupby": case.data_groupby,
                 "fulllist": str(case.fulllist) if case.fulllist else None,
@@ -811,11 +1100,14 @@ def _report_yaml(result, *, case_depth: int) -> dict:
                 "time_start": case.time_start,
                 "time_end": case.time_end,
                 "time_count": case.time_count,
+                **scan_diagnostics(case),
                 "time_span_days": case.time_span_days,
                 "prefix": case.prefix,
                 "suffix": case.suffix,
                 "variables": case.variables,
                 "variable_overrides": case.variable_overrides,
+                **({"streams": case.streams} if getattr(case, "streams", None) else {}),
+                **({"mpas": case.mpas} if getattr(case, "mpas", None) else {}),
                 "unresolved": case.unresolved,
                 "provenance": case.provenance,
             }

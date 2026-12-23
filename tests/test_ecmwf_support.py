@@ -1,0 +1,263 @@
+"""Tests for Phase 1 ECMWF/CDS v2 compatibility, accumulated='day', date_range, and model profiles."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import pytest
+import xarray as xr
+
+from openbench.config.adapter import build_runner_config
+from openbench.config.loader import ConfigError, load_config
+from openbench.config.schema import ProjectConfig
+from openbench.data._processing_transforms import (
+    deaccumulate,
+    effective_date_bounds,
+    running_amounts,
+)
+from openbench.data.coordinates import COORDINATE_MAP, is_cell_axis, normalize_ecmwf_cds_coords
+from openbench.data.processing import DatasetProcessing
+from openbench.data.registry import RegistryManager
+from openbench.data.unit import UnitProcessing
+from openbench.runner.hashing import stable_hash_data
+
+
+def _make_minimal_processor(**overrides):
+    proc = object.__new__(DatasetProcessing)
+    proc.item = overrides.pop("item", "Precipitation")
+    proc.time_alignment = overrides.pop("time_alignment", "intersection")
+    proc.compare_tim_res = overrides.pop("compare_tim_res", "1D")
+    proc.minyear = overrides.pop("minyear", 2020)
+    proc.maxyear = overrides.pop("maxyear", 2020)
+    proc.sim_source = "SimA"
+    proc.SimA_model = overrides.pop("model", "ERA5-Land")
+    proc.SimA_accumulated = overrides.pop("accumulated", "")
+    proc.SimA_data_type = "grid"
+    for k, v in overrides.items():
+        setattr(proc, k, v)
+    return proc
+
+
+def test_cds_v2_coord_map_and_cell_axes():
+    assert COORDINATE_MAP["valid_time"] == "time"
+    assert is_cell_axis(("values",))
+    assert is_cell_axis(("rgrid",))
+    assert not is_cell_axis(("lat", "lon"))
+
+
+def test_normalize_ecmwf_cds_coords_expver_and_valid_time():
+    closed = []
+    times = pd.date_range("2024-01-01", periods=3, freq="D")
+    vals = np.array(
+        [
+            [[10.0], [np.nan], [30.0]],  # expver 0001 (ERA5)
+            [[99.0], [20.0], [99.0]],  # expver 0005 (ERA5T)
+        ]
+    )
+    ds = xr.Dataset(
+        {"t2m": (("expver", "valid_time", "lat"), vals, {"units": "K"})},
+        coords={"expver": ["0001", "0005"], "valid_time": times, "lat": [10.0], "number": 0},
+        attrs={"source": "cds"},
+    )
+    ds.set_close(lambda: closed.append(True))
+
+    out = normalize_ecmwf_cds_coords(ds)
+    assert "time" in out.dims
+    assert "valid_time" not in out.dims
+    assert "expver" not in out.dims and "expver" not in out.coords
+    assert "number" not in out.coords
+    assert out.attrs["source"] == "cds"
+    assert out["t2m"].attrs["units"] == "K"
+    np.testing.assert_allclose(out["t2m"].values[:, 0], [10.0, 20.0, 30.0])
+    out.close()
+    assert closed == [True]
+
+
+def test_normalize_ecmwf_cds_coords_keeps_multimember_number():
+    ds = xr.Dataset(
+        {"t2m": (("number", "valid_time", "lat"), np.ones((3, 2, 1)))},
+        coords={"number": [1, 2, 3], "valid_time": pd.date_range("2024-01-01", periods=2, freq="D"), "lat": [0.0]},
+    )
+    out = normalize_ecmwf_cds_coords(ds, drop_scalar_number=True)
+    assert "time" in out.dims
+    assert "number" in out.dims and out.sizes["number"] == 3
+
+    ds_single = ds.isel(number=[0])
+    out_single = normalize_ecmwf_cds_coords(ds_single, drop_scalar_number=True)
+    assert "number" not in out_single.dims
+
+
+def test_deaccumulate_day_era5_land_00_01_utc_boundary():
+    # Day 1: 01:00..23:00 and Day 2 00:00 (24h total = 24), then Day 2 01:00..03:00 (1, 2, 3)
+    times = pd.date_range("2020-01-31 01:00", periods=27, freq="h")
+    cum = np.r_[np.arange(1.0, 25.0), np.array([1.0, 2.0, 3.0])]
+    da = xr.DataArray(cum, dims=("time",), coords={"time": times}, attrs={"units": "m"})
+
+    inc = deaccumulate(da, "day")
+    np.testing.assert_allclose(inc.values, np.ones(27))
+
+    # Midpoint labels (00:30..23:30) behave identically
+    mid_times = pd.date_range("2020-01-31 00:30", periods=27, freq="h")
+    da_mid = da.assign_coords(time=mid_times)
+    np.testing.assert_allclose(deaccumulate(da_mid, "day").values, np.ones(27))
+
+
+def test_running_amounts_day_mode_seed_and_rate_units():
+    # File starting at 00:00 UTC on Jan 1 (24th hour of Dec 31)
+    times = pd.date_range("2020-01-01 00:00", periods=4, freq="h")
+    da = xr.DataArray([24.0, 2.0, 5.0, 9.0], dims=("time",), coords={"time": times}, name="tp", attrs={"units": "m"})
+
+    # Without seed, 00:00 UTC is NaN; 01:00 UTC keeps its value (2.0) even without a seed.
+    no_seed = running_amounts(da, "Precipitation", "Hour", "m hr-1", mode="day")
+    assert np.isnan(no_seed.values[0])
+    np.testing.assert_allclose(no_seed.values[1:], [2.0, 3.0, 4.0])
+
+    # With Dec 31 23:00 UTC seed (=23.0), 00:00 UTC recovers 1.0.
+    seed = xr.DataArray(
+        [23.0], dims=("time",), coords={"time": [pd.Timestamp("2019-12-31 23:00")]}, name="tp", attrs={"units": "m"}
+    )
+    with_seed = running_amounts(da, "Precipitation", "Hour", "m hr-1", seed=seed, mode="day")
+    np.testing.assert_allclose(with_seed.values, [1.0, 2.0, 3.0, 4.0])
+
+    # 6-hour step-aware conversion for radiation in J m-2 hr-1
+    t6 = pd.date_range("2020-01-01 00:00", periods=3, freq="6h")
+    rad = xr.DataArray([0.0, 3600.0 * 6, 3600.0 * 18], dims=("time",), coords={"time": t6}, attrs={"units": "J m-2"})
+    rad_rate = running_amounts(rad, "Surface_Downward_SW_Radiation", "6Hour", "J m-2 hr-1", mode="run")
+    assert np.isnan(rad_rate.values[0])
+    np.testing.assert_allclose(rad_rate.values[1:], [3600.0, 7200.0])
+    wm2, out_unit = UnitProcessing.convert_unit(rad_rate, "j m-2 hr-1")
+    assert out_unit == "w m-2"
+    np.testing.assert_allclose(wm2.values[1:], [1.0, 2.0])
+
+
+def test_unit_table_ecmwf_step_units():
+    val, unit = UnitProcessing.convert_unit(3600.0, "j m-2 hr-1")
+    assert unit == "w m-2" and np.isclose(val, 1.0)
+    val6, _ = UnitProcessing.convert_unit(21600.0, "j m-2 6hr-1")
+    assert np.isclose(val6, 1.0)
+    p6, punit = UnitProcessing.convert_unit(0.001, "m 6hr-1")
+    assert punit == "mm day-1" and np.isclose(p6, 4.0)
+    pm12, _ = UnitProcessing.convert_unit(1.0, "mm 12hr-1")
+    assert np.isclose(pm12, 2.0)
+
+
+def test_accumulation_mode_none_blocks_profile_fallback():
+    proc = _make_minimal_processor(model="IFS", accumulated="none")
+    assert proc._accumulation_mode("sim") == ""
+    proc2 = _make_minimal_processor(model="IFS", accumulated="")
+    assert proc2._accumulation_mode("sim") == "run"
+
+
+def test_date_range_loader_adapter_hash_and_slicing(tmp_path: Path):
+    cfg_path = tmp_path / "cfg.yaml"
+    cfg_path.write_text(
+        """
+project:
+  name: dr_test
+  output_dir: ./out
+  date_range: ["2025-07-01", "2025-07-10"]
+  tim_res: Day
+evaluation:
+  variables: [Surface_Air_Temperature]
+reference:
+  data_root: ./ref
+  Surface_Air_Temperature: ERA5
+simulation:
+  SimA:
+    model: IFS
+    root_dir: ./sim
+""",
+        encoding="utf-8",
+    )
+    cfg = load_config(cfg_path)
+    assert cfg.project.years == [2025, 2025]
+    assert cfg.project.date_range == ["2025-07-01", "2025-07-10"]
+
+    # Out-of-bounds years rejected
+    bad_path = tmp_path / "bad.yaml"
+    bad_path.write_text(
+        cfg_path.read_text(encoding="utf-8").replace(
+            'date_range: ["2025-07-01", "2025-07-10"]',
+            'years: [2024, 2024]\n  date_range: ["2025-07-01", "2025-07-10"]',
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigError, match="outside project.years"):
+        load_config(bad_path)
+
+    # Adapter & hashing omit date_range when None
+    p_none = ProjectConfig(name="t", output_dir=str(tmp_path), years=[2025, 2025])
+    p_set = ProjectConfig(
+        name="t", output_dir=str(tmp_path), years=[2025, 2025], date_range=["2025-07-01", "2025-07-10"]
+    )
+    assert "date_range" not in stable_hash_data(p_none)
+    assert stable_hash_data(p_set)["date_range"] == ["2025-07-01", "2025-07-10"]
+
+    runner = build_runner_config(cfg)
+    assert runner.general["date_range"] == ["2025-07-01", "2025-07-10"]
+
+    # select_timerange & make_time_integrity respect date_range
+    proc = _make_minimal_processor(date_range=["2025-07-03", "2025-07-05"])
+    times = pd.date_range("2025-07-01", "2025-07-10", freq="D")
+    ds = xr.Dataset(
+        {"t2m": (("time", "lat", "lon"), np.ones((len(times), 1, 1)))},
+        coords={"time": times, "lat": [0.0], "lon": [0.0]},
+    )
+    clipped = proc.select_timerange(ds, 2025, 2025)
+    assert clipped.sizes["time"] == 3
+    checked = proc.make_time_integrity(clipped.isel(time=[0, 2]), 2025, 2025, "1D", "sim")
+    assert checked.sizes["time"] == 3
+    assert np.isnan(checked["t2m"].values[1, 0, 0])
+
+    s_eff, e_eff = effective_date_bounds(2025, 2025, ["2025-07-03", "2025-07-05"])
+    assert s_eff == pd.Timestamp("2025-07-03 00:00:00")
+    assert e_eff.date() == pd.Timestamp("2025-07-05").date()
+
+
+def test_ecmwf_model_profiles_registered():
+    mgr = RegistryManager()
+    for name in ("ERA5", "ERA5-Land", "IFS", "AIFS", "GloFAS", "EC-Earth3"):
+        profile = mgr.get_model(name)
+        assert profile is not None, f"Missing profile {name}"
+    assert len(mgr.get_model("ERA5-Land").variables) >= 25
+    assert mgr.get_model("IFS").variables["Precipitation"].accumulated == "run"
+    assert mgr.get_model("IFS").variables["Precipitation"].varunit == "m hr-1"
+    assert mgr.get_model("AIFS").variables["Precipitation"].varunit == "mm hr-1"
+    assert mgr.get_model("AIFS").variables["Snowfall"].varunit == "mm hr-1"
+    assert mgr.get_model("AIFS").variables["Total_Runoff"].varname == "rowe"
+    assert mgr.get_model("AIFS").variables["Total_Runoff"].varunit == "mm hr-1"
+    assert mgr.get_model("GloFAS").variables["Streamflow"].varname == "dis24"
+    assert mgr.get_model("EC-Earth3").variables["Surface_Air_Temperature"].varname == "tas"
+    assert "Surface_Air_Temperature" in mgr.get_model("ERA5").variables
+
+
+def test_accumulated_day_accepted_in_config_loader(tmp_path: Path):
+    cfg_path = tmp_path / "era5l_hourly.yaml"
+    cfg_path.write_text(
+        """
+project:
+  name: era5l
+  output_dir: ./out
+  years: [2020, 2020]
+  tim_res: Hour
+evaluation:
+  variables: [Precipitation]
+reference:
+  data_root: ./ref
+  Precipitation: ERA5
+simulation:
+  ERA5L:
+    model: ERA5-Land
+    root_dir: ./sim
+    variables:
+      Precipitation:
+        varname: tp
+        varunit: m hr-1
+        accumulated: day
+""",
+        encoding="utf-8",
+    )
+    cfg = load_config(cfg_path)
+    assert cfg.simulation["ERA5L"].variables["Precipitation"]["accumulated"] == "day"

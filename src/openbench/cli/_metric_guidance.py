@@ -38,6 +38,8 @@ _SINGLE_ANNUAL_SAMPLE_METRICS = frozenset(
         "KGElf",
         "br2",
         "cp",
+        "Persistence_SS",
+        "ACC",
         "LNSE",
         "MFM_omega",
         "MFM_varphi",

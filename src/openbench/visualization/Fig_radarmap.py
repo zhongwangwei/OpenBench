@@ -2,10 +2,10 @@ import logging
 import os
 from openbench.visualization._rc_isolation import with_isolated_rc  # noqa: E402
 from openbench.visualization._figure_io import save_figure
+from ._comparison_io import _read_comparison_file
 
 import matplotlib.pyplot as plt
 import numpy as np
-import pandas as pd
 from matplotlib import rcParams
 from matplotlib.font_manager import FontProperties
 from matplotlib.patches import Patch
@@ -14,39 +14,6 @@ from openbench.util.converttype import Convert_Type
 
 from .Fig_toolbox import get_index
 from ._validation import finite_min_max
-
-
-def _read_comparison_file(file):
-    """
-    Read comparison file with fallback logic.
-    Try .csv first, then .txt if not found.
-    Auto-detect separator (tab or comma).
-    """
-    file_to_read = file
-
-    if not os.path.exists(file):
-        if file.endswith(".csv"):
-            alt_file = file[:-4] + ".txt"
-            if os.path.exists(alt_file):
-                logging.info(f"File {file} not found, using {alt_file}")
-                file_to_read = alt_file
-        elif file.endswith(".txt"):
-            alt_file = file[:-4] + ".csv"
-            if os.path.exists(alt_file):
-                logging.info(f"File {file} not found, using {alt_file}")
-                file_to_read = alt_file
-
-    if not os.path.exists(file_to_read):
-        raise FileNotFoundError(f"Neither {file} nor alternative extension found")
-
-    with open(file_to_read, "r", encoding="utf-8-sig") as f:
-        first_line = f.readline()
-
-    sep = "\t" if "\t" in first_line else ","
-    df = pd.read_csv(file_to_read, sep=sep, header=0)
-    # Remove index name to prevent it from appearing in visualizations
-    df.index.name = None
-    return df
 
 
 @with_isolated_rc

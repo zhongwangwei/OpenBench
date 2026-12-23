@@ -18,6 +18,7 @@ COMPARISON_ITEMS = {
     ],
     "Plots": [
         "HeatMap",
+        "Lead_Time_Skill",
         "Kernel_Density_Estimate",
         "Diff_Plot",
         "Diff_Kernel_Density_Estimate",

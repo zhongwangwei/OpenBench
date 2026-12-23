@@ -161,6 +161,42 @@ def test_ref_registry_combo_keeps_unavailable_datasets_after_scan(qapp, monkeypa
     assert [combo.itemData(index) for index in range(combo.count())] == [None, found.name, missing.name]
 
 
+def test_ref_combo_prefers_remote_standard_product_and_restores_saved_legacy(qapp, monkeypatch):
+    from PySide6.QtWidgets import QComboBox
+
+    from openbench.gui.pages.page_ref_data import PageRefData
+
+    standard = "OpenBench_Leaf_Area_Index_Monthly"
+    refs = [
+        SimpleNamespace(name=name, data_type="stn", tim_res="Month", grid_res=None)
+        for name in ("LAI_Yuan2011_Monthly", standard)
+    ]
+    registry = SimpleNamespace(references_for_variable=lambda _name: refs)
+    monkeypatch.setattr("openbench.data.registry.manager.get_registry", lambda: registry)
+    page = PageRefData.__new__(PageRefData)
+    page._reference_statuses = {"Leaf_Area_Index": {standard: "Local"}}
+    combo = QComboBox()
+    combo.setProperty("var_name", "Leaf_Area_Index")
+    page._populate_registry_combo(combo, "Leaf_Area_Index")
+    assert [combo.itemData(i) for i in range(combo.count())] == [None, standard]
+    page._select_combo_source(combo, "LAI_Yuan2011_Monthly")
+    assert combo.currentData() == "LAI_Yuan2011_Monthly"
+
+
+def test_gui_validates_station_list_even_when_the_netcdf_has_a_prefix(tmp_path, monkeypatch):
+    from openbench.data.registry.manager import RegistryManager
+    from openbench.gui.data_validator import DataValidator
+    from openbench.gui.pages.page_ref_data import _registry_source_data
+
+    monkeypatch.setenv("OPENBENCH_REF_ROOT", str(tmp_path))
+    source = "OpenBench_Net_Radiation_Monthly"
+    data = _registry_source_data("Net_Radiation", source, RegistryManager(user_dir=tmp_path))
+    assert data is not None
+    data["general"]["fulllist"] = str(tmp_path / "custom.csv")
+    result = DataValidator().validate_source("Net_Radiation", source, data, {"syear": 2010, "eyear": 2011})
+    assert any(not check.passed and "custom.csv" in check.message for check in result.checks)
+
+
 def test_gui_reference_validation_uses_explicit_runtime_root(tmp_path):
     from openbench.gui.data_validator import DataValidator
 
@@ -230,7 +266,7 @@ def test_gui_local_scan_accepts_a_case_directory_as_the_root(tmp_path):
     discovered, metadata = page_sim_data._scan_local_cases(str(case_root))
 
     assert discovered == [("CoLM2024", str(case_root), "hist_")]
-    assert metadata["CoLM2024"]["model"] == "CoLM2024"
+    assert metadata["CoLM2024"]["model"] == "CoLM"
 
 
 def test_gui_local_scan_discovers_nested_cases_instead_of_only_direct_children(tmp_path):
@@ -246,7 +282,7 @@ def test_gui_local_scan_discovers_nested_cases_instead_of_only_direct_children(t
 
     assert [case[0] for case in discovered] == ["CLM5", "CoLM2024"]
     assert metadata["CLM5"]["model"] == "CLM5"
-    assert metadata["CoLM2024"]["model"] == "CoLM2024"
+    assert metadata["CoLM2024"]["model"] == "CoLM"
 
 
 def test_gui_local_scan_does_not_display_one_variable_stream_as_case_prefix(tmp_path):
@@ -667,6 +703,7 @@ def test_generate_config_yaml_exports_per_variable_overrides_without_case_prefix
     data = yaml.safe_load(ConfigManager().generate_config_yaml(config))
 
     entry = data["simulation"]["TE"]
+    assert entry["model"] == "Todays_Earth_Global"
     assert "prefix" not in entry
     assert entry["variables"]["Albedo"]["prefix"] == "YEE2_JRA-55_alb_Mon_"
     assert entry["variables"]["Leaf_Area_Index"]["prefix"] == "YEE2_JRA-55_lai_Mon_"
@@ -741,7 +778,7 @@ def test_model_definition_from_registry_filters_selected_items():
     content = model_definition_from_registry("CoLM2024", ["Evapotranspiration"])
 
     assert content is not None
-    assert content["general"]["model"] == "CoLM2024"
+    assert content["general"]["model"] == "CoLM"
     assert "Evapotranspiration" in content
     assert "varname" in content["Evapotranspiration"]
 
@@ -778,7 +815,7 @@ def test_remote_model_sync_accepts_registry_name(monkeypatch, tmp_path):
     model_file = tmp_path / "nml" / "sim" / "models" / "CoLM2024.yaml"
     assert model_file.exists()
     written = yaml.safe_load(model_file.read_text())
-    assert written["general"]["model"] == "CoLM2024"
+    assert written["general"]["model"] == "CoLM"
 
 
 def test_remote_model_sync_reads_only_remote_registry(monkeypatch, tmp_path):
@@ -1013,3 +1050,21 @@ def test_gui_grid_validation_does_not_treat_dateline_region_as_global(tmp_path):
 
     spatial = next(check for check in result.checks if check.name == "spatial_range")
     assert spatial.passed is False
+
+
+def test_te_routing_label_and_model_are_distinct_in_confirmation(qapp):
+    from openbench.gui.dialogs.scan_confirm import ScanConfirmDialog
+
+    model = page_sim_data._model_from_payload({"model": "TE-routing"})
+    assert model == "Todays_Earth_Global"
+    dialog = ScanConfirmDialog(
+        discovered=[("TE-routing", "/sim/TE-routing", "YEE2_")],
+        model_names=[model],
+        auto_model=model,
+        match_info="",
+        nc_var_count=0,
+    )
+    assert dialog._model_combos[0].currentText() == "Today's Earth - Global"
+    (result,) = dialog.get_results()
+    assert result["label"] == "TE-routing"
+    assert result["model"] == model

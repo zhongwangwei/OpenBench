@@ -5,7 +5,7 @@ from __future__ import annotations
 import csv
 from typing import Any
 
-from openbench.config.adapter import _resolve_root_relative_path, simulation_file_layout
+from openbench.config.adapter import _resolve_root_relative_path, effective_reference_layout, simulation_file_layout
 from openbench.data.registry.schema import reference_years
 
 
@@ -40,6 +40,26 @@ def station_year_span(fulllist, root, default, *, side):
         return default  # The existing fulllist check reports unreadable paths.
 
 
+def simulation_probe_years(cfg, variable, resolved_refs, *, resolve_layout=effective_reference_layout):
+    """Grid-only preprocessing reads project years; station pairs read overlaps."""
+    required = set()
+    references = [ref for ref in resolved_refs if ref.var_name == variable and ref.status == "ok"]
+    if not references:
+        return probe_years(cfg.project.years, None)
+    for resolved in references:
+        ref, mapping, root, _directory = resolve_layout(cfg, resolved)
+        if str(getattr(ref, "data_type", "grid")).lower() != "stn":
+            return probe_years(cfg.project.years, None)
+        span = station_year_span(
+            getattr(mapping, "fulllist", None) or getattr(ref, "fulllist", None),
+            root,
+            reference_years(ref, mapping),
+            side="ref",
+        )
+        required.update(probe_years(cfg.project.years, span))
+    return sorted(required)
+
+
 def required_reference_years(cfg, registry, variable, ref_ds, var_map) -> list[int]:
     """Match the years reference file checks require for the resolved binding."""
     project_years = cfg.project.years
@@ -47,7 +67,7 @@ def required_reference_years(cfg, registry, variable, ref_ds, var_map) -> list[i
     station_years = set()
     for entry in cfg.simulation.values():
         profile = registry.get_model(entry.model) if hasattr(registry, "get_model") else None
-        layout = simulation_file_layout(entry, profile, variable)
+        layout = simulation_file_layout(entry, profile, variable, inspect_files=False)
         if str(layout["data_type"]).lower() != "stn":
             break
         span = station_year_span(layout["fulllist"], None, project_years, side="sim")

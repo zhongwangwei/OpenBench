@@ -1712,7 +1712,7 @@ def test_ref_list_filter():
 def test_model_list():
     result = runner.invoke(cli, ["model", "list"])
     assert result.exit_code == 0
-    assert "CoLM2024" in result.output
+    assert "CoLM" in result.output and "CoLM2024" not in result.output
 
 
 @pytest.mark.parametrize(
@@ -1726,11 +1726,12 @@ def test_model_list():
         (None, None),
     ],
 )
-@pytest.mark.parametrize("command, expected", [(["model", "list"], "CoLM2024"), (["ref", "list"], "GLEAM")])
+@pytest.mark.parametrize("command, expected", [(["model", "list"], "CoLM"), (["ref", "list"], "GLEAM")])
 def test_cli_redirected_output_encoding(tmp_path, io_encoding, separator, command, expected):
+    src = str(Path(__file__).resolve().parents[1] / "src")
     env = {
         **os.environ,
-        "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src"),
+        "PYTHONPATH": os.pathsep.join(filter(None, (src, os.environ.get("PYTHONPATH")))),
         "OPENBENCH_HOME": str(tmp_path),
     }
     if io_encoding is None:
@@ -1746,8 +1747,10 @@ def test_cli_redirected_output_encoding(tmp_path, io_encoding, separator, comman
     )
     assert result.returncode == 0, result.stderr.decode("utf-8", errors="backslashreplace")
     assert expected.encode("ascii") in result.stdout
-    if command == ["model", "list"] and separator is not None:
-        assert separator.encode(io_encoding.split(":")[0]) in result.stdout
+    if command == ["model", "list"]:
+        assert b"CoLM2024" not in result.stdout
+        if separator is not None:
+            assert separator.encode(io_encoding.split(":")[0]) in result.stdout
 
 
 def test_model_show():

@@ -177,7 +177,7 @@ def get_index(vmin, vmax, colormap="Spectral", varname=""):
     # list5: [-1,1]
     # list6: uncertain
 
-    list2 = ["NSE", "KGE", "KGESS", "KGEln", "ubNSE", "dr", "br2", "cp"]
+    list2 = ["NSE", "KGE", "KGESS", "KGEln", "ubNSE", "dr", "br2", "cp", "ETS", "HSS", "Persistence_SS", "BSS"]
     list3 = [
         "absolute_percent_bias",
         "mean_absolute_error",
@@ -185,10 +185,25 @@ def get_index(vmin, vmax, colormap="Spectral", varname=""):
         "ubRMSE",
         "CRMSD",
         "smpi",
+        "FBI",
+        "CRPS",
+        "Spread_Skill_Ratio",
     ]
-    list4 = ["correlation_R2", "index_agreement", "L", "MFM_omega", "MFM_varphi", "MFM_eta"]
+    list4 = [
+        "correlation_R2",
+        "index_agreement",
+        "L",
+        "MFM_omega",
+        "MFM_varphi",
+        "MFM_eta",
+        "POD",
+        "FAR",
+        "CSI",
+        "FSS",
+        "Brier_Score",
+    ]
     score_list = list(IMPLEMENTED_SCORE_NAMES)
-    list5 = ["correlation", "ubcorrelation", "ubcorrelation_R2"]
+    list5 = ["correlation", "ubcorrelation", "ubcorrelation_R2", "ACC"]
 
     # Calculate ticks
     colorbar_ticks = get_ticks(vmin, vmax)

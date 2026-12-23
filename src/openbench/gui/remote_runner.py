@@ -15,11 +15,11 @@ from collections import deque
 from pathlib import Path
 from typing import Dict, Any
 
-from PySide6.QtCore import QThread, Signal
+from PySide6.QtCore import Signal
 
 from openbench.config.loader import collect_include_files
 from openbench.remote.ssh import SSHManager, SSHConnectionError
-from openbench.gui.runner import RunnerStatus, RunnerProgress, _looks_like_partial_completion
+from openbench.gui.runner import RunnerStatus, RunnerProgress, _ProgressThread, _looks_like_partial_completion
 
 
 _REMOTE_PGID_PREFIX = "__OPENBENCH_PGID__="
@@ -74,7 +74,7 @@ def _marked_remote_temp_dir(stdout: str) -> str:
     return ""
 
 
-class RemoteRunner(QThread):
+class RemoteRunner(_ProgressThread):
     """Thread for running OpenBench evaluation on a remote server.
 
     This class provides the same interface as EvaluationRunner but executes
@@ -85,12 +85,6 @@ class RemoteRunner(QThread):
     - Streaming logs back in real-time
     - Handling completion and errors
     """
-
-    # Progress calculation constants (same as EvaluationRunner)
-    PROGRESS_INIT = 5  # Reserve 5% for initialization
-    PROGRESS_WORK = 90  # 90% for actual work (5% to 95%)
-    PROGRESS_MAX = 95  # Cap at 95% until completion confirmed
-    PROGRESS_INCREMENT = 0.5  # Slow increment when no task info available
 
     # Signals - same interface as EvaluationRunner
     progress_updated = Signal(object)  # RunnerProgress
@@ -134,35 +128,6 @@ class RemoteRunner(QThread):
         self._remote_temp_dir = ""
         self._remote_config_path = config_path if config_already_remote else ""
         self._remote_process_group: int | None = None
-
-        # Progress tracking (same as EvaluationRunner)
-        self._total_tasks = 0
-        self._completed_tasks = 0
-        self._current_variable = ""
-        self._current_ref = ""
-        self._current_sim = ""
-
-        # Task counts for detailed progress
-        self._num_variables = 0
-        self._num_ref_sources = 0
-        self._num_sim_sources = 0
-        self._num_metrics = 0
-        self._num_scores = 0
-        self._num_groupby = 0
-        self._num_comparisons = 0
-        self._do_evaluation = True
-        self._do_comparison = False
-        self._do_statistics = False
-        self._num_statistics = 0
-        self._last_progress = 0.0
-
-        # Track completed items to avoid double counting
-        self._started_preprocess_tasks = set()
-        self._completed_preprocess_tasks = set()
-        self._completed_eval_tasks = set()
-        self._completed_groupby_tasks = set()
-        self._completed_comparison_tasks = set()
-        self._completed_statistics_tasks = set()
 
     def run(self):
         """Run the evaluation on the remote server."""
@@ -677,99 +642,6 @@ path.write_text(yaml.safe_dump(data, sort_keys=False, allow_unicode=True), encod
                     )
             except Exception as e:
                 self.log_message.emit(f"Warning: Could not clean up remote directory {self._remote_temp_dir}: {e}")
-
-    def _parse_progress(self, line: str, current_progress: float) -> tuple:
-        """Parse progress from log line (delegates to shared parser)."""
-        from openbench.gui.progress_parser import parse_progress_line
-
-        state = {
-            "current_variable": self._current_variable,
-            "current_ref": self._current_ref,
-            "current_sim": self._current_sim,
-            "started_preprocess_tasks": self._started_preprocess_tasks,
-            "completed_preprocess_tasks": self._completed_preprocess_tasks,
-            "completed_eval_tasks": self._completed_eval_tasks,
-            "completed_groupby_tasks": self._completed_groupby_tasks,
-            "completed_comparison_tasks": self._completed_comparison_tasks,
-            "completed_statistics_tasks": self._completed_statistics_tasks,
-            "total_tasks": self._total_tasks,
-            "num_comparisons": self._num_comparisons,
-            "num_statistics": self._num_statistics,
-            "num_variables": self._num_variables,
-        }
-        constants = {
-            "PROGRESS_INIT": self.PROGRESS_INIT,
-            "PROGRESS_WORK": self.PROGRESS_WORK,
-            "PROGRESS_MAX": self.PROGRESS_MAX,
-            "PROGRESS_INCREMENT": self.PROGRESS_INCREMENT,
-        }
-        progress, var, stage = parse_progress_line(line, current_progress, state, constants)
-        self._current_variable = state["current_variable"]
-        self._current_ref = state["current_ref"]
-        self._current_sim = state["current_sim"]
-        return progress, var, stage
-
-    def set_total_variables(self, count: int):
-        """Set the total number of variables to process (legacy method)."""
-        self._num_variables = count
-
-    def set_task_counts(
-        self,
-        num_variables: int,
-        num_ref_sources: int,
-        num_sim_sources: int,
-        num_metrics: int,
-        num_scores: int,
-        num_groupby: int,
-        num_comparisons: int,
-        do_evaluation: bool = True,
-        do_comparison: bool = False,
-        do_statistics: bool = False,
-        num_evaluation_tasks: int | None = None,
-        num_statistics: int = 0,
-    ):
-        """Set detailed task counts for accurate progress calculation.
-
-        This method mirrors EvaluationRunner.set_task_counts() for consistency.
-        """
-        self._num_variables = num_variables
-        self._num_ref_sources = max(1, num_ref_sources)
-        self._num_sim_sources = max(1, num_sim_sources)
-        self._num_metrics = num_metrics
-        self._num_scores = num_scores
-        self._num_groupby = num_groupby
-        self._num_comparisons = num_comparisons
-        self._do_evaluation = do_evaluation
-        self._do_comparison = do_comparison
-        self._do_statistics = do_statistics
-        self._num_statistics = max(0, int(num_statistics or 0))
-
-        self._total_tasks = 0
-
-        if do_evaluation:
-            if num_evaluation_tasks is None:
-                num_evaluation_tasks = num_variables * self._num_ref_sources * self._num_sim_sources
-            self._total_tasks += max(0, int(num_evaluation_tasks))
-
-        if do_comparison and num_comparisons > 0:
-            self._total_tasks += num_comparisons
-
-        if num_groupby > 0:
-            self._total_tasks += num_groupby
-
-        if do_statistics:
-            self._total_tasks += self._num_statistics
-
-        self._total_tasks = max(1, self._total_tasks)
-
-        # Reset completion tracking
-        self._completed_tasks = 0
-        self._started_preprocess_tasks = set()
-        self._completed_preprocess_tasks = set()
-        self._completed_eval_tasks = set()
-        self._completed_groupby_tasks = set()
-        self._completed_comparison_tasks = set()
-        self._completed_statistics_tasks = set()
 
     def _emit_progress(self, status: RunnerStatus, progress: float, task: str, variable: str, stage: str, message: str):
         """Emit progress signal."""

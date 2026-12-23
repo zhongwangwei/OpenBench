@@ -153,7 +153,7 @@ def test_generate_config_yaml_preserves_gui_default_min_year_and_none_weight(tmp
 
     data = yaml.safe_load(ConfigManager().generate_config_yaml(config))
 
-    assert data["project"]["min_year_threshold"] == 1.0
+    assert "min_year_threshold" not in data["project"]
     assert data["project"]["weight"] == "none"
     assert data["project"]["tim_res"] == "month"
     assert data["project"]["grid_res"] == 2.0
@@ -192,8 +192,14 @@ def test_generated_gui_config_loads_with_gui_default_min_year_and_none_weight(tm
 
     loaded = load_config(config_path)
 
-    assert loaded.project.min_year_threshold == 1.0
+    assert loaded.project.min_year_threshold == 0
     assert loaded.project.weight == "none"
+
+    explicit = _runnable_config(tmp_path)
+    explicit["general"]["min_year"] = 5.0
+    explicit_path = tmp_path / "explicit.yaml"
+    explicit_path.write_text(ConfigManager().generate_config_yaml(explicit), encoding="utf-8")
+    assert load_config(explicit_path).project.min_year_threshold == 5.0
 
 
 def test_export_all_uses_actual_case_output_dir_for_project_output_dir(tmp_path):
@@ -419,7 +425,7 @@ def test_unified_config_converts_to_gui_internal_shape():
     assert gui_config["ref_data"]["_data_root_explicit"] is True
     assert gui_config["ref_data"]["general"]["Evapotranspiration_ref_source"] == ["GLEAM", "ERA5LAND"]
     assert gui_config["sim_data"]["general"]["Evapotranspiration_sim_source"] == ["CaseA"]
-    assert gui_config["sim_data"]["source_configs"]["CaseA"]["general"]["model"] == "CoLM2024"
+    assert gui_config["sim_data"]["source_configs"]["CaseA"]["general"]["model"] == "CoLM"
     assert gui_config["metrics"] == {"bias": True}
     assert gui_config["scores"] == {"Overall_Score": True}
     assert gui_config["comparisons"] == {"Taylor_Diagram": True}
@@ -775,3 +781,66 @@ def test_export_legacy_auto_cores_roundtrips_through_loader(tmp_path, cores):
     expected = int(cores) if cores and int(cores) > 0 else None
     assert load_config(path).project.num_cores == expected
     assert ("num_cores" in yaml.safe_load(path.read_text(encoding="utf-8"))["project"]) == (expected is not None)
+
+
+def test_gui_legacy_export_and_migrate_omit_unset_grid_res(tmp_path):
+    from openbench.config.loader import load_config
+    from openbench.config.migration import migrate_config
+    from openbench.gui.config_manager import ConfigManager
+
+    manager = ConfigManager()
+    gui_cfg = manager.unified_to_gui_config(
+        {
+            "project": {"name": "stn_only", "output_dir": str(tmp_path / "out"), "years": [2001, 2002]},
+            "evaluation": {"variables": ["Streamflow"]},
+            "reference": {"sources": {"Streamflow": ["GRDC_Daily"]}},
+            "simulation": {"run": {"model": "CoLM", "root_dir": str(tmp_path / "sim")}},
+        }
+    )
+    legacy_dir = tmp_path / "legacy"
+    legacy_dir.mkdir()
+    main_yaml = legacy_dir / "main-stn_only.yaml"
+    main_yaml.write_text(manager.generate_main_nml(gui_cfg, str(legacy_dir)), encoding="utf-8")
+    manager.write_legacy_support_namelists(gui_cfg, str(legacy_dir))
+    import yaml
+
+    main_data = yaml.safe_load(main_yaml.read_text(encoding="utf-8"))
+    assert "compare_grid_res" not in main_data["general"]
+    migrated = tmp_path / "migrated.yaml"
+    migrate_config(main_yaml, migrated)
+    migrated_data = yaml.safe_load(migrated.read_text(encoding="utf-8"))
+    assert "grid_res" not in migrated_data["project"]
+    if not migrated_data.get("reference"):
+        migrated_data["reference"] = {"Streamflow": "GRDC_Daily"}
+    if not migrated_data.get("simulation"):
+        migrated_data["simulation"] = {"run": {"model": "CoLM", "root_dir": str(tmp_path / "sim")}}
+    migrated.write_text(yaml.safe_dump(migrated_data, sort_keys=False), encoding="utf-8")
+    cfg = load_config(migrated)
+    assert cfg.project.grid_res is None
+
+
+def test_gui_unified_to_gui_preserves_explicit_streams_clear():
+    from openbench.gui.config_manager import ConfigManager
+
+    manager = ConfigManager()
+    gui_cfg = manager.unified_to_gui_config(
+        {
+            "project": {"name": "case"},
+            "evaluation": {"variables": ["Sensible_Heat"]},
+            "simulation": {
+                "_defaults": {"model": "CoLM", "root_dir": "/sim", "streams": {"land": {"prefix": "land_"}}},
+                "cleared_none": {"streams": None},
+                "cleared_empty": {"streams": {}},
+            },
+        }
+    )
+    assert gui_cfg["sim_data"]["source_configs"]["cleared_none"]["streams"] == {}
+    assert gui_cfg["sim_data"]["source_configs"]["cleared_empty"]["streams"] == {}
+
+
+def test_gui_scan_coverage_preserves_unresolved_detail():
+    pytest.importorskip("PySide6")
+    from openbench.gui.pages.page_sim_data import _scan_coverage
+
+    coverage = _scan_coverage({"provenance": {"unresolved_detail": "bad xml"}})
+    assert coverage["unresolved_detail"] == "bad xml"

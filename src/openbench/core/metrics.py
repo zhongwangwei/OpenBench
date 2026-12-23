@@ -387,9 +387,12 @@ class metrics:
             alpha: ratio of the standard deviation
             beta: ratio of the mean
         """
+        return self._kge_and_correlation(s, o)[0]
+
+    def _kge_and_correlation(self, s, o):
         cc, alpha, beta, _ = self._kge_components(s, o)
         kge = 1 - ((cc - 1) ** 2 + (alpha - 1) ** 2 + (beta - 1) ** 2) ** 0.5
-        return kge  # , cc, alpha, beta
+        return kge, cc
 
     def KGESS(self, s, o):
         """
@@ -405,9 +408,11 @@ class metrics:
         Gupta efficiency scores, Hydrol. Earth Syst. Sci., 23, 4323–4331,
         https://doi.org/10.5194/hess-23-4323-2019, 2019.
         """
-        kge = self.KGE(s, o)
-        kgess = (kge - (-0.41)) / (1.0 - (-0.41))
-        return kgess  # , cc, alpha, beta
+        return self._kgess(self.KGE(s, o))
+
+    @staticmethod
+    def _kgess(kge):
+        return (kge - (-0.41)) / (1.0 - (-0.41))
 
     def index_agreement(self, s, o):
         """
@@ -1180,3 +1185,199 @@ class metrics:
         varphi = self.MFM_varphi(s, o, bins_suse)
         eta = self.MFM_eta(s, o, bins_phi)
         return 1 - np.sqrt(((1 - omega) ** 2 + (1 - varphi) ** 2 + (1 - eta) ** 2) / 3)
+
+    @staticmethod
+    def _primary_scalar(val, default):
+        if val is None:
+            return default
+        if isinstance(val, (list, tuple)):
+            return val[0] if val else default
+        return val
+
+    def _contingency_counts(self, s, o, threshold=None):
+        """Return (hits, misses, false_alarms, correct_negatives, total) over time."""
+        s, o = self._validate_inputs(s, o)
+        thr = float(
+            threshold if threshold is not None else self._primary_scalar(getattr(self, "forecast_threshold", None), 0.1)
+        )
+        valid = np.isfinite(s) & np.isfinite(o)
+        sim_yes = (s >= thr) & valid
+        obs_yes = (o >= thr) & valid
+        hits = (sim_yes & obs_yes).sum(dim="time").astype("float64")
+        misses = ((~sim_yes) & obs_yes).sum(dim="time").astype("float64")
+        false_alarms = (sim_yes & (~obs_yes)).sum(dim="time").astype("float64")
+        correct_negatives = ((~sim_yes) & (~obs_yes) & valid).sum(dim="time").astype("float64")
+        total = valid.sum(dim="time").astype("float64")
+        return hits, misses, false_alarms, correct_negatives, total
+
+    def POD(self, s, o, threshold=None):
+        """Probability of Detection (Hit Rate): H / (H + M)."""
+        hits, misses, _, _, _ = self._contingency_counts(s, o, threshold=threshold)
+        denom = hits + misses
+        return xr.where(denom > 0, hits / denom, np.nan)
+
+    def FAR(self, s, o, threshold=None):
+        """False Alarm Ratio: FA / (H + FA)."""
+        hits, _, false_alarms, _, _ = self._contingency_counts(s, o, threshold=threshold)
+        denom = hits + false_alarms
+        return xr.where(denom > 0, false_alarms / denom, np.nan)
+
+    def CSI(self, s, o, threshold=None):
+        """Critical Success Index (Threat Score): H / (H + M + FA)."""
+        hits, misses, false_alarms, _, _ = self._contingency_counts(s, o, threshold=threshold)
+        denom = hits + misses + false_alarms
+        return xr.where(denom > 0, hits / denom, np.nan)
+
+    def ETS(self, s, o, threshold=None):
+        """Equitable Threat Score (Gilbert Skill Score)."""
+        hits, misses, false_alarms, _, total = self._contingency_counts(s, o, threshold=threshold)
+        hits_random = xr.where(total > 0, (hits + misses) * (hits + false_alarms) / total, np.nan)
+        denom = hits + misses + false_alarms - hits_random
+        return xr.where((total > 0) & (denom > 0), (hits - hits_random) / denom, np.nan)
+
+    def HSS(self, s, o, threshold=None):
+        """Heidke Skill Score for binary threshold exceedances."""
+        hits, misses, false_alarms, correct_negatives, _ = self._contingency_counts(s, o, threshold=threshold)
+        num = 2.0 * (hits * correct_negatives - false_alarms * misses)
+        denom = (hits + misses) * (misses + correct_negatives) + (hits + false_alarms) * (
+            false_alarms + correct_negatives
+        )
+        return xr.where(denom > 0, num / denom, np.nan)
+
+    def FBI(self, s, o, threshold=None):
+        """Frequency Bias Index: (H + FA) / (H + M)."""
+        hits, misses, false_alarms, _, _ = self._contingency_counts(s, o, threshold=threshold)
+        denom = hits + misses
+        return xr.where(denom > 0, (hits + false_alarms) / denom, np.nan)
+
+    def Persistence_SS(self, s, o):
+        """Persistence Skill Score (equivalent to Coefficient of Persistence)."""
+        return self.cp(s, o)
+
+    def FSS(self, s, o, threshold=None, window=None):
+        """Fractions Skill Score (Roberts & Lean, 2008) over a spatial neighborhood."""
+        s, o = self._validate_inputs(s, o)
+        thr = float(
+            threshold if threshold is not None else self._primary_scalar(getattr(self, "forecast_threshold", None), 0.1)
+        )
+        win = int(window if window is not None else self._primary_scalar(getattr(self, "fss_window", None), 3))
+        valid = np.isfinite(s) & np.isfinite(o)
+        bs = (s >= thr).astype("float64").where(valid)
+        bo = (o >= thr).astype("float64").where(valid)
+        if win > 1 and "lat" in s.dims and "lon" in s.dims:
+            fs = bs.rolling(lat=win, lon=win, center=True, min_periods=1).mean()
+            fo = bo.rolling(lat=win, lon=win, center=True, min_periods=1).mean()
+        else:
+            fs, fo = bs, bo
+        num = ((fs - fo) ** 2).sum(dim="time")
+        denom = (fs**2 + fo**2).sum(dim="time")
+        return xr.where(denom > 0, 1.0 - num / denom, np.nan)
+
+    def ACC(self, s, o, climatology=None):
+        """Anomaly Correlation Coefficient (climatological if provided, else spatial/temporal anomaly)."""
+        s, o = self._validate_inputs(s, o)
+        clim = climatology if climatology is not None else getattr(self, "climatology", None)
+        if clim is not None:
+            sa = s - clim
+            oa = o - clim
+        elif "lat" in s.dims and "lon" in s.dims:
+            sa = s - s.mean(dim=("lat", "lon"), skipna=True)
+            oa = o - o.mean(dim=("lat", "lon"), skipna=True)
+        else:
+            sa = s - s.mean(dim="time", skipna=True)
+            oa = o - o.mean(dim="time", skipna=True)
+        num = (sa * oa).sum(dim="time")
+        denom = np.sqrt((sa**2).sum(dim="time") * (oa**2).sum(dim="time"))
+        return xr.where(denom > 0, num / denom, np.nan)
+
+    @staticmethod
+    def _ensemble_dim(s) -> str | None:
+        return next((d for d in s.dims if d in ("member", "number", "ensemble", "ens")), None)
+
+    def CRPS(self, s, o):
+        """Empirical Continuous Ranked Probability Score (falls back to MAE when deterministic)."""
+        ens_dim = self._ensemble_dim(s)
+        if ens_dim is None:
+            return self.mean_absolute_error(s, o)
+        # Align without collapsing the member dimension.
+        s_a, o_a = xr.align(s, o, join="inner")
+        valid_o = np.isfinite(o_a)
+        valid_m = np.isfinite(s_a)
+        count = valid_m.sum(dim=ens_dim)
+        valid = valid_o & (count > 0)
+
+        def _crps_1d(ens_vals: np.ndarray, obs_val: float) -> float:
+            if not np.isfinite(obs_val):
+                return np.nan
+            x = np.sort(ens_vals[np.isfinite(ens_vals)])
+            m = x.size
+            if m == 0:
+                return np.nan
+            term1 = np.mean(np.abs(x - obs_val))
+            idx = np.arange(1, m + 1, dtype=np.float64)
+            term2 = np.sum((2.0 * idx - m - 1.0) * x) / (m * m)
+            return float(term1 - term2)
+
+        crps_t = xr.apply_ufunc(
+            _crps_1d,
+            s_a.astype("float64"),
+            o_a.astype("float64"),
+            input_core_dims=[[ens_dim], []],
+            output_core_dims=[[]],
+            vectorize=True,
+            dask="parallelized",
+            output_dtypes=[np.float64],
+        ).where(valid)
+        return crps_t.mean(dim="time", skipna=True)
+
+    def Spread_Skill_Ratio(self, s, o):
+        """Ensemble Spread–Skill Ratio: sqrt(mean(var_m)) / RMSE(ens_mean, obs)."""
+        ens_dim = self._ensemble_dim(s)
+        if ens_dim is None or int(s.sizes[ens_dim]) < 2:
+            return xr.full_like(o.isel(time=0, drop=True) if "time" in o.dims else o, np.nan, dtype="float64")
+        s_a, o_a = xr.align(s, o, join="inner")
+        ens_mean = s_a.mean(dim=ens_dim, skipna=True)
+        ens_var = s_a.var(dim=ens_dim, ddof=1, skipna=True)
+        valid = np.isfinite(ens_mean) & np.isfinite(o_a) & np.isfinite(ens_var)
+        spread = np.sqrt(ens_var.where(valid).mean(dim="time", skipna=True))
+        rmse = np.sqrt(((ens_mean - o_a) ** 2).where(valid).mean(dim="time", skipna=True))
+        return xr.where(rmse > 0, spread / rmse, np.nan)
+
+    def Brier_Score(self, s, o, threshold=None):
+        """Brier Score for probabilistic exceedance of ``threshold``."""
+        thr = float(
+            threshold if threshold is not None else self._primary_scalar(getattr(self, "forecast_threshold", None), 0.1)
+        )
+        ens_dim = self._ensemble_dim(s)
+        if ens_dim is None:
+            s_a, o_a = self._validate_inputs(s, o)
+            valid = np.isfinite(s_a) & np.isfinite(o_a)
+            prob = (s_a >= thr).astype("float64").where(valid)
+            obs = (o_a >= thr).astype("float64").where(valid)
+        else:
+            s_a, o_a = xr.align(s, o, join="inner")
+            m_valid = np.isfinite(s_a)
+            m_cnt = m_valid.sum(dim=ens_dim)
+            valid = np.isfinite(o_a) & (m_cnt > 0)
+            prob = ((s_a >= thr) & m_valid).sum(dim=ens_dim).astype("float64") / m_cnt.where(m_cnt > 0)
+            prob = prob.where(valid)
+            obs = (o_a >= thr).astype("float64").where(valid)
+        return ((prob - obs) ** 2).mean(dim="time", skipna=True)
+
+    def BSS(self, s, o, threshold=None):
+        """Brier Skill Score relative to sample climatological exceedance frequency."""
+        thr = float(
+            threshold if threshold is not None else self._primary_scalar(getattr(self, "forecast_threshold", None), 0.1)
+        )
+        bs = self.Brier_Score(s, o, threshold=thr)
+        ens_dim = self._ensemble_dim(s)
+        if ens_dim is None:
+            s_a, o_a = self._validate_inputs(s, o)
+            valid = np.isfinite(s_a) & np.isfinite(o_a)
+        else:
+            s_a, o_a = xr.align(s, o, join="inner")
+            valid = np.isfinite(o_a) & (np.isfinite(s_a).sum(dim=ens_dim) > 0)
+        obs = (o_a >= thr).astype("float64").where(valid)
+        o_bar = obs.mean(dim="time", skipna=True)
+        bs_ref = o_bar * (1.0 - o_bar)
+        return xr.where(bs_ref > 0, 1.0 - bs / bs_ref, np.nan)

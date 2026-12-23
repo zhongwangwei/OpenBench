@@ -33,5 +33,21 @@ def simulation_root_errors(cfg: OpenBenchConfig) -> list[tuple[str, str]]:
         path = Path(expanded)
         if not path.exists() or not path.is_dir():
             errors.append((label, f"Simulation root does not exist: {path}"))
+        elif str(getattr(entry, "model", "")).lower() in {"mpas", "mpas_colm", "mpas-colm"} and not getattr(
+            entry, "mpas", None
+        ):
+            from openbench.data.mpas_discovery import has_native_snapshots
+
+            try:
+                if has_native_snapshots(path.resolve()):
+                    errors.append(
+                        (
+                            label,
+                            "Native MPAS snapshots require mpas.mesh_file. "
+                            "Use openbench init --sim-root DIR to detect the mesh.",
+                        )
+                    )
+            except (OSError, ValueError) as exc:
+                errors.append((label, str(exc)))
 
     return errors

@@ -16,7 +16,7 @@ from openbench.cli._simulation_validation import simulation_root_errors
 
 
 @click.command()
-@click.argument("config", type=click.Path(exists=True, file_okay=True, dir_okay=False))
+@click.argument("config", required=False, type=click.Path(exists=True, file_okay=True, dir_okay=False))
 @click.option("--dry-run", is_flag=True, help="Check only, don't execute.")
 @click.option("--cores", type=int, default=None, help="Override number of CPU cores.")
 @click.option(
@@ -43,19 +43,33 @@ from openbench.cli._simulation_validation import simulation_root_errors
 def run(config, dry_run, cores, variables, remote, dump_config, comparison_only, resume, force, output_dir):
     """Run evaluation from a config file.
 
+    Omit CONFIG to select a project, variables, run mode and CPU cores.
+
     Performance settings live in ``project.io`` and ``project.dask``:
     NetCDF compression, multi-file NetCDF batch combine, and optional
     dask.distributed workers can be configured in YAML. Environment variables
     such as OPENBENCH_NETCDF_COMPRESSION, OPENBENCH_MFDATASET_BATCH_SIZE, and
     OPENBENCH_DASK override YAML for temporary benchmarking.
     """
-    _use_file_only_matplotlib_backend()
     from openbench.config import ConfigError, load_config
 
-    try:
-        cfg = load_config(config)
-    except ConfigError as e:
-        raise click.ClickException(f"Config error: {e}") from e
+    if config is None:
+        from openbench.cli._project_wizard import choose_project
+
+        choice = choose_project(run=True)
+        if choice is None:
+            return
+        cfg, selected_mode = choice
+        comparison_only = selected_mode == "comparison"
+        dry_run = selected_mode == "dry-run"
+        resume = selected_mode == "resume"
+        force = selected_mode == "force"
+    else:
+        try:
+            cfg = load_config(config)
+        except ConfigError as e:
+            raise click.ClickException(f"Config error: {e}") from e
+    _use_file_only_matplotlib_backend()
 
     if remote:
         raise click.ClickException(remote_not_implemented_message(remote))
@@ -142,7 +156,7 @@ def run(config, dry_run, cores, variables, remote, dump_config, comparison_only,
     # Dump intermediate config only after the same reference resolver path has
     # succeeded, so failed configs and dry-runs do not leave debug artifacts behind.
     if dump_config:
-        _dump_debug_config(cfg)
+        _dump_debug_config(cfg, comparison_only=comparison_only)
 
     from openbench.runner.local import run_evaluation
 
@@ -468,6 +482,8 @@ def _run_file_logging(cfg):
     previous_root_level = root_logger.level
     previous_matplotlib_level = matplotlib_logger.level
     previous_handler_levels = {handler: handler.level for handler in root_logger.handlers}
+    coverage = logging.getLogger("openbench.runner.station_coverage")
+    console = logging.StreamHandler()
 
     handler = None
     handler_added = False
@@ -485,9 +501,12 @@ def _run_file_logging(cfg):
         matplotlib_logger.setLevel(logging.WARNING)
         root_logger.addHandler(handler)
         handler_added = True
+        coverage.addHandler(console)
         logging.getLogger(__name__).debug("Run log started: %s", log_path)
         yield log_path
     finally:
+        coverage.removeHandler(console)
+        console.close()
         if handler is not None:
             if handler_added:
                 root_logger.removeHandler(handler)
@@ -498,15 +517,16 @@ def _run_file_logging(cfg):
             existing.setLevel(level)
 
 
-def _dump_debug_config(cfg):
+def _dump_debug_config(cfg, *, comparison_only: bool = False):
     """Write intermediate runner/debug configs to output dir."""
     import os
 
     import yaml
 
-    from openbench.config.adapter import build_runner_bindings
+    from openbench.config.adapter import build_runner_bindings, comparison_only_binding_context
 
-    bindings = build_runner_bindings(cfg)
+    with comparison_only_binding_context(comparison_only):
+        bindings = build_runner_bindings(cfg)
     runner_cfg = bindings.runner_cfg
     namelists = bindings.namelists
     figures = bindings.figures

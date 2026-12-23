@@ -40,6 +40,14 @@ class TimResParamType(click.ParamType):
 TIM_RES_TYPE = TimResParamType()
 
 
+def pasted_path(value: str) -> str:
+    """Remove one matching pair of pasted quotes without interpreting Windows backslashes."""
+    text = value.strip()
+    if len(text) >= 2 and text[0] in {"'", '"'} and text[-1] == text[0]:
+        return text[1:-1]
+    return text
+
+
 def expand_path(value: str | Path) -> Path:
     return Path(os.path.expandvars(os.path.expanduser(str(value))))
 

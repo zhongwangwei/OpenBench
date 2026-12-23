@@ -1889,3 +1889,26 @@ def test_variable_filter_preserves_custom_spelling_and_rejects_alias_duplicates(
         resolve_variable_filters(("Runoff", "Total_Runoff"), ["Total_Runoff"])
     with pytest.raises(ClickException, match="ambiguous ignoring case"):
         resolve_variable_filters(("CUSTOM_FLUX",), ["Custom_Flux", "custom_flux"])
+
+
+@pytest.mark.parametrize("flags", [[], ["--deep"]])
+def test_check_single_end_labels_from_both_config_overrides(tmp_path, monkeypatch, flags):
+    for side in ("ref", "sim"):
+        _write_time_netcdf(tmp_path / side / "flow.nc", [2002])
+    ref_var = _var("runoff")
+    ref_var.prefix = "flow"
+    _install_registry(
+        monkeypatch,
+        _Registry(
+            {"DemoRef": _ref("DemoRef", str(tmp_path / "ref"), data_groupby="Single", var_map=ref_var)},
+            {"KnownModel": _model(variables={"Runoff": _var("runoff")})},
+        ),
+    )
+    config = _base_config(tmp_path, project={"years": [2001, 2001], "tim_res": "Day"})
+    config["simulation"]["CaseA"].update(data_groupby="Single", prefix="flow", time_position="end")
+    config["reference"]["overrides"] = {"DemoRef": {"time_position": "end"}}
+    path = _write_config(tmp_path, config)
+    result = runner.invoke(cli, ["check", str(path), *flags])
+    assert result.exit_code == 0, (result.output, result.exception)
+    assert "not overlap" not in result.output
+    assert "midnight timestamps" not in result.output

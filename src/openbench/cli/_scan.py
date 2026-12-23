@@ -8,7 +8,12 @@ from typing import Callable
 
 import click
 
-from openbench.cli._options import ensure_reference_directory, expand_existing_directory, reference_directory
+from openbench.cli._options import (
+    ensure_reference_directory,
+    expand_existing_directory,
+    pasted_path,
+    reference_directory,
+)
 from openbench.cli._wizard import BackRequested, navigation_hint
 from openbench.cli._wizard import confirm as wizard_confirm
 from openbench.cli._wizard import prompt as wizard_prompt
@@ -25,6 +30,7 @@ def run_scan(
     only_pattern=None,
     allow_skip=False,
     pick_first=False,
+    time_position=None,
     filter_scan_groups_fn: Callable,
     filter_scan_skips_fn: Callable,
     print_scan_skip_report_fn: Callable,
@@ -51,6 +57,14 @@ def run_scan(
     def _progress(msg):
         click.echo(msg)
 
+    if ref_root is None:
+        if auto or dry_run:
+            raise click.UsageError("REF_ROOT is required with --auto or --dry-run.")
+        try:
+            ref_root = pasted_path(wizard_prompt("Reference root containing Grid or Station"))
+        except BackRequested:
+            click.echo("Reference scan cancelled.")
+            return
     if auto or dry_run:
         ref_root_path = expand_existing_directory(ref_root, "Reference root")
     else:
@@ -189,11 +203,16 @@ def run_scan(
                     f"{variant.category:<10} {len(variant.variables)} vars, "
                     f"{variant.file_count} files"
                 )
+                if time_position:
+                    variant.time_position = time_position
+                    label += f", time_position={time_position}"
                 click.echo(label)
                 to_register.append(variant)
 
         click.echo()
 
+        if not time_position:
+            click.echo("Use --time-position end when a boundary labels the preceding interval. Limit with --only.")
         if dry_run:
             action = "register/update" if rescan else "register"
             click.secho(
@@ -247,7 +266,13 @@ def run_scan(
                     fg="yellow",
                 )
 
+        skipped_products = set()
+
         def _register_progress(msg):
+            if msg.startswith("Skipped "):
+                skipped_products.add(msg)
+                click.secho(msg, fg="yellow")
+                return
             click.secho(f"  ✓{msg.lstrip()}", fg="green")
 
         if not auto:
@@ -274,7 +299,10 @@ def run_scan(
             except (OSError, RuntimeError, ValueError) as exc:
                 hint = " Retry with --only PATTERN to register selected datasets." if len(to_register) > 1 else ""
                 raise click.ClickException(f"{exc}{hint}") from exc
-        registered = len(to_register)
+        from openbench.data._preview_cache import commit_previews
+
+        commit_previews()
+        registered = len(to_register) - len(skipped_products)
 
         # Clear registry cache so subsequent lookups see newly registered datasets
         from openbench.data.registry.manager import clear_registry_cache

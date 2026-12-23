@@ -44,6 +44,7 @@ def _is_link(path: Path) -> bool:
 def validate_destinations(sim: Path, report: Path | None, station: Path | None, inputs) -> None:
     """Run before creating any directory, including parents of staging areas."""
     from openbench.config.user_settings import get_user_settings_path
+    from openbench.data.coordinates import is_nc_name
     from openbench.data.registry.manager import (
         get_legacy_reference_profiles_path,
         get_writable_model_catalog_path,
@@ -56,8 +57,10 @@ def validate_destinations(sim: Path, report: Path | None, station: Path | None, 
     if report is not None and (_overlap(*output_keys) or (sim.exists() and report.exists() and sim.samefile(report))):
         raise click.ClickException("--output and --report must be different files.")
     for path in outputs:
-        if _is_link(path) or (path.exists() and (not path.is_file() or path.suffix.lower() in {".nc", ".nc4"})):
-            raise click.ClickException(f"Refusing to overwrite a link, directory or NetCDF file: {path}")
+        # Case-insensitive filesystems can resolve noncanonical WRF and CHRTOUT spellings.
+        data_file = is_nc_name(path.name.lower()) or is_nc_name(path.name.upper()) or path.suffix.lower() == ".bin"
+        if _is_link(path) or (path.exists() and (not path.is_file() or data_file)):
+            raise click.ClickException(f"Refusing to overwrite a link, directory, NetCDF or binary file: {path}")
     destinations = output_keys.copy()
     if station is not None:
         destinations.append(_path_key(station))

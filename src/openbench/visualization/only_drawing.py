@@ -729,6 +729,25 @@ class ComparisonProcessing_only_drawing(metrics, scores, statistics_calculate):
         finally:
             gc.collect()  # Clean up memory after processing
 
+    def scenarios_Lead_Time_Skill_comparison(
+        self, casedir, sim_nml, ref_nml, evaluation_items, scores, metrics, option
+    ):
+        _require_uncorrected_comparison_cache(ref_nml, evaluation_items)
+        from openbench.visualization.Fig_Lead_Time_Skill import make_scenarios_comparison_Lead_Time_Skill
+
+        try:
+            dir_path = os.path.join(casedir, "comparisons", "Lead_Time_Skill")
+            for evaluation_item in evaluation_items:
+                ref_sources = ref_nml["general"][f"{evaluation_item}_ref_source"]
+                if isinstance(ref_sources, str):
+                    ref_sources = [ref_sources]
+                for ref_source in ref_sources:
+                    csv_path = os.path.join(dir_path, f"Lead_Time_Skill_{evaluation_item}_{ref_source}.csv")
+                    csv_path = _require_only_drawing_file(csv_path, producer="comparison")
+                    make_scenarios_comparison_Lead_Time_Skill(csv_path, evaluation_item, ref_source, option)
+        finally:
+            gc.collect()
+
     def scenarios_Taylor_Diagram_comparison(self, casedir, sim_nml, ref_nml, evaluation_items, scores, metrics, option):
         _require_uncorrected_comparison_cache(ref_nml, evaluation_items)
         try:

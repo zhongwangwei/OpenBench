@@ -74,7 +74,7 @@ def test_sim_scan_auto_writes_timestamped_simulation_yaml_and_report(tmp_path, m
     assert report_path.exists()
 
     sim_data = yaml.safe_load(sim_path.read_text(encoding="utf-8"))
-    assert sim_data["simulation"]["CaseA"]["model"] == "CoLM2024"
+    assert sim_data["simulation"]["CaseA"]["model"] == "CoLM"
     assert sim_data["simulation"]["CaseA"]["root_dir"] == str(history)
     assert sim_data["simulation"]["CaseA"]["tim_res"] == "Month"
     assert sim_data["simulation"]["CaseA"]["grid_res"] == 0.5
@@ -244,7 +244,9 @@ def test_sim_scan_writes_variable_file_overrides(tmp_path, monkeypatch):
 
     assert result.exit_code == 0, result.output
     sim_data = yaml.safe_load((tmp_path / "openbench_sim_scan_20260501-172500.yaml").read_text(encoding="utf-8"))
+    assert "Today's Earth - Global" in result.output
     entry = sim_data["simulation"]["TE"]
+    assert entry["model"] == "Todays_Earth_Global"
     assert entry["variables"]["Latent_Heat"] == {
         "prefix": "YEE2_JRA-55_LTNT_M",
         "suffix": "_GLB050",
@@ -281,6 +283,15 @@ def test_sim_scan_duplicate_labels_do_not_overwrite_yaml_entries(tmp_path, monke
     assert simulation[duplicate_label]["root_dir"] == str(hist_b)
 
 
+def test_sim_scan_saves_preview_on_confirmation(tmp_path, monkeypatch):
+    root = tmp_path / "simulations"
+    _write_case_nc(root)
+    monkeypatch.chdir(tmp_path)
+    result = runner.invoke(cli, ["sim", "scan", str(root), "--model", "CoLM"], input="y\n")
+    assert result.exit_code == 0, result.output
+    assert list((Path.home() / ".openbench/cache/headers").glob("header-*.json"))
+
+
 def test_sim_scan_dry_run_does_not_write_outputs(tmp_path, monkeypatch):
     root = tmp_path / "simulations"
     _write_case_nc(root)
@@ -290,6 +301,7 @@ def test_sim_scan_dry_run_does_not_write_outputs(tmp_path, monkeypatch):
 
     assert result.exit_code == 0
     assert "[DRY RUN]" in result.output
+    assert not (Path.home() / ".openbench/cache/headers").exists()
     assert list(tmp_path.glob("openbench_sim_scan_*.yaml")) == []
     assert list(tmp_path.glob("openbench_sim_scan_report_*.yaml")) == []
 
@@ -394,7 +406,7 @@ def test_sim_scan_inconclusive_preview_recommends_deep_instead_of_publishing(tmp
     assert "unreadable" in result.output.lower()
 
 
-@pytest.mark.parametrize("options", [["--dry-run", "--deep"], ["--dry-run", "--register-model"], ["--auto"]])
+@pytest.mark.parametrize("options", [["--dry-run", "--deep"], ["--dry-run", "--register-model"], ["--auto", "--deep"]])
 def test_sim_scan_detailed_modes_skip_quick_path(tmp_path, monkeypatch, options):
     from openbench.data import sim_scanner
 
@@ -518,7 +530,7 @@ def test_sim_scan_multiple_roots_uses_simulation_defaults(tmp_path, monkeypatch)
     sim_data = yaml.safe_load((tmp_path / "openbench_sim_scan_20260501-143500.yaml").read_text(encoding="utf-8"))
     simulation = sim_data["simulation"]
     assert simulation["_defaults"] == {
-        "model": "CoLM2024",
+        "model": "CoLM",
         "data_type": "grid",
         "tim_res": "Month",
         "grid_res": 0.5,
@@ -934,3 +946,27 @@ def test_replace_directory_preserving_old_on_failure_restores_existing_output(tm
     assert (target / "old.txt").read_text(encoding="utf-8") == "old"
     assert source.exists()
     assert calls["count"] == 1
+
+
+@pytest.mark.parametrize("options", [[], ["--auto"]])
+def test_sim_export_uses_shared_quick_grid_probes(tmp_path, monkeypatch, options):
+    from openbench.data import sim_scanner
+
+    monkeypatch.chdir(tmp_path)
+    root = tmp_path / "simulations"
+    _write_case_nc(root)
+    calls = []
+    original = sim_scanner._quick_header
+
+    def trace(path, **kwargs):
+        calls.append(path)
+        return original(path, **kwargs)
+
+    monkeypatch.setattr(sim_scanner, "_quick_header", trace)
+    monkeypatch.setattr(sim_scanner, "inspect_nc_file", lambda *a: pytest.fail("Unexpected separate detailed read"))
+    result = runner.invoke(
+        cli, ["sim", "scan", str(root), "--model", "CoLM", "--output", "case.yaml", *options], input="y\n"
+    )
+    assert result.exit_code == 0, (result.output, result.exception)
+    assert calls and len(set(calls)) == 1
+    assert yaml.safe_load(Path("case.yaml").read_text())["simulation"]["CaseA"]["tim_res"] == "Month"

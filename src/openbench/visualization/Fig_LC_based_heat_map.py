@@ -4,6 +4,7 @@ import os
 import json
 from openbench.visualization._rc_isolation import with_isolated_rc  # noqa: E402
 from openbench.visualization._figure_io import save_figure
+from ._comparison_io import comparison_path
 
 import matplotlib
 import matplotlib.pyplot as plt
@@ -34,8 +35,22 @@ def _metric_color_scale(option, metric):
             vmin, vmax = math.floor(low), math.ceil(high)
             if metric == "percent_bias":
                 vmin, vmax = max(-100, vmin), min(100, vmax)
-        elif metric in ["NSE", "KGE", "KGESS", "correlation", "kappa_coeff", "rSpearman"]:
+        elif metric in [
+            "NSE",
+            "KGE",
+            "KGESS",
+            "correlation",
+            "kappa_coeff",
+            "rSpearman",
+            "ACC",
+            "Persistence_SS",
+            "ETS",
+            "HSS",
+            "BSS",
+        ]:
             vmin, vmax = -1, 1
+        elif metric in ["FBI", "Spread_Skill_Ratio"]:
+            vmin, vmax = 0, 2
         elif metric in ["LNSE", "ubNSE", "rNSE", "wNSE", "wsNSE"]:
             vmin, vmax = math.floor(low), 1
         elif metric in [
@@ -48,6 +63,7 @@ def _metric_color_scale(option, metric):
             "ssq",
             "ve",
             "absolute_percent_bias",
+            "CRPS",
         ]:
             vmin, vmax = 0, math.ceil(high)
         else:
@@ -140,24 +156,7 @@ def _read_metrics_file(file):
     Try .csv first, then .txt if not found.
     Auto-detect separator (tab or comma).
     """
-    # Try the given file path first
-    file_to_read = file
-
-    # If file doesn't exist, try alternative extension
-    if not os.path.exists(file):
-        if file.endswith(".csv"):
-            alt_file = file[:-4] + ".txt"
-            if os.path.exists(alt_file):
-                logging.info(f"File {file} not found, using {alt_file}")
-                file_to_read = alt_file
-        elif file.endswith(".txt"):
-            alt_file = file[:-4] + ".csv"
-            if os.path.exists(alt_file):
-                logging.info(f"File {file} not found, using {alt_file}")
-                file_to_read = alt_file
-
-    if not os.path.exists(file_to_read):
-        raise FileNotFoundError(f"Neither {file} nor alternative extension found")
+    file_to_read = comparison_path(file)
 
     metadata = {}
     with open(file_to_read, "r", encoding="utf-8-sig") as f:

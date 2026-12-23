@@ -42,6 +42,7 @@ from openbench.core.evaluation_items import LEGACY_CORRECTED_WSE, WATER_SURFACE_
 from openbench.data.registry.schema import reference_grid_res, reference_years
 from openbench.gui.remote_python import quote_remote_path
 from openbench.gui.localization import get_language_manager, translate_text
+from openbench.gui.widgets.time_position import TimePositionCombo
 from openbench.gui.widgets._ssh_worker import call_responsive, execute_responsive
 from openbench.gui.pages.base_page import BasePage
 from openbench.gui.path_utils import browse_directory, to_absolute_path
@@ -79,11 +80,13 @@ def _registry_source_data(var_name: str, source_name: str, registry=None) -> dic
         "syear": years[0] if years else "",
         "eyear": years[1] if len(years) > 1 else "",
     }
+    if position := getattr(var_mapping, "time_position", None) or getattr(ref, "time_position", None):
+        general["time_position"] = position
     grid_res = reference_grid_res(ref, var_mapping)
     if grid_res is not None:
         general["grid_res"] = grid_res
-    if ref.fulllist:
-        general["fulllist"] = ref.fulllist
+    if fulllist := getattr(var_mapping, "fulllist", None) or ref.fulllist:
+        general["fulllist"] = fulllist
 
     source_data = {
         "general": general,
@@ -272,7 +275,7 @@ class PageRefData(BasePage):
 
         # Store references to per-variable combo boxes and advanced fields
         self._var_combos: Dict[str, QComboBox] = {}
-        self._var_advanced_fields: Dict[str, Dict[str, QLineEdit]] = {}
+        self._var_advanced_fields: Dict[str, Dict[str, QLineEdit | TimePositionCombo]] = {}
         # Structure: _source_configs[var_name][source_name] = {"general": {...}, ...}
         self._source_configs: Dict[str, Dict[str, Any]] = {}
 
@@ -357,6 +360,13 @@ class PageRefData(BasePage):
                 advanced_form.addRow(field_name + ":", le)
                 fields[field_name] = le
 
+            position = TimePositionCombo()
+            position.set_position(None, "auto")
+            position.currentIndexChanged.connect(
+                lambda _, v=var_name: self._on_advanced_field_edited(v, "time_position")
+            )
+            advanced_form.addRow("Time Position:", position)
+            fields["time_position"] = position
             self._var_advanced_fields[var_name] = fields
             advanced_widget.setVisible(False)
 
@@ -664,7 +674,7 @@ class PageRefData(BasePage):
         worker = RegisterScannedDatasetsWorker(variants, **remote_register_kwargs)
         self._register_worker = worker
         self._register_progress = progress
-        worker.finished_with_result.connect(lambda _path: self._on_register_finished(len(variants)))
+        worker.finished_with_result.connect(lambda result: self._on_register_finished(len(variants), result))
         worker.failed.connect(self._on_register_failed)
         worker.finished.connect(worker.deleteLater)
         worker.start()
@@ -675,20 +685,14 @@ class PageRefData(BasePage):
         QMessageBox.critical(self, "Scan Failed", f"Error registering scanned datasets: {message}")
         logger.error("Data scan registration failed: %s", message)
 
-    def _on_register_finished(self, registered: int):
+    def _on_register_finished(self, selected: int, result):
         self._finish_register_worker()
         self._clear_registry_cache()
         self._refresh_registry_after_scan()
 
-        message = f"Registered/updated {registered} dataset(s).\nThey are now available in the dropdown menus below."
-        details = ""
-        if getattr(self, "_scan_was_remote", False):
-            from openbench.gui.pages._scan_worker import remote_scan_caveats
+        from openbench.gui.pages._scan_worker import show_registration_result
 
-            details = remote_scan_caveats(getattr(self, "_register_variants", []))
-        from openbench.gui.pages._scan_worker import show_scan_complete
-
-        show_scan_complete(self, message, details)
+        show_registration_result(self, selected, result)
 
     def _on_scan_data_root_failed(self, message: str):
         self._finish_scan_worker()
@@ -763,13 +767,11 @@ class PageRefData(BasePage):
         self.load_from_config()
 
     def _preview_reference_statuses(self, variables):
-        """Batch filename checks once per page visit, independent of download consent."""
+        """Batch availability checks once per page visit, independent of download consent."""
         from openbench.data.path_guidance import reference_statuses
         from openbench.gui.config_manager import ConfigManager
 
-        hint = (
-            "Grid previews use filenames. Station and computed data may show Unknown because years are not verified. "
-        )
+        hint = "Grid previews use filenames. Merged station previews check fields and time endpoints. "
         if self._preview_busy:
             return getattr(self, "_reference_statuses", {})
         self._preview_busy = True
@@ -824,7 +826,12 @@ class PageRefData(BasePage):
 
         try:
             mgr = self._registry()
-            refs_with_var = mgr.references_for_variable(var_name)
+            from openbench.data.path_guidance import preferred_station_sources
+
+            refs_with_var = preferred_station_sources(
+                mgr.references_for_variable(var_name),
+                lambda ref: self._status_label(var_name, ref.name) in ("Local", "Partial"),
+            )
             if refs_with_var:
                 # Group by base name (strip _LowRes/_MidRes/_HigRes suffix)
                 groups = {}
@@ -941,6 +948,9 @@ class PageRefData(BasePage):
         fields = self._var_advanced_fields.get(var_name, {})
         for key, line_edit in fields.items():
             value = source_data.get(key, "")
+            if key == "time_position":
+                line_edit.set_position(value, (source_data.get("general") or {}).get(key) or "auto")
+                continue
             if isinstance(value, list):
                 value = ", ".join(str(v) for v in value)
             line_edit.setText(str(value) if value else "")
@@ -948,10 +958,13 @@ class PageRefData(BasePage):
     def _clear_advanced_fields(self, var_name: str):
         """Reset all Advanced fields for *var_name* to empty."""
         fields = self._var_advanced_fields.get(var_name, {})
-        for line_edit in fields.values():
-            line_edit.setText("")
+        for key, line_edit in fields.items():
+            if key == "time_position":
+                line_edit.set_position(None, "auto")
+            else:
+                line_edit.setText("")
 
-    def _on_advanced_field_edited(self, var_name: str):
+    def _on_advanced_field_edited(self, var_name: str, changed_field: str | None = None):
         """Persist manual overrides from the Advanced fields back to _source_configs."""
         sources = self._source_configs.get(var_name, {})
         if not sources:
@@ -965,7 +978,9 @@ class PageRefData(BasePage):
 
         fields = self._var_advanced_fields.get(var_name, {})
         for key, line_edit in fields.items():
-            text = line_edit.text().strip()
+            if changed_field and key != changed_field:
+                continue
+            text = line_edit.currentData() if key == "time_position" else line_edit.text().strip()
             if text:
                 source_data[key] = text
             else:

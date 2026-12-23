@@ -5,13 +5,16 @@ from __future__ import annotations
 from functools import lru_cache
 from pathlib import Path
 
-from openbench.data.file_lookup import is_dated_directory, prefix_candidates, year_matches
+from openbench.data.coordinates import nc_stem
+from openbench.data.file_lookup import inventory_branches, is_dated_directory, prefix_candidates, year_matches
 from openbench.data.registry._filename_dates import _filename_split_match, _is_year_range_endpoint
+from openbench.data.routing import is_routing_prefix
 from openbench.data.time_coverage import time_years as time_years
 
 
 def _named_year(path: Path, root: Path, prefix: str, suffix: str) -> int | None:
-    stem = path.stem[len(prefix) : len(path.stem) - len(suffix)]
+    stem = nc_stem(path)
+    stem = stem[len(prefix) : len(stem) - len(suffix)]
     match = _filename_split_match(stem)
     if match and not _is_year_range_endpoint(stem, match):
         return int(match.group("year"))
@@ -56,13 +59,14 @@ def _selected_matches(root, inventory, values, matches, *, single, mode):
             prefix_fallback=values.get("prefix_fallback"),
             candidate_varnames=candidates,
             dependencies=dependencies,
+            stream=values.get("stream"),
             inventory=pool,
             read_names=names,
         )
         # The selector retains a first named match for diagnostics even if it
         # lacks all inputs. A bare year alone does not prove compute coverage.
         if bare and not used_compute:
-            present = set()
+            present: set[str] = set()
             for path in files:
                 present.update(names(path) or ())
                 if direct & present or (operands & present and required_inputs <= present):
@@ -76,7 +80,11 @@ def _selected_matches(root, inventory, values, matches, *, single, mode):
             # Even without an explicit filename the sole local file provides a time diagnostic.
             return matches
         return select(None, sample_paths(inventory) if mode == "quick" else inventory)
-    if not dependencies:
+    if (
+        not dependencies
+        or is_routing_prefix(values["prefix"])
+        or (values.get("stream") and (values["prefix"] or values["suffix"]))
+    ):
         return matches
 
     covered = set(matches.values())
@@ -126,27 +134,100 @@ def _selected_matches(root, inventory, values, matches, *, single, mode):
     return matches
 
 
+def _header_position(header, position, model, native_name, tim_res):
+    from openbench.data.time_position import variable_position
+
+    return variable_position(
+        position,
+        model=model,
+        native_name=native_name,
+        tim_res=tim_res,
+        cell_methods=header.cell_methods.get(native_name.lower(), ""),
+    )
+
+
+def positioned_years(header, path, *, position, tim_res, model, item, native_name, years):
+    """Use the runtime clock before comparing a sampled axis to project years."""
+    position = _header_position(header, position, model, native_name, tim_res)
+    if not header.years or not header.endpoints or position in ("instant", "start", "center"):
+        return header.years
+    if position == "end" and header.diagnostic_years:
+        from openbench.data.wrf import DIAGNOSTIC_MEANS
+
+        if native_name.upper() in DIAGNOSTIC_MEANS:
+            return header.diagnostic_years
+    if position == "auto" and header.bounds:
+        dates = [pair[0] for pair in header.bounds]
+    elif position == "auto" and not tim_res:
+        return header.years
+    else:
+        from openbench.data.time_position import position_labels
+
+        dates = position_labels(
+            header.endpoints,
+            tim_res,
+            position=position,
+            source_files=[path],
+            model=model,
+            item=item,
+            native_name=native_name,
+            years=(min(years), max(years)) if years else None,
+        )
+    return min(date.year for date in dates), max(date.year for date in dates)
+
+
+def single_time_warning(header, path, *, position, tim_res, model, item, native_name, years):
+    """A Single file has no dated filename to establish coverage."""
+    from openbench.data.time_position import infer_time_position
+
+    position = _header_position(header, position, model, native_name, tim_res)
+    span = positioned_years(
+        header, path, position=position, tim_res=tim_res, model=model, item=item, native_name=native_name, years=years
+    )
+    window = (min(years), max(years))
+    if span[1] < window[0] or span[0] > window[1]:
+        return (
+            f"sampled time coverage {span[0]}–{span[1]} with time_position={position} "
+            f"does not overlap {window[0]}–{window[1]}. Check the interval labels."
+        )
+    if position != "auto" or header.bounds or not header.endpoints or span != header.years:
+        return None
+    first = header.endpoints[0]
+    if (first.hour, first.minute, first.second, first.microsecond) == (0, 0, 0, 0) and infer_time_position(
+        header.endpoints, tim_res, source_files=[path], years=window
+    ) == "auto":
+        return (
+            "midnight timestamps without interval bounds can mark either day. "
+            "Set time_position=end if midnight represents the preceding interval, "
+            "or start/instant for the recorded time."
+        )
+    return None
+
+
 def simulation_years(root: Path, inventory: list[str], values: dict, *, mode: str) -> list[int] | None:
     """Use dated names in quick mode and inspect each matching time axis in deep mode."""
     from openbench.cli._check_headers import read_header
 
+    if values.get("stream"):
+        inventory = inventory_branches(str(root), inventory, stream=values["stream"])
     single = str(values["data_groupby"]).lower() == "single"
     suffix = values["suffix"] or ""
     prefixes = sorted(prefix_candidates(values["prefix"] or "", values.get("prefix_fallback")), key=len, reverse=True)
     matches: dict[str, int | None] = {}
     for filename in inventory:
         path = Path(filename)
-        if not path.stem.endswith(suffix):
+        stem = nc_stem(path)
+        if not stem.endswith(suffix):
             continue
         for prefix in prefixes:
-            if not path.stem.startswith(prefix):
+            if not stem.startswith(prefix):
                 continue
-            if single and (path.parent != root or ((prefix or suffix) and path.stem != prefix + suffix)):
+            if single and (path.parent != root or ((prefix or suffix) and stem != prefix + suffix)):
                 continue
             if not single and (not prefix or values.get("compute")):
                 # A direct yearly match has a date immediately after the prefix.
                 # A similarly named compute fallback must prove it supplies inputs.
-                tail = path.stem[len(prefix) : len(path.stem) - len(suffix)]
+                tail = stem[len(prefix) : len(stem) - len(suffix)]
                 if tail and not tail[:4].isdigit():
                     continue
             matches[filename] = None if single else _named_year(path, root, prefix, suffix)
@@ -171,7 +252,20 @@ def simulation_years(root: Path, inventory: list[str], values: dict, *, mode: st
         if mode == "deep" or year is None:
             header = read_header(filename, mode)
             if header and header.years:
-                years.extend(header.years)
+                candidates = values.get("candidate_varnames", ())
+                native_name = next((name for name in candidates if name.lower() in header.units), "")
+                years.extend(
+                    positioned_years(
+                        header,
+                        filename,
+                        position=values.get("time_position", "auto"),
+                        tim_res=values.get("tim_res"),
+                        model=values.get("model"),
+                        item=values.get("item", ""),
+                        native_name=native_name,
+                        years=values.get("required_years"),
+                    )
+                )
                 continue
         if year is not None:
             years.append(year)

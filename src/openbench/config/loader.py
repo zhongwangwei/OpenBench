@@ -84,11 +84,14 @@ _PROJECT_KEYS = {
     "name",
     "output_dir",
     "years",
+    "date_range",
     "min_year_threshold",
     "lat_range",
     "lon_range",
     "basin_mask",
     "streamflow_max_hii",
+    "forecast_threshold",
+    "fss_window",
     "tim_res",
     "grid_res",
     "timezone",
@@ -116,11 +119,16 @@ _SIMULATION_KEYS = {
     "data_type",
     "grid_res",
     "tim_res",
+    "time_position",
     "data_groupby",
     "prefix",
     "suffix",
     "fulllist",
     "variables",
+    "streams",
+    "mpas",
+    "forecast",
+    "mesh_file",
 }
 _VARIABLE_OVERRIDE_KEYS = {
     "varname",
@@ -131,6 +139,7 @@ _VARIABLE_OVERRIDE_KEYS = {
     "data_type",
     "grid_res",
     "tim_res",
+    "time_position",
     "data_groupby",
     "timezone",
     "fulllist",
@@ -141,6 +150,8 @@ _VARIABLE_OVERRIDE_KEYS = {
     "compute",
     "accumulated",
     "prefix_fallback",
+    "pressure_level",
+    "filter_by_keys",
 }
 
 
@@ -298,7 +309,7 @@ def _merge_variable_defaults(
     defaults: dict[str, Any] | None,
     overrides: dict[str, Any] | None,
 ) -> dict[str, Any]:
-    """Deep-merge simulation.variables entries by variable name."""
+    """Merge variable or stream layouts by case-insensitive name without applying variable aliases."""
     merged: dict[str, Any] = dict(defaults or {})
 
     for var_name, override_value in (overrides or {}).items():
@@ -587,6 +598,15 @@ def _validate_years(years: Any, path: str) -> None:
         raise ConfigError(f"{path} start year ({years[0]}) must be <= end year ({years[1]})")
 
 
+def _validated_time_position(value: Any, path: str) -> str:
+    from openbench.data.time_position import TIME_POSITIONS
+
+    position = _validated_required_string(value, path).strip().lower()
+    if position not in TIME_POSITIONS:
+        raise ConfigError(f"{path} must be one of: {', '.join(TIME_POSITIONS)}")
+    return position
+
+
 def _validated_variables_mapping(raw: Any, path: str, *, reference: bool = False) -> dict[str, dict[str, Any]] | None:
     """Validate variable overrides; coverage windows apply only to references."""
     if raw is None:
@@ -603,8 +623,20 @@ def _validated_variables_mapping(raw: Any, path: str, *, reference: bool = False
                 f"{path}.{var_name}.vertical_datum is reference-only; configure it on "
                 "Water_Surface_Elevation station observations, not simulation"
             )
-        allowed = _VARIABLE_OVERRIDE_KEYS | {"years", "vertical_datum"} if reference else _VARIABLE_OVERRIDE_KEYS
+        allowed = _VARIABLE_OVERRIDE_KEYS | (
+            {"years", "vertical_datum"} if reference else {"stream", "station_mapping"}
+        )
         _reject_unknown_keys(override, allowed, f"{path}.{var_name}")
+        if "station_mapping" in override:
+            spec = override["station_mapping"]
+            key = f"{path}.{var_name}.station_mapping"
+            if not isinstance(spec, dict) or ("file" in spec) == ("reference_id_var" in spec):
+                raise ConfigError(f"{key} must specify exactly one of file or reference_id_var")
+            _reject_unknown_keys(spec, {"file", "id_var", "reference_id_var"}, key)
+            if "reference_id_var" in spec and "id_var" not in spec:
+                raise ConfigError(f"{key}.reference_id_var requires id_var")
+            for field, value in spec.items():
+                _validated_required_string(value, f"{key}.{field}")
         # A null variable window clears the catalog binding and inherits its dataset window.
         if "years" in override and override["years"] is not None:
             _validate_years(override["years"], f"{path}.{var_name}.years")
@@ -616,8 +648,8 @@ def _validated_variables_mapping(raw: Any, path: str, *, reference: bool = False
             except ValueError as exc:
                 raise ConfigError(str(exc)) from exc
         accumulated = override.get("accumulated")
-        if accumulated is not None and str(accumulated).strip().lower() not in ("year", "run"):
-            raise ConfigError(f"{path}.{var_name}.accumulated must be 'year' or 'run', got {accumulated!r}")
+        if accumulated is not None and str(accumulated).strip().lower() not in ("year", "day", "run"):
+            raise ConfigError(f"{path}.{var_name}.accumulated must be 'year', 'day', or 'run', got {accumulated!r}")
         fallbacks = override.get("fallbacks")
         if fallbacks is not None:
             if not isinstance(fallbacks, list):
@@ -630,7 +662,12 @@ def _validated_variables_mapping(raw: Any, path: str, *, reference: bool = False
                     {"varname", "varunit", "convert"},
                     f"{path}.{var_name}.fallbacks[{index}]",
                 )
-    return _canonicalize_variable_mapping_keys(raw, {}, path=path)
+    variables = _canonicalize_variable_mapping_keys(raw, {}, path=path) or {}
+    for name, fields in variables.items():
+        if "time_position" in fields:
+            position = _validated_time_position(fields["time_position"], f"{path}.{name}.time_position")
+            variables[name] = {**fields, "time_position": position}
+    return variables
 
 
 def _validated_required_string(raw: Any, path: str) -> str:
@@ -886,6 +923,13 @@ def _build_config(raw: dict[str, Any]) -> OpenBenchConfig:
             evaluation_lookup,
             path=f"simulation.{label}.variables",
         )
+        if entry.streams and len(entry.streams) > 1 and not entry.mpas:
+            from openbench.config.adapter import simulation_file_layout
+            from openbench.data.registry.manager import get_registry
+
+            profile = get_registry().get_model(entry.model)
+            for variable in evaluation.variables:
+                simulation_file_layout(entry, profile, variable, inspect_files=False)
 
     metrics = _validated_optional_string_list(raw.get("metrics"), "metrics")
     scores = _validated_optional_string_list(raw.get("scores"), "scores")
@@ -906,12 +950,40 @@ def _build_config(raw: dict[str, Any]) -> OpenBenchConfig:
     )
 
 
+def _validated_date_range(raw: Any, path: str) -> tuple[list[str], Any, Any]:
+    """Validate an ISO [start, end] date/datetime range and return normalized strings and timestamps."""
+    import pandas as pd
+
+    if not isinstance(raw, list) or len(raw) != 2:
+        raise ConfigError(f"{path} must be a list of two ISO date/datetime strings [start, end]")
+    start_raw, end_raw = raw
+    if not isinstance(start_raw, str) or not start_raw.strip():
+        raise ConfigError(f"{path}[0] must be a non-empty ISO date/datetime string")
+    if not isinstance(end_raw, str) or not end_raw.strip():
+        raise ConfigError(f"{path}[1] must be a non-empty ISO date/datetime string")
+    start_str, end_str = start_raw.strip(), end_raw.strip()
+    try:
+        start_ts = pd.Timestamp(start_str)
+    except Exception as exc:
+        raise ConfigError(f"{path}[0] is not a valid ISO date/datetime: {start_str!r}") from exc
+    try:
+        end_ts = pd.Timestamp(end_str)
+    except Exception as exc:
+        raise ConfigError(f"{path}[1] is not a valid ISO date/datetime: {end_str!r}") from exc
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", end_str):
+        end_check = end_ts + pd.Timedelta(days=1) - pd.Timedelta(microseconds=1)
+    else:
+        end_check = end_ts
+    if start_ts > end_check:
+        raise ConfigError(f"{path} start ({start_str}) must be <= end ({end_str})")
+    return [start_str, end_str], start_ts, end_ts
+
+
 def _build_project(raw: dict[str, Any]) -> ProjectConfig:
     """Build and validate ProjectConfig (includes former options fields)."""
     _reject_unknown_keys(raw, _PROJECT_KEYS, "project")
 
-    required = ["name", "output_dir", "years"]
-    for key in required:
+    for key in ("name", "output_dir"):
         if key not in raw:
             raise ConfigError(f"Missing required field: project.{key}")
 
@@ -919,8 +991,23 @@ def _build_project(raw: dict[str, Any]) -> ProjectConfig:
     if not is_simple_project_name(name):
         raise ConfigError("project.name must be a simple directory name, not a path.")
 
-    years = raw["years"]
-    _validate_years(years, "project.years")
+    date_range: list[str] | None = None
+    dr_start = dr_end = None
+    if raw.get("date_range") is not None:
+        date_range, dr_start, dr_end = _validated_date_range(raw["date_range"], "project.date_range")
+
+    if "years" in raw and raw["years"] is not None:
+        years = raw["years"]
+        _validate_years(years, "project.years")
+        if dr_start is not None and dr_end is not None:
+            if dr_start.year < years[0] or dr_end.year > years[1]:
+                raise ConfigError(
+                    f"project.date_range ({date_range[0]}..{date_range[1]}) falls outside project.years ({years})"
+                )
+    elif dr_start is not None and dr_end is not None:
+        years = [int(dr_start.year), int(dr_end.year)]
+    else:
+        raise ConfigError("Missing required field: project.years")
 
     time_alignment = raw.get("time_alignment", "intersection")
     if time_alignment not in VALID_TIME_ALIGNMENTS:
@@ -953,19 +1040,73 @@ def _build_project(raw: dict[str, Any]) -> ProjectConfig:
             raise ConfigError("project.basin_mask must be a non-empty path")
         basin_mask = Path(os.path.expandvars(basin_mask)).expanduser().as_posix()
 
+    min_year_raw = raw.get("min_year_threshold", 0)
+    if min_year_raw is None:
+        min_year_threshold: int | float = 0
+    elif isinstance(min_year_raw, bool) or not isinstance(min_year_raw, (int, float)):
+        raise ConfigError(
+            f"project.min_year_threshold must be a non-negative number or null, got {type(min_year_raw).__name__}"
+        )
+    elif min_year_raw < 0:
+        raise ConfigError(f"project.min_year_threshold must be >= 0, got {min_year_raw}")
+    else:
+        min_year_threshold = min_year_raw
+    forecast_threshold = raw.get("forecast_threshold")
+    if forecast_threshold is not None:
+        import math
+
+        if isinstance(forecast_threshold, list):
+            if not forecast_threshold:
+                raise ConfigError("project.forecast_threshold list must not be empty")
+            parsed_thr: list[float] = []
+            for item in forecast_threshold:
+                if isinstance(item, bool) or not isinstance(item, (int, float)) or not math.isfinite(float(item)):
+                    raise ConfigError(f"project.forecast_threshold entries must be finite numbers, got {item!r}")
+                val = float(item)
+                if val not in parsed_thr:
+                    parsed_thr.append(val)
+            forecast_threshold = parsed_thr[0] if len(parsed_thr) == 1 else parsed_thr
+        else:
+            if isinstance(forecast_threshold, bool) or not isinstance(forecast_threshold, (int, float)):
+                raise ConfigError(
+                    "project.forecast_threshold must be a finite number, list of finite numbers, or null, "
+                    f"got {type(forecast_threshold).__name__}"
+                )
+            if not math.isfinite(float(forecast_threshold)):
+                raise ConfigError(f"project.forecast_threshold must be finite, got {forecast_threshold!r}")
+            forecast_threshold = float(forecast_threshold)
+    fss_window = raw.get("fss_window")
+    if fss_window is not None:
+        if isinstance(fss_window, list):
+            if not fss_window:
+                raise ConfigError("project.fss_window list must not be empty")
+            parsed_win: list[int] = []
+            for item in fss_window:
+                if isinstance(item, bool) or not isinstance(item, int) or item < 1 or item % 2 == 0:
+                    raise ConfigError(f"project.fss_window entries must be positive odd integers, got {item!r}")
+                if item not in parsed_win:
+                    parsed_win.append(item)
+            fss_window = parsed_win[0] if len(parsed_win) == 1 else parsed_win
+        elif isinstance(fss_window, bool) or not isinstance(fss_window, int) or fss_window < 1 or fss_window % 2 == 0:
+            raise ConfigError(
+                f"project.fss_window must be a positive odd integer, list of odd integers, or null, got {fss_window!r}"
+            )
     return ProjectConfig(
         name=str(name),
         # Expand $VAR and ~ first; without expandvars, `output_dir: $SCRATCH/results` would be taken
         # literally and fail at directory creation time on HPC.
         output_dir=str(Path(os.path.expandvars(str(raw["output_dir"]))).expanduser()),
         years=years,
-        min_year_threshold=raw.get("min_year_threshold", 1),
+        date_range=date_range,
+        min_year_threshold=min_year_threshold,
         lat_range=lat_range,
         lon_range=lon_range,
         basin_mask=basin_mask,
         streamflow_max_hii=_validated_optional_float_range(
             raw.get("streamflow_max_hii"), "project.streamflow_max_hii", lower=0.0, upper=10.0
         ),
+        forecast_threshold=forecast_threshold,
+        fss_window=fss_window,
         tim_res=_validated_optional_tim_res(raw.get("tim_res"), "project.tim_res"),
         grid_res=_validated_optional_positive_number(raw.get("grid_res"), "project.grid_res"),
         timezone=_validated_optional_number(raw.get("timezone"), "project.timezone"),
@@ -1005,14 +1146,26 @@ def _build_project(raw: dict[str, Any]) -> ProjectConfig:
 
 def _build_evaluation(raw: dict[str, Any]) -> EvaluationConfig:
     """Build and validate EvaluationConfig."""
-    _reject_unknown_keys(raw, {"variables"}, "evaluation")
+    _reject_unknown_keys(raw, {"variables", "climatology"}, "evaluation")
     if "variables" not in raw:
         raise ConfigError("Missing required field: evaluation.variables")
     variables = raw["variables"]
     if not isinstance(variables, list) or len(variables) == 0:
         raise ConfigError("evaluation.variables must be a non-empty list")
     _evaluation_variable_lookup(variables)
-    return EvaluationConfig(variables=list(dict.fromkeys(canonical_variable_name(var) for var in variables)))
+    climatology: dict[str, str] | None = None
+    if raw.get("climatology") is not None:
+        raw_clim = raw["climatology"]
+        if not isinstance(raw_clim, dict):
+            raise ConfigError("evaluation.climatology must be a mapping of variable name to NetCDF path")
+        climatology = {}
+        for var_name, clim_path in raw_clim.items():
+            key = canonical_variable_name(str(var_name))
+            climatology[key] = _validated_required_string(clim_path, f"evaluation.climatology.{var_name}")
+    return EvaluationConfig(
+        variables=list(dict.fromkeys(canonical_variable_name(var) for var in variables)),
+        climatology=climatology or None,
+    )
 
 
 _UNSAFE_SOURCE_CHARS = set('<>:"/\\|?*')
@@ -1048,6 +1201,7 @@ def _validate_reference_overrides(raw: Any) -> dict[str, dict[str, Any]]:
         "root_dir",
         "data_type",
         "tim_res",
+        "time_position",
         "data_groupby",
         "timezone",
         "years",
@@ -1067,6 +1221,10 @@ def _validate_reference_overrides(raw: Any) -> dict[str, dict[str, Any]]:
             _validate_years(override["years"], f"reference.overrides.{source}.years")
         variables = override.get("variables")
         result[safe_source] = dict(override)
+        if "time_position" in override:
+            result[safe_source]["time_position"] = _validated_time_position(
+                override["time_position"], f"reference.overrides.{source}.time_position"
+            )
         # Legacy dataset null means no override, unlike a variable null which clears its binding.
         if override.get("years") is None:
             result[safe_source].pop("years", None)
@@ -1314,10 +1472,275 @@ def _build_reference(raw: Any, evaluation_lookup: dict[str, str]) -> ReferenceCo
                 f"reference.{key} must be a string or list of strings (source name), got {type(value).__name__}"
             )
 
-    merged_sources = _canonicalize_variable_mapping_keys(
-        sources, evaluation_lookup, path="reference", merge_sources=True
+    merged_sources = (
+        _canonicalize_variable_mapping_keys(sources, evaluation_lookup, path="reference", merge_sources=True) or {}
     )
-    return ReferenceConfig(data_root=data_root, sources=merged_sources or {}, overrides=overrides, zenodo=zenodo)
+    from openbench.data.registry.station_names import canonical_station_name, canonical_station_overlays
+
+    for variable, source in merged_sources.items():
+        if isinstance(source, list):
+            names = [canonical_station_name(item, variable) for item in source]
+            if len(set(map(str.casefold, names))) != len(names):
+                raise ConfigError(f"reference.{variable} contains duplicate reference source")
+            merged_sources[variable] = names
+        else:
+            merged_sources[variable] = canonical_station_name(source, variable)
+    try:
+        overrides = canonical_station_overlays(overrides)
+    except ValueError as exc:
+        raise ConfigError(f"reference.overrides: {exc}") from exc
+    return ReferenceConfig(data_root=data_root, sources=merged_sources, overrides=overrides, zenodo=zenodo)
+
+
+def _is_nonneg_number(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 0
+
+
+def _normalize_hour(value: int | float) -> int | float:
+    rounded = round(float(value))
+    if abs(float(value) - rounded) <= 1e-9:
+        return int(rounded)
+    return float(value)
+
+
+def _expand_lead_hours_range(spec: dict[str, Any], path: str) -> list[int | float]:
+    import math
+
+    _reject_unknown_keys(spec, {"start", "end", "step"}, path)
+    for key in ("start", "end", "step"):
+        if key not in spec:
+            raise ConfigError(f"{path} range requires '{key}'")
+    start, end, step = spec["start"], spec["end"], spec["step"]
+    if not _is_nonneg_number(start) or not _is_nonneg_number(end) or not _is_nonneg_number(step) or step <= 0:
+        raise ConfigError(f"{path} range requires start >= 0, end >= start, and step > 0")
+    if end < start:
+        raise ConfigError(f"{path} range requires end ({end}) >= start ({start})")
+    count = int(math.floor((float(end) - float(start) + 1e-9) / float(step))) + 1
+    if count > 500:
+        raise ConfigError(f"{path} range expands to {count} lead times (maximum 500)")
+    return [_normalize_hour(float(start) + i * float(step)) for i in range(count)]
+
+
+def _expand_lead_windows_mapping(spec: dict[str, Any], path: str) -> list[list[int | float]]:
+    import math
+
+    if "edges" in spec:
+        _reject_unknown_keys(spec, {"edges"}, path)
+        edges = spec["edges"]
+        if not isinstance(edges, list) or len(edges) < 2 or not all(_is_nonneg_number(x) for x in edges):
+            raise ConfigError(f"{path}.edges must be a list of at least 2 non-negative numbers")
+        if any(float(edges[i + 1]) <= float(edges[i]) for i in range(len(edges) - 1)):
+            raise ConfigError(f"{path}.edges must be strictly increasing")
+        if len(edges) - 1 > 500:
+            raise ConfigError(f"{path}.edges expands to {len(edges) - 1} windows (maximum 500)")
+        return [[_normalize_hour(edges[i]), _normalize_hour(edges[i + 1])] for i in range(len(edges) - 1)]
+
+    _reject_unknown_keys(spec, {"start", "end", "step", "width"}, path)
+    for key in ("start", "end", "step"):
+        if key not in spec:
+            raise ConfigError(f"{path} range requires '{key}' (or provide 'edges')")
+    start, end, step = spec["start"], spec["end"], spec["step"]
+    width = spec.get("width", step)
+    if (
+        not _is_nonneg_number(start)
+        or not _is_nonneg_number(end)
+        or not _is_nonneg_number(step)
+        or not _is_nonneg_number(width)
+        or step <= 0
+        or width <= 0
+    ):
+        raise ConfigError(f"{path} range requires start >= 0, end > start, step > 0, and width > 0")
+    if float(start) + float(width) > float(end) + 1e-9:
+        raise ConfigError(f"{path} range produces no windows: start ({start}) + width ({width}) > end ({end})")
+    count = int(math.floor((float(end) - float(start) - float(width) + 1e-9) / float(step))) + 1
+    if count > 500:
+        raise ConfigError(f"{path} range expands to {count} lead windows (maximum 500)")
+    return [
+        [
+            _normalize_hour(float(start) + i * float(step)),
+            _normalize_hour(float(start) + i * float(step) + float(width)),
+        ]
+        for i in range(count)
+    ]
+
+
+def _validated_forecast(raw: Any, path: str) -> dict[str, Any]:
+    """Validate a generic rolling-forecast configuration block."""
+    if not isinstance(raw, dict):
+        raise ConfigError(f"{path} must be a mapping")
+    allowed = {
+        "layout",
+        "lead_hours",
+        "lead_window",
+        "lead_windows",
+        "init_hours",
+        "init_pattern",
+        "member",
+        "agg",
+        "sub_dir",
+        "file_glob",
+    }
+    _reject_unknown_keys(raw, allowed, path)
+    lead_keys = [k for k in ("lead_hours", "lead_window", "lead_windows") if k in raw and raw[k] is not None]
+    if len(lead_keys) != 1:
+        raise ConfigError(f"{path} must specify exactly one of lead_hours, lead_window, or lead_windows")
+    options: dict[str, Any] = {}
+    layout = raw.get("layout", "auto")
+    valid_layouts = {"auto", "dir_per_init", "file_per_init", "file_per_init_step", "multi_init_dataset"}
+    if layout not in valid_layouts:
+        raise ConfigError(f"{path}.layout must be one of {sorted(valid_layouts)}, got {layout!r}")
+    options["layout"] = layout
+    if "lead_hours" in lead_keys:
+        val = raw["lead_hours"]
+        if _is_nonneg_number(val):
+            options["lead_hours"] = _normalize_hour(val)
+        elif isinstance(val, list) and val and all(_is_nonneg_number(item) for item in val):
+            options["lead_hours"] = [_normalize_hour(item) for item in val]
+        elif isinstance(val, dict):
+            options["lead_hours"] = _expand_lead_hours_range(val, f"{path}.lead_hours")
+        else:
+            raise ConfigError(
+                f"{path}.lead_hours must be a non-negative number, non-empty list, or {{start, end, step}} mapping"
+            )
+    elif "lead_window" in lead_keys:
+        win = raw["lead_window"]
+        if not isinstance(win, list) or len(win) != 2 or not all(_is_nonneg_number(x) for x in win) or win[0] >= win[1]:
+            raise ConfigError(f"{path}.lead_window must be [start_h, end_h] with 0 <= start_h < end_h")
+        options["lead_window"] = [_normalize_hour(x) for x in win]
+    else:
+        wins = raw["lead_windows"]
+        if isinstance(wins, dict):
+            options["lead_windows"] = _expand_lead_windows_mapping(wins, f"{path}.lead_windows")
+        elif isinstance(wins, list) and wins:
+            parsed = []
+            for idx, win in enumerate(wins):
+                if (
+                    not isinstance(win, list)
+                    or len(win) != 2
+                    or not all(_is_nonneg_number(x) for x in win)
+                    or win[0] >= win[1]
+                ):
+                    raise ConfigError(f"{path}.lead_windows[{idx}] must be [start_h, end_h] with 0 <= start_h < end_h")
+                parsed.append([_normalize_hour(x) for x in win])
+            options["lead_windows"] = parsed
+        else:
+            raise ConfigError(
+                f"{path}.lead_windows must be a non-empty list of [start_h, end_h] pairs, "
+                "a {start, end, step[, width]} range, or an {edges: [...]} mapping"
+            )
+    if raw.get("init_hours") is not None:
+        ih = raw["init_hours"]
+        if not isinstance(ih, list) or not ih or not all(type(h) is int and 0 <= h <= 23 for h in ih):
+            raise ConfigError(f"{path}.init_hours must be a non-empty list of integers in 0..23")
+        options["init_hours"] = list(dict.fromkeys(ih))
+    if raw.get("init_pattern") is not None:
+        options["init_pattern"] = _validated_required_string(raw["init_pattern"], f"{path}.init_pattern")
+    if raw.get("sub_dir") is not None:
+        options["sub_dir"] = _validated_required_string(raw["sub_dir"], f"{path}.sub_dir")
+    if raw.get("file_glob") is not None:
+        options["file_glob"] = _validated_required_string(raw["file_glob"], f"{path}.file_glob")
+    if "member" in raw and raw["member"] is not None:
+        member = raw["member"]
+        if isinstance(member, bool):
+            raise ConfigError(f"{path}.member must be an integer, 'mean', 'median', or null")
+        if isinstance(member, int):
+            options["member"] = member
+        elif isinstance(member, str) and member.strip().lower() in {"mean", "median", "all"}:
+            options["member"] = member.strip().lower()
+        else:
+            raise ConfigError(f"{path}.member must be an integer, 'mean', 'median', 'all', or null, got {member!r}")
+    agg = raw.get("agg", "mean")
+    if agg not in {"mean", "sum", "last"}:
+        raise ConfigError(f"{path}.agg must be one of 'mean', 'sum', 'last', got {agg!r}")
+    options["agg"] = agg
+    return options
+
+
+def _format_hour_token(value: int | float) -> str:
+    return f"{value:g}".replace(".", "p")
+
+
+def _expand_forecast_entries(label: str, forecast: dict[str, Any] | None) -> list[tuple[str, dict[str, Any] | None]]:
+    """Expand multi-lead forecast lists into distinct per-lead simulation entries."""
+    if not forecast:
+        return [(label, forecast)]
+    if isinstance(forecast.get("lead_hours"), list):
+        expanded = []
+        for h in forecast["lead_hours"]:
+            item_label = f"{label}_{_format_hour_token(h)}h"
+            _validate_path_safe_source_name(item_label, f"simulation.{item_label}")
+            expanded.append((item_label, {**forecast, "lead_hours": h}))
+        return expanded
+    if "lead_windows" in forecast:
+        expanded = []
+        for start_h, end_h in forecast["lead_windows"]:
+            item_label = f"{label}_{_format_hour_token(start_h)}h_{_format_hour_token(end_h)}h"
+            _validate_path_safe_source_name(item_label, f"simulation.{item_label}")
+            single = {k: v for k, v in forecast.items() if k != "lead_windows"}
+            single["lead_window"] = [start_h, end_h]
+            expanded.append((item_label, single))
+        return expanded
+    return [(label, forecast)]
+
+
+def _validated_mpas(raw: Any, path: str) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        raise ConfigError(f"{path} must be a mapping")
+    _reject_unknown_keys(raw, {"mesh_file", "land_only", "signed_udrunoff", "remap", "wind_level"}, path)
+    if "wind_level" in raw and _validated_optional_nonnegative_int(raw["wind_level"], f"{path}.wind_level") is None:
+        raise ConfigError(f"{path}.wind_level must be a zero-based model level")
+    _validated_required_string(raw.get("mesh_file"), f"{path}.mesh_file")
+    options = {"land_only": True, "signed_udrunoff": False, **raw}
+    if "remap" in options:
+        method = _validated_optional_choice(options["remap"], f"{path}.remap", {"auto", "nearest", "conservative"})
+        if method is None:
+            raise ConfigError(f"{path}.remap must specify a remapping method")
+        options["remap"] = method
+    for key in ("land_only", "signed_udrunoff"):
+        if not isinstance(options[key], bool):
+            raise ConfigError(f"{path}.{key} must be a boolean")
+    return options
+
+
+def _validated_streams(raw: Any, path: str) -> dict[str, dict[str, Any]]:
+    if not isinstance(raw, dict):
+        raise ConfigError(f"{path} must be a mapping")
+    streams: dict[str, dict[str, Any]] = {}
+    for name, fields in raw.items():
+        _validated_required_string(name, path)
+        if get_mapping_key_case_insensitive(streams, name) is not None:
+            raise ConfigError(f"{path} contains duplicate stream names ignoring case: {name}")
+        location = f"{path}.{name}"
+        if not isinstance(fields, dict):
+            raise ConfigError(f"{location} must be a mapping")
+        _reject_unknown_keys(
+            fields, {"sub_dir", "prefix", "suffix", "data_groupby", "tim_res", "time_position", "grid_res"}, location
+        )
+        layout = {}
+        for key, value in fields.items():
+            field_path = f"{location}.{key}"
+            if key == "tim_res":
+                value = _validated_optional_tim_res(value, field_path)
+            elif key == "time_position":
+                value = None if value is None else _validated_time_position(value, field_path)
+            elif key == "grid_res":
+                value = _validated_optional_positive_number(value, field_path)
+            elif key == "data_groupby":
+                _validated_optional_choice(value, field_path, {"day", "month", "year", "single"})
+            else:
+                _validated_optional_string(value, field_path)
+            if value is not None:
+                layout[key] = value
+        streams[name] = layout
+    return streams
+
+
+def _bind_stream(fields, streams, name, path):
+    """Apply one named layout without treating stream names as variable aliases."""
+    key = get_mapping_key_case_insensitive(streams, name)
+    if key is None:
+        raise ConfigError(f"{path} refers to unknown stream {name!r}")
+    return {**streams[key], **fields, "stream": key}
 
 
 def _build_simulation(raw: dict[str, Any]) -> dict[str, SimulationEntry]:
@@ -1332,6 +1755,10 @@ def _build_simulation(raw: dict[str, Any]) -> dict[str, SimulationEntry]:
     if not isinstance(defaults, dict):
         raise ConfigError(f"simulation._defaults must be a mapping, got {type(defaults).__name__}")
     _reject_unknown_keys(defaults, _SIMULATION_KEYS, "simulation._defaults")
+    default_raw_streams = defaults.get("streams", {})
+    default_streams = _validated_streams(
+        {} if default_raw_streams is None else default_raw_streams, "simulation._defaults.streams"
+    )
     if not raw_copy:
         raise ConfigError("'simulation' must contain at least one simulation entry (not just _defaults)")
     result = {}
@@ -1361,12 +1788,37 @@ def _build_simulation(raw: dict[str, Any]) -> dict[str, SimulationEntry]:
                 entry_variables,
             )
 
+        if "streams" in entry and entry["streams"] is None:
+            streams = {}
+        else:
+            entry_raw_streams = entry.get("streams", {})
+            streams = _merge_variable_defaults(
+                default_streams,
+                _validated_streams(entry_raw_streams, f"simulation.{label}.streams"),
+            )
         if "model" not in merged:
             raise ConfigError(f"simulation.{label} must have a 'model' field")
         if "root_dir" not in merged:
             raise ConfigError(f"simulation.{label} must have a 'root_dir' field")
 
         model = _validated_required_string(merged["model"], f"simulation.{label}.model")
+        for var, fields in merged.get("variables", {}).items():
+            if "stream" not in fields:
+                continue
+            path = f"simulation.{label}.variables.{var}.stream"
+            name = _validated_required_string(fields["stream"], path)
+            key = get_mapping_key_case_insensitive(streams, name)
+            if key is None:
+                from openbench.data.registry.manager import get_registry
+
+                # Validate the reference, but keep model defaults out of project overrides.
+                registered = getattr(get_registry().get_model(model), "streams", {})
+                if get_mapping_key_case_insensitive(registered, name) is None:
+                    raise ConfigError(f"{path} refers to unknown stream {name!r}")
+            else:
+                # Keep inherited fields out of serialized variable overrides.
+                merged["variables"][var] = {**fields, "stream": key}
+
         root_dir = _validated_required_string(merged["root_dir"], f"simulation.{label}.root_dir")
         data_type = _validated_optional_choice(
             merged.get("data_type"),
@@ -1393,18 +1845,72 @@ def _build_simulation(raw: dict[str, Any]) -> dict[str, SimulationEntry]:
         suffix = _validated_optional_string(merged.get("suffix"), f"simulation.{label}.suffix")
         fulllist = _validated_optional_string(merged.get("fulllist"), f"simulation.{label}.fulllist")
 
-        result[label] = SimulationEntry(
-            model=model,
-            root_dir=root_dir,
-            data_type=data_type,
-            grid_res=grid_res,
-            tim_res=tim_res,
-            data_groupby=data_groupby,
-            prefix=prefix,
-            suffix=suffix,
-            fulllist=fulllist,
-            variables=merged.get("variables"),
+        time_position = (
+            _validated_time_position(merged["time_position"], f"simulation.{label}.time_position")
+            if merged.get("time_position") is not None
+            else None
         )
+        if "mpas" in merged and merged["mpas"] is None and "mpas" in defaults and "mpas" in entry:
+            mpas = None
+        else:
+            mpas = _validated_mpas(merged["mpas"], f"simulation.{label}.mpas") if "mpas" in merged else None
+        if "forecast" in entry and entry["forecast"] is None:
+            forecast = None
+        elif "forecast" in merged and merged["forecast"] is not None:
+            forecast = _validated_forecast(merged["forecast"], f"simulation.{label}.forecast")
+        else:
+            forecast = None
+        mesh_file = None
+        if "mesh_file" in merged:
+            if merged["mesh_file"] is None and "mesh_file" in defaults and "mesh_file" in entry:
+                mesh_file = None
+            else:
+                mesh_file = _validated_required_string(merged["mesh_file"], f"simulation.{label}.mesh_file")
+                if mpas:
+                    raise ConfigError(f"simulation.{label}: cannot use both mesh_file and mpas.mesh_file")
+        if mpas:
+            # Native MPAS integrates snapshots before the regular preprocessing path.
+            # Its materialized fields already carry the target period labels.
+            layouts = [*streams.values(), *(merged.get("variables") or {}).values()]
+            if any("station_mapping" in v for v in layouts):
+                raise ConfigError(
+                    f"simulation.{label}: station_mapping needs direct NetCDF input, not MPAS preparation"
+                )
+            if time_position not in (None, "auto"):
+                raise ConfigError(f"simulation.{label}: native MPAS requires time_position: auto")
+            time_position = "auto"
+            # Only the companion discharge stream carries ordinary NetCDF interval labels.
+            for group, routing in ((streams, "riverlake"), (merged.get("variables") or {}, "streamflow")):
+                for name, layout in group.items():
+                    if name.lower() == routing:
+                        continue
+                    if layout.get("time_position", "auto") != "auto":
+                        raise ConfigError(f"simulation.{label}.{name}: native MPAS requires time_position: auto")
+                    if "time_position" in layout:
+                        group[name] = {k: v for k, v in layout.items() if k != "time_position"}
+
+        for expanded_label, expanded_forecast in _expand_forecast_entries(label, forecast):
+            if expanded_label in result:
+                raise ConfigError(
+                    f"simulation.{label}.forecast expands to duplicate simulation label '{expanded_label}'"
+                )
+            result[expanded_label] = SimulationEntry(
+                model=model,
+                root_dir=root_dir,
+                data_type=data_type,
+                grid_res=grid_res,
+                tim_res=tim_res,
+                data_groupby=data_groupby,
+                prefix=prefix,
+                suffix=suffix,
+                fulllist=fulllist,
+                variables=merged.get("variables"),
+                streams=streams or None,
+                time_position=time_position,
+                mpas=mpas,
+                forecast=expanded_forecast,
+                mesh_file=mesh_file,
+            )
 
     return result
 

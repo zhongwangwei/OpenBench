@@ -174,7 +174,7 @@ registry.add_command(diff_cmd, name="status")
 
 
 @registry.command(name="reset")
-@click.argument("name")
+@click.argument("name", required=False)
 @click.option(
     "--kind",
     type=click.Choice(["references", "models"]),
@@ -182,10 +182,39 @@ registry.add_command(diff_cmd, name="status")
     help="Catalog to reset; detected from the bundled catalogs when omitted.",
 )
 @click.option("--yes", "-y", is_flag=True, help="Skip the confirmation prompt.")
-def reset_cmd(name: str, kind: str | None, yes: bool) -> None:
+def reset_cmd(name: str | None, kind: str | None, yes: bool) -> None:
     """Remove an entry's user overrides and restore its current bundled values."""
+    audit = oa.audit_overlays()
+    if name is None:
+        from openbench.cli._menu import choose_name
+        from openbench.cli._wizard import BackRequested, require_bare
+
+        require_bare("NAME")
+        choices = {
+            f"{cat.label} / {entry.name}": (cat.label, entry.name)
+            for cat in audit.catalogs
+            for entry in cat.entries
+            if entry.kind in {oa.DELTA, oa.REDUNDANT, oa.STALE_FULLCOPY}
+        }
+        if not choices:
+            click.echo("No bundled overrides to reset.")
+            return
+        while True:
+            try:
+                kind, name = choices[choose_name(list(choices), "Override")]
+            except BackRequested:
+                return
+            try:
+                return _reset_entry(audit, name, kind, yes, guided=True)
+            except BackRequested:
+                continue
+    _reset_entry(audit, name, kind, yes, guided=False)
+
+
+def _reset_entry(audit, name: str, kind: str | None, yes: bool, *, guided: bool) -> None:
     import yaml
 
+    from openbench.data.registry.manager import canonical_model_key
     from openbench.data.registry.scanner import (
         _backup_then_write,
         _catalog_write_lock,
@@ -194,10 +223,12 @@ def reset_cmd(name: str, kind: str | None, yes: bool) -> None:
     )
     from openbench.util.names import normalize_name
 
-    audit = oa.audit_overlays()
     wanted = normalize_name(name)
     in_bundled = {
-        catalog.label: any(normalize_name(key) == wanted for key in oa._load_yaml(catalog.bundled_path))
+        catalog.label: any(
+            normalize_name(key) == (canonical_model_key(name) if catalog.label == "models" else wanted)
+            for key in oa._load_yaml(catalog.bundled_path)
+        )
         for catalog in audit.catalogs
     }
     if kind is None:
@@ -234,8 +265,9 @@ def reset_cmd(name: str, kind: str | None, yes: bool) -> None:
         raise click.ClickException(str(exc)) from exc
     if not isinstance(catalog, dict):
         raise click.ClickException(f"{path} is not a mapping of entries; fix or remove the file.")
-    keys = [key for key in catalog if normalize_name(key) == wanted]
-    other_files = [file for entry_name, file in oa.per_file_overrides(kind) if normalize_name(entry_name) == wanted]
+    entry_key = canonical_model_key if kind == "models" else normalize_name
+    keys = [key for key in catalog if entry_key(key) == wanted]
+    other_files = [file for entry_name, file in oa.per_file_overrides(kind) if entry_key(entry_name) == wanted]
 
     if not in_bundled[kind]:
         if keys and oa.previously_bundled(kind, name, catalog[keys[0]] if isinstance(catalog[keys[0]], dict) else {}):
@@ -261,13 +293,22 @@ def reset_cmd(name: str, kind: str | None, yes: bool) -> None:
         }
         click.echo(f"Overrides of {name} in {path} that will be removed:")
         click.echo(yaml.safe_dump(effective, sort_keys=False, allow_unicode=True).rstrip())
-        if not yes:
-            click.confirm(f"Restore bundled values for {name}? The overlay will be backed up.", abort=True)
+        message = f"Restore bundled values for {name}? The overlay will be backed up."
+        if guided:
+            from openbench.cli._wizard import confirm
+
+            if not confirm(message, default=False):
+                return
+        elif not yes:
+            click.confirm(message, abort=True)
+        reviewed = {key: catalog[key] for key in keys}
         backups_before = set(path.parent.glob(f"{path.name}.*.bak"))
         try:
             with _catalog_write_lock(path):
                 catalog = _safe_load_catalog(path)
-                for key in [key for key in catalog if normalize_name(key) == wanted]:
+                if {key: value for key, value in catalog.items() if entry_key(key) == wanted} != reviewed:
+                    raise click.ClickException("Overrides changed during review. Try again.")
+                for key in reviewed:
                     catalog.pop(key)
                 compacted = oa.sparsify_overlay_catalog(kind, catalog) != catalog
                 # reset reports overrides kept in separate files itself

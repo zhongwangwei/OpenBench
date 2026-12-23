@@ -6,8 +6,6 @@ import re
 import sys
 from dataclasses import dataclass
 from datetime import datetime
-from hashlib import sha256
-from importlib.resources import files
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Any
@@ -17,9 +15,11 @@ import yaml
 
 from openbench.cli._options import UNRESOLVED_ENV_RE as _UNRESOLVED_ENV_RE
 from openbench.cli._options import ensure_reference_directory, reference_directory
+from openbench.cli._options import pasted_path as _pasted_path
 from openbench.cli._wizard import BackRequested, navigation_hint, prompt_fields, prompt_steps
 from openbench.cli._wizard import confirm as _wizard_confirm
 from openbench.cli._wizard import prompt as _base_wizard_prompt
+from openbench.config.user_settings import _SEED_MANIFEST_NAME, _file_sha256, _read_seed_manifest
 from openbench.core.evaluation_items import (
     EVALUATION_CATEGORIES,
     EVALUATION_ITEMS,
@@ -28,7 +28,14 @@ from openbench.core.evaluation_items import (
 )
 from openbench.core.registry import IMPLEMENTED_METRIC_NAMES, IMPLEMENTED_SCORE_NAMES
 from openbench.data.registry.schema import reference_grid_res, reference_years
-from openbench.util.names import canonical_variable_name, get_mapping_value_case_insensitive, normalize_name
+from openbench.data.routing import CAMA_MODELS, is_routing_prefix, simulation_model_name
+from openbench.data.time_position import TIME_POSITIONS
+from openbench.util.names import (
+    canonical_variable_name,
+    get_mapping_value_case_insensitive,
+    model_display_name,
+    normalize_name,
+)
 
 
 def _wizard_prompt(text: str, **kwargs):
@@ -36,8 +43,6 @@ def _wizard_prompt(text: str, **kwargs):
     kwargs.setdefault("short_back", True)
     return _base_wizard_prompt(text, **kwargs)
 
-
-_SEED_MANIFEST_NAME = ".seeded_defaults.yaml"
 
 DEFAULT_METRICS = ["bias", "RMSE", "correlation"]
 DEFAULT_SCORES = ["Overall_Score"]
@@ -100,62 +105,9 @@ class ReferenceCatalogStatus:
     corrupted: bool = False
 
 
-def _file_sha256(path: Path) -> str:
-    digest = sha256()
-    with path.open("rb") as f:
-        for chunk in iter(lambda: f.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
-def _resource_sha256(resource: Any) -> str:
-    digest = sha256()
-    digest.update(resource.read_bytes())
-    return digest.hexdigest()
-
-
-def _read_seed_manifest(base_dir: Path) -> dict:
-    path = base_dir / _SEED_MANIFEST_NAME
-    if not path.exists():
-        return {}
-    try:
-        data = yaml.safe_load(path.read_text(encoding="utf-8-sig")) or {}
-    except (UnicodeError, yaml.YAMLError):
-        return {}
-    return data if isinstance(data, dict) else {}
-
-
 def _write_seed_manifest(base_dir: Path, manifest: dict) -> None:
     if manifest:
         (base_dir / _SEED_MANIFEST_NAME).write_text(yaml.safe_dump(manifest, sort_keys=True), encoding="utf-8")
-
-
-def _copy_default_file_if_missing(
-    source: Any,
-    target: Path,
-    base_dir: Path,
-    manifest: dict,
-) -> None:
-    """Seed target from a bundled default file without overwriting user edits."""
-    relative_target = target.relative_to(base_dir).as_posix()
-    seed_info = manifest.get(relative_target, {})
-    seeded_hash = seed_info.get("sha256") if isinstance(seed_info, dict) else None
-    source_hash = _resource_sha256(source) if source.is_file() else None
-
-    if target.exists():
-        target_hash = _file_sha256(target)
-        if source_hash is not None and target_hash == source_hash:
-            manifest[relative_target] = {"sha256": target_hash}
-            return
-        if not seeded_hash or target_hash != seeded_hash:
-            return
-
-    if not source.is_file():
-        manifest.pop(relative_target, None)
-        return
-
-    target.write_bytes(source.read_bytes())
-    manifest[relative_target] = {"sha256": _file_sha256(target)}
 
 
 def _ensure_empty_yaml_overlay(target: Path, base_dir: Path, manifest: dict) -> None:
@@ -182,7 +134,7 @@ def _ensure_empty_yaml_overlay(target: Path, base_dir: Path, manifest: dict) -> 
 
 
 def ensure_user_registry_overlays(user_dir: str | Path | None = None) -> Path:
-    """Create the per-user registry overlay skeleton and seed custom filters."""
+    """Create empty registry overlays. Only user-written filters belong in custom/."""
     from openbench.config.user_settings import get_user_config_dir
 
     base_dir = get_user_config_dir(user_dir)
@@ -210,18 +162,6 @@ def ensure_user_registry_overlays(user_dir: str | Path | None = None) -> Path:
         base_dir,
         seed_manifest,
     )
-    custom_source_dir = files("openbench.data.custom")
-    custom_filters = sorted(
-        (child for child in custom_source_dir.iterdir() if child.name.endswith("_filter.py") and child.is_file()),
-        key=lambda child: child.name,
-    )
-    for custom_filter in custom_filters:
-        _copy_default_file_if_missing(
-            custom_filter,
-            custom_dir / custom_filter.name,
-            base_dir,
-            seed_manifest,
-        )
     _write_seed_manifest(base_dir, seed_manifest)
 
     return base_dir
@@ -241,12 +181,6 @@ def _expand_output_file_path(value: str | Path) -> Path:
     if path.exists() and not path.is_file():
         raise click.ClickException(f"Output path must be a regular file: {path}")
     return path
-
-
-def _pasted_path(value: str) -> str:
-    """Windows Explorer's Copy as path includes literal double quotes at prompts."""
-    text = value.strip()
-    return text[1:-1] if len(text) >= 2 and text[0] == text[-1] == '"' else text
 
 
 def _expand_project_output_dir(value: str | Path) -> str:
@@ -284,6 +218,8 @@ def _default_min_year_threshold_for_span(syear: int, eyear: int) -> int:
     from openbench.config.schema import ProjectConfig
 
     default = ProjectConfig(name="_", output_dir=".", years=[syear, eyear]).min_year_threshold
+    if default <= 0:
+        return 0
     span_years = max(1, int(eyear) - int(syear) + 1)
     return min(default, span_years)
 
@@ -333,6 +269,16 @@ def _warn_reference_year_coverage(selected_refs: dict, project_years: tuple[int,
 
 def _warn_simulation_case_year_coverage(cases: list, project_years: tuple[int, int]) -> None:
     for case in cases:
+        gaps = []
+        for gap in getattr(case, "coverage_gaps", ()):
+            bounds = gap.split("..")
+            if _year_spans_overlap(project_years, (int(bounds[0][:4]), int(bounds[-1][:4]))):
+                gaps.append(gap)
+        if gaps:
+            periods = ", ".join(gaps[:3]) + (" …" if len(gaps) > 3 else "")
+            click.secho(
+                f"  Warning: {case.label} has missing file periods overlapping project years: {periods}.", fg="yellow"
+            )
         case_years = _coerce_year_span(getattr(case, "years", None))
         if case_years is None or _year_spans_overlap(project_years, case_years):
             continue
@@ -660,16 +606,28 @@ def _validate_selected_reference_data(
     from openbench.config.reference_coverage import probe_years
     from openbench.config.zenodo import missing_catalog_inputs, supports_catalog_download
     from openbench.data.file_lookup import netcdf_inventory
-    from openbench.data.path_guidance import reference_binding
+    from openbench.data.path_guidance import reference_binding, station_product_files, station_product_status
     from openbench.util.exceptions import DataProcessingError
 
-    errors, deferred = [], []
+    errors: list[str] = []
+    deferred: list[str] = []
     inventories = {}
     cfg = SimpleNamespace(reference=SimpleNamespace(data_root=None))
     for variable, ref in _selected_reference_items(selected):
         name = getattr(ref, "name", "<unknown>")
         var_map, options = reference_binding(ref, variable, catalog)
         root, directory = reference_data_dir(cfg, ref, var_map, None)
+        if directory and getattr(ref, "data_type", None) == "stn":
+            files = station_product_files(ref, var_map, root, directory)
+            if files:
+                missing = [p for p in files if not p.is_file()]
+                if missing:
+                    errors.extend(f"{variable} / {name}: Missing station input: {p}" for p in missing)
+                else:
+                    status = station_product_status(files[-1], ref, var_map, years)
+                    if status in ("Missing variable", "Invalid file", "No overlapping years"):
+                        errors.append(f"{variable} / {name}: {status} ({var_map.varname}) in {files[-1]}")
+                continue
         local_years = probe_years(list(years), reference_years(ref, var_map)) if years else []
         inventory = None
         if years and directory and getattr(ref, "data_type", None) != "stn" and not getattr(var_map, "compute", None):
@@ -734,10 +692,34 @@ def _validate_selected_reference_data(
 
 
 def _parse_simulation_roots(value: str) -> list[str]:
-    import csv
+    tokens: list[str] = []
+    buf: list[str] = []
+    quote: str | None = None
+    i = 0
+    while i < len(value):
+        ch = value[i]
+        if quote is not None:
+            if ch == quote:
+                if i + 1 < len(value) and value[i + 1] == quote:
+                    buf.append(quote)
+                    i += 2
+                    continue
+                quote = None
+            else:
+                buf.append(ch)
+        elif ch in ("'", '"') and not "".join(buf).strip():
+            quote = ch
+        elif ch == ",":
+            tokens.append("".join(buf))
+            buf = []
+        else:
+            buf.append(ch)
+        i += 1
+    if buf or value.endswith(","):
+        tokens.append("".join(buf))
 
     roots: list[str] = []
-    for item in next(csv.reader([value], skipinitialspace=True), []):
+    for item in tokens:
         text = item.strip()
         if not text:
             continue
@@ -756,21 +738,41 @@ def _parse_simulation_root_values(values: tuple[str, ...] | list[str]) -> list[s
     return roots
 
 
-def _choose_simulation_cases(cases):
+def _choose_simulation_cases(cases, *, for_scan=False):
     """Select a subset before resolving models or creating station lists."""
-    from openbench.cli.sim import _show_station_preview_note
+    from openbench.cli.sim import (
+        _grid_label,
+        _show_native_streams,
+        _show_position_hint,
+        _show_scan_details,
+        _show_station_preview_note,
+        _show_time_position,
+    )
 
     click.echo(f"  Found {len(cases)} simulation case(s): {', '.join(case.label for case in cases)}")
     for index, case in enumerate(cases, 1):
+        if getattr(case, "routing_choices", None):
+            click.echo(f"    [{index}] {case.label}  {Path(case.root_dir).resolve()}")
+            click.echo("      Multiple routing sources. Choose one after selecting cases.")
+            continue
         span = _coerce_year_span(case.years)
         years = _format_year_span(span) if span else "?"
-        grid = f"{case.grid_res}°" if case.grid_res is not None else "?"
+        grid = _grid_label(case, "°")
+        if getattr(case, "mpas", None):
+            grid = "native mesh ->"
         click.echo(
-            f"    [{index}] {case.label}  {case.model}  {case.data_type or '?'}  {grid}  "
+            f"    [{index}] {case.label}  {model_display_name(case.model)}  {case.data_type or '?'}  {grid}  "
             f"{case.tim_res or '?'}  {years}  {Path(case.root_dir).resolve()}"
         )
+        _show_native_streams(case)
+        _show_time_position(case)
+        _show_scan_details(case)
         _show_station_preview_note(case)
-    click.echo("  Answer 'no' to enter different roots or add simulations manually.")
+    _show_position_hint(cases, "--time-position" if for_scan else "--sim-time-position")
+    if for_scan:
+        click.echo("  Answer 'no' to cancel or 'back' to enter different roots.")
+    else:
+        click.echo("  Answer 'no' to enter different roots or add simulations manually.")
     if len(cases) == 1:
         return cases if _wizard_confirm("  Use these scanned simulation cases?", default=True) else []
     while True:
@@ -817,6 +819,85 @@ def _show_simulation_availability(cases, variables):
             names = [name for name, value in statuses.items() if value == status]
             if names:
                 click.secho(f"      {status}: {', '.join(names)}", fg="yellow" if status == "Missing" else None)
+
+
+def _choose_native_mapping(case, variable, refs, profile):
+    """Ask only about direct fields found on the selected case's ID axis."""
+    from openbench.config.adapter import _resolve_root_relative_path
+    from openbench.data.native_ids import read_mapping
+    from openbench.data.routing import is_station_matched_item
+
+    inline = case.variable_overrides.get(variable, {})
+    mapping = get_mapping_value_case_insensitive(getattr(profile, "variables", {}) or {}, variable)
+    if inline.get("station_mapping") or inline.get("compute", getattr(mapping, "compute", None)):
+        return
+    primary = inline.get("varname", getattr(mapping, "varname", variable))
+    names = [primary] if isinstance(primary, str) else list(primary or ())
+    fallbacks = getattr(mapping, "fallbacks", None) or []
+    if "varname" not in inline:
+        names.extend(fb.varname for fb in fallbacks)
+    candidates = {name.casefold() for name in names}
+    choices = [name for name in case.native_id_fields if name.casefold() in candidates]
+    if not choices:
+        return
+    if case.provenance.get("geometry") != "indexed":
+        # A mixed file can also expose georeferenced nodes or edges for ordinary sampling.
+        if not is_station_matched_item(variable) or any(ref.data_type != "stn" for ref in refs):
+            return
+    if any(ref.data_type != "stn" for ref in refs):
+        raise click.ClickException(f"{case.label} / {variable}: native ID series require station references.")
+    click.echo(f"  {case.label} / {variable} · {', '.join(ref.name for ref in refs)}")
+    methods = ["csv", "later"]
+    click.echo("  csv: verified reference,ID,native_id table (relative to the simulation root or absolute)")
+    if is_station_matched_item(variable) and all(
+        getattr(getattr(ref, "station_matching", None), "dataset_file", None) for ref in refs
+    ):
+        methods.insert(1, "shared")
+        click.echo("  shared: a reference NetCDF field uses the same verified native IDs")
+    default = "later"
+    if (
+        case.model == "WRF-Hydro"
+        and len(refs) == 1
+        and "streamflow" in choices
+        and "feature_id" in case.native_id_fields["streamflow"]
+    ):
+        methods.insert(1, "routelink")
+        click.echo("  routelink: RouteLink NetCDF whose gages use the reference station IDs")
+        if case.provenance.get("routelink") and refs[0].name == "USGS_PR_Hourly":
+            default = "routelink"
+    method = _wizard_prompt("  Station mapping", type=click.Choice(methods), default=default)
+    if method == "later":
+        click.secho("  Set station_mapping before checking or running this case.", fg="yellow")
+        return
+    if method == "routelink":
+        choices = ["streamflow"]
+    field = choices[0] if len(choices) == 1 else _wizard_prompt("  Simulation field", type=click.Choice(choices))
+    keys = ["feature_id"] if method == "routelink" else case.native_id_fields[field]
+    key = keys[0] if len(keys) == 1 else _wizard_prompt("  Simulation ID field", type=click.Choice(keys))
+    spec = {"id_var": key}
+    if method == "shared":
+        spec["reference_id_var"] = _wizard_prompt("  Reference native ID field").strip()
+        if not spec["reference_id_var"]:
+            raise click.ClickException("A reference ID field is required.")
+    else:
+        if method == "routelink":
+            value = _wizard_prompt("  RouteLink NetCDF", default=case.provenance.get("routelink"))
+        else:
+            value = _wizard_prompt("  Station mapping CSV")
+        spec["file"] = _pasted_path(value)
+        path = _resolve_root_relative_path(spec["file"], str(case.root_dir))
+        try:
+            read_mapping({**spec, "file": path}, [ref.name for ref in refs])
+        except ValueError as exc:
+            raise click.ClickException(str(exc)) from exc
+    override = {**inline, "varname": field, "station_mapping": spec}
+    for fb in fallbacks:
+        if field.casefold() == fb.varname.casefold() and "varname" not in inline:
+            if fb.convert:
+                override["convert"] = fb.convert
+            elif fb.varunit:
+                override["varunit"] = fb.varunit
+    case.variable_overrides[variable] = override
 
 
 def _station_list_for_init(case, output_path) -> Path:
@@ -874,14 +955,21 @@ def _scan_simulation_config(
     output_path: str | Path,
     project_years: tuple[int, int] | None = None,
     variables=(),
+    selected_refs=None,
     case_depth: int,
     case_pattern: str | None,
     exclude: tuple[str, ...],
     climatology: str,
     station_lists=None,
     manual_station_lists=False,
+    time_position=None,
 ) -> dict | None:
-    from openbench.cli.sim import _handle_climatology_candidates, _simulation_yaml, _with_scan_progress
+    from openbench.cli.sim import (
+        _handle_climatology_candidates,
+        _select_routing_sources,
+        _simulation_yaml,
+        _with_scan_progress,
+    )
     from openbench.data.sim_scanner import SimulationScanResult, scan_simulation_roots
 
     def _run_scan(current_model_name: str, retry_cases=()):
@@ -893,6 +981,7 @@ def _scan_simulation_config(
             case_pattern=None if retry_cases else case_pattern,
             exclude=exclude,
             climatology=climatology,
+            **({"time_position": time_position} if time_position else {}),
             quick=True,
             quick_variables=variables,
         )
@@ -924,11 +1013,26 @@ def _scan_simulation_config(
                         replacement.label = case.label
                         result.cases[index] = replacement
                 result.unresolved = [case for case in result.cases if case.unresolved]
+        _select_routing_sources(result, {})
         if result.unresolved:
             labels = ", ".join(case.label for case in result.unresolved)
+            if damaged := [case.label for case in result.unresolved if "damaged_files" in case.unresolved]:
+                raise click.ClickException(
+                    f"Damaged simulation files for {', '.join(damaged)}. Restore the files or select an intact case."
+                )
             if any("unreadable_headers" in case.unresolved for case in result.unresolved):
                 raise click.ClickException(
                     f"No readable simulation header for {labels}. Check the files or use openbench sim scan."
+                )
+            if any("ambiguous_routing" in case.unresolved for case in result.unresolved):
+                raise click.ClickException(
+                    f"Multiple River & Lake Routing sources for {labels}. Specify a per-variable prefix "
+                    "to choose between CoLM routing and CaMa-Flood."
+                )
+            if any("missing_routing" in case.unresolved for case in result.unresolved):
+                raise click.ClickException(
+                    f"Missing River & Lake Routing fields for {labels}. Choose hist_unitcat, hist_unitcat_setgrid "
+                    "or hist_cama outputs. Main history may contain interpolated fields."
                 )
             if any("unverified_streams" in case.unresolved for case in result.unresolved):
                 raise click.ClickException(
@@ -936,8 +1040,15 @@ def _scan_simulation_config(
                     "Use openbench sim scan to inspect their resolutions."
                 )
             if any("model" not in case.unresolved for case in result.unresolved):
+                details = [
+                    f"{case.label}: {detail}"
+                    for case in result.unresolved
+                    if (detail := (case.provenance or {}).get("unresolved_detail"))
+                ]
+                detail_suffix = f" ({'; '.join(details)})" if details else ""
                 raise click.ClickException(
-                    f"Ambiguous simulation files for: {labels}. Use openbench sim scan to inspect these cases."
+                    f"Ambiguous simulation files for: {labels}.{detail_suffix} "
+                    "Use openbench sim scan to inspect these cases."
                 )
             hint = (
                 "Pass --sim-model MODEL for an existing profile, or register the model first."
@@ -965,6 +1076,16 @@ def _scan_simulation_config(
             return None
     if variables:
         _show_simulation_availability(result.cases, variables)
+
+    if selected_refs:
+        from openbench.data.registry.manager import get_registry
+
+        for case in result.cases:
+            if getattr(case, "native_id_fields", None):
+                profile = get_registry().get_model(case.model)
+                for variable in variables:
+                    if refs := selected_refs.get(variable):
+                        _choose_native_mapping(case, variable, refs if isinstance(refs, list) else [refs], profile)
 
     automatic = []
     for case in result.cases:
@@ -999,11 +1120,11 @@ def _prompt_manual_simulations(mgr) -> dict:
     click.echo("  Enter each case's output directory, e.g. /data/Simulation/CaseA/history.")
     click.echo("  Model-specific variable subdirectories are relative to this path.")
     models = mgr.list_models()
-    known_model_names = {m.name.lower() for m in models}
+    known_model_names = {simulation_model_name(m.name).lower() for m in models}
     if models:
         click.echo("  Known models:")
         for i, m in enumerate(models, 1):
-            click.echo(f"    [{i}] {m.name} ({len(m.variables)} variables)")
+            click.echo(f"    [{i}] {model_display_name(simulation_model_name(m.name))} ({len(m.variables)} variables)")
 
     simulation = {}
     model_default = ""
@@ -1035,6 +1156,7 @@ def _prompt_manual_simulations(mgr) -> dict:
         else:
             model_name = model_input
 
+        model_name = simulation_model_name(model_name)
         root_default, label_default = entry_defaults or (None, model_name)
         try:
             values = prompt_fields(
@@ -1124,6 +1246,21 @@ def _infer_project_resolution_fields(selected_refs: dict, simulation: dict) -> d
     )
 
     fields = {}
+    if (
+        refs
+        and sim_entries
+        and all(
+            entry.get("mpas")
+            or str(entry.get("model", "")).casefold() in {"icon", "wrf", "cwrf", "wrf-hydro"}
+            or (entry.get("variables") or {}).get(variable, {}).get("station_mapping")
+            or str(entry.get("model", "")).casefold() in CAMA_MODELS
+            or is_routing_prefix((entry.get("variables") or {}).get(variable, {}).get("prefix", entry.get("prefix")))
+            for entry in sim_entries
+            for variable, _ in bindings
+        )
+        and all(getattr(ref, "data_type", None) == "stn" for ref in refs)
+    ):
+        fields["_native_stations"] = True
     # Every source must be able to supply the target cadence, so use the
     # coarsest known time resolution across simulations and references.
     from openbench.data.registry._tim_res import _tim_res_rank
@@ -1331,6 +1468,7 @@ def _prompt_domain_runtime_options(project_resolution: dict, simulation: dict, s
     sim_grid_values = _unique_non_null_values(entry.get("grid_res") for entry in sim_entries)
     inferred_tim = project_resolution.get("tim_res")
     inferred_grid = project_resolution.get("grid_res")
+    native = any(entry.get("mpas") for entry in sim_entries)
     tim_default = inferred_tim or (sim_tim_values[0] if sim_tim_values else None)
     grid_default = inferred_grid if inferred_grid is not None else (sim_grid_values[0] if sim_grid_values else None)
     cpu_count = os.cpu_count() or 1
@@ -1363,8 +1501,15 @@ def _prompt_domain_runtime_options(project_resolution: dict, simulation: dict, s
         state[key] = defaults[key]
         return defaults[key]
 
-    tim_required = len(sim_tim_values) > 1
-    grid_required = len(sim_grid_values) > 1
+    tim_required = native or len(sim_tim_values) > 1
+    native_points = project_resolution.get("_native_stations", False)
+    grid_required = not native_points and (native or len(sim_grid_values) > 1)
+    if native and "tim_res" not in state:
+        defaults["tim_res"] = "Month"
+    if native_points:
+        defaults["grid_res"] = "none"
+    elif native and str(defaults["grid_res"]).lower() in _UNSET_WORDS:
+        defaults["grid_res"] = "0.5"
     try:
         _TargetTimResType().convert(defaults["tim_res"], None, None)
     except click.BadParameter:
@@ -1372,14 +1517,22 @@ def _prompt_domain_runtime_options(project_resolution: dict, simulation: dict, s
         click.secho(f"  Inferred tim_res {defaults['tim_res']!r} is not a supported target; choose one.", fg="yellow")
         defaults["tim_res"] = "none"
 
-    if tim_required:
+    if native:
+        tim_source_note = "    Choose a target no finer than the coarsest selected MPAS stream."
+    elif tim_required:
         mixed = ", ".join(map(str, sim_tim_values))
         tim_source_note = f"    Simulations use mixed time resolutions ({mixed}); a target is required."
     elif tim_default:
         tim_source_note = "    Default = coarsest resolution among the selected references and simulations."
     else:
         tim_source_note = "    No resolution could be inferred; 'none' leaves it for OpenBench to derive at run time."
-    if grid_required:
+    if native_points:
+        grid_source_note = "    Leave this at none. Station matching uses each simulation's native grid."
+    elif native:
+        grid_source_note = (
+            "    This spacing applies to grid comparisons. River & Lake Routing stations use the detected river grid."
+        )
+    elif grid_required:
         mixed = ", ".join(map(_format_number, sim_grid_values))
         grid_source_note = f"    Simulations use mixed grid spacings ({mixed}); a target is required."
     elif inferred_grid is not None:
@@ -1414,10 +1567,14 @@ def _prompt_domain_runtime_options(project_resolution: dict, simulation: dict, s
             lambda: ask(
                 "tim_res",
                 "    Target tim_res",
-                _TargetTimResType(required=tim_required),
+                click.Choice(["Month", "Day", "6Hour", "3Hour", "Hour"], case_sensitive=False)
+                if native
+                else _TargetTimResType(required=tim_required),
                 "",
                 "  Target time resolution - all data are aggregated to this step before metrics are computed.",
-                f"    Choices: {_TIM_RES_CHOICES_TEXT}" + ("." if tim_required else ", or 'none'."),
+                "    Choices: Month, Day, 6Hour, 3Hour, Hour."
+                if native
+                else f"    Choices: {_TIM_RES_CHOICES_TEXT}" + ("." if tim_required else ", or 'none'."),
                 tim_source_note,
             ),
         ),
@@ -1847,7 +2004,10 @@ def _render_project_section(lines: list[str], project: dict) -> None:
         "name",
         "output_dir",
         "years",
+        "date_range",
         "min_year_threshold",
+        "forecast_threshold",
+        "fss_window",
         "tim_res",
         "grid_res",
         "lat_range",
@@ -1866,6 +2026,10 @@ def _render_project_section(lines: list[str], project: dict) -> None:
 
     lines.append("  # Optional project controls:")
     examples = {
+        "date_range": ["2026-12-20", "2026-12-24"],
+        "min_year_threshold": 0,
+        "forecast_threshold": 0.1,
+        "fss_window": 3,
         "lat_range": [-90.0, 90.0],
         "lon_range": [-180.0, 180.0],
         "timezone": 0,
@@ -1922,11 +2086,13 @@ def _render_reference_section(lines: list[str], reference: dict, all_refs: list,
         lines.append("  zenodo: auto")
     else:
         lines.append("  # zenodo: auto  # Download missing supported grid data at run time")
+    if reference.get("overrides"):
+        _append_key_value(lines, "overrides", reference["overrides"], indent=2)
     lines.append("  # Variable -> reference dataset or list of datasets to evaluate separately.")
 
     variables = _unique_preserving_order([*reference, *all_vars])
     for variable in variables:
-        if variable == "zenodo":
+        if variable in {"zenodo", "overrides"}:
             continue
         active_source = reference.get(variable)
         active_sources = active_source if isinstance(active_source, list) else [active_source]
@@ -1960,6 +2126,7 @@ def _render_simulation_section(lines: list[str], simulation: dict) -> None:
         "data_type": "grid",
         "grid_res": 0.5,
         "tim_res": "Month",
+        "time_position": "auto",
         "data_groupby": "Month",
         "prefix": "Case01_hist_",
         "suffix": ".nc",
@@ -2093,11 +2260,27 @@ def _render_init_config_template(config: dict, *, all_refs: list, all_vars: list
 @click.option("--sim-case-pattern", default=None, help="Only include simulation case labels matching this glob.")
 @click.option("--sim-exclude", multiple=True, help="Simulation directory name or glob to exclude. Repeatable.")
 @click.option(
+    "--sim-time-position",
+    "--time-position",
+    type=click.Choice(TIME_POSITIONS, case_sensitive=False),
+    help="Timestamp label for all simulations. Use end for intervals labeled at the last tick or at the next boundary.",
+)
+@click.option(
+    "--ref-time-position",
+    type=click.Choice(TIME_POSITIONS, case_sensitive=False),
+    help="Timestamp label for all selected reference datasets in this project.",
+)
+@click.option(
     "--sim-climatology",
     type=click.Choice(["auto", "off", "year", "month"]),
     default="auto",
     show_default=True,
     help="Detect or force simulation climatology tim_res handling.",
+)
+@click.option(
+    "--date-range",
+    default=None,
+    help="Optional ISO date range START,END (e.g. 2026-12-20,2026-12-24) for short/forecast evaluations.",
 )
 @click.option(
     "--no-interactive",
@@ -2118,12 +2301,16 @@ def init_cmd(
     sim_case_pattern,
     sim_exclude,
     sim_climatology,
+    sim_time_position,
+    ref_time_position,
+    date_range,
     no_interactive,
 ):
     """Interactively generate an openbench.yaml config file."""
     from openbench.cli._init_stations import InitStationLists
     from openbench.config.loader import load_zenodo_catalog
     from openbench.config.user_settings import resolve_reference_root
+    from openbench.data.path_guidance import preferred_station_sources, reference_availability, reference_binding
     from openbench.data.registry import RegistryManager
     from openbench.data.registry.manager import quiet_unresolved_env
 
@@ -2132,6 +2319,18 @@ def init_cmd(
             "init --no-interactive is not implemented yet. "
             "Use explicit scan/register commands for non-interactive setup."
         )
+
+    parsed_date_range = None
+    if date_range:
+        from openbench.config.loader import ConfigError, _validated_date_range
+
+        parts = [p.strip() for p in str(date_range).split(",")]
+        if len(parts) != 2 or not all(parts):
+            raise click.ClickException("--date-range must be START,END (e.g. 2026-12-20,2026-12-24).")
+        try:
+            parsed_date_range, dr_start, dr_end = _validated_date_range(parts, "--date-range")
+        except ConfigError as exc:
+            raise click.ClickException(str(exc)) from exc
 
     if output is None:
         output = _default_init_output_path()
@@ -2168,8 +2367,8 @@ def init_cmd(
     project_defaults = {
         "name": "my-evaluation",
         "output_dir": "./output",
-        "syear": 2004,
-        "eyear": 2010,
+        "syear": int(dr_start.year) if parsed_date_range else 2004,
+        "eyear": int(dr_end.year) if parsed_date_range else 2010,
     }
     domain_state = {}
     analysis_state = {}
@@ -2286,7 +2485,10 @@ def init_cmd(
                 preview = None
                 if not no_ref_check:
                     preview = {}
-                    click.echo("  Local and Partial use filenames only. Unknown needs openbench check.")
+                    click.echo(
+                        "  Grid previews use filenames. Merged station previews check fields and time endpoints."
+                    )
+                    click.echo("  Partial means some years may be missing. Unknown needs openbench check.")
                     click.echo("  Zenodo indicates catalog support. Online years have not been checked.")
                 reference = {}
                 use_zenodo = download_missing
@@ -2319,8 +2521,19 @@ def init_cmd(
                         )
                         return choice
 
+                    def local_station(ref, variable):
+                        mapping, _ = reference_binding(ref, variable, None)
+                        return reference_availability(ref, mapping, (syear, eyear), None, preview) in (
+                            "Local",
+                            "Partial",
+                        )
+
                     for var in list(candidate_vars):
                         available = mgr.references_for_variable(var)
+                        if preview is not None:
+                            available = preferred_station_sources(
+                                available, lambda ref, key=var: local_station(ref, key)
+                            )
                         available_by_var[var] = available
                         if len(available) == 1:
                             label = source_label(available[0], var)
@@ -2396,9 +2609,10 @@ def init_cmd(
             if step == 4:
                 click.echo()
                 click.secho("4. Simulation Data", bold=True)
-                click.echo("  Choose a parent of cases, one case, or its history folder with NetCDF outputs.")
+                click.echo("  Choose a case, parent or history folder with NetCDF or CaMa-Flood binary output.")
                 click.echo(
-                    "  Quick scan samples up to 3 headers per case, with up to 9 latitudes and 3 time values per grid."
+                    "  Quick scan samples up to 3 headers per case (per stream for native MPAS), "
+                    "with up to 9 values per spatial axis and 3 time values per grid."
                 )
                 click.echo("  Use openbench sim scan for detailed inspection.")
                 if not manual_station_lists:
@@ -2427,6 +2641,7 @@ def init_cmd(
                                 model_name=sim_model,
                                 output_path=output,
                                 variables=selected_vars,
+                                selected_refs=selected_reference_objects,
                                 project_years=(syear, eyear),
                                 case_depth=sim_case_depth,
                                 case_pattern=sim_case_pattern,
@@ -2434,6 +2649,7 @@ def init_cmd(
                                 climatology=sim_climatology,
                                 station_lists=station_lists,
                                 manual_station_lists=manual_station_lists,
+                                time_position=sim_time_position,
                             )
                         except BackRequested:
                             simulation = None
@@ -2449,6 +2665,9 @@ def init_cmd(
                         continue
                     try:
                         simulation = _prompt_manual_simulations(mgr)
+                        if sim_time_position:
+                            for entry in simulation.values():
+                                entry["time_position"] = sim_time_position
                         break
                     except BackRequested:
                         roots = []
@@ -2485,11 +2704,13 @@ def init_cmd(
 
     # NOTE: reference uses flat var→source mapping (matches loader._build_reference);
     # not {"sources": {...}} which loader rejects as "reference.sources must be a string".
+    min_year_default = _default_min_year_threshold_for_span(syear, eyear)
     project = {
         "name": name,
         "output_dir": output_dir,
         "years": [syear, eyear],
-        "min_year_threshold": _default_min_year_threshold_for_span(syear, eyear),
+        **({"date_range": parsed_date_range} if parsed_date_range else {}),
+        **({"min_year_threshold": min_year_default} if min_year_default > 0 else {}),
         **project_options,
     }
     config = {
@@ -2500,6 +2721,15 @@ def init_cmd(
         **analysis_options,
     }
 
+    if ref_time_position and reference:
+        config["reference"] = {
+            **config["reference"],
+            "overrides": {
+                ref.name: {"time_position": ref_time_position}
+                for _, ref in _selected_reference_items(selected_reference_objects)
+            },
+        }
+
     rendered = _render_init_config_template(
         config,
         all_refs=all_refs,
@@ -2508,6 +2738,9 @@ def init_cmd(
     click.echo()
     click.secho(f"Configuration summary · {name} · {syear}–{eyear}", bold=True)
     click.echo(f"  Reference root: {chosen_root or 'not checked'}")
+    click.echo(
+        f"  Time labels: reference={ref_time_position or 'catalog'}, simulation={sim_time_position or 'profile'}"
+    )
     for variable, sources in reference.items():
         click.echo(f"    {variable} -> {', '.join(sources) if isinstance(sources, list) else sources}")
     click.echo(f"  Zenodo downloads: {'on demand at run time' if use_zenodo else 'off'}")

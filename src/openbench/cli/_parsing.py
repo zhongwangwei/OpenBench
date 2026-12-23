@@ -10,6 +10,7 @@ from typing import Any
 
 import click
 
+from openbench.data.time_position import TIME_POSITIONS
 from openbench.util.names import (
     AmbiguousNameError,
     get_mapping_key_case_insensitive,
@@ -26,6 +27,7 @@ _NAMED_VAR_KEYS = {
     "suffix": "suffix",
     "sub_dir": "sub_dir",
     "prefix_fallback": "prefix_fallback",
+    "time_position": "time_position",
 }
 
 VARIABLE_OPTION_HELP = (
@@ -82,7 +84,9 @@ def _parse_named_variable(raw: str) -> tuple[str, dict[str, Any]]:
             valid = ", ".join(sorted(_NAMED_VAR_KEYS))
             raise click.ClickException(f"Invalid variable attribute '{key}'. Valid keys: {valid}")
         value = value.strip()
-        if mapped_key == "prefix_fallback":
+        if mapped_key == "time_position":
+            entry[mapped_key] = click.Choice(TIME_POSITIONS, case_sensitive=False).convert(value, None, None)
+        elif mapped_key == "prefix_fallback":
             entry[mapped_key] = [part.strip() for part in value.split(",") if part.strip()]
         else:
             entry[mapped_key] = value

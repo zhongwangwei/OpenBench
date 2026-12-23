@@ -70,6 +70,14 @@ class LazyGroup(click.Group):
     def parse_args(self, ctx, args):
         # The group callback runs before subcommand arguments are parsed; keep
         # them so it can tell read-only invocations apart.
+        if not ctx.resilient_parsing and (
+            not args or len(args) == 1 and args[0] in {"ref", "model", "sim", "registry", "cache"}
+        ):
+            from openbench.cli._menu import menu_args
+
+            args = menu_args(args[0] if args else None)
+            if not args:
+                ctx.exit()
         ctx.meta["openbench.argv"] = list(args)
         return super().parse_args(ctx, args)
 
@@ -89,6 +97,9 @@ def _may_compact_registry(argv: list[str]) -> bool:
     """True only for commands that may write the registry overlay."""
     if not argv or any(arg in ("--help", "-h") or arg.split("=", 1)[0] == "--dry-run" for arg in argv):
         return False
+    if argv == ["run"] or (len(argv) == 2 and argv[0] in _OVERLAY_WRITING_SUBCOMMANDS):
+        # Bare wizards can still be cancelled, including at the final review.
+        return False
     command = argv[0]
     if command in _OVERLAY_WRITING_COMMANDS:
         return True
@@ -99,7 +110,10 @@ def _may_compact_registry(argv: list[str]) -> bool:
 @click.group(cls=LazyGroup)
 @click.version_option(version=__version__, prog_name="openbench", message="openbench %(version)s")
 def cli():
-    """OpenBench: Land Surface Model Benchmarking System."""
+    """OpenBench: Land Surface Model Benchmarking System.
+
+    Run without arguments for the interactive menu.
+    """
     ctx = click.get_current_context()
     if ctx.invoked_subcommand in {"run", "check"}:
         from openbench.data.zenodo import progress
@@ -117,7 +131,18 @@ def cli():
             handler.close()
             progress.setLevel(previous_level)
 
-    if not _may_compact_registry(ctx.meta.get("openbench.argv", [])):
+    argv = ctx.meta.get("openbench.argv", [])
+    if "--dry-run" in argv:
+        from openbench.data._preview_cache import read_only
+
+        token = read_only.set(True)
+        ctx.call_on_close(lambda: read_only.reset(token))
+    elif argv[:2] in (["sim", "scan"], ["ref", "scan"]) and "--auto" not in argv:
+        from openbench.data._preview_cache import pending
+
+        token = pending.set({})
+        ctx.call_on_close(lambda: pending.reset(token))
+    if not _may_compact_registry(argv):
         # Help, dry runs and inspection observe the file as it is: no compaction
         # here or through get_registry() during this command.
         try:

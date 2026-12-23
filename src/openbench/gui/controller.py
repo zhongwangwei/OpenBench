@@ -130,7 +130,7 @@ class WizardController(QObject):
                 "compare_grid_res": 2.0,
                 "syear": 2000,
                 "eyear": 2020,
-                "min_year": 1.0,
+                "min_year": 0.0,
                 "min_lat": -90.0,
                 "max_lat": 90.0,
                 "min_lon": -180.0,

@@ -5,6 +5,7 @@ from __future__ import annotations
 import dataclasses
 import json
 from contextlib import contextmanager
+from copy import copy
 from threading import Event
 
 from PySide6.QtCore import QThread, Signal
@@ -17,6 +18,13 @@ def _local_reference_names() -> set[str]:
     # get_registry() is cached and both registration paths invalidate the
     # cache after writing, so this is always fresh without a full re-parse.
     return {r.name for r in get_registry().list_references()}
+
+
+def _skips_station_list_generation(name: str) -> bool:
+    from openbench.data.registry.scanner import get_reference_profile, has_variable_station_lists
+    from openbench.data.registry.station_names import is_station_product
+
+    return is_station_product(name) or has_variable_station_lists(get_reference_profile(name) or {})
 
 
 def remote_scan_caveats(variants) -> str:
@@ -41,7 +49,14 @@ def remote_scan_caveats(variants) -> str:
             getattr(v, "remote_fulllist_error", "") or "reason not reported by the remote checkout",
         )
         for v in variants
-        if getattr(v, "data_type", "") == "stn" and not getattr(v, "remote_fulllist", "")
+        if getattr(v, "data_type", "") == "stn"
+        and not getattr(v, "remote_fulllist", "")
+        and not _skips_station_list_generation(v.registry_name)
+        and not (
+            getattr(v, "nc_inspections", None)
+            and len(v.nc_inspections) == len(v.variables)
+            and all(i.get("merged_station") for i in v.nc_inspections.values())
+        )
     )
     if station:
         messages.append(
@@ -136,6 +151,17 @@ def show_scan_complete(parent, message: str, details: str = "") -> None:
     box.exec()
 
 
+def show_registration_result(parent, selected, result):
+    skipped = result.get("skipped", []) if isinstance(result, dict) else []
+    message = f"Registered/updated {selected - len(skipped)} dataset(s)."
+    if skipped:
+        message += f" Skipped {len(skipped)}. See details."
+    details = list(skipped)
+    if getattr(parent, "_scan_was_remote", False):
+        details.append(remote_scan_caveats(getattr(parent, "_register_variants", [])))
+    show_scan_complete(parent, message, "\n".join(filter(None, details)))
+
+
 def scan_reference_datasets_remote(
     ssh_manager,
     data_root: str,
@@ -158,10 +184,12 @@ def scan_reference_datasets_remote(
     When ``selected_variants`` is provided it skips discovery entirely and
     inspects only those paths. The remote catalog determines discovery status.
     """
-    from openbench.data.registry.scanner import DatasetGroup, ScannedDataset, ScanSkip
+    from openbench.data.registry.scanner import DatasetGroup, ScannedDataset, ScanSkip, get_reference_profile
+    from openbench.data.registry.station_names import canonical_station_overlays, station_products
     from openbench.gui.remote_python import run_remote_python_json
 
     only_names_expr = "None" if only_names is None else f"set({json.dumps(sorted(only_names))})"
+    skip_station_lists = sorted(name for name in only_names or () if _skips_station_list_generation(name))
     selected_payload = None
     if selected_variants is not None:
         selected_payload = []
@@ -276,16 +304,23 @@ for group in groups:
         if only_names is not None:
             data["remote_inspection_error"] = _inspection_import_error
             inspections = {{}}
+            samples = {{}}
             if _inspect_nc_file is not None:
                 for var_name, sub_dir in variant.variables.items():
                     dataset_path = _expand_path(variant.root_dir) / sub_dir
                     if dataset_path.is_dir():
                         file_glob = getattr(variant, "file_globs", {{}}).get(var_name)
-                        inspections[var_name] = _inspect_nc_file(dataset_path, file_glob=file_glob)
+                        key = dataset_path, tuple(file_glob) if isinstance(file_glob, list) else file_glob
+                        if key not in samples:
+                            samples[key] = _inspect_nc_file(dataset_path, file_glob=file_glob)
+                        inspections[var_name] = samples[key]
             data["nc_inspections"] = inspections
             if _detect_data_groupby is not None:
                 data["detected_data_groupby"] = _detect_data_groupby(variant)
-            if variant.data_type == "stn":
+            merged = inspections and len(inspections) == len(variant.variables) and all(
+                info.get("merged_station") for info in inspections.values()
+            )
+            if variant.data_type == "stn" and not merged and registry_name not in {skip_station_lists!r}:
                 try:
                     data["remote_fulllist"], data["remote_fulllist_error"] = _station_fulllist(variant)
                 except Exception as exc:
@@ -335,13 +370,32 @@ print(json.dumps({{"groups": payload, "skipped": [dataclasses.asdict(item) for i
                 variant["remote_fulllist"] = _remote_ref_root_path(variant["remote_fulllist"], remote_data_root)
             known = {key: value for key, value in variant.items() if key in field_names}
             try:
+                if known.get("data_type") == "stn" and station_products(known.get("name")):
+                    # Older servers used one station group and shared globs for several files.
+                    products = canonical_station_overlays({known["name"]: known}, rename_lists=False)
+                    for name, entry in products.items():
+                        globs = (get_reference_profile(name) or {}).get("scan", {}).get("file_glob")
+                        if not globs or not entry.get("variables"):
+                            if on_skip:
+                                on_skip(ScanSkip(entry["root_dir"], f"No station file mapping for {name}"))
+                            continue
+                        product = ScannedDataset(**entry)
+                        product.file_globs = dict.fromkeys(product.variables, globs)
+                        product.file_count = 1
+                        product.nc_inspections = {
+                            key: value for key, value in product.nc_inspections.items() if key in product.variables
+                        }
+                        product.remote_fulllist = product.remote_fulllist_error = ""
+                        groups.append(DatasetGroup(base_name=name, variants={resolution: product}))
+                    continue
                 variants[resolution] = ScannedDataset(**known)
-            except TypeError as exc:
+            except (TypeError, ValueError) as exc:
                 raise RuntimeError(
                     "Remote scan returned data incompatible with this OpenBench "
                     f"version (local/remote version mismatch?): {exc}"
                 ) from exc
-        groups.append(DatasetGroup(base_name=item.get("base_name", ""), variants=variants))
+        if variants:
+            groups.append(DatasetGroup(base_name=item.get("base_name", ""), variants=variants))
     return groups
 
 
@@ -464,6 +518,7 @@ def enrich_local_variant_metadata(variants, *, should_abort) -> None:
 
     for variant in variants:
         inspections = dict(getattr(variant, "nc_inspections", None) or {})
+        samples = {}
         for var_name, sub_dir in variant.variables.items():
             if should_abort():
                 return
@@ -472,7 +527,10 @@ def enrich_local_variant_metadata(variants, *, should_abort) -> None:
             dataset_path = scanner_module._expand_path(variant.root_dir) / sub_dir
             if dataset_path.is_dir():
                 file_glob = getattr(variant, "file_globs", {}).get(var_name)
-                inspections[var_name] = scanner_module._inspect_nc_file(dataset_path, file_glob=file_glob)
+                key = dataset_path, tuple(file_glob) if isinstance(file_glob, list) else file_glob
+                if key not in samples:
+                    samples[key] = scanner_module._inspect_nc_file(dataset_path, file_glob=file_glob)
+                inspections[var_name] = copy(samples[key])
         if should_abort():
             return
         variant.nc_inspections = inspections
@@ -516,8 +574,10 @@ try:
     remember_reference_root(_data_root)
 except OSError as exc:
     raise SystemExit("Cannot save the remote reference root: %s" % exc) from None
-catalog_path = register_scanned_datasets_batch(datasets)
-print(json.dumps({{"catalog_path": str(catalog_path), "data_root": _data_root}}))
+progress = []
+catalog_path = register_scanned_datasets_batch(datasets, on_progress=progress.append)
+skipped = [line for line in progress if line.startswith("Skipped ")]
+print(json.dumps({{"catalog_path": str(catalog_path), "data_root": _data_root, "skipped": skipped}}))
 """
     return run_remote_python_json(
         ssh_manager,
@@ -581,7 +641,11 @@ class RegisterScannedDatasetsWorker(QThread):
             else:
                 from openbench.data.registry.scanner import register_scanned_datasets_batch
 
-                result = register_scanned_datasets_batch(self._datasets)
+                progress = []
+                result = register_scanned_datasets_batch(self._datasets, on_progress=progress.append)
+                skipped = [line for line in progress if line.startswith("Skipped ")]
+                if skipped:
+                    result = {"catalog_path": str(result), "skipped": skipped}
             self.finished_with_result.emit(result)
         except Exception as exc:
             self.failed.emit(f"{type(exc).__name__}: {exc}")

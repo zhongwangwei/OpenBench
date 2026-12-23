@@ -5,6 +5,36 @@ from openbench.core.metrics import _error_variance, _std, validated_pair, varies
 from openbench.util.groupby import without_flox
 
 
+def _station_monthly_stats(data, groups):
+    """Use the same monthly means for the seasonal peak and the anomalies."""
+    values = data.values
+    means, sums = [], []
+    for indices in groups:
+        # Keep time contiguous and last. A different reduction order can change
+        # the first peak month for stations with nearly identical monthly means.
+        group = np.take(values, indices, axis=-1)
+        count = np.count_nonzero(~np.isnan(group), axis=-1)
+        total = np.nansum(group, axis=-1, dtype=np.float64)
+        mean = np.divide(total, count, out=np.full_like(total, np.nan), where=count > 0)
+        means.append(mean)
+        residual = np.subtract(group, mean[..., None], dtype=np.float64)
+        lo = np.fmin.reduce(group, axis=-1)
+        hi = np.fmax.reduce(group, axis=-1)
+        sums.append(np.where(hi > lo, np.nansum(residual**2, axis=-1), 0.0))
+    total = data.count("time")
+    squared = np.stack(sums, axis=-1).sum(axis=-1)
+    return np.stack(means, axis=-1), np.sqrt(squared / total.where(total > 0))
+
+
+def _phase_similarity(months):
+    phase_shift = months * 365 / 12
+    return 0.5 * (1 + np.cos(2 * np.pi * phase_shift / 365))
+
+
+def _iav_similarity(s_iav, o_iav):
+    return np.exp(-np.abs(s_iav - o_iav) / o_iav.where(o_iav != 0))
+
+
 class scores:
     """
     A class for calculating various performance scores for model evaluation.
@@ -39,23 +69,16 @@ class scores:
     @staticmethod
     def _monthly_anomaly_rms(data):
         """Accumulate anomalies a month at a time, including months with no samples."""
-        if data.dims == ("time",) and data.size and data.chunks is None and data.dtype.kind == "f":
+        if (
+            data.dims in (("time",), ("station", "time"))
+            and data.size
+            and data.chunks is None
+            and data.dtype.kind == "f"
+        ):
             # Per-station groupby.map builds up to 12 xarray reductions for
             # each short series. Keep xarray's calendar and month ordering,
-            # and reduce only the underlying one-dimensional samples here.
-            values = data.values
-            sums = []
-            for indices in data.groupby("time.month").groups.values():
-                group = values[indices]
-                valid = group[~np.isnan(group)]
-                if not valid.size or valid.max() == valid.min():
-                    sums.append(0.0)
-                    continue
-                mean = np.nanmean(group, dtype=np.float64)
-                residual = np.subtract(group, mean, dtype=np.float64)
-                sums.append(np.nansum(residual**2))
-            total = data.count("time")
-            return np.sqrt(np.sum(sums) / total.where(total > 0))
+            # and reduce only the underlying samples here.
+            return _station_monthly_stats(data, data.groupby("time.month").groups.values())[1]
 
         def squared_anomalies(group):
             mean = group.mean("time", dtype=np.float64)
@@ -124,6 +147,25 @@ class scores:
     @staticmethod
     def _annual_cycle(data):
         # Unequal month lengths can make rounded means of a constant differ.
+        if (
+            data.dims in (("time",), ("station", "time"))
+            and data.size
+            and data.chunks is None
+            and data.dtype.kind == "f"
+        ):
+            groups = data.groupby("time.month").groups
+            months = sorted(groups)
+            means, _ = _station_monthly_stats(data, [groups[m] for m in months])
+            monthly = xr.DataArray(
+                means,
+                dims=(*data.dims[:-1], "month"),
+                coords={**{d: data.coords[d] for d in data.dims[:-1] if d in data.coords}, "month": months},
+            )
+            amplitude = monthly.max("month") - monthly.min("month")
+            varying = np.fmax.reduce(data.values, axis=-1) > np.fmin.reduce(data.values, axis=-1)
+            return monthly, xr.DataArray(
+                np.where(varying, amplitude.values, 0.0), dims=amplitude.dims, coords=amplitude.coords
+            )
         with without_flox():
             monthly = data.groupby("time.month").mean("time", dtype=np.float64)
         amplitude = monthly.max("month") - monthly.min("month")
@@ -147,8 +189,7 @@ class scores:
         valid = complete_cycle & (ref_amplitude > 0) & (sim_amplitude > 0)
         ref_max_month = ref_monthly.idxmax("month")
         sim_max_month = sim_monthly.idxmax("month")
-        phase_shift = (sim_max_month - ref_max_month) * 365 / 12
-        return xr.where(valid, 0.5 * (1 + np.cos(2 * np.pi * phase_shift / 365)), np.nan)
+        return xr.where(valid, _phase_similarity(sim_max_month - ref_max_month), np.nan)
 
     def nIavScore(self, s, o):
         """
@@ -164,7 +205,7 @@ class scores:
         s, o = self._validate_inputs(s, o)
         s_iav = self._monthly_anomaly_rms(s)
         o_iav = self._monthly_anomaly_rms(o)
-        return np.exp(-np.abs(s_iav - o_iav) / o_iav.where(o_iav != 0))
+        return _iav_similarity(s_iav, o_iav)
 
     def nSpatialScore(self, s, o):
         """
@@ -234,18 +275,55 @@ class scores:
         denominator = 0.0
         for score, weight in weighted_components:
             valid = np.isfinite(score)
-            numerator = numerator + score.where(valid, 0.0) * weight
-            denominator = denominator + xr.where(valid, weight, 0.0)
+            if np.isscalar(score):
+                if not valid:
+                    continue
+                weighted = score * weight
+            else:
+                weighted = score.where(valid, 0.0) * weight
+                weight = xr.where(valid, weight, 0.0)
+            numerator = numerator + weighted
+            denominator = denominator + weight
+        if np.isscalar(denominator):
+            return (numerator / denominator if denominator > 0 else np.nan), numerator, denominator
         result = numerator / denominator.where(denominator > 0)
         return result, numerator, denominator
 
     def _overall_nonspatial_components(self, s, o):
         """Return the four per-location Overall Score components and weights."""
+        bias, rmse = self.nBiasScore(s, o), self.nRMSEScore(s, o)
+        pair = getattr(self, "_prepared_pair", None)
+        if (
+            pair is not None
+            and s is pair[0]
+            and o is pair[1]
+            and s.dims == o.dims
+            and s.dims in (("time",), ("station", "time"))
+            and s.size
+            and s.chunks is None
+            and o.chunks is None
+            and getattr(self.nPhaseScore, "__func__", None) is __class__.nPhaseScore
+            and getattr(self.nIavScore, "__func__", None) is __class__.nIavScore
+        ):
+            groups = s.groupby("time.month").groups
+            indices = [groups[m] for m in sorted(groups)]
+            sm, si = _station_monthly_stats(s, indices)
+            om, oi = _station_monthly_stats(o, indices)
+            # A complete January–December cycle makes argmax select the first tied peak.
+            valid = len(indices) == 12
+            for means, a in ((sm, s), (om, o)):
+                valid = valid & np.isfinite(means).all(axis=-1) & (np.ptp(means, axis=-1) > 0)
+                valid = valid & (np.fmax.reduce(a.values, axis=-1) > np.fmin.reduce(a.values, axis=-1))
+            shift = sm.argmax(axis=-1) - om.argmax(axis=-1)
+            phase = si.copy(data=np.where(valid, _phase_similarity(shift), np.nan))
+            iav = _iav_similarity(si, oi)
+        else:
+            phase, iav = self.nPhaseScore(s, o), self.nIavScore(s, o)
         return [
-            (self.nBiasScore(s, o), 1.0),
-            (self.nRMSEScore(s, o), 2.0),
-            (self.nPhaseScore(s, o), 1.0),
-            (self.nIavScore(s, o), 1.0),
+            (bias, 1.0),
+            (rmse, 2.0),
+            (phase, 1.0),
+            (iav, 1.0),
         ]
 
     def Overall_Score(self, s, o):
@@ -273,6 +351,31 @@ class scores:
         weighted_components.append((self.nSpatialScore(s, o), 1.0))
         result, _, _ = self._weighted_score_components(weighted_components)
         return result.where(has_nonspatial), weighted_components
+
+    def Forecast_Score(self, s, o):
+        """Composite short-range / sub-annual forecast score without annual-cycle terms.
+
+        Combines nBiasScore (weight 1), nRMSEScore (weight 2), normalized Pearson
+        correlation ``(1 + r) / 2`` (weight 1), and nSpatialScore (weight 1 when
+        spatial dimensions are present). Works cleanly on multi-day forecast windows.
+        """
+        from openbench.core.metrics import metrics as _metrics_cls
+
+        s, o = self._validate_inputs(s, o)
+        bias = self.nBiasScore(s, o)
+        rmse = self.nRMSEScore(s, o)
+        corr = self.correlation(s, o) if hasattr(self, "correlation") else _metrics_cls().correlation(s, o)
+        corr_score = ((1.0 + corr) / 2.0).clip(0.0, 1.0)
+        weighted_components = [
+            (bias, 1.0),
+            (rmse, 2.0),
+            (corr_score, 1.0),
+        ]
+        has_nonspatial = sum(np.isfinite(score).astype(int) for score, _ in weighted_components) > 0
+        if "lat" in s.dims and "lon" in s.dims:
+            weighted_components.append((self.nSpatialScore(s, o), 1.0))
+        result, _, _ = self._weighted_score_components(weighted_components)
+        return result.where(has_nonspatial)
 
     def nSeasonalityScore(self, s, o):
         """

@@ -8,6 +8,17 @@ from typing import Any
 import click
 
 
+def require_bare(argument: str) -> None:
+    """Only prompt for a missing required argument on a bare command."""
+    ctx = click.get_current_context()
+    # Click 8.2 can mark an omitted nargs=-1 argument as COMMANDLINE with value ().
+    if any(
+        key != argument.lower() and ctx.get_parameter_source(key) == click.core.ParameterSource.COMMANDLINE
+        for key in ctx.params
+    ):
+        raise click.UsageError(f"Missing argument '{argument.upper()}'.")
+
+
 class BackRequested(Exception):
     """Return control to the previous interactive step."""
 
@@ -73,17 +84,19 @@ def prompt_fields(fields: Sequence[tuple[str, str, dict[str, Any]]]) -> dict[str
     return prompt_steps(steps)
 
 
-def prompt_steps(steps: Sequence[tuple]) -> dict[str, Any]:
+def prompt_steps(steps: Sequence[tuple], *, values: dict[str, Any] | None = None) -> dict[str, Any]:
     """Collect arbitrary prompt steps, moving back one step on request.
 
     Each step is ``(key, text, ask)`` or ``(key, text, ask, when)``. A step
     whose ``when()`` is false is skipped in both directions and leaves no value.
+    Pass a draft as values when later prompts need the current answers.
     """
 
     def active(index: int) -> bool:
         return len(steps[index]) < 4 or steps[index][3]()
 
-    values: dict[str, Any] = {}
+    if values is None:
+        values = {}
     index = 0
     while index < len(steps):
         key, text, ask = steps[index][:3]
@@ -103,6 +116,22 @@ def prompt_steps(steps: Sequence[tuple]) -> dict[str, Any]:
             index = previous
             click.secho(f"  Returning to: {steps[index][1].strip()}", fg="yellow")
     return values
+
+
+def choose_model(registry):
+    models = registry.list_models()
+    if not models:
+        raise click.ClickException("No model profiles registered.")
+    for i, model in enumerate(models, 1):
+        click.echo(f"  [{i}] {model.name}  {model.data_type}  {len(model.variables)} variables")
+    while True:
+        value = prompt("Model number or name").strip()
+        if value.isdecimal() and 1 <= int(value) <= len(models):
+            return models[int(value) - 1]
+        model = registry.get_model(value)
+        if model is not None:
+            return model
+        click.echo("Unknown model. Choose a model from the list.")
 
 
 def navigation_hint(*, short_back: bool = False) -> None:

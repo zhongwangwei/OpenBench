@@ -308,8 +308,13 @@ def migrate_config(main_config_path: str | Path, output_path: str | Path) -> dic
     # ("Month" / 0.5), which usually does NOT match what the user had.
     if general.get("compare_tim_res") is not None:
         new_config["project"]["tim_res"] = _normalize_tim_res(general["compare_tim_res"])
-    if general.get("compare_grid_res") is not None:
-        new_config["project"]["grid_res"] = general["compare_grid_res"]
+    migrated_grid_res = general.get("compare_grid_res")
+    if migrated_grid_res is not None and not (
+        isinstance(migrated_grid_res, (int, float))
+        and not isinstance(migrated_grid_res, bool)
+        and migrated_grid_res <= 0
+    ):
+        new_config["project"]["grid_res"] = migrated_grid_res
     if general.get("compare_tzone") is not None:
         new_config["project"]["timezone"] = general["compare_tzone"]
     if general.get("weight") is not None:
@@ -450,8 +455,8 @@ def _detect_model(model_namelist_path: str) -> str:
     """Detect the model name from model_namelist path.
 
     Examples:
-        './nml/Mod_variables_definition/CoLM.nml' → 'CoLM2024'
-        './nml/nml-yaml/Mod_variables_definition/CoLM.yaml' → 'CoLM2024'
+        './nml/Mod_variables_definition/CoLM.nml' → 'CoLM'
+        './nml/nml-yaml/Mod_variables_definition/CoLM.yaml' → 'CoLM'
         './nml/Mod_variables_definition/LS3MIP.nml' → 'LS3MIP'
     """
     if not model_namelist_path:
@@ -461,7 +466,8 @@ def _detect_model(model_namelist_path: str) -> str:
 
     # Map known model definition filenames to registry model names
     model_map = {
-        "colm": "CoLM2024",
+        "colm": "CoLM",
+        "colm2024": "CoLM",
         "clm": "CLM5",
         "clm5": "CLM5",
         "noah": "NOAH",
@@ -470,7 +476,9 @@ def _detect_model(model_namelist_path: str) -> str:
         "gldas": "GLDAS",
     }
 
-    return model_map.get(name, name)
+    from openbench.data.routing import simulation_model_name
+
+    return simulation_model_name(model_map.get(name, name))
 
 
 def _derive_case_label(source_name: str, root_dir: str, prefix: str) -> str:

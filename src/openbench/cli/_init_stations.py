@@ -26,7 +26,7 @@ _INPUTS = ".openbench-init-inputs.json"
 def _source_digest(result) -> str:
     """Track station membership, file changes and coordinate/year tables without opening NetCDF."""
     from openbench.data.coordinates import list_nc_directory
-    from openbench.data.sim_scanner import _file_stamp, _is_excluded
+    from openbench.data.sim_scanner import _file_stamp, _is_excluded, case_time_position
     from openbench.data.station_scanner import _iter_station_child_dirs, station_metadata_paths
 
     digest = sha256()
@@ -47,7 +47,7 @@ def _source_digest(result) -> str:
     record(sorted(result._exclude))
     for case in result.cases:
         root = case.root_dir
-        record((case.label, str(root), case.station_layout))
+        record((case.label, str(root), case.station_layout, case_time_position(case), case.tim_res))
         if not files_in(root):
             for child in _iter_station_child_dirs(root, excluded):
                 history = child / "history"
@@ -134,7 +134,7 @@ class InitStationLists:
         return publish_artifact(Path(self.temp.name), self.target)
 
     def prepare(self, result, inputs):
-        from openbench.cli.sim import _rebase_station_artifacts, _with_scan_progress
+        from openbench.cli.sim import _rebase_station_artifacts, _show_scan_details, _with_scan_progress
         from openbench.data._station_header import StationIndex
         from openbench.data.sim_scanner import materialize_station_cases, station_case_labels
 
@@ -164,6 +164,8 @@ class InitStationLists:
         _with_scan_progress(materialize_station_cases, result, staged, allow_partial=False)
         for case in result.cases:
             if case.station_dropped_sites or not case.station_count or not case.fulllist:
+                if getattr(case, "damaged_files", None):
+                    _show_scan_details({"damaged_files": case.damaged_files})
                 dropped = ", ".join(case.station_dropped_sites[:5]) or "no valid stations"
                 raise click.ClickException(
                     f"Incomplete station list for {case.label}: {dropped}. "

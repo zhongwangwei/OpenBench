@@ -11,6 +11,7 @@ import yaml
 
 from openbench.cli._wizard import BackRequested, navigation_hint, prompt_fields
 from openbench.cli._wizard import prompt as wizard_prompt
+from openbench.data.registry.station_names import is_station_product
 from openbench.util.names import get_mapping_key_case_insensitive
 
 
@@ -49,8 +50,27 @@ def register_reference(
         _backup_then_write,
         _catalog_write_lock,
         _invalidate_registry_caches,
+        validate_station_products,
     )
 
+    guided = name is None
+    groupby = "Year"
+    if guided:
+        from openbench.cli._reference_wizard import new_reference
+        from openbench.cli._wizard import require_bare
+
+        require_bare("NAME")
+        details = new_reference(RegistryManager().get_reference)
+        if not details:
+            click.echo("Registration cancelled.")
+            return
+        name, root_dir = details["name"], details["root_dir"]
+        data_type, tim_res = details["data_type"], details["tim_res"]
+        grid_res, fulllist = details.get("grid_res"), details.get("fulllist")
+        years, groupby = details["years"], details["groupby"]
+        category, new_vars = details["category"], details["variables"]
+    else:
+        new_vars = parse_variables(variable)
     catalog_path = get_writable_reference_catalog_path()
     if root_dir:
         root_dir = expand_existing_directory_fn(root_dir, "--root-dir")
@@ -80,12 +100,10 @@ def register_reference(
     if years and years[1] < years[0]:
         raise click.ClickException("--years start year must be <= end year")
 
-    new_vars = parse_variables(variable)
-
     if is_new and not root_dir:
         raise click.ClickException("--root-dir is required for new datasets.")
 
-    if not variable and not fallback and is_new:
+    if not new_vars and not fallback and is_new:
         navigation_hint()
         click.echo("\nAdd variables (empty name to finish):")
         entries = []
@@ -176,6 +194,20 @@ def register_reference(
                 click.echo("  Could not auto-detect data_type from NC file, using default: grid")
     if is_new and data_type is None:
         data_type = "grid"
+    if (
+        is_new
+        and not guided
+        and data_type == "stn"
+        and new_vars
+        and not any(v.get("prefix") or v.get("suffix") or v.get("sub_dir") for v in new_vars.values())
+    ):
+        from openbench.data.registry.scanner import inspect_nc_file
+
+        sample = inspect_nc_file(Path(root_dir))
+        if sample.get("merged_station"):
+            for entry in new_vars.values():
+                entry["prefix"] = sample["prefix"]
+
     if grid_res is not None and data_type == "stn":
         raise click.ClickException("--grid-res is not valid for station reference datasets")
 
@@ -191,6 +223,8 @@ def register_reference(
         latest_catalog = load_catalog_for_cli_fn(catalog_path)
         catalog_name, existing = _resolve_existing(latest_catalog)
         latest_is_new = not bool(existing)
+        if guided and not latest_is_new:
+            raise click.ClickException(f"Reference {name!r} already exists. Registration cancelled.")
         registration_race = latest_is_new != is_new
         latest_effective_data_type = data_type_override or existing.get("data_type") or data_type
         if grid_res is not None and latest_effective_data_type == "stn":
@@ -211,9 +245,10 @@ def register_reference(
                 descriptor.setdefault("category", category)
                 descriptor.setdefault("data_type", data_type)
                 descriptor.setdefault("tim_res", tim_res or "Month")
-                descriptor.setdefault("data_groupby", "Year")
+                descriptor.setdefault("data_groupby", groupby)
                 descriptor.setdefault("timezone", 0)
-                descriptor.setdefault("years", list(years) if years else [2000, 2020])
+                if years or not guided:
+                    descriptor.setdefault("years", list(years) if years else [2000, 2020])
             else:
                 if category != "Other":
                     descriptor["category"] = category
@@ -244,6 +279,17 @@ def register_reference(
                     updated.append(target_key)
                 merged_vars[target_key] = var_descriptor
             descriptor["variables"] = merged_vars
+            if (
+                descriptor.get("data_type") == "stn"
+                and merged_vars
+                and all(is_station_product(catalog_name, m.get("prefix")) for m in merged_vars.values())
+            ):
+                descriptor["data_groupby"] = "Single"
+
+            try:
+                validate_station_products(descriptor)
+            except ValueError as exc:
+                raise click.ClickException(str(exc)) from exc
 
             bundled = _bundled_reference_descriptor(catalog_name)
             stored_descriptor = descriptor
@@ -308,6 +354,26 @@ def register_reference_profile(
         _invalidate_registry_caches,
     )
 
+    guided = name is None
+    if guided:
+        from openbench.cli._reference_wizard import new_reference
+        from openbench.cli._wizard import require_bare
+        from openbench.data.registry.scanner import get_reference_profile, validate_station_products
+
+        require_bare("NAME")
+        details = new_reference(get_reference_profile, profile=True)
+        if not details:
+            click.echo("Registration cancelled.")
+            return
+        try:
+            validate_station_products(details)
+        except ValueError as exc:
+            raise click.ClickException(str(exc)) from exc
+        name, new_vars = details["name"], details["variables"]
+        tim_res, data_groupby = details["tim_res"], details["groupby"]
+        category, fulllist = details["category"], details.get("fulllist")
+    else:
+        new_vars = parse_variables(variable)
     profile_path = get_writable_reference_profiles_path()
     profile_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -317,9 +383,7 @@ def register_reference_profile(
     existing = profiles.get(profile_key, {}) if profile_key is not None else {}
     is_new = not bool(existing)
 
-    new_vars = parse_variables(variable)
-
-    if not variable and not fallback and not existing:
+    if not new_vars and not fallback and not existing:
         raise click.ClickException(
             'No variables specified. Use -v "Runoff:ro:mm day-1" or -v "Runoff name=ro unit=mm day-1".'
         )
@@ -331,6 +395,8 @@ def register_reference_profile(
     with _catalog_write_lock(profile_path):
         latest_profiles = load_catalog_for_cli_fn(profile_path)
         profile_key = get_mapping_key_case_insensitive(latest_profiles, name)
+        if guided and profile_key is not None:
+            raise click.ClickException(f"Profile {name!r} already exists. Registration cancelled.")
         profile_name = profile_key or name
         existing = latest_profiles.get(profile_key, {}) if profile_key is not None else {}
         latest_is_new = not bool(existing)

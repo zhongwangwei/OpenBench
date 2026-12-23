@@ -3,15 +3,20 @@
 from __future__ import annotations
 
 import json
+import logging
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 from openbench.data.registry.manager import (
     _auto_resolve_variant,
     _build_model,
     _build_reference,
+    canonical_model_key,
     model_snapshot_overlay,
 )
 from openbench.data.registry.schema import ModelProfile, ReferenceDataset
+from openbench.data.registry.station_names import canonical_station_name, canonical_station_overlays, station_products
 from openbench.util.names import canonical_variable_name, normalize_name
 
 _REMOTE_CACHE: dict[tuple, "RemoteRegistrySnapshot"] = {}
@@ -147,13 +152,7 @@ def _load_remote_snapshot(controller, cache_key: tuple) -> "RemoteRegistrySnapsh
 
 def _build_remote_reference(data: dict) -> ReferenceDataset:
     """Rehydrate remote data without resolving its paths against local settings."""
-    payload = dict(data)
-    root_dir = payload.pop("root_dir", None)
-    fulllist = payload.pop("fulllist", None)
-    reference = _build_reference(payload)
-    reference.root_dir = root_dir
-    reference.fulllist = fulllist
-    return reference
+    return _build_reference(data, expand_paths=False)
 
 
 class RemoteRegistrySnapshot:
@@ -182,14 +181,30 @@ class RemoteRegistrySnapshot:
     def _replace(self, payload: dict[str, Any]) -> None:
         self._references.clear()
         self._models.clear()
-        for item in payload.get("references", []) if isinstance(payload, dict) else []:
+        items = payload.get("references", []) if isinstance(payload, dict) else []
+        raw_refs = {item["name"]: item for item in items if isinstance(item, dict) and "name" in item}
+        try:
+            canonical_refs = canonical_station_overlays(raw_refs, rename_lists=False)
+        except ValueError as exc:
+            logger.warning("Remote registry station alias migration skipped due to conflict: %s", exc)
+            canonical_refs = {}
+            for name, item in raw_refs.items():
+                try:
+                    canonical_refs.update(canonical_station_overlays({name: item}, rename_lists=False))
+                except ValueError as item_exc:
+                    logger.warning("Skipping conflicting remote reference '%s': %s", name, item_exc)
+        for item in canonical_refs.values():
             ref = _build_remote_reference(item)
             self._references[normalize_name(ref.name)] = ref
         for item in payload.get("models", []) if isinstance(payload, dict) else []:
             model = _build_model(item)
-            self._models[normalize_name(model.name)] = model
+            # Older servers expose both CoLM and its versioned copy.
+            key = canonical_model_key(model.name)
+            if key == "colm":
+                model.name = "CoLM"
+            self._models[key] = model
         self._model_aliases = {
-            normalize_name(alias): normalize_name(target)
+            normalize_name(alias): canonical_model_key(target)
             for alias, target in (payload.get("model_aliases", {}) if isinstance(payload, dict) else {}).items()
         }
         hints = payload.get("overlay_hints") if isinstance(payload, dict) else None
@@ -233,7 +248,7 @@ class RemoteRegistrySnapshot:
         var_name: str | None = None,
     ) -> ReferenceDataset | None:
         self._ensure_current_target()
-        key = normalize_name(name)
+        key = normalize_name(canonical_station_name(name, var_name))
         key = self.REFERENCE_ALIASES.get(key, key)
         if key in self._references:
             self.last_resolve_reason = ""
@@ -255,7 +270,7 @@ class RemoteRegistrySnapshot:
     def get_resolution_variants(self, base_name: str) -> dict[str, ReferenceDataset]:
         self._ensure_current_target()
         variants = {}
-        base_key = normalize_name(base_name)
+        base_key = normalize_name(canonical_station_name(base_name))
         base_key = self.REFERENCE_ALIASES.get(base_key, base_key)
         for suffix in self.RESOLUTION_SUFFIXES:
             full_key = f"{base_key}{normalize_name(suffix)}"
@@ -300,7 +315,12 @@ else:
 """
         result = _remote_json(self._controller, script)
         self._ensure_current_target()
-        return result
+        if result is None:
+            return None
+        return {
+            variable: {canonical_station_name(name, variable): status for name, status in statuses.items()}
+            for variable, statuses in result.items()
+        }
 
     def list_models(self) -> list[ModelProfile]:
         self._ensure_current_target()
@@ -308,7 +328,7 @@ else:
 
     def get_model(self, name: str) -> ModelProfile | None:
         self._ensure_current_target()
-        key = normalize_name(name)
+        key = canonical_model_key(name)
         result = self._models.get(key)
         if result is not None:
             return result
@@ -317,11 +337,17 @@ else:
 
     def save_reference(self, name: str, dataset: ReferenceDataset) -> None:
         self._ensure_current_target()
-        _remote_json(self._controller, _remote_crud_script("save_reference", name, dataset.to_dict()))
+        name = canonical_station_name(name)
+        if station_products(name):
+            raise ValueError("Select an individual station product before saving.")
+        _remote_json(self._controller, _remote_crud_script("save_reference", name, {**dataset.to_dict(), "name": name}))
         self.refresh()
 
     def delete_reference(self, name: str) -> None:
         self._ensure_current_target()
+        name = canonical_station_name(name)
+        if station_products(name):
+            raise ValueError("Select an individual station product before deleting.")
         _remote_json(self._controller, _remote_crud_script("delete_reference", name))
         self.refresh()
 

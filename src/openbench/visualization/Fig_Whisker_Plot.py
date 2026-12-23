@@ -138,13 +138,19 @@ def make_scenarios_comparison_Whisker_Plot(
             "ssq",
             "ve",
             "absolute_percent_bias",
+            "FBI",
+            "CRPS",
+            "Spread_Skill_Ratio",
         ]:
             min_value = 0
-        elif varname in ["NSE", "LNSE", "ubNSE", "rNSE", "wNSE", "wsNSE"]:
+        elif varname in ["NSE", "LNSE", "ubNSE", "rNSE", "wNSE", "wsNSE", "ETS", "HSS", "Persistence_SS", "BSS"]:
             max_value = 1
-        elif "Score" in varname:
+        elif varname in ["POD", "FAR", "CSI", "FSS", "Brier_Score"] or "Score" in varname:
             max_value = 1
             min_value = 0
+        elif varname == "ACC":
+            max_value = 1
+            min_value = -1
     except Exception:
         min_value, max_value = None, None
         logging.warning(

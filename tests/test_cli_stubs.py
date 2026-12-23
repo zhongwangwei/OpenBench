@@ -2746,12 +2746,12 @@ def test_model_register_preserves_canonical_profile_name_when_input_case_differs
 
     assert result.exit_code == 0, result.output
     descriptor = yaml.safe_load((home / ".openbench" / "models" / "model_catalog.yaml").read_text(encoding="utf-8"))[
-        "CoLM2024"
+        "CoLM"
     ]
     # The overlay of a bundled profile keeps only changed fields; its name is the catalog key.
-    assert descriptor.get("name", "CoLM2024") == "CoLM2024"
+    assert descriptor.get("name", "CoLM") == "CoLM"
     assert descriptor["variables"]["Snow_Depth"]["varname"] == "sd"
-    assert RegistryManager(user_dir=home / ".openbench").get_model("colm2024").name == "CoLM2024"
+    assert RegistryManager(user_dir=home / ".openbench").get_model("colm2024").name == "CoLM"
 
 
 def test_model_register_handles_null_variables_in_catalog(tmp_path, monkeypatch):
@@ -3116,7 +3116,6 @@ def test_init_no_interactive_is_explicitly_rejected():
 
 
 def test_init_registry_overlays_creates_empty_catalog_overlays(tmp_path):
-    import openbench.data.custom as custom_package
     from openbench.cli.init_cmd import ensure_user_registry_overlays
 
     ensure_user_registry_overlays(tmp_path)
@@ -3130,34 +3129,32 @@ def test_init_registry_overlays_creates_empty_catalog_overlays(tmp_path):
         assert target.exists()
         assert yaml.safe_load(target.read_text(encoding="utf-8")) == {}
 
-    custom_sources = sorted(Path(custom_package.__file__).parent.glob("*_filter.py"))
-    assert custom_sources
-    for source in custom_sources:
-        target = tmp_path / "custom" / source.name
-        assert target.exists()
-        assert target.read_text(encoding="utf-8") == source.read_text(encoding="utf-8")
-
     assert (tmp_path / "custom").is_dir()
+    assert not list((tmp_path / "custom").glob("*_filter.py"))
 
 
-def test_copy_default_file_if_missing_preserves_seeded_target_when_source_is_removed(tmp_path):
-    import openbench.cli.init_cmd as init_module
+def test_seeded_filter_cannot_shadow_repairs_but_user_edits_still_win(tmp_path, monkeypatch):
+    from openbench.cli.init_cmd import _file_sha256, ensure_user_registry_overlays
+    from openbench.data.custom import load_filter
 
-    base_dir = tmp_path / "user"
-    target = base_dir / "custom" / "Old_filter.py"
-    source = tmp_path / "package" / "Old_filter.py"
+    monkeypatch.setenv("OPENBENCH_HOME", str(tmp_path))
+    monkeypatch.delenv("OPENBENCH_CUSTOM_DIR", raising=False)
+    base = tmp_path / ".openbench"
+    target = base / "custom" / "ResOpsUS_filter.py"
     target.parent.mkdir(parents=True)
-    target.write_text("VALUE = 1\n")
-    manifest = {
-        "custom/Old_filter.py": {
-            "sha256": init_module._file_sha256(target),
-        }
-    }
-
-    init_module._copy_default_file_if_missing(source, target, base_dir, manifest)
-
-    assert target.read_text(encoding="utf-8") == "VALUE = 1\n"
-    assert "custom/Old_filter.py" not in manifest
+    old = "raise AssertionError('stale seeded copy executed')"
+    target.write_text(old)
+    manifest = {"custom/ResOpsUS_filter.py": {"sha256": _file_sha256(target)}}
+    (base / ".seeded_defaults.yaml").write_text(yaml.safe_dump(manifest))
+    # run can be invoked before the next init, including with a versioned alias.
+    for name in ("ResOpsUS", "ResOpsUS2"):
+        assert load_filter(name) is None
+    ensure_user_registry_overlays(base)
+    assert target.read_text() == old
+    target.write_text("VALUE = 'my customization'")
+    ensure_user_registry_overlays(base)
+    assert load_filter("ResOpsUS").VALUE == "my customization"
+    assert load_filter("ResOpsUS2").VALUE == "my customization"
 
 
 def test_init_registry_overlays_do_not_shadow_builtin_catalog_updates(tmp_path, monkeypatch):
@@ -4109,8 +4106,8 @@ def test_init_min_year_threshold_defaults_to_one(tmp_path, monkeypatch):
 
     assert result.exit_code == 0, result.output
     project = yaml.safe_load(output.read_text(encoding="utf-8"))["project"]
-    # Default is now 1 for every project span (min(1, span) == 1).
-    assert project["min_year_threshold"] == 1
+    # Default is 0 (disabled) so short/forecast runs are not dropped; omitted from YAML.
+    assert "min_year_threshold" not in project
 
 
 def test_init_sets_project_resolution_from_selected_reference_when_sim_scan_is_mixed(
@@ -7418,6 +7415,7 @@ def test_cache_clear_regrid_uses_explicit_directory(tmp_path):
     result = CliRunner().invoke(cli, ["cache", "clear", "--regrid", "--dir", str(cache_dir), "--yes"])
 
     assert result.exit_code == 0, result.output
+    assert result.output.strip() == "Regrid weight cache cleared"
     assert not (cache_dir / "weights-demo.npz").exists()
     assert (cache_dir / "notes.txt").exists()
 

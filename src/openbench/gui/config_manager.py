@@ -18,6 +18,7 @@ from openbench.core.evaluation_items import (
     corrected_wse_source_name,
     selection_variable_name,
 )
+from openbench.data.routing import simulation_model_name
 from openbench.gui.path_utils import (
     convert_paths_in_dict,
     get_openbench_root,
@@ -441,7 +442,7 @@ def registry_model_profile(model_name: str, registry=None):
     """Return the registry ModelProfile for a bare model name, else None.
 
     The scan-based Simulation Data page stores registry model names (e.g.
-    ``CoLM2024``) in ``model_namelist``, not file paths. Anything that looks
+    ``CoLM``) in ``model_namelist``, not file paths. Anything that looks
     like a path or a definition file is not resolved here.
     """
     name = str(model_name or "")
@@ -471,7 +472,7 @@ def model_definition_from_registry(
     profile = registry_model_profile(model_name, registry)
     if profile is None:
         return None
-    content: Dict[str, Any] = {"general": {"model": getattr(profile, "name", model_name)}}
+    content: Dict[str, Any] = {"general": {"model": simulation_model_name(getattr(profile, "name", model_name))}}
     variables = getattr(profile, "variables", {}) or {}
     for item in selected_items or sorted(variables):
         mapping = variables.get(item)
@@ -504,11 +505,11 @@ def is_builtin_model(model_name: str) -> bool:
                         names.add(normalize_name(entry.name[: -len(".yaml")]))
         except Exception:
             return False
-        _BUILTIN_MODEL_KEYS = names
+        _BUILTIN_MODEL_KEYS = names | {simulation_model_name(name).casefold() for name in names}
     try:
         from openbench.util.names import normalize_name
 
-        return normalize_name(str(model_name or "")) in _BUILTIN_MODEL_KEYS
+        return normalize_name(simulation_model_name(str(model_name or ""))) in _BUILTIN_MODEL_KEYS
     except Exception:
         return False
 
@@ -592,10 +593,17 @@ class ConfigManager:
             "basedir": project.get("output_dir", "./output"),
             "compare_tim_res": project.get("tim_res", "month"),
             "compare_tzone": project.get("timezone", 0.0),
-            "compare_grid_res": project.get("grid_res", 2.0),
+            "compare_grid_res": project.get("grid_res") or 0.0,
             "syear": years[0] if len(years) > 0 else 2000,
             "eyear": years[1] if len(years) > 1 else 2020,
-            "min_year": project.get("min_year_threshold", 1.0),
+            **({"date_range": list(project["date_range"])} if project.get("date_range") is not None else {}),
+            **(
+                {"forecast_threshold": project["forecast_threshold"]}
+                if project.get("forecast_threshold") is not None
+                else {}
+            ),
+            **({"fss_window": project["fss_window"]} if project.get("fss_window") is not None else {}),
+            "min_year": project.get("min_year_threshold", 0.0),
             "streamflow_max_hii": project.get("streamflow_max_hii"),
             "min_lat": lat_range[0] if len(lat_range) > 0 else -90.0,
             "max_lat": lat_range[1] if len(lat_range) > 1 else 90.0,
@@ -654,7 +662,16 @@ class ConfigManager:
                 if not isinstance(override, dict):
                     continue
                 general_override: Dict[str, Any] = {}
-                for key in ("root_dir", "data_type", "tim_res", "data_groupby", "timezone", "grid_res", "fulllist"):
+                for key in (
+                    "root_dir",
+                    "data_type",
+                    "tim_res",
+                    "time_position",
+                    "data_groupby",
+                    "timezone",
+                    "grid_res",
+                    "fulllist",
+                ):
                     if override.get(key) is not None:
                         general_override[key] = override[key]
                 years_override = override.get("years")
@@ -671,6 +688,8 @@ class ConfigManager:
                     "_explicit_override": True,
                 }
 
+        from openbench.config.loader import _merge_variable_defaults
+
         sim_defaults = simulation.get("_defaults", {}) if isinstance(simulation, dict) else {}
         sim_entries = {k: v for k, v in simulation.items() if k != "_defaults"} if isinstance(simulation, dict) else {}
         sim_general = {f"{var}_sim_source": list(sim_entries.keys()) for var in variables}
@@ -679,26 +698,35 @@ class ConfigManager:
             if not isinstance(raw_entry, dict):
                 continue
             entry = {**sim_defaults, **raw_entry}
-            variables_override = {}
             default_vars = sim_defaults.get("variables") if isinstance(sim_defaults.get("variables"), dict) else {}
             entry_vars = raw_entry.get("variables") if isinstance(raw_entry.get("variables"), dict) else {}
-            for var_name in set(default_vars) | set(entry_vars):
-                base = default_vars.get(var_name) if isinstance(default_vars.get(var_name), dict) else {}
-                override = entry_vars.get(var_name) if isinstance(entry_vars.get(var_name), dict) else {}
-                merged = {**base, **override}
-                if merged:
-                    variables_override[var_name] = merged
+            variables_override = _merge_variable_defaults(default_vars, entry_vars)
+            if "streams" in raw_entry and (raw_entry["streams"] is None or raw_entry["streams"] == {}):
+                entry["streams"] = {}
+            elif "streams" in entry:
+                entry["streams"] = _merge_variable_defaults(sim_defaults.get("streams"), raw_entry.get("streams"))
+            model_name = simulation_model_name(entry.get("model") or "")
             source_general: Dict[str, Any] = {
-                "model": entry.get("model", ""),
-                "model_namelist": entry.get("model", ""),
+                "model": model_name,
+                "model_namelist": model_name,
                 "root_dir": entry.get("root_dir", ""),
             }
-            for key in ("data_type", "grid_res", "tim_res", "data_groupby", "prefix", "suffix", "fulllist"):
+            for key in (
+                "data_type",
+                "grid_res",
+                "tim_res",
+                "time_position",
+                "data_groupby",
+                "prefix",
+                "suffix",
+                "fulllist",
+            ):
                 if entry.get(key) is not None:
                     source_general[key] = entry[key]
             sim_source_configs[label] = {
                 "general": source_general,
                 "variables": variables_override,
+                **{key: entry[key] for key in ("mpas", "forecast", "streams", "mesh_file") if key in entry},
             }
 
         # CLI configs have no scan-root concept (only per-case root_dir), but
@@ -820,15 +848,22 @@ class ConfigManager:
         else:
             parent_dir = os.path.dirname(output_dir.rstrip(os.sep))
 
+        legacy_grid_res = general.get("compare_grid_res")
         main_config["general"] = {
             "basename": basename,
             "basedir": parent_dir,
             "compare_tim_res": general.get("compare_tim_res", "month"),
             "compare_tzone": general.get("compare_tzone", 0.0),
-            "compare_grid_res": general.get("compare_grid_res", 2.0),
+            **(
+                {"compare_grid_res": legacy_grid_res}
+                if isinstance(legacy_grid_res, (int, float))
+                and not isinstance(legacy_grid_res, bool)
+                and legacy_grid_res > 0
+                else {}
+            ),
             "syear": general.get("syear", 2000),
             "eyear": general.get("eyear", 2020),
-            "min_year": general.get("min_year", 1.0),
+            "min_year": general.get("min_year", 0.0),
             "streamflow_max_hii": general.get("streamflow_max_hii"),
             "max_lat": general.get("max_lat", 90.0),
             "min_lat": general.get("min_lat", -90.0),
@@ -1181,6 +1216,14 @@ class ConfigManager:
             project["only_drawing"] = True
         if general.get("strict_reference"):
             project["strict_reference"] = True
+        if general.get("date_range") is not None:
+            project["date_range"] = list(general["date_range"])
+        if general.get("forecast_threshold") is not None:
+            raw_thr = general["forecast_threshold"]
+            project["forecast_threshold"] = list(raw_thr) if isinstance(raw_thr, list) else raw_thr
+        if general.get("fss_window") is not None:
+            raw_win = general["fss_window"]
+            project["fss_window"] = [int(v) for v in raw_win] if isinstance(raw_win, list) else int(raw_win)
         dask_config = general.get("dask")
         if isinstance(dask_config, dict) and dask_config.get("enabled"):
             project["dask"] = {k: v for k, v in dask_config.items() if v is not None}
@@ -1189,8 +1232,8 @@ class ConfigManager:
             project["io"] = {k: v for k, v in io_config.items() if v is not None}
 
         # Spatial-temporal bounds
-        min_year = general.get("min_year", 1.0)
-        if min_year and float(min_year) != 3.0:
+        min_year = general.get("min_year", 0.0)
+        if min_year is not None and float(min_year) > 0:
             project["min_year_threshold"] = float(min_year)
         if general.get("streamflow_max_hii") is not None:
             project["streamflow_max_hii"] = general["streamflow_max_hii"]
@@ -1254,6 +1297,8 @@ class ConfigManager:
                 entry["grid_res"] = src_general["grid_res"]
             if src_general.get("tim_res"):
                 entry["tim_res"] = src_general["tim_res"]
+            if src_general.get("time_position"):
+                entry["time_position"] = src_general["time_position"]
             if src_general.get("data_groupby"):
                 entry["data_groupby"] = src_general["data_groupby"]
             if src_general.get("prefix"):
@@ -1262,6 +1307,23 @@ class ConfigManager:
                 entry["suffix"] = src_general["suffix"]
             if src_general.get("fulllist"):
                 entry["fulllist"] = _maybe_transform_path(src_general["fulllist"])
+            if "mpas" in src_cfg:
+                mpas_cfg = dict(src_cfg["mpas"]) if isinstance(src_cfg["mpas"], dict) else src_cfg["mpas"]
+                if isinstance(mpas_cfg, dict) and (mpas_mesh := mpas_cfg.get("mesh_file")):
+                    absolute = os.path.isabs(mpas_mesh) or is_windows_absolute_path(mpas_mesh)
+                    if absolute:
+                        mpas_cfg["mesh_file"] = _maybe_transform_path(mpas_mesh)
+                entry["mpas"] = mpas_cfg
+            if "forecast" in src_cfg and src_cfg["forecast"] is not None:
+                entry["forecast"] = (
+                    dict(src_cfg["forecast"]) if isinstance(src_cfg["forecast"], dict) else src_cfg["forecast"]
+                )
+            if "streams" in src_cfg:
+                entry["streams"] = src_cfg["streams"]
+            if mesh := src_cfg.get("mesh_file"):
+                # Relative mesh paths follow the case root, which is already mapped.
+                absolute = os.path.isabs(mesh) or is_windows_absolute_path(mesh)
+                entry["mesh_file"] = _maybe_transform_path(mesh) if absolute else mesh
             if isinstance(src_cfg.get("variables"), dict) and src_cfg["variables"]:
                 entry["variables"] = {
                     name: {
@@ -1274,6 +1336,12 @@ class ConfigManager:
                     }
                     for name, mapping in src_cfg["variables"].items()
                 }
+
+                for fields in entry["variables"].values():
+                    spec = fields.get("station_mapping")
+                    if isinstance(spec, dict) and (path := spec.get("file")):
+                        if os.path.isabs(path) or is_windows_absolute_path(path):
+                            fields["station_mapping"] = {**spec, "file": _maybe_transform_path(path)}
 
             # Preserve explicit GUI source labels; deriving from paths can collapse
             # distinct cases (Case01/foo and Case01/bar) into one YAML entry.
@@ -1381,6 +1449,7 @@ class ConfigManager:
                         "dir",
                         "data_type",
                         "tim_res",
+                        "time_position",
                         "data_groupby",
                         "timezone",
                         "grid_res",
@@ -1446,7 +1515,7 @@ class ConfigManager:
         """Detect model name from model_namelist path.
 
         Accepts both legacy paths (e.g. './nml/Mod_variables_definition/
-        CoLM.nml') and bare canonical model names (e.g. 'CoLM2024')
+        CoLM.nml') and bare canonical model names (e.g. 'CoLM')
         produced by the new scan-based PageSimData. The previous code
         always lowercased the stem and looked up an aliasing map; bare
         names not in the map were returned in lowercase form, which then
@@ -1455,21 +1524,16 @@ class ConfigManager:
         """
         if not model_nml_path:
             return "unknown"
-        stem = Path(model_nml_path).stem
+        stem = simulation_model_name(Path(model_nml_path).stem)
         model_map = {
-            "colm": "CoLM2024",
             "clm": "CLM5",
             "clm5": "CLM5",
             "noah": "NOAH",
             "noahmp5": "NoahMP5",
-            "cama": "CaMa",
-            "camaflood": "CaMa",
-            "cama-flood": "CaMa",
             "gldas": "GLDAS",
             "gldas2": "GLDAS",
             "era5land": "ERA5-Land",
             "era5-land": "ERA5-Land",
-            "te": "TE",
             "jules7": "JULES7",
             "vic5": "VIC5",
         }

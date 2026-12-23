@@ -246,7 +246,7 @@ def test_remote_sim_scan_rehydrates_scanner_metadata_and_fulllist(monkeypatch):
     )
 
     assert discovered == [("StationCase", "/remote/sim/StationCase", "")]
-    assert metadata["StationCase"]["model"] == "CoLM2024"
+    assert metadata["StationCase"]["model"] == "CoLM"
     assert metadata["StationCase"]["data_type"] == "stn"
     assert metadata["StationCase"]["tim_res"] == "Day"
     assert metadata["StationCase"]["data_groupby"] == "Single"
@@ -1193,7 +1193,7 @@ def test_simulation_case_model_picker_updates_hidden_state(qapp, monkeypatch):
     from openbench.gui.pages.page_sim_data import PageSimData
 
     page = PageSimData(WizardController())
-    page._model_names = ["CLM5", "CoLM2024"]
+    page._model_names = ["CLM5", "CoLM"]
     page._add_case_row(
         "CaseA",
         "/sim/CaseA",
@@ -1206,14 +1206,14 @@ def test_simulation_case_model_picker_updates_hidden_state(qapp, monkeypatch):
     monkeypatch.setattr(
         page_sim_data.QInputDialog,
         "getItem",
-        lambda *args: ("CoLM2024", True),
+        lambda *args: ("CoLM", True),
     )
 
     page._choose_case_model(case)
 
-    assert case["model_combo"].currentData() == "CoLM2024"
-    assert case["status_label"].text() == "Model: CoLM2024"
-    assert page.get_selected_cases()[0]["model"] == "CoLM2024"
+    assert case["model_combo"].currentData() == "CoLM"
+    assert case["status_label"].text() == "Model: CoLM"
+    assert page.get_selected_cases()[0]["model"] == "CoLM"
 
 
 def test_remote_saved_model_survives_registry_disconnect(qapp):

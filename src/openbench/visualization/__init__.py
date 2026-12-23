@@ -51,6 +51,7 @@ _RENDERERS = {
     "make_scenarios_comparison_Relative_Score": "Fig_Relative_Score",
     "make_scenarios_comparison_Ridgeline_Plot": "Fig_Ridgeline_Plot",
     "make_scenarios_comparison_Diff_Plot": "Fig_Diff_Plot",
+    "make_scenarios_comparison_Lead_Time_Skill": "Fig_Lead_Time_Skill",
     "make_scenarios_comparison_radar_map": "Fig_radarmap",
     "make_Mann_Kendall_Trend_Test": "Fig_Mann_Kendall_Trend_Test",
     "make_Correlation": "Fig_Correlation",

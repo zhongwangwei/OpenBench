@@ -4,15 +4,35 @@ import click
 
 
 @click.command()
-@click.argument("old_config", type=click.Path(exists=True, file_okay=True, dir_okay=False))
+@click.argument("old_config", required=False, type=click.Path(exists=True, file_okay=True, dir_okay=False))
 @click.option("-o", "--output", default="openbench.yaml", help="Output file path.")
 @click.option("--force", "-f", is_flag=True, help="Overwrite output file without prompting.")
 def migrate(old_config, output, force):
-    """Convert old JSON/NML config to unified YAML."""
+    """Convert old JSON/NML config to unified YAML. Omit OLD_CONFIG for a guided migration."""
     from pathlib import Path
 
     from openbench.config.migration import migrate_config
 
+    if old_config is None:
+        from openbench.cli._transfer_wizard import output_path as choose_output
+        from openbench.cli._transfer_wizard import source_path
+        from openbench.cli._wizard import BackRequested, navigation_hint, require_bare
+
+        require_bare("OLD_CONFIG")
+        navigation_hint()
+        while True:
+            try:
+                old_config = source_path("Legacy config file (JSON, YAML or NML)")
+            except BackRequested:
+                return
+            try:
+                output = choose_output(output, f"Migrate {old_config}", source=old_config)
+            except BackRequested:
+                continue
+            if output is None:
+                return
+            force = True
+            break
     output_path = Path(output)
     # Prevent silent destruction of an existing config. The default
     # output path is `openbench.yaml` in CWD, which is exactly the file

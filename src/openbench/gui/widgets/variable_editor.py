@@ -115,6 +115,7 @@ class VariableEditorDialog(QDialog):
         fallbacks: Optional[list[dict]] = None,
         known_variables: Optional[list[str]] = None,
         parent=None,
+        station_mapping: Optional[dict] = None,
     ):
         super().__init__(parent)
         self._mode = mode
@@ -131,7 +132,7 @@ class VariableEditorDialog(QDialog):
             known_variables = KNOWN_VARIABLES
         self._known_variables = list(known_variables)
 
-        self._setup_ui(variable_name, varname, varunit, sub_dir, prefix, suffix, compute)
+        self._setup_ui(variable_name, varname, varunit, sub_dir, prefix, suffix, compute, station_mapping or {})
 
     # UI construction
 
@@ -144,6 +145,7 @@ class VariableEditorDialog(QDialog):
         prefix: str,
         suffix: str,
         compute: str,
+        station_mapping: dict,
     ):
         layout = QVBoxLayout(self)
 
@@ -221,6 +223,43 @@ class VariableEditorDialog(QDialog):
             layout.addWidget(fb_group)
 
         button_box = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        if self._mode == "simulation":
+            self.mapping_mode = QComboBox()
+            self.mapping_mode.addItem("No explicit mapping", "")
+            self.mapping_mode.addItem("Station CSV or RouteLink.nc", "file")
+            self.mapping_mode.addItem("Verified shared IDs", "reference_id_var")
+            if station_mapping:
+                source = "reference_id_var" if "reference_id_var" in station_mapping else "file"
+                self.mapping_mode.setCurrentIndex(self.mapping_mode.findData(source))
+            self.native_id = QLineEdit(station_mapping.get("id_var", ""))
+            self.mapping_file = QLineEdit(station_mapping.get("file", ""))
+            self.mapping_file.setPlaceholderText("Absolute path or relative to simulation root")
+            self.reference_id = QLineEdit(station_mapping.get("reference_id_var", ""))
+            form.addRow("Station mapping:", self.mapping_mode)
+            form.addRow("Simulation ID field:", self.native_id)
+            form.addRow("Mapping file:", self.mapping_file)
+            form.addRow("Reference ID field:", self.reference_id)
+
+            def validate_mapping():
+                mode = self.mapping_mode.currentData()
+                link = mode == "file" and self.mapping_file.text().strip().lower().endswith(".nc")
+                self.native_id.setEnabled(bool(mode) and not link)
+                self.native_id.setPlaceholderText(
+                    "feature_id" if link else "Leave blank for outlet coordinates in CSV" if mode == "file" else ""
+                )
+                self.mapping_file.setEnabled(mode == "file")
+                self.reference_id.setEnabled(mode == "reference_id_var")
+                valid = not mode or (
+                    self.mapping_file.text().strip()
+                    if mode == "file"
+                    else self.native_id.text().strip() and self.reference_id.text().strip()
+                )
+                button_box.button(QDialogButtonBox.Ok).setEnabled(bool(valid))
+
+            self.mapping_mode.currentIndexChanged.connect(validate_mapping)
+            for field in (self.native_id, self.mapping_file, self.reference_id):
+                field.textChanged.connect(validate_mapping)
+            validate_mapping()
         button_box.accepted.connect(self.accept)
         button_box.rejected.connect(self.reject)
         layout.addWidget(button_box)
@@ -279,6 +318,16 @@ class VariableEditorDialog(QDialog):
             data["prefix"] = self.edit_prefix.text().strip()
         if self.edit_suffix is not None:
             data["suffix"] = self.edit_suffix.text().strip()
+        if self._mode == "simulation":
+            mode = self.mapping_mode.currentData()
+            mapping = {}
+            if mode:
+                mapping[mode] = (self.mapping_file if mode == "file" else self.reference_id).text().strip()
+                if mode == "file" and mapping[mode].lower().endswith(".nc"):
+                    mapping["id_var"] = "feature_id"
+                elif native := self.native_id.text().strip():
+                    mapping["id_var"] = native
+            data["station_mapping"] = mapping or None
         if self._fallbacks_data:
             data["fallbacks"] = list(self._fallbacks_data)
         return data

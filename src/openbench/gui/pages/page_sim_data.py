@@ -14,7 +14,6 @@ variables are available for evaluation downstream.
 import logging
 import os
 import threading
-from fnmatch import fnmatch
 from pathlib import Path, PurePosixPath
 from typing import Any, Dict, List, Set
 
@@ -22,6 +21,8 @@ from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
     QComboBox,
+    QDialog,
+    QDialogButtonBox,
     QFrame,
     QFormLayout,
     QGroupBox,
@@ -39,10 +40,14 @@ from PySide6.QtWidgets import (
 )
 from PySide6.QtCore import Qt, Signal
 
+from openbench.util.names import model_display_name
+from openbench.data.coordinates import is_nc_name, is_metadata_path
+from openbench.data.routing import CAMA_MODELS, colm_routing_preview, routing_label, simulation_model_name
 from openbench.gui.config_manager import migrate_gui_variable_config
-from openbench.util.names import canonical_variable_name
+from openbench.util.names import canonical_variable_name, get_mapping_key_case_insensitive
 from openbench.gui.localization import get_language_manager, translate_text
 from openbench.gui.remote_python import quote_remote_path
+from openbench.gui.widgets.time_position import TimePositionCombo
 from openbench.gui.widgets._ssh_worker import call_responsive, execute_responsive
 from openbench.gui.pages.base_page import BasePage
 
@@ -194,13 +199,16 @@ def _remote_list_nc_files(ssh_manager, directory: str) -> list[str]:
     quoted = quote_remote_path(directory)
     cmd = (
         f"find {quoted} -maxdepth 1 -type f "
-        r"\( -name '*.nc' -o -name '*.nc4' -o -name '*.NC' -o -name '*.NC4' \) | sort"
+        r"\( -name '*.nc' -o -name '*.nc4' -o -name '*.NC' -o -name '*.NC4' "
+        r"-o -name 'wrfout_*' -o -name '*.CHRTOUT_DOMAIN*' \)"
     )
     stdout, stderr, exit_code = execute_responsive(ssh_manager, cmd, timeout=30)
     if exit_code != 0:
         detail = (stderr or stdout or f"exit {exit_code}").strip()
         raise RuntimeError(f"Remote NetCDF scan failed for {directory}: {detail}")
-    return [line.strip() for line in stdout.splitlines() if line.strip()]
+    return sorted(
+        path for path in stdout.splitlines() if is_nc_name(PurePosixPath(path).name) and not is_metadata_path(path)
+    )
 
 
 def _remote_first_nc_file(ssh_manager, directory: str) -> str:
@@ -415,7 +423,8 @@ def _json_default(value):
 payload = []
 for case in result.cases if result is not None else ():
     data = dataclasses.asdict(case)
-    data["files"] = [] if stations else _case_files(case)
+    native = data.get("mpas") or (data.get("provenance") or {{}}).get("cama_format")
+    data["files"] = [] if stations or native else _case_files(case)
     payload.append(data)
 module_file = getattr(openbench, "__file__", "") or ""
 print(json.dumps({{
@@ -448,7 +457,7 @@ print(json.dumps({{
 
 def _model_from_payload(item: Dict[str, Any]) -> str:
     model = "" if item.get("model") == "UNRESOLVED" else str(item.get("model") or "")
-    return model
+    return simulation_model_name(model)
 
 
 def _station_materialize_error(item: Dict[str, Any]) -> str:
@@ -459,12 +468,14 @@ def _station_materialize_error(item: Dict[str, Any]) -> str:
     unresolved = {str(name) for name in (item.get("unresolved") or [])}
     if "station_partial" not in unresolved and not dropped:
         return ""
+    damage = ", ".join((item.get("damaged_files") or [])[:3])
+    detail = f". Damaged files: {damage}" if damage else ""
     if not dropped:
-        return "station materialization was partial"
+        return "station materialization was partial" + detail
     shown = ", ".join(dropped[:5])
     if len(dropped) > 5:
         shown += f", ... (+{len(dropped) - 5} more)"
-    return f"station materialization dropped {len(dropped)} site(s): {shown}"
+    return f"station materialization dropped {len(dropped)} site(s): {shown}{detail}"
 
 
 def _station_lists(item, evaluation=None):
@@ -485,6 +496,11 @@ def _station_lists(item, evaluation=None):
     return list(dict.fromkeys(paths)), ""
 
 
+def _preview_files(paths, excluded):
+    ignored = set(excluded or ())
+    return [name for path in paths if (name := os.path.basename(str(path))) not in ignored]
+
+
 def _rehydrate_simulation_cases(payload) -> tuple[List[tuple], Dict[str, Dict[str, Any]]]:
     raw_cases = payload.get("cases", []) if isinstance(payload, dict) else payload
     discovered: List[tuple] = []
@@ -498,7 +514,7 @@ def _rehydrate_simulation_cases(payload) -> tuple[List[tuple], Dict[str, Dict[st
         nc_dir = str(item.get("root_dir") or "")
         if not label or not nc_dir:
             continue
-        files = [os.path.basename(str(path)) for path in (item.get("files") or [])]
+        files = _preview_files(item.get("files") or [], item.get("excluded_files"))
         prefix = str(item.get("prefix") or "")
         suffix = str(item.get("suffix") or "")
         overrides = item.get("variable_overrides") if isinstance(item.get("variable_overrides"), dict) else {}
@@ -546,7 +562,7 @@ def _model_from_case_label(label: str, model_names: List[str]) -> str:
     try:
         from openbench.data.registry.manager import canonical_model_key
 
-        label_key = canonical_model_key(label)
+        label_key = canonical_model_key(simulation_model_name(label))
         for name in model_names:
             if canonical_model_key(name) == label_key:
                 return name
@@ -556,17 +572,37 @@ def _model_from_case_label(label: str, model_names: List[str]) -> str:
 
 
 def _scan_coverage(data):
-    coverage = {}
+    from openbench.data.sim_availability import scan_diagnostics
+
+    coverage = {
+        key: data[key]
+        for key in ("streams", "mpas", "forecast", "mesh_file", "routing_choices", "time_position")
+        if data.get(key)
+    }
+    coverage.update(scan_diagnostics(data))
+    if data.get("time_count") is not None:
+        coverage["time_count"] = data["time_count"]
     if data.get("years"):
         coverage["years"] = data["years"]
-    if (data.get("provenance") or {}).get("variables") == "sample":
+    if data.get("prefix"):
+        coverage["prefix"] = data["prefix"]
+    provenance = data.get("provenance") or {}
+    if provenance.get("cama_format"):
+        coverage["cama_format"] = provenance["cama_format"]
+    if provenance.get("routelink"):
+        coverage["routelink"] = provenance["routelink"]
+    if provenance.get("riverlake_grid"):
+        coverage["riverlake_grid"] = provenance["riverlake_grid"]
+    if provenance.get("unresolved_detail"):
+        coverage["unresolved_detail"] = provenance["unresolved_detail"]
+    if provenance.get("variables") == "sample":
         coverage["sampled"] = True
     return coverage
 
 
 def _scan_summary(case_models, case_meta, variables, registry, language):
     """Preview field availability from the scan without reopening output files."""
-    from openbench.data.sim_availability import simulation_availability
+    from openbench.data.sim_availability import scan_details, simulation_availability
 
     profiles = {}
     lines = []
@@ -582,10 +618,28 @@ def _scan_summary(case_models, case_meta, variables, registry, language):
         lines.append(warning)
     for label, model in case_models.items():
         meta = case_meta.get(label, {})
+        if choices := meta.get("routing_choices"):
+            lines.append(f"{label} · River & Lake Routing")
+            for title, fields in choices.items():
+                stream = (fields.get("variable_overrides") or {}).get("Streamflow", {})
+                grid = stream.get("grid_res") or fields.get("grid_res") or "?"
+                time = stream.get("tim_res") or fields.get("tim_res") or "?"
+                lines.append(f"  {title} · {grid}° · {time}")
+                lines.extend(f"    {translate_text(key, language)}: {value}" for key, value in scan_details(fields))
+            continue
         years = meta.get("years")
         span = f"{years[0]}–{years[-1]}" if years else translate_text("Years unknown", language)
-        title = model or translate_text("Model unresolved", language)
+        title = model_display_name(model) if model else translate_text("Model unresolved", language)
         lines.append(f"{label} · {title} · {span}")
+        lines.extend(f"  {translate_text(key, language)}: {value}" for key, value in scan_details(meta))
+        if meta.get("cama_format"):
+            from openbench.data.sim_scanner import cama_preview
+
+            lines.append(cama_preview(meta["cama_format"], meta.get("grid_res")))
+        river_key = get_mapping_key_case_insensitive(meta.get("streams") or {}, "riverlake")
+        if meta.get("mpas") and river_key is not None:
+            lines.append(routing_label(meta.get("riverlake_grid"), meta["streams"][river_key].get("prefix", "")))
+        lines.extend(colm_routing_preview(meta, meta.get("prefix"), meta.get("variable_overrides")))
         if meta.get("sampled"):
             lines.append(translate_text("Sampled headers only. Other fields may be present.", language))
         if not variables:
@@ -619,7 +673,11 @@ def _scan_local_cases(root: str) -> tuple[List[tuple], Dict[str, Dict[str, Any]]
     case_meta: Dict[str, Dict[str, Any]] = {}
     for scanned in result.cases:
         nc_dir = str(scanned.root_dir)
-        files = [os.path.basename(str(path)) for path in _glob_nc_local(nc_dir)]
+        files = (
+            []
+            if getattr(scanned, "mpas", None) or getattr(scanned, "provenance", {}).get("cama_format")
+            else _preview_files(_glob_nc_local(nc_dir), getattr(scanned, "excluded_files", None))
+        )
         detected_prefix, detected_suffix, multi_stream = _case_file_patterns(files)
         prefix = detected_prefix if multi_stream else (scanned.prefix or detected_prefix)
         suffix = detected_suffix if multi_stream else (scanned.suffix or detected_suffix)
@@ -677,10 +735,11 @@ def _apply_variable_pattern_edit(overrides: Dict[str, Any], variable_name: str, 
     current = overrides.get(variable_name, {}) if isinstance(overrides.get(variable_name, {}), dict) else {}
     edited_name = data.get("variable_name", "") or variable_name
     updated = dict(current)
-    for key in ("varname", "varunit", "prefix", "suffix"):
-        value = data.get(key, "")
-        if value:
-            updated[key] = value
+    for key in ("varname", "varunit", "prefix", "suffix", "station_mapping"):
+        if key not in data:
+            continue
+        if data[key]:
+            updated[key] = data[key]
         else:
             updated.pop(key, None)
     result = dict(overrides)
@@ -697,7 +756,7 @@ def _get_model_names(registry=None) -> List[str]:
             from openbench.data.registry.manager import get_registry
 
             registry = get_registry()
-        return sorted([m.name for m in registry.list_models()])
+        return sorted({simulation_model_name(m.name) for m in registry.list_models()})
     except Exception:
         return []
 
@@ -766,6 +825,143 @@ def _grid_res_value(value: Any) -> Any:
 # Page
 
 
+class ForecastConfigDialog(QDialog):
+    """Modal editor for ``simulation.<label>.forecast`` rolling-forecast options."""
+
+    _LAYOUTS = ("auto", "dir_per_init", "file_per_init", "file_per_init_step", "multi_init_dataset")
+
+    def __init__(self, label: str, initial: Dict[str, Any] | None = None, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle(f"Rolling Forecast — {label}")
+        self.setMinimumWidth(420)
+        cfg = dict(initial or {})
+        layout = QVBoxLayout(self)
+
+        self.cb_enable = QCheckBox("Enable rolling forecast preprocessing")
+        self.cb_enable.setChecked(bool(cfg))
+        layout.addWidget(self.cb_enable)
+
+        form = QFormLayout()
+        self.layout_combo = QComboBox()
+        for name in self._LAYOUTS:
+            self.layout_combo.addItem(name, name)
+        cur_layout = str(cfg.get("layout", "auto") or "auto")
+        idx = self.layout_combo.findData(cur_layout)
+        if idx >= 0:
+            self.layout_combo.setCurrentIndex(idx)
+        form.addRow("Layout:", self.layout_combo)
+
+        self.lead_hours_input = QLineEdit()
+        self.lead_hours_input.setPlaceholderText("e.g. 24  or  0, 24, 48  or  {start: 0, end: 72, step: 24}")
+        if cfg.get("lead_hours") is not None:
+            self.lead_hours_input.setText(self._format_value(cfg["lead_hours"]))
+        form.addRow("lead_hours:", self.lead_hours_input)
+
+        self.lead_window_input = QLineEdit()
+        self.lead_window_input.setPlaceholderText("e.g. 0, 24  (for single window)")
+        if cfg.get("lead_window") is not None:
+            self.lead_window_input.setText(self._format_value(cfg["lead_window"]))
+        form.addRow("lead_window:", self.lead_window_input)
+
+        self.lead_windows_input = QLineEdit()
+        self.lead_windows_input.setPlaceholderText('e.g. {"edges": [0, 24, 48, 72]}')
+        if cfg.get("lead_windows") is not None:
+            self.lead_windows_input.setText(self._format_value(cfg["lead_windows"]))
+        form.addRow("lead_windows:", self.lead_windows_input)
+
+        self.member_input = QLineEdit()
+        self.member_input.setPlaceholderText("mean | median | all | integer index")
+        if cfg.get("member") is not None:
+            self.member_input.setText(str(cfg["member"]))
+        form.addRow("member:", self.member_input)
+
+        self.sub_dir_input = QLineEdit(str(cfg.get("sub_dir", "") or ""))
+        self.sub_dir_input.setPlaceholderText("Optional per-init subdir (e.g. CoLM)")
+        form.addRow("sub_dir:", self.sub_dir_input)
+
+        self.file_glob_input = QLineEdit(str(cfg.get("file_glob", "") or ""))
+        self.file_glob_input.setPlaceholderText("Optional filename glob (e.g. *hist*.nc)")
+        form.addRow("file_glob:", self.file_glob_input)
+
+        self.init_hours_input = QLineEdit()
+        self.init_hours_input.setPlaceholderText("e.g. 0, 12")
+        if cfg.get("init_hours") is not None:
+            self.init_hours_input.setText(self._format_value(cfg["init_hours"]))
+        form.addRow("init_hours:", self.init_hours_input)
+
+        self._form_widgets = (
+            self.layout_combo,
+            self.lead_hours_input,
+            self.lead_window_input,
+            self.lead_windows_input,
+            self.member_input,
+            self.sub_dir_input,
+            self.file_glob_input,
+            self.init_hours_input,
+        )
+        for widget in self._form_widgets:
+            widget.setEnabled(self.cb_enable.isChecked())
+        self.cb_enable.toggled.connect(self._set_fields_enabled)
+        layout.addLayout(form)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def _set_fields_enabled(self, enabled: bool) -> None:
+        for widget in self._form_widgets:
+            widget.setEnabled(enabled)
+
+    @staticmethod
+    def _format_value(val: Any) -> str:
+        import json
+
+        if isinstance(val, dict):
+            return json.dumps(val)
+        if isinstance(val, (list, tuple)):
+            return ", ".join(str(v) for v in val)
+        return str(val)
+
+    @staticmethod
+    def _parse_number_or_struct(text: str):
+        import yaml
+
+        raw = text.strip()
+        if not raw:
+            return None
+        if raw.startswith(("{", "[")):
+            return yaml.safe_load(raw)
+        if "," in raw:
+            parts = [p.strip() for p in raw.split(",") if p.strip()]
+            return [int(p) if p.lstrip("-").isdigit() else float(p) for p in parts]
+        return int(raw) if raw.lstrip("-").isdigit() else float(raw)
+
+    def forecast_config(self) -> Dict[str, Any] | None:
+        if not self.cb_enable.isChecked():
+            return None
+        cfg: Dict[str, Any] = {}
+        layout_val = self.layout_combo.currentData()
+        if layout_val and layout_val != "auto":
+            cfg["layout"] = str(layout_val)
+        if (lh := self._parse_number_or_struct(self.lead_hours_input.text())) is not None:
+            cfg["lead_hours"] = lh
+        if (lw := self._parse_number_or_struct(self.lead_window_input.text())) is not None:
+            cfg["lead_window"] = lw
+        if (lws := self._parse_number_or_struct(self.lead_windows_input.text())) is not None:
+            cfg["lead_windows"] = lws
+        member_text = self.member_input.text().strip()
+        if member_text:
+            cfg["member"] = int(member_text) if member_text.lstrip("-").isdigit() else member_text
+        if sub_dir := self.sub_dir_input.text().strip():
+            cfg["sub_dir"] = sub_dir
+        if file_glob := self.file_glob_input.text().strip():
+            cfg["file_glob"] = file_glob
+        if (ih := self._parse_number_or_struct(self.init_hours_input.text())) is not None:
+            cfg["init_hours"] = ih if isinstance(ih, list) else [ih]
+        return cfg
+
+
 class PageSimData(BasePage):
     """Simulation Data configuration page."""
 
@@ -819,7 +1015,9 @@ class PageSimData(BasePage):
         self._browse_btn.clicked.connect(self._browse_root)
         root_row.addWidget(self._browse_btn)
         scan_form.addRow("Root directory:", root_row)
-        hint = QLabel("Choose a folder containing several cases, one case, or its history folder with NetCDF output.")
+        hint = QLabel(
+            "Choose a folder containing several cases, one case, or its history folder with NetCDF or CaMa-Flood binary output."
+        )
         hint.setWordWrap(True)
         scan_form.addRow("", hint)
 
@@ -998,7 +1196,7 @@ class PageSimData(BasePage):
 
         if not discovered:
             language = get_language_manager().language
-            message = translate_text("No NetCDF simulation cases found under:", language) + f"\n{root}"
+            message = translate_text("No simulation cases found under:", language) + f"\n{root}"
             diagnostics = case_meta.get("__scan__", {})
             if warning := _preview_warning(diagnostics, language):
                 message += "\n" + warning
@@ -1045,6 +1243,16 @@ class PageSimData(BasePage):
             match_info=match_info,
             nc_var_count=nc_var_count,
             case_models=case_models,
+            routing_choices={
+                label: case_meta[label]["routing_choices"]
+                for label in case_models
+                if case_meta.get(label, {}).get("routing_choices")
+            },
+            fixed_cases={
+                label
+                for label in case_models
+                if case_meta.get(label, {}).get("mpas") or case_meta.get(label, {}).get("cama_format")
+            },
             parent=self,
         )
         # Wire "Register New Model" button to navigate to registry
@@ -1054,12 +1262,44 @@ class PageSimData(BasePage):
             return
 
         confirmed = dlg.get_results()
+        for case in confirmed:
+            if choice := case.get("routing_choice"):
+                label = case["label"]
+                meta = case_meta[label]
+                selected = meta["routing_choices"][choice]
+                native = (selected.get("provenance") or {}).get("cama_format")
+                _, resolved = _rehydrate_simulation_cases(
+                    [
+                        {
+                            **selected,
+                            "label": label,
+                            "root_dir": case["nc_dir"],
+                            "source_root": meta["source_root"],
+                            "files": [] if native else meta["files"],
+                        }
+                    ]
+                )
+                case_meta[label] = resolved[label]
         stations = []
         for case in confirmed:
             if not case.get("checked", True):
                 continue
             label = case["label"]
             meta = case_meta.get(label, {})
+            if "damaged_files" in meta.get("unresolved", ()):
+                QMessageBox.critical(
+                    self,
+                    translate_text("Damaged files", language),
+                    f"{label}: " + ", ".join(meta.get("damaged_files", [])[:3]),
+                )
+                return
+            if detail := meta.get("unresolved_detail") or (meta.get("provenance") or {}).get("unresolved_detail"):
+                QMessageBox.critical(
+                    self,
+                    translate_text("Unresolved simulation case", language),
+                    f"{label}: {detail}",
+                )
+                return
             if detail := _station_materialize_error(meta):
                 QMessageBox.critical(self, translate_text("Prepare station data", language), f"{label}: {detail}")
                 return
@@ -1193,6 +1433,17 @@ class PageSimData(BasePage):
         row_layout.addLayout(path_layout)
 
         metadata = dict(scan_metadata or {})
+        # Imported YAML keeps the native stream prefixes but omits scan provenance.
+        model_name = simulation_model_name(model_name or "")
+        if model_name.casefold() in CAMA_MODELS and not metadata.get("cama_format") and variable_overrides:
+            from openbench.data.cama import is_cama_filename
+
+            for entry in variable_overrides.values():
+                if isinstance(entry, dict) and (field_prefix := entry.get("prefix")):
+                    fmt = "nc" if field_prefix.startswith("o_") else "bin"
+                    if is_cama_filename(f"{field_prefix}2001.{fmt}"):
+                        metadata["cama_format"] = fmt
+                        break
         metadata_layout = QHBoxLayout()
         metadata_layout.addWidget(QLabel("Data Type:"))
         metadata_layout.addWidget(QLabel(str(metadata.get("data_type") or "—")))
@@ -1203,8 +1454,39 @@ class PageSimData(BasePage):
         metadata_layout.addWidget(QLabel("Grid Resolution:"))
         grid_res = metadata.get("grid_res")
         metadata_layout.addWidget(QLabel(f"{grid_res:g}°" if isinstance(grid_res, (int, float)) else "—"))
+        metadata_layout.addSpacing(18)
+        metadata_layout.addWidget(QLabel("Time Position:"))
+        position = TimePositionCombo()
+        native = metadata.get("mpas") or metadata.get("cama_format")
+        position.set_position(metadata.get("time_position"), None if native else "model")
+        if native:
+            position.setEnabled(False)
+            position.setToolTip("The native reader handles timestamps for this output.")
+
+        def _on_position_changed():
+            metadata["time_position"] = position.currentData()
+            self.save_to_config()
+
+        position.currentIndexChanged.connect(_on_position_changed)
+        metadata_layout.addWidget(position)
         metadata_layout.addStretch()
         row_layout.addLayout(metadata_layout)
+        if metadata.get("routelink"):
+            row_layout.addWidget(QLabel(f"RouteLink · {metadata['routelink']}"))
+        if metadata.get("cama_format"):
+            from openbench.data.sim_scanner import cama_preview
+
+            row_layout.addWidget(QLabel(cama_preview(metadata["cama_format"], grid_res)))
+        river_key = get_mapping_key_case_insensitive(metadata.get("streams") or {}, "riverlake")
+        if metadata.get("mpas") and river_key is not None:
+            row_layout.addWidget(
+                QLabel(routing_label(metadata.get("riverlake_grid"), metadata["streams"][river_key].get("prefix", "")))
+            )
+        for line in colm_routing_preview(metadata, prefix, variable_overrides):
+            routing = QLabel(line)
+            routing.setTextFormat(Qt.PlainText)
+            routing.setWordWrap(True)
+            row_layout.addWidget(routing)
 
         pattern_toggle = QPushButton("File Matching (Advanced)")
         pattern_toggle.setCheckable(True)
@@ -1232,20 +1514,29 @@ class PageSimData(BasePage):
         model_combo = QComboBox()
         model_combo.addItem("Select model...", "")
         for mn in self._model_names:
-            model_combo.addItem(mn, mn)
+            model_combo.addItem(model_display_name(mn), mn)
         if model_name:
             idx = model_combo.findData(model_name)
             is_remote = getattr(self.controller, "is_remote_mode", None)
+            if idx < 0 and (metadata.get("mpas") or metadata.get("cama_format")):
+                model_combo.addItem(model_name, model_name)
+                idx = model_combo.count() - 1
             if idx < 0 and callable(is_remote) and is_remote():
                 model_combo.addItem(f"{model_name} (registry unavailable)", model_name)
                 idx = model_combo.count() - 1
             if idx >= 0:
                 model_combo.setCurrentIndex(idx)
+        if metadata.get("mpas") or metadata.get("cama_format"):
+            model_button.setEnabled(False)
+            pattern_toggle.setEnabled(False)
         model_combo.hide()
 
         patterns_btn = QPushButton("Variables...")
-        patterns_btn.setToolTip("Edit per-variable varname, unit, prefix, and suffix")
+        patterns_btn.setToolTip("Edit variable names, units, file patterns and station mapping")
         pattern_layout.addWidget(patterns_btn)
+        forecast_btn = QPushButton("Forecast...")
+        forecast_btn.setToolTip("Configure rolling forecast layout, lead windows, and ensemble member selection")
+        pattern_layout.addWidget(forecast_btn)
         pattern_widget.hide()
         pattern_toggle.toggled.connect(pattern_widget.setVisible)
         row_layout.addWidget(pattern_widget)
@@ -1261,6 +1552,7 @@ class PageSimData(BasePage):
             "path_input": path_input,
             "auto_prefix": prefix,
             "auto_suffix": suffix,
+            "time_position_combo": position,
             "prefix_input": prefix_input,
             "suffix_input": suffix_input,
             "case_pattern_edited": False,
@@ -1276,6 +1568,7 @@ class PageSimData(BasePage):
         model_combo.currentIndexChanged.connect(lambda _index, c=case: self._on_case_model_changed(c))
         model_button.clicked.connect(lambda _checked=False, c=case: self._choose_case_model(c))
         patterns_btn.clicked.connect(lambda _checked=False, c=case: self._edit_variable_pattern(c))
+        forecast_btn.clicked.connect(lambda _checked=False, c=case: self._edit_case_forecast(c))
         self._update_case_model_summary(case)
         self._cases.append(case)
 
@@ -1294,12 +1587,12 @@ class PageSimData(BasePage):
             self,
             translate_text("Select Model", language),
             translate_text("Model:", language),
-            self._model_names,
+            [model_display_name(name) for name in self._model_names],
             current,
             False,
         )
         if accepted and model_name:
-            combo.setCurrentIndex(combo.findData(model_name))
+            combo.setCurrentIndex(combo.findData(simulation_model_name(model_name)))
 
     def _update_case_model_summary(self, case: Dict[str, Any]):
         model_name = case["model_combo"].currentData() or ""
@@ -1308,7 +1601,7 @@ class PageSimData(BasePage):
             case["status_label"].setStyleSheet("color: #b45309;")
             case["model_button"].setText("Select Model...")
         else:
-            case["status_label"].setText(f"Model: {model_name}")
+            case["status_label"].setText(f"Model: {model_display_name(model_name)}")
             case["status_label"].setStyleSheet("color: #15803d;")
             case["model_button"].setText("Change Model...")
         if case["row_widget"].isVisible():
@@ -1317,6 +1610,25 @@ class PageSimData(BasePage):
     def _on_case_pattern_changed(self, case: Dict[str, Any]):
         case["case_pattern_edited"] = True
         self._on_selection_changed()
+
+    def _edit_case_forecast(self, case: Dict[str, Any]):
+        metadata = dict(case.get("scan_metadata") or {})
+        current = metadata.get("forecast") if isinstance(metadata.get("forecast"), dict) else None
+        dlg = ForecastConfigDialog(case.get("label", "case"), current, parent=self)
+        if dlg.exec() != QDialog.Accepted:
+            return
+        try:
+            updated = dlg.forecast_config()
+        except Exception as exc:
+            QMessageBox.warning(self, "Invalid forecast configuration", str(exc))
+            return
+        if updated is None:
+            metadata.pop("forecast", None)
+        else:
+            metadata["forecast"] = updated
+        case["scan_metadata"] = metadata
+        if hasattr(self, "config_changed"):
+            self.config_changed.emit()
 
     def _edit_variable_pattern(self, case: Dict[str, Any]):
         variables = sorted(
@@ -1343,9 +1655,17 @@ class PageSimData(BasePage):
             varunit=current.get("varunit", ""),
             prefix=current.get("prefix", ""),
             suffix=current.get("suffix", ""),
+            station_mapping=current.get("station_mapping"),
             parent=self,
             **dialog_kwargs,
         )
+        if variable_name == "Streamflow" and not current.get("station_mapping"):
+            candidate = case.get("scan_metadata", {}).get("routelink")
+            if candidate and case["model_combo"].currentData() == "WRF-Hydro":
+                mode_idx = dlg.mapping_mode.findData("file")
+                if mode_idx >= 0:
+                    dlg.mapping_mode.setCurrentIndex(mode_idx)
+                dlg.mapping_file.setText(candidate)
         if not dlg.exec():
             return
         case["variable_overrides"] = _apply_variable_pattern_edit(overrides, variable_name, dlg.get_data())
@@ -1385,6 +1705,10 @@ class PageSimData(BasePage):
         var_set: Set[str] = set()
         for case in self._cases:
             if not case["checkbox"].isChecked():
+                continue
+            metadata = case.get("scan_metadata") or {}
+            if metadata.get("mpas") or metadata.get("cama_format"):
+                var_set.update(case["variable_overrides"])
                 continue
             model_name = case["model_combo"].currentData()
             if model_name:
@@ -1435,6 +1759,11 @@ class PageSimData(BasePage):
                     "suffix": suffix,
                     "model": case["model_combo"].currentData() or "",
                     "variables": overrides,
+                    **{
+                        key: metadata[key]
+                        for key in ("mpas", "forecast", "streams", "mesh_file", "cama_format", "time_position")
+                        if metadata.get(key)
+                    },
                     "data_type": data_type,
                     "grid_res": _grid_res_value(grid_res_override if grid_res_override else metadata.get("grid_res")),
                     "tim_res": tim_res_override or metadata.get("tim_res") or "",
@@ -1507,12 +1836,21 @@ class PageSimData(BasePage):
                     "suffix": c.get("suffix", self._suffix_input.text().strip()),
                 }
             )
+            if c.get("time_position"):
+                source_general["time_position"] = c["time_position"]
+            else:
+                source_general.pop("time_position", None)
             if "fulllist" in c:
                 if c["fulllist"]:
                     source_general["fulllist"] = c["fulllist"]
                 else:
                     source_general.pop("fulllist", None)
             existing_source["general"] = source_general
+            for key in ("mpas", "forecast", "streams", "mesh_file"):
+                if key in c:
+                    existing_source[key] = c[key]
+                else:
+                    existing_source.pop(key, None)
             # Per-variable file-pattern overrides from the scan (one file per
             # variable layouts). Preserve overrides loaded from a config when
             # this row was restored without a fresh scan.
@@ -1563,6 +1901,8 @@ class PageSimData(BasePage):
                 overrides = c.get("variables") if isinstance(c.get("variables"), dict) else {}
                 if var_key in {canonical_variable_name(name).casefold() for name in overrides}:
                     sources.append(c["label"])
+                    continue
+                if c.get("cama_format") or c.get("mpas"):
                     continue
                 model = c.get("model", "")
                 if model not in model_vars_cache:
@@ -1645,20 +1985,17 @@ class PageSimData(BasePage):
 
         # Restore only explicit shared overrides. CLI/unified configs carry
         # per-case metadata and must not be homogenized from the first case.
-        ss = sim_data.get("_shared_settings", {})
-        if ss:
-            idx = self._data_type_combo.findData(str(ss.get("data_type", "")))
-            self._data_type_combo.setCurrentIndex(max(idx, 0))
-            if ss.get("grid_res"):
-                self._grid_res_input.setText(str(ss["grid_res"]))
-            idx = self._tim_res_combo.findData(str(ss.get("tim_res", "")))
-            self._tim_res_combo.setCurrentIndex(max(idx, 0))
-            idx = self._data_groupby_combo.findData(str(ss.get("data_groupby", "")))
-            self._data_groupby_combo.setCurrentIndex(max(idx, 0))
-            if ss.get("prefix"):
-                self._prefix_input.setText(ss["prefix"])
-            if ss.get("suffix"):
-                self._suffix_input.setText(ss["suffix"])
+        if hasattr(self, "_grid_res_input"):
+            ss = sim_data.get("_shared_settings") or {}
+            for key, combo in (
+                ("data_type", self._data_type_combo),
+                ("tim_res", self._tim_res_combo),
+                ("data_groupby", self._data_groupby_combo),
+            ):
+                combo.setCurrentIndex(max(0, combo.findData(str(ss.get(key, "")))))
+            self._grid_res_input.setText(str(ss.get("grid_res") or ""))
+            self._prefix_input.setText(ss.get("prefix") or "")
+            self._suffix_input.setText(ss.get("suffix") or "")
 
         # Restore cases from source_configs
         if not saved_configs and not scanned_cases:
@@ -1683,7 +2020,8 @@ class PageSimData(BasePage):
                 cfg = saved_configs.get(label, {}) or {}
                 gen = cfg.get("general", {}) or {}
                 metadata = dict(saved_case.get("metadata") or {})
-                for key in ("data_type", "grid_res", "tim_res", "data_groupby", "fulllist"):
+                metadata.update({key: cfg[key] for key in ("mpas", "forecast", "streams", "mesh_file") if cfg.get(key)})
+                for key in ("data_type", "grid_res", "tim_res", "time_position", "data_groupby", "fulllist"):
                     if metadata.get(key) in (None, "") and gen.get(key) not in (None, ""):
                         metadata[key] = gen[key]
                 overrides = saved_case.get("variables")
@@ -1713,9 +2051,10 @@ class PageSimData(BasePage):
             overrides = cfg.get("variables") if isinstance(cfg.get("variables"), dict) else {}
             metadata = {
                 key: gen.get(key)
-                for key in ("data_type", "grid_res", "tim_res", "data_groupby", "fulllist")
+                for key in ("data_type", "grid_res", "tim_res", "time_position", "data_groupby", "fulllist")
                 if gen.get(key) not in (None, "")
             }
+            metadata.update({key: cfg[key] for key in ("mpas", "forecast", "streams", "mesh_file") if cfg.get(key)})
             self._add_case_row(
                 label,
                 nc_dir,
@@ -1768,6 +2107,9 @@ class PageSimData(BasePage):
             QMessageBox.information(self, "Nothing to Validate", "No cases selected.")
             return
         issues = []
+        from openbench.config.adapter import simulation_file_layout
+        from openbench.config.schema import SimulationEntry
+        from openbench.data.file_lookup import prefix_candidates
         from openbench.remote.storage import RemoteStorage
         from openbench.gui.data_validator import FilePathGenerator, LocalNetCDFValidator, RemoteNetCDFValidator
 
@@ -1776,14 +2118,39 @@ class PageSimData(BasePage):
         general = self.controller.config.get("general", {}) if getattr(self.controller, "config", None) else {}
         syear = int(general.get("syear", 2000))
         eyear = int(general.get("eyear", 2020))
-        remote_openbench_root = ""
-        remote_settings = getattr(self.controller, "remote_settings", None)
-        if callable(remote_settings):
-            remote_openbench_root = remote_settings().get("openbench_path", "")
+        settings_fn = getattr(self.controller, "remote_settings", None)
+        settings = (settings_fn() or {}) if callable(settings_fn) else {}
+        remote_openbench_root = settings.get("openbench_path", "")
         file_checker = RemoteNetCDFValidator(ssh_manager) if is_remote else LocalNetCDFValidator()
         for c in cases:
             if is_remote and (not ssh_manager or not ssh_manager.is_connected):
                 issues.append(f"{c['label']}: remote server is not connected")
+                continue
+            if c.get("cama_format"):
+                try:
+                    if is_remote:
+                        discovered, metadata = scan_simulation_cases_remote(
+                            ssh_manager,
+                            c["nc_dir"],
+                            python_path=settings.get("python_path", ""),
+                            conda_env=settings.get("conda_env", ""),
+                            openbench_source_path=settings.get("openbench_source_path", ""),
+                        )
+                    else:
+                        discovered, metadata = call_responsive(
+                            lambda directory=c["nc_dir"]: _scan_local_cases(directory)
+                        )
+                    meta = metadata[discovered[0][0]] if len(discovered) == 1 else {}
+                    candidates = [_scan_coverage(fields) for fields in meta.get("routing_choices", {}).values()] or [
+                        meta
+                    ]
+                    if not any(candidate.get("cama_format") == c["cama_format"] for candidate in candidates):
+                        issues.append(f"{c['label']}: expected native CaMa-Flood {c['cama_format']} output.")
+                except Exception as exc:
+                    issues.append(f"{c['label']}: {exc}")
+                continue
+            if c.get("mpas"):
+                issues.append(f"{c['label']}: validate native MPAS streams with openbench check <config.yaml>.")
                 continue
             if c.get("data_type") == "stn":
                 paths, detail = _station_lists(
@@ -1797,67 +2164,74 @@ class PageSimData(BasePage):
                     if not check.passed:
                         issues.append(f"{c['label']}: {check.message}")
                 continue
-            if is_remote:
-                try:
-                    nc_dir = _remote_find_nc_dir(ssh_manager, c["nc_dir"])
-                except Exception as exc:
-                    issues.append(f"{c['label']}: {exc}")
-                    continue
-                if not nc_dir:
-                    issues.append(f"{c['label']}: no NetCDF files found ({c['nc_dir']})")
-                    continue
-                try:
-                    available_files = _remote_list_nc_files(ssh_manager, nc_dir)
-                except Exception as exc:
-                    issues.append(f"{c['label']}: {exc}")
+            selected = (getattr(self.controller, "config", {}) or {}).get("evaluation_items", {})
+            enabled_items = [name for name, enabled in selected.items() if enabled] if selected else []
+            entry = SimulationEntry(
+                model=c["model"],
+                root_dir=c["nc_dir"],
+                prefix=c.get("prefix"),
+                suffix=c.get("suffix"),
+                data_groupby=c.get("data_groupby"),
+                variables=c.get("variables"),
+                streams=c.get("streams"),
+            )
+            try:
+                profile = PageSimData._registry(self).get_model(entry.model) if enabled_items else None
+            except Exception as exc:
+                issues.append(f"{c['label']}: {exc}")
+                continue
+            if enabled_items:
+                case_vars = {canonical_variable_name(v).casefold() for v in (c.get("variables") or {})}
+                if not (c.get("cama_format") or c.get("mpas")) and profile is not None:
+                    case_vars.update(canonical_variable_name(v).casefold() for v in (profile.variables or {}))
+                names = [name for name in enabled_items if canonical_variable_name(name).casefold() in case_vars]
+                if not names and case_vars:
                     continue
             else:
-                if not os.path.isdir(c["nc_dir"]):
-                    issues.append(f"{c['label']}: directory not found ({c['nc_dir']})")
-                    continue
-                nc_dir = _find_nc_dir(c["nc_dir"])
-                if not nc_dir:
-                    issues.append(f"{c['label']}: no NetCDF files found ({c['nc_dir']})")
-                    continue
-                available_files = [str(path) for path in _glob_nc_local(nc_dir)]
-
-            variable_patterns = [
-                (name, override)
-                for name, override in (c.get("variables") or {}).items()
-                if isinstance(override, dict) and ("prefix" in override or "suffix" in override)
-            ]
-            patterns = variable_patterns or [("", {})]
-            for variable_name, override in patterns:
-                path_gen = FilePathGenerator(
-                    root_dir=nc_dir,
-                    sub_dir="",
-                    prefix=override.get("prefix", c.get("prefix", "")),
-                    suffix=override.get("suffix", c.get("suffix", "")),
-                    data_groupby=override.get("data_groupby") or c.get("data_groupby") or "Year",
-                    syear=syear,
-                    eyear=eyear,
-                    is_remote=is_remote,
-                    ssh_manager=ssh_manager,
-                    remote_openbench_root=remote_openbench_root,
-                )
-                candidate_patterns = (
-                    path_gen._candidate_filenames()
-                    if str(path_gen.data_groupby).lower() == "single"
-                    else path_gen._candidate_patterns()
-                )
-                sample_paths = [
-                    path
-                    for path in available_files
-                    if any(fnmatch(os.path.basename(path), pattern) for pattern in candidate_patterns)
-                ]
-                issue_label = f"{c['label']} ({variable_name})" if variable_name else c["label"]
-                if not sample_paths:
-                    pattern = path_gen.describe_pattern()
-                    message = getattr(path_gen, "last_error", None) or (
-                        f"No files found matching pattern '{pattern}' in {path_gen._get_base_dir()}"
+                names = list(c.get("variables") or {})
+            inventories = {}
+            for name in names or [""]:
+                label = f"{c['label']} ({name})" if name else c["label"]
+                try:
+                    layout = simulation_file_layout(entry, profile, name, inspect_files=False)
+                    path_gen = FilePathGenerator(
+                        root_dir=layout["dir"],
+                        sub_dir="",
+                        prefix=layout["prefix"],
+                        suffix=layout["suffix"],
+                        data_groupby=layout["data_groupby"],
+                        syear=syear,
+                        eyear=eyear,
+                        is_remote=is_remote,
+                        remote_openbench_root=remote_openbench_root,
                     )
-                    issues.append(f"{issue_label}: {message}")
+                    directory = path_gen._get_base_dir()
+                    if directory not in inventories:
+                        files = (
+                            _remote_list_nc_files(ssh_manager, directory) if is_remote else _glob_nc_local(directory)
+                        )
+                        if not files and not layout["sub_dir"]:
+                            history = directory.rstrip("/") + "/history"
+                            if is_remote:
+                                if _remote_is_dir(ssh_manager, history):
+                                    files = _remote_list_nc_files(ssh_manager, history)
+                            else:
+                                files = _glob_nc_local(history)
+                        inventories[directory] = [Path(path) for path in files]
+                    available = inventories[directory]
+                    if not available:
+                        issues.append(f"{label}: no NetCDF files found ({directory})")
+                        continue
+                    prefixes = prefix_candidates(path_gen.prefix, layout["prefix_fallback"])
+                    if not any(path_gen.matches_filename(path, prefix) for path in available for prefix in prefixes):
+                        issues.append(
+                            f"{label}: No files found matching pattern '{path_gen.describe_pattern()}' in {directory}"
+                        )
+                except Exception as exc:
+                    issues.append(f"{label}: {exc}")
         if issues:
             QMessageBox.warning(self, "Validation Issues", "\n".join(issues))
         else:
-            QMessageBox.information(self, "Validation OK", f"All {len(cases)} case directories contain NetCDF files.")
+            QMessageBox.information(
+                self, "Validation OK", f"All {len(cases)} case directories contain simulation files."
+            )

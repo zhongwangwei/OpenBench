@@ -14,12 +14,15 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, replace
-from typing import Any, Optional
+from typing import Any, Optional, Sequence, TypeVar
 
 from openbench.config.provenance import PROVENANCE_FIELDS
 from openbench.config.schema import OpenBenchConfig
 from openbench.data.registry.schema import ReferenceDataset, VariableMapping
-from openbench.util.names import canonical_variable_name, get_mapping_key_case_insensitive
+from openbench.util.names import (
+    canonical_variable_name,
+    get_mapping_key_case_insensitive,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -48,7 +51,21 @@ class TargetResolutionContext:
     message: str = ""
 
 
-def _consistent_value(values: list[object]) -> object | None:
+def resolve_time_position(variable_override, source_override, variable_profile, source_profile) -> str:
+    """Explicit auto resets an inherited rule. Missing labels inherit from the next scope."""
+    return (
+        variable_override.get("time_position")
+        or source_override
+        or getattr(variable_profile, "time_position", None)
+        or getattr(source_profile, "time_position", None)
+        or "auto"
+    )
+
+
+_Resolution = TypeVar("_Resolution")
+
+
+def _consistent_value(values: Sequence[_Resolution | None]) -> _Resolution | None:
     """Return the shared non-None value if all populated values agree."""
     populated = [v for v in values if v is not None]
     if not populated:
@@ -59,7 +76,7 @@ def _consistent_value(values: list[object]) -> object | None:
     return None
 
 
-def _has_conflicting_values(values: list[object]) -> bool:
+def _has_conflicting_values(values: Sequence[object]) -> bool:
     populated = [v for v in values if v is not None]
     return bool(populated) and _consistent_value(values) is None
 
@@ -70,31 +87,51 @@ def _model_profile_for_entry(entry, registry) -> Any | None:
     return registry.get_model(entry.model)
 
 
-def _inline_variable_overrides(entry, var_name: str | None) -> dict[str, Any]:
-    if var_name is None or not entry.variables:
-        return {}
+def _effective_entry_resolution(
+    entry, registry, var_name: str | None, *, years=None, inspect_files: bool = True
+) -> tuple[str | None, float | None]:
+    model_profile = _model_profile_for_entry(entry, registry)
+    if var_name:
+        from openbench.config.adapter import simulation_file_layout
+
+        layout = simulation_file_layout(entry, model_profile, var_name, year_window=years, inspect_files=inspect_files)
+        return layout["tim_res"], layout["grid_res"]
+    return (
+        entry.tim_res or getattr(model_profile, "tim_res", None),
+        entry.grid_res if entry.grid_res is not None else getattr(model_profile, "grid_res", None),
+    )
+
+
+def reference_data_type(cfg, dataset, source, resolved):
+    """Apply the same type override as the adapter without resolving any paths."""
+    from openbench.config.adapter import _source_override
+
+    if cfg is not None and getattr(cfg.reference, "overrides", None):
+        override = _source_override(cfg, source) or _source_override(cfg, resolved)
+        if "data_type" in override:
+            return override["data_type"]
+    return getattr(dataset, "data_type", None)
+
+
+def _station_targets_only(cfg, registry, variables):
     from openbench.data.registry.manager import _canonical_variable_overlays
 
-    variables = _canonical_variable_overlays(entry.variables)
-    key = get_mapping_key_case_insensitive(variables, canonical_variable_name(var_name))
-    inline = variables.get(key) if key is not None else {}
-    return inline if isinstance(inline, dict) else {}
-
-
-def _effective_entry_resolution(entry, registry, var_name: str | None) -> tuple[object | None, object | None]:
-    inline = _inline_variable_overrides(entry, var_name)
-    model_profile = _model_profile_for_entry(entry, registry)
-
-    tim_res = (
-        inline.get("tim_res") or entry.tim_res or (getattr(model_profile, "tim_res", None) if model_profile else None)
-    )
-    if inline.get("grid_res") is not None:
-        grid_res = inline["grid_res"]
-    elif entry.grid_res is not None:
-        grid_res = entry.grid_res
-    else:
-        grid_res = getattr(model_profile, "grid_res", None) if model_profile else None
-    return tim_res, grid_res
+    if not hasattr(registry, "get_reference"):
+        return False
+    sources = _canonical_variable_overlays(cfg.reference.sources)
+    for variable in variables:
+        selected = sources.get(canonical_variable_name(variable)) if variable else None
+        if not selected:
+            return False
+        for name in [selected] if isinstance(selected, str) else selected:
+            # Without resolution hints only explicit registry matches can qualify.
+            dataset = registry.get_reference(name)
+            if dataset is None or reference_data_type(cfg, dataset, name, getattr(dataset, "name", name)) != "stn":
+                return False
+            mappings = _canonical_variable_overlays(getattr(dataset, "variables", None))
+            if get_mapping_key_case_insensitive(mappings, canonical_variable_name(variable)) is None:
+                return False
+    return True
 
 
 def derive_target_resolution_context(
@@ -112,6 +149,8 @@ def derive_target_resolution_context(
     """
     proj_tim_res = cfg.project.tim_res
     proj_grid_res = cfg.project.grid_res
+    if proj_tim_res is not None and proj_grid_res is not None:
+        return TargetResolutionContext(tim_res=proj_tim_res, grid_res=proj_grid_res, source="project")
     sim_entries = list(cfg.simulation.values())
 
     if var_name is not None:
@@ -121,11 +160,14 @@ def derive_target_resolution_context(
     else:
         context_vars = [None]
 
-    sim_tim_values: list[object | None] = []
-    sim_grid_values: list[object | None] = []
+    sim_tim_values: list[str | None] = []
+    sim_grid_values: list[float | None] = []
+    inspect_files = not bool(getattr(cfg.project, "only_drawing", False))
     for entry in sim_entries:
         for context_var in context_vars:
-            tim_res, grid_res = _effective_entry_resolution(entry, registry, context_var)
+            tim_res, grid_res = _effective_entry_resolution(
+                entry, registry, context_var, years=cfg.project.years, inspect_files=inspect_files
+            )
             sim_tim_values.append(tim_res)
             sim_grid_values.append(grid_res)
 
@@ -137,6 +179,10 @@ def derive_target_resolution_context(
 
     conflicting_tim = proj_tim_res is None and _has_conflicting_values(sim_tim_values)
     conflicting_grid = proj_grid_res is None and _has_conflicting_values(sim_grid_values)
+
+    # Each station comparison samples its own simulation grid.
+    if conflicting_grid and _station_targets_only(cfg, registry, context_vars):
+        conflicting_grid = False
 
     if conflicting_tim or conflicting_grid:
         from openbench.config import ConfigError

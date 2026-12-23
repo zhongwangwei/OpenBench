@@ -17,6 +17,7 @@ def test_qapp_cleans_widgets_and_language_filter_between_tests(tmp_path):
         from PySide6.QtWidgets import QWidget
         from shiboken6 import isValid
         from openbench.gui.localization import LanguageManager
+        from tests.conftest import qapp
 
         retained = {}
 
@@ -41,9 +42,10 @@ def test_qapp_cleans_widgets_and_language_filter_between_tests(tmp_path):
         encoding="utf-8",
     )
     repo = Path(__file__).resolve().parents[1]
-    env = dict(os.environ, PYTHONPATH=os.pathsep.join((str(repo / "src"), str(repo))))
+    env = os.environ.copy()
+    env["PYTHONPATH"] = os.pathsep.join(filter(None, (str(repo / "src"), str(repo), env.get("PYTHONPATH"))))
     result = subprocess.run(
-        [sys.executable, "-m", "pytest", "-q", "--noconftest", "-p", "tests.conftest", str(test_file)],
+        [sys.executable, "-m", "pytest", "-q", "--noconftest", str(test_file)],
         cwd=tmp_path,
         env=env,
         capture_output=True,

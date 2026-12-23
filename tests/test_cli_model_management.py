@@ -25,13 +25,13 @@ def test_model_register_alias_updates_canonical_profile_after_reload(tmp_path, m
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("USERPROFILE", str(home))
 
-    result = runner.invoke(cli, ["model", "register", "colm", "-v", "Audit_Var:audit_var:1"])
+    result = runner.invoke(cli, ["model", "register", "colm2024", "-v", "Audit_Var:audit_var:1"])
 
     assert result.exit_code == 0, result.output
     descriptor = yaml.safe_load(_catalog(home).read_text(encoding="utf-8"))
-    assert "CoLM2024" in descriptor
-    assert "CoLM" not in descriptor
-    assert "alias 'colm' resolved to 'CoLM2024'" in result.output
+    assert "CoLM" in descriptor
+    assert "CoLM2024" not in descriptor
+    assert "alias 'colm2024' resolved to 'CoLM'" in result.output
     assert "Audit_Var" in _load_model(home, "CoLM2024").variables
     assert "Audit_Var" in _load_model(home, "colm").variables
 
@@ -44,7 +44,7 @@ def test_model_remove_var_from_bundled_profile_persists_after_reload(tmp_path, m
     result = runner.invoke(cli, ["model", "remove-var", "CoLM2024", "Snow_Depth"])
 
     assert result.exit_code == 0, result.output
-    descriptor = yaml.safe_load(_catalog(home).read_text(encoding="utf-8"))["CoLM2024"]
+    descriptor = yaml.safe_load(_catalog(home).read_text(encoding="utf-8"))["CoLM"]
     assert "Snow_Depth" in descriptor["_delete_variables"]
     assert "Snow_Depth" not in _load_model(home, "CoLM2024").variables
 
@@ -59,7 +59,7 @@ def test_model_remove_var_works_on_sparse_overlay_of_bundled_profile(tmp_path, m
     result = runner.invoke(cli, ["model", "remove-var", "CoLM2024", "Snow_Depth"])
 
     assert result.exit_code == 0, result.output
-    descriptor = yaml.safe_load(_catalog(home).read_text(encoding="utf-8"))["CoLM2024"]
+    descriptor = yaml.safe_load(_catalog(home).read_text(encoding="utf-8"))["CoLM"]
     assert descriptor == {"description": "mine", "_delete_variables": ["Snow_Depth"]}
     model = _load_model(home, "CoLM2024")
     assert "Snow_Depth" not in model.variables
@@ -118,7 +118,7 @@ def test_model_remove_var_from_bundled_profile_matches_variable_ignoring_case(tm
     result = runner.invoke(cli, ["model", "remove-var", "CoLM2024", "snow_depth"])
 
     assert result.exit_code == 0, result.output
-    descriptor = yaml.safe_load(_catalog(home).read_text(encoding="utf-8"))["CoLM2024"]
+    descriptor = yaml.safe_load(_catalog(home).read_text(encoding="utf-8"))["CoLM"]
     assert "Snow_Depth" in descriptor["_delete_variables"]
     assert "Snow_Depth" not in _load_model(home, "CoLM2024").variables
 
@@ -691,7 +691,7 @@ def test_model_register_warns_when_creating_user_overlay_over_bundled(tmp_path, 
     result = runner.invoke(cli, ["model", "register", "CoLM2024", "-v", "Audit_Var:audit_var:1"])
 
     assert result.exit_code == 0, result.output
-    assert "Creating user overlay over bundled model profile 'CoLM2024'" in result.output
+    assert "Creating user overlay over bundled model profile 'CoLM'" in result.output
 
 
 def test_model_register_interactive_can_capture_extended_fields(tmp_path, monkeypatch):
@@ -1367,11 +1367,11 @@ def test_gui_save_under_builtin_alias_updates_the_named_profile(tmp_path, monkey
     from dataclasses import replace
 
     registry = RegistryManager(user_dir=home / ".openbench")
-    alias_copy = registry.get_model("CoLM")
-    registry.save_model("CoLM", replace(alias_copy, description="edited via alias"))
+    alias_copy = registry.get_model("CoLM2024")
+    registry.save_model("CoLM2024", replace(alias_copy, description="edited via alias"))
 
     catalog = yaml.safe_load(_catalog(home).read_text(encoding="utf-8"))
-    assert list(catalog) == ["CoLM2024"]
+    assert list(catalog) == ["CoLM"]
     assert _load_model(home, "CoLM2024").description == "edited via alias"
     assert _load_model(home, "colm").description == "edited via alias"
 
@@ -1381,14 +1381,14 @@ def test_model_import_under_builtin_alias_updates_the_named_profile(tmp_path, mo
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("USERPROFILE", str(home))
     exported = _load_model(home, "CoLM2024").to_dict()
-    exported.update(name="colm", description="imported via alias")
+    exported.update(name="colm2024", description="imported via alias")
     source = tmp_path / "colm.yaml"
     source.write_text(yaml.safe_dump(exported), encoding="utf-8")
 
     result = runner.invoke(cli, ["model", "import", str(source), "--yes"])
 
     assert result.exit_code == 0, result.output
-    assert list(yaml.safe_load(_catalog(home).read_text(encoding="utf-8"))) == ["CoLM2024"]
+    assert list(yaml.safe_load(_catalog(home).read_text(encoding="utf-8"))) == ["CoLM"]
     assert _load_model(home, "CoLM2024").description == "imported via alias"
 
 
@@ -1439,7 +1439,7 @@ def test_real_profiles_keep_their_name_when_an_alias_spells_the_same(tmp_path, m
     registry = RegistryManager(user_dir=home / ".openbench")
     assert registry.model_write_target("CaMaFlood") == "CaMaFlood"  # also an alias of CaMa
     assert registry.model_write_target("cama-flood") == "CaMa"
-    assert registry.model_write_target("colm") == "CoLM2024"
+    assert registry.model_write_target("colm2024") == "CoLM"
     cama_before = registry.get_model("CaMa")
 
     registry.save_model("CaMaFlood", replace(registry.get_model("CaMaFlood"), description="edited"))
@@ -1546,7 +1546,7 @@ def test_history_marks_non_mapping_backups_and_resolves_aliases(tmp_path, monkey
     assert result.exit_code == 0, result.output
     entries = json.loads(result.output)
     assert any(entry["backup"] == str(listed) and entry["variables"] == "invalid" for entry in entries)
-    assert any(entry["catalog_name"] == "CoLM2024" for entry in entries)
+    assert any(entry["catalog_name"] == "CoLM" for entry in entries)
 
 
 def test_repeating_a_fallback_does_not_stack_copies(tmp_path, monkeypatch):

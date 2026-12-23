@@ -49,8 +49,8 @@ class RunnerProgress:
     message: str
 
 
-class EvaluationRunner(QThread):
-    """Thread for running OpenBench evaluation."""
+class _ProgressThread(QThread):
+    """Track evaluation tasks for both local and remote runs."""
 
     # Progress calculation constants
     PROGRESS_INIT = 5  # Reserve 5% for initialization
@@ -58,27 +58,10 @@ class EvaluationRunner(QThread):
     PROGRESS_MAX = 95  # Cap at 95% until completion confirmed
     PROGRESS_INCREMENT = 0.5  # Slow increment when no task info available
 
-    progress_updated = Signal(object)  # RunnerProgress
-    log_message = Signal(str)
-    finished_signal = Signal(bool, str)  # success, message
-
-    def __init__(self, config_path: str, python_path: str = "", parent=None):
+    def __init__(self, parent=None):
         super().__init__(parent)
-        self.config_path = config_path
-        self.python_path = python_path  # User-configured Python path
-        self._stop_requested = False
-        self._stop_lock = threading.Lock()  # Lock for thread-safe stop flag access
-        self._process: Optional[subprocess.Popen] = None
-
-        # Cleanup runs on the Qt event loop when the QThread reports finished,
-        # not from Python's GC thread. Replaces the old __del__ pattern which
-        # could fire during interpreter shutdown (psutil module unloaded) and
-        # carried a pid-reuse risk if the subprocess had already exited.
-        self.finished.connect(self._cleanup_process)
-
         # Progress tracking
         self._total_tasks = 0
-        self._completed_tasks = 0
         self._current_variable = ""
         self._current_ref = ""
         self._current_sim = ""
@@ -97,13 +80,121 @@ class EvaluationRunner(QThread):
         self._num_statistics = 0
         self._last_progress = 0.0
 
-        # Track completed items to avoid double counting
-        self._started_preprocess_tasks = set()  # (var, ref, sim) tuples
-        self._completed_preprocess_tasks = set()  # (var, ref, sim) tuples
-        self._completed_eval_tasks = set()  # (var, ref, sim) tuples
-        self._completed_groupby_tasks = set()  # groupby type names
-        self._completed_comparison_tasks = set()  # comparison names
-        self._completed_statistics_tasks = set()  # statistics names
+        self._reset_task_progress()
+
+    def _parse_progress(self, line: str, current_progress: float) -> tuple:
+        """Parse progress from log line (delegates to shared parser)."""
+        from .progress_parser import parse_progress_line
+
+        state = {
+            "current_variable": self._current_variable,
+            "current_ref": self._current_ref,
+            "current_sim": self._current_sim,
+            "started_preprocess_tasks": self._started_preprocess_tasks,
+            "completed_preprocess_tasks": self._completed_preprocess_tasks,
+            "completed_eval_tasks": self._completed_eval_tasks,
+            "completed_groupby_tasks": self._completed_groupby_tasks,
+            "completed_comparison_tasks": self._completed_comparison_tasks,
+            "completed_statistics_tasks": self._completed_statistics_tasks,
+            "total_tasks": self._total_tasks,
+            "num_comparisons": self._num_comparisons,
+            "num_statistics": self._num_statistics,
+            "num_variables": self._num_variables,
+        }
+        constants = {
+            "PROGRESS_INIT": self.PROGRESS_INIT,
+            "PROGRESS_WORK": self.PROGRESS_WORK,
+            "PROGRESS_MAX": self.PROGRESS_MAX,
+            "PROGRESS_INCREMENT": self.PROGRESS_INCREMENT,
+        }
+        progress, var, stage = parse_progress_line(line, current_progress, state, constants)
+        self._current_variable = state["current_variable"]
+        self._current_ref = state["current_ref"]
+        self._current_sim = state["current_sim"]
+        return progress, var, stage
+
+    def set_total_variables(self, count: int):
+        """Set the total number of variables to process (legacy method)."""
+        self._num_variables = count
+
+    def set_task_counts(
+        self,
+        num_variables: int,
+        num_ref_sources: int,
+        num_sim_sources: int,
+        num_metrics: int,
+        num_scores: int,
+        num_groupby: int,
+        num_comparisons: int,
+        do_evaluation: bool = True,
+        do_comparison: bool = False,
+        do_statistics: bool = False,
+        num_evaluation_tasks: int | None = None,
+        num_statistics: int = 0,
+    ):
+        """Count evaluation pairs and each enabled global task once."""
+        self._num_variables = num_variables
+        self._num_ref_sources = max(1, num_ref_sources)
+        self._num_sim_sources = max(1, num_sim_sources)
+        self._num_metrics = num_metrics
+        self._num_scores = num_scores
+        self._num_groupby = num_groupby
+        self._num_comparisons = num_comparisons
+        self._do_evaluation = do_evaluation
+        self._do_comparison = do_comparison
+        self._do_statistics = do_statistics
+        self._num_statistics = max(0, int(num_statistics or 0))
+
+        self._total_tasks = 0
+
+        if do_evaluation:
+            if num_evaluation_tasks is None:
+                num_evaluation_tasks = num_variables * self._num_ref_sources * self._num_sim_sources
+            self._total_tasks += max(0, int(num_evaluation_tasks))
+
+        if do_comparison and num_comparisons > 0:
+            self._total_tasks += num_comparisons
+
+        if num_groupby > 0:
+            self._total_tasks += num_groupby
+
+        if do_statistics:
+            self._total_tasks += self._num_statistics
+
+        self._total_tasks = max(1, self._total_tasks)
+
+        self._reset_task_progress()
+
+    def _reset_task_progress(self):
+        self._completed_tasks = 0
+        self._started_preprocess_tasks = set()
+        self._completed_preprocess_tasks = set()
+        self._completed_eval_tasks = set()
+        self._completed_groupby_tasks = set()
+        self._completed_comparison_tasks = set()
+        self._completed_statistics_tasks = set()
+
+
+class EvaluationRunner(_ProgressThread):
+    """Thread for running OpenBench evaluation."""
+
+    progress_updated = Signal(object)  # RunnerProgress
+    log_message = Signal(str)
+    finished_signal = Signal(bool, str)  # success, message
+
+    def __init__(self, config_path: str, python_path: str = "", parent=None):
+        super().__init__(parent)
+        self.config_path = config_path
+        self.python_path = python_path  # User-configured Python path
+        self._stop_requested = False
+        self._stop_lock = threading.Lock()  # Lock for thread-safe stop flag access
+        self._process: Optional[subprocess.Popen] = None
+
+        # Cleanup runs on the Qt event loop when the QThread reports finished,
+        # not from Python's GC thread. Replaces the old __del__ pattern which
+        # could fire during interpreter shutdown (psutil module unloaded) and
+        # carried a pid-reuse risk if the subprocess had already exited.
+        self.finished.connect(self._cleanup_process)
 
     @staticmethod
     def _format_failure_with_tail(message: str, output_tail) -> str:
@@ -425,116 +516,6 @@ class EvaluationRunner(QThread):
     # standalone script to locate. Removing these methods also removes
     # the misleading "OpenBench script not found" log lines that v3
     # users would never have hit.
-
-    def _parse_progress(self, line: str, current_progress: float) -> tuple:
-        """Parse progress from log line (delegates to shared parser)."""
-        from openbench.gui.progress_parser import parse_progress_line
-
-        state = {
-            "current_variable": self._current_variable,
-            "current_ref": self._current_ref,
-            "current_sim": self._current_sim,
-            "started_preprocess_tasks": self._started_preprocess_tasks,
-            "completed_preprocess_tasks": self._completed_preprocess_tasks,
-            "completed_eval_tasks": self._completed_eval_tasks,
-            "completed_groupby_tasks": self._completed_groupby_tasks,
-            "completed_comparison_tasks": self._completed_comparison_tasks,
-            "completed_statistics_tasks": self._completed_statistics_tasks,
-            "total_tasks": self._total_tasks,
-            "num_comparisons": self._num_comparisons,
-            "num_statistics": self._num_statistics,
-            "num_variables": self._num_variables,
-        }
-        constants = {
-            "PROGRESS_INIT": self.PROGRESS_INIT,
-            "PROGRESS_WORK": self.PROGRESS_WORK,
-            "PROGRESS_MAX": self.PROGRESS_MAX,
-            "PROGRESS_INCREMENT": self.PROGRESS_INCREMENT,
-        }
-        progress, var, stage = parse_progress_line(line, current_progress, state, constants)
-        self._current_variable = state["current_variable"]
-        self._current_ref = state["current_ref"]
-        self._current_sim = state["current_sim"]
-        return progress, var, stage
-
-    def set_total_variables(self, count: int):
-        """Set the total number of variables to process (legacy method)."""
-        self._num_variables = count
-
-    def set_task_counts(
-        self,
-        num_variables: int,
-        num_ref_sources: int,
-        num_sim_sources: int,
-        num_metrics: int,
-        num_scores: int,
-        num_groupby: int,
-        num_comparisons: int,
-        do_evaluation: bool = True,
-        do_comparison: bool = False,
-        do_statistics: bool = False,
-        num_evaluation_tasks: int | None = None,
-        num_statistics: int = 0,
-    ):
-        """
-        Set detailed task counts for accurate progress calculation.
-
-        Total tasks formula:
-        - Evaluation: variables × ref_sources × sim_sources
-        - Groupby: one task per enabled global groupby phase
-        - Comparisons: num_comparisons
-        - Statistics: num_statistics
-
-        Args:
-            num_variables: Number of evaluation variables (e.g., GPP, ET, etc.)
-            num_ref_sources: Number of reference data sources
-            num_sim_sources: Number of simulation data sources
-            num_metrics: Number of metrics (RMSE, bias, etc.)
-            num_scores: Number of scores
-            num_groupby: Number of groupby types (IGBP, PFT, Climate zone)
-            num_comparisons: Number of comparison tasks
-            do_evaluation: Whether evaluation is enabled
-            do_comparison: Whether comparison is enabled
-            do_statistics: Whether statistics is enabled
-        """
-        self._num_variables = num_variables
-        self._num_ref_sources = max(1, num_ref_sources)
-        self._num_sim_sources = max(1, num_sim_sources)
-        self._num_metrics = num_metrics
-        self._num_scores = num_scores
-        self._num_groupby = num_groupby
-        self._num_comparisons = num_comparisons
-        self._do_evaluation = do_evaluation
-        self._do_comparison = do_comparison
-        self._do_statistics = do_statistics
-        self._num_statistics = max(0, int(num_statistics or 0))
-
-        self._total_tasks = 0
-
-        if do_evaluation:
-            if num_evaluation_tasks is None:
-                num_evaluation_tasks = num_variables * self._num_ref_sources * self._num_sim_sources
-            self._total_tasks += max(0, int(num_evaluation_tasks))
-
-        if do_comparison and num_comparisons > 0:
-            self._total_tasks += num_comparisons
-
-        if num_groupby > 0:
-            self._total_tasks += num_groupby
-
-        if do_statistics:
-            self._total_tasks += self._num_statistics
-
-        self._total_tasks = max(1, self._total_tasks)
-
-        # Reset completion tracking
-        self._completed_tasks = 0
-        self._started_preprocess_tasks = set()
-        self._completed_preprocess_tasks = set()
-        self._completed_eval_tasks = set()
-        self._completed_groupby_tasks = set()
-        self._completed_comparison_tasks = set()
-        self._completed_statistics_tasks = set()
 
     def _emit_progress(self, status: RunnerStatus, progress: float, task: str, variable: str, stage: str, message: str):
         """Emit progress signal without moving the visible bar backwards."""

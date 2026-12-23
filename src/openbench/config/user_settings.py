@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from hashlib import sha256
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Any
@@ -13,6 +14,26 @@ from openbench.config._legacy_text import read_legacy_text
 
 SETTINGS_FILE_NAME = "settings.yaml"
 USER_CONFIG_DIR_NAME = ".openbench"
+_SEED_MANIFEST_NAME = ".seeded_defaults.yaml"
+
+
+def _file_sha256(path: Path) -> str:
+    digest = sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _read_seed_manifest(base_dir: Path) -> dict:
+    path = base_dir / _SEED_MANIFEST_NAME
+    if not path.exists():
+        return {}
+    try:
+        data = yaml.safe_load(path.read_text(encoding="utf-8-sig")) or {}
+    except (UnicodeError, yaml.YAMLError):
+        return {}
+    return data if isinstance(data, dict) else {}
 
 
 def resolve_home_dir() -> Path:

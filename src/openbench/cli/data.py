@@ -7,6 +7,7 @@ import click
 from openbench.cli import _display, _optimize, _profile_rescue, _ref_commands, _register, _scan, _scan_support
 from openbench.cli._options import TIM_RES_TYPE, expand_existing_directory, expand_path
 from openbench.cli._parsing import FALLBACK_OPTION_HELP, VARIABLE_OPTION_HELP, RegistrationCommand
+from openbench.data.time_position import TIME_POSITIONS
 
 DATA_GROUPBY_TYPE = click.Choice(
     ["single", "Year", "Day", "Month"],
@@ -84,7 +85,7 @@ def convert_old(old_path, output_path, name, category, description):
 
 
 @data.command("delete")
-@click.argument("name")
+@click.argument("name", required=False)
 @click.option("--yes", "-y", is_flag=True, help="Delete without confirmation.")
 def delete(name, yes):
     """Delete a user reference dataset entry or overlay."""
@@ -92,7 +93,7 @@ def delete(name, yes):
 
 
 @data.command(cls=RegistrationCommand)
-@click.argument("name")
+@click.argument("name", required=False)
 @click.option(
     "--root-dir",
     default=None,
@@ -108,7 +109,12 @@ def delete(name, yes):
 @click.option("--grid-res", type=float, default=None, help="Grid resolution in degrees.")
 @click.option("--category", default="Other", help="Category: Water, Carbon, Energy, etc.")
 @click.option("--years", nargs=2, type=int, default=None, help="Start and end year.")
-@click.option("--fulllist", default=None, type=click.Path(), help="Station list CSV path (for stn data).")
+@click.option(
+    "--fulllist",
+    default=None,
+    type=click.Path(),
+    help="Station CSV for separate files or a custom selection. Omit for merged OpenBench_*_full.nc files.",
+)
 @click.option(
     "-v",
     "--variable",
@@ -119,6 +125,7 @@ def delete(name, yes):
 def register(name, root_dir, data_type, tim_res, grid_res, category, years, fulllist, variable, fallback):
     """Register or update a reference dataset in the registry.
 
+    Run without arguments for guided registration of a new dataset.
     Creates a new entry or updates an existing one. Existing variables with
     matching names are overwritten.
 
@@ -133,6 +140,11 @@ openbench ref register MyData --root-dir /data/myref \\
 openbench ref register ERA5 --root-dir /data/era5 \\
   -v "Latent_Heat:slhf:W m-2" \\
   -f "Latent_Heat:surface_latent_heat_flux:J m-2:value / 3600"
+
+
+openbench ref register MyTower --root-dir /data/Reference/Station/Energy/Sensible_Heat/MyTower \\
+  --data-type stn --tim-res Day --years 2001 2002 --category Energy \\
+  -v "Sensible_Heat:H:W m-2:OpenBench_Sensible_Heat_Daily_full"
 
 
 openbench ref register PLUMBER2 --root-dir /data/PLUMBER2/dataset \\
@@ -168,7 +180,7 @@ openbench ref register MyData --root-dir C:\\data\\myref `
 
 
 @data.command("register-profile", cls=RegistrationCommand)
-@click.argument("name")
+@click.argument("name", required=False)
 @click.option(
     "-v",
     "--variable",
@@ -193,6 +205,7 @@ def register_profile(
 ):
     """Register a reference profile (variable mappings for a dataset type).
 
+    Omit arguments to build a new profile from sample NetCDF headers.
     Profiles are shared across resolutions. E.g., registering 'GLEAM_v4.3a'
     applies to GLEAM_v4.3a_LowRes, GLEAM_v4.3a_MidRes, etc.
 
@@ -235,7 +248,7 @@ def show(name, fmt):
 
 
 @data.command()
-@click.argument("ref_root")
+@click.argument("ref_root", required=False)
 @click.option(
     "--auto",
     "--yes",
@@ -263,9 +276,17 @@ def show(name, fmt):
     help="With --auto, silently pick the first variable when an NC file is ambiguous "
     "(unsafe; matches pre-3.x behavior).",
 )
-def scan(ref_root, auto, dry_run, rescan=False, only_pattern=None, allow_skip=False, pick_first=False):
+@click.option(
+    "--time-position",
+    type=click.Choice(TIME_POSITIONS, case_sensitive=False),
+    help="Timestamp label for every registered reference. Use --only to limit the selection.",
+)
+def scan(
+    ref_root, auto, dry_run, rescan=False, only_pattern=None, allow_skip=False, pick_first=False, time_position=None
+):
     """Scan a directory for reference datasets and register new ones.
 
+    Omit REF_ROOT for an interactive directory prompt.
     Preview uses directory and file names where possible. Unclear layouts
     and grids without a resolution label may require sample headers.
     Registration checks metadata after confirmation.
@@ -287,6 +308,10 @@ def scan(ref_root, auto, dry_run, rescan=False, only_pattern=None, allow_skip=Fa
     
     openbench ref scan /Volumes/work/Reference --rescan --auto
     """
+    if ref_root is None:
+        from openbench.cli._wizard import require_bare
+
+        require_bare("REF_ROOT")
     return _scan.run_scan(
         ref_root,
         auto,
@@ -295,6 +320,7 @@ def scan(ref_root, auto, dry_run, rescan=False, only_pattern=None, allow_skip=Fa
         only_pattern=only_pattern,
         allow_skip=allow_skip,
         pick_first=pick_first,
+        time_position=time_position,
         filter_scan_groups_fn=_filter_scan_groups,
         filter_scan_skips_fn=_filter_scan_skips,
         print_scan_skip_report_fn=_print_scan_skip_report,
@@ -356,11 +382,12 @@ def optimize(name):
 
 
 @data.command("generate-station-list")
-@click.argument("dataset_dir")
+@click.argument("dataset_dir", required=False)
 @click.option("-o", "--output", default=None, help="Output CSV path. Default: dataset_dir/station_list.csv")
 def generate_station_list(dataset_dir, output):
     """Auto-generate a station list CSV from NC files.
 
+    Omit arguments to preview the source and choose a new CSV path.
     Scans NC files in DATASET_DIR, extracts station ID, lat, lon,
     time range, and writes a fulllist CSV.
 

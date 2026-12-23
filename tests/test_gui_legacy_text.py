@@ -29,7 +29,7 @@ def test_legacy_yaml_round_trips_through_preview_and_export(project_dir, encodin
     src.write_text(yaml.safe_dump({"general": general}, allow_unicode=True), encoding=encoding)
     config = _legacy_config(src)
     exported = yaml.safe_load(manager.generate_config_yaml(config))
-    assert exported["simulation"]["A"] == general
+    assert exported["simulation"]["A"] == {**general, "model": "CoLM"}
     assert manager.validate(config) == []
     assert manager.load_from_yaml(str(src))["general"] == general
     data, model = project_dir / "data.yaml", project_dir / "model.yaml"

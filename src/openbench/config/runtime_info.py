@@ -17,6 +17,7 @@ import re
 from copy import deepcopy
 from typing import Any, Dict, Tuple
 
+from openbench.data.registry.station_names import is_station_product
 from openbench.util.exceptions import ConfigurationError
 from openbench.util.station_ids import merge_on_station_id, read_station_csv
 
@@ -31,21 +32,6 @@ try:
 except ImportError:
     _HAS_DATA_LIBS = False
     logging.warning("Data processing libraries (numpy, pandas, xarray, joblib) not available")
-
-# Import caching - CacheSystem is mandatory for data processing modules
-try:
-    from openbench.data.cache import cached, get_cache_manager  # noqa: F401  feature detection
-
-    _HAS_CACHE = True
-except ImportError:
-    _HAS_CACHE = False
-
-    # Make CacheSystem optional for config processors since they're less compute-intensive
-    def cached(*args, **kwargs):
-        def decorator(func):
-            return func
-
-        return decorator
 
 
 class GeneralInfoReader:
@@ -65,7 +51,6 @@ class GeneralInfoReader:
             "__module__",
             "_safe_update",
             "_PROTECTED_KEYS",
-            "_custom_filter_warnings_shown",
             "_time_resolution_warning_shown",
         }
     )
@@ -115,7 +100,6 @@ class GeneralInfoReader:
         # attributes which persisted for the lifetime of the Python process,
         # silently suppressing real configuration warnings on the second
         # and subsequent evaluations in GUI / test / multi-eval contexts.
-        self._custom_filter_warnings_shown: set = set()
         self._time_resolution_warning_shown: bool = False
 
         # Frequency mapping for time resolution normalization
@@ -188,7 +172,7 @@ class GeneralInfoReader:
         self.casedir = os.path.join(self.basedir, self.basename)
         self.sim_nml, self.ref_nml, self.item = sim_nml, ref_nml, item
         self._set_source_attributes(sim_nml, ref_nml, item, sim_source, ref_source)
-        self.min_year = main_nl["general"].get("min_year", 1)  # Default to 1 if not specified
+        self.min_year = main_nl["general"].get("min_year", 0)  # Default to 0 (disabled) if not specified
 
     def _set_evaluation_variables(
         self, metric_vars: list, score_vars: list, comparison_vars: list, statistic_vars: list
@@ -216,6 +200,7 @@ class GeneralInfoReader:
 
                 datum = _resolved_vertical_datum(datum, nml[item].get(f"{source}_dir"))
             setattr(self, f"{source_type}_vertical_datum", datum)
+            setattr(self, f"{source_type}_time_position", nml[item].get(f"{source}_time_position") or "auto")
             attributes = [
                 "data_type",
                 "varname",
@@ -255,11 +240,13 @@ class GeneralInfoReader:
                         setattr(self, f"{source_type}_fulllist", str(nml["general"][f"{source}_fulllist"]))
                     except (KeyError, TypeError) as e2:
                         setattr(self, f"{source_type}_fulllist", "")
-                        from openbench.data.station_matcher import is_station_matched_item
+                        from openbench.data.routing import is_station_matched_item
 
                         item_is_matched = is_station_matched_item(self.item)
                         ref_has_filter = (
-                            not item_is_matched and source_type == "ref" and self._get_custom_filter() is not None
+                            not item_is_matched
+                            and source_type == "ref"
+                            and (self._uses_merged_reference() or self._get_custom_filter() is not None)
                         )
                         if not (item_is_matched or ref_has_filter):
                             logging.error("read %s_fulllist namelist error: %s", source_type, e2)
@@ -270,6 +257,13 @@ class GeneralInfoReader:
                 setattr(self, f"{source_type}_min_uparea", str(nml[item][f"{source}_min_uparea"]))
             except (KeyError, TypeError, AttributeError):
                 pass  # Optional attributes, skip if not present
+
+        mapping = sim_nml[item].get(f"{sim_source}_station_mapping")
+        if mapping is not None and self.ref_data_type == "stn" and self.sim_data_type == "grid":
+            ids = mapping["by_reference"].get(ref_source)
+            if not ids:
+                raise ConfigurationError(f"{item}: no native station mapping for {ref_source}")
+            self.native_station_ids = {"id_var": mapping["id_var"], "ids": ids}
 
     def _process_data_types(self):
         """Process and validate data types."""
@@ -387,6 +381,21 @@ class GeneralInfoReader:
             raise ConfigurationError("Streamflow HII filtering requires a station reference with HII.")
 
         if self.ref_data_type == "stn" or self.sim_data_type == "stn":
+            if (
+                getattr(self, "only_drawing", False)
+                and getattr(self, "ref_vertical_datum", None) is None
+                and getattr(self, "sim_vertical_datum", None) is None
+            ):
+                # Redraw reads precomputed evaluation CSVs directly; skip raw-grid
+                # station matching (which fails when only_drawing skips MPAS prepare).
+                cached_list = os.path.join(self.casedir, f"stn_{self.ref_source}_{self.sim_source}_list.csv")
+                if os.path.exists(cached_list):
+                    self.ref_fulllist = cached_list
+                    self.stn_list = read_station_csv(cached_list, header=0)
+                else:
+                    self.stn_list = pd.DataFrame()
+                self.stn_info = self.stn_list
+                return
             try:
                 self._read_and_merge_station_lists()
             except Exception as e:
@@ -405,54 +414,54 @@ class GeneralInfoReader:
             else:
                 self.stn_info = pd.DataFrame()
 
-    @cached(key_prefix="station_lists", ttl=3600)
-    def _read_and_merge_station_lists(self):
-        """Read and merge station lists from reference and simulation sources.
+    def _uses_merged_reference(self):
+        prefix = getattr(self, "ref_prefix", "")
+        return (
+            bool(prefix)
+            and getattr(self, "ref_data_type", None) == "stn"
+            and is_station_product(self.ref_source, prefix)
+        )
 
-        Note: If fulllist is empty, skip file reading and let custom filters
-        populate the station list (e.g., GRDC_filter, CaMa_filter).
-        """
-        if self.ref_data_type == "stn" and self.sim_data_type == "stn":
-            # Both ref and sim are station data
-            if self.sim_fulllist and self.ref_fulllist:
-                self.sim_stn_list = read_station_csv(self.sim_fulllist, header=0)
-                self.ref_stn_list = read_station_csv(self.ref_fulllist, header=0)
-                self._rename_station_columns()
-                sim_root = getattr(self, "sim_dir", "")
-                ref_root = getattr(self, "ref_dir", "")
-                self._resolve_relative_paths(self.sim_stn_list, "sim_dir", self.sim_fulllist, sim_root)
-                self._resolve_relative_paths(self.ref_stn_list, "ref_dir", self.ref_fulllist, ref_root)
-                self.stn_list = self._match_station_lists(self.sim_stn_list, self.ref_stn_list)
-            else:
-                # Empty fulllist - rely on custom filter to populate station list
-                logging.debug("fulllist is empty, will rely on custom filter to populate station list")
-                self.stn_list = pd.DataFrame()
-        elif self.sim_data_type == "stn":
-            # Only sim is station data
-            if self.sim_fulllist:
-                self.sim_stn_list = read_station_csv(self.sim_fulllist, header=0)
-                self._rename_station_columns(sim_only=True)
-                sim_root = getattr(self, "sim_dir", "")
-                self._resolve_relative_paths(self.sim_stn_list, "sim_dir", self.sim_fulllist, sim_root)
-                self.stn_list = self.sim_stn_list
-            else:
-                logging.debug("sim fulllist is empty, will rely on custom filter to populate station list")
-                self.stn_list = pd.DataFrame()
-        elif self.ref_data_type == "stn":
-            # Only ref is station data (stn×grid case)
+    def _read_and_merge_station_lists(self):
+        """Use a supplied selection, or index a merged reference at evaluation time."""
+        ref = self.ref_data_type == "stn"
+        sim = self.sim_data_type == "stn"
+        if sim and not self.sim_fulllist:
+            self.stn_list = pd.DataFrame()
+            return
+        if ref:
             if self.ref_fulllist:
                 self.ref_stn_list = read_station_csv(self.ref_fulllist, header=0)
-                self._rename_station_columns(ref_only=True)
-                ref_root = getattr(self, "ref_dir", "")
-                self._resolve_relative_paths(self.ref_stn_list, "ref_dir", self.ref_fulllist, ref_root)
-                self.stn_list = self.ref_stn_list
-                # use_syear/use_eyear will be computed by _apply_default_filter()
-                # Preserve Flag from CSV; default to True if missing
-                if "Flag" not in self.stn_list.columns:
-                    self.stn_list["Flag"] = True
+            elif self._uses_merged_reference():
+                from openbench.data.merged_station_index import merged_station_list
+                from openbench.data.time_position import get_time_position
+
+                path = os.path.join(self.ref_dir, f"{self.ref_prefix}{self.ref_suffix}.nc")
+                self.ref_stn_list = merged_station_list(
+                    path,
+                    self.ref_varname or self.item,
+                    position=get_time_position(self, "ref"),
+                    tim_res=self.ref_tim_res,
+                )
             else:
-                logging.debug("ref fulllist is empty, will rely on custom filter to populate station list")
+                # River-network matching and user filters provide their own station tables.
                 self.stn_list = pd.DataFrame()
+                return
+        if sim:
+            self.sim_stn_list = read_station_csv(self.sim_fulllist, header=0)
+        self._rename_station_columns(sim_only=not ref, ref_only=not sim)
+        if ref and self.ref_fulllist:
+            self._resolve_relative_paths(self.ref_stn_list, "ref_dir", self.ref_fulllist, getattr(self, "ref_dir", ""))
+        if sim:
+            self._resolve_relative_paths(self.sim_stn_list, "sim_dir", self.sim_fulllist, getattr(self, "sim_dir", ""))
+        if ref and sim:
+            self.stn_list = self._match_station_lists(self.sim_stn_list, self.ref_stn_list)
+        elif sim:
+            self.stn_list = self.sim_stn_list
+        else:
+            self.stn_list = self.ref_stn_list
+            if "Flag" not in self.stn_list.columns:
+                self.stn_list["Flag"] = True
 
     @staticmethod
     def _match_station_lists(
@@ -652,6 +661,7 @@ class GeneralInfoReader:
             logging.debug("No station list available for filtering; attempting to generate one.")
 
         initial_count = len(self.stn_list)
+        mapping = getattr(self, "native_station_ids", None)
         custom_filter = self._get_custom_filter()
         if self._streamflow_hii_limit() is not None and not getattr(custom_filter, "is_station_matcher", False):
             raise ConfigurationError(
@@ -659,18 +669,19 @@ class GeneralInfoReader:
             )
         if custom_filter is not None:
             logging.info(f"Applying custom filter for {self.ref_source}")
-            try:
-                custom_filter(self)
-            except Exception as e:
-                # The built-in station matcher enforces fixed upstream-area and
-                # allocation-error limits; falling back would evaluate stations
-                # it rejected (or a station list it never vetted).
-                if getattr(custom_filter, "is_station_matcher", False):
-                    raise
-                logging.error(f"Custom filter failed: {e}")
-                self._apply_default_filter()
+            # A failed matcher or user selection never authorizes an unvetted list.
+            custom_filter(self)
         else:
             self._apply_default_filter()
+
+        if mapping and not self.stn_list.empty:
+            ids = self.stn_list["ID"].astype(str)
+            if ids.duplicated().any():
+                raise ConfigurationError(f"{self.ref_source}: duplicate station IDs for native ID matching")
+            keep = ids.isin(mapping["ids"])
+            if not keep.all():
+                logging.info("Native ID matching excluded %d unmapped stations", (~keep).sum())
+                self.stn_list = self.stn_list.loc[keep].reset_index(drop=True)
 
         basin_mask = getattr(self, "basin_mask", None)
         if basin_mask and not self.stn_list.empty:
@@ -702,7 +713,7 @@ class GeneralInfoReader:
 
         Priority:
         1. River-network station_matching config in reference_catalog.yaml → StationMatcher engine
-        2. Python filter file (built-in or user ~/.openbench/custom/)
+        2. User Python filter
         3. None → default filter
         """
         # Priority 1: station_matching config from reference catalog
@@ -712,7 +723,7 @@ class GeneralInfoReader:
             mgr = get_registry()
             ref = mgr.get_reference(self.ref_source)
             if ref and ref.station_matching:
-                from openbench.data.station_matcher import RESERVOIR_STATION_MATCHED_ITEMS, is_station_matched_item
+                from openbench.data.routing import RESERVOIR_STATION_MATCHED_ITEMS, is_station_matched_item
 
                 matched_items = [name for name in ref.variables if is_station_matched_item(name)]
                 if not matched_items:
@@ -721,7 +732,7 @@ class GeneralInfoReader:
                         "variable; rescan the reference catalog to generate a station list.",
                         self.ref_source,
                     )
-                else:
+                elif is_station_matched_item(self.item):
                     sm = ref.station_matching
                     # A multi-item dataset or the shared reservoir NC needs
                     # separate scratch files for each evaluated variable.
@@ -746,7 +757,7 @@ class GeneralInfoReader:
                         run_station_matching(
                             info,
                             str(dataset_path),
-                            method=sm.method,
+                            method="native_id" if getattr(info, "native_station_ids", None) else sm.method,
                             station_id_var=sm.station_id_var,
                             lon_var=sm.lon_var,
                             lat_var=sm.lat_var,
@@ -766,24 +777,11 @@ class GeneralInfoReader:
         except Exception as e:
             logging.debug("station_matching lookup failed for %s: %s", self.ref_source, e)
 
-        # Priority 2: Python filter file
-        try:
-            from openbench.data.custom import load_filter
+        from openbench.data.custom import variable_filter
 
-            filter_source = getattr(self, "ref_corrected_wse_from", None) or self.ref_source
-            filter_module = load_filter(filter_source)
-            if filter_module:
-                func = getattr(filter_module, f"filter_{filter_source}", None)
-                if func:
-                    return func
-        except Exception:
-            pass
-
-        # Priority 3: no filter (warn once per instance per ref_source)
-        if self.ref_source not in self._custom_filter_warnings_shown:
-            logging.warning(f"Custom filter for {self.ref_source} not available. Using default filter.")
-            self._custom_filter_warnings_shown.add(self.ref_source)
-        return None
+        filter_source = getattr(self, "ref_corrected_wse_from", None) or self.ref_source
+        _, func = variable_filter(filter_source)
+        return func
 
     def _apply_default_filter(self):
         """Apply default station filtering criteria.
@@ -866,12 +864,13 @@ class GeneralInfoReader:
             )
             self.stn_list["Flag"] = self.stn_list["Flag"] & lat_filter
 
-        if hasattr(self, "min_year") and self.min_year:
+        if hasattr(self, "min_year") and self.min_year is not None:
             try:
-                min_year_val = int(self.min_year)
-                available_years = self.stn_list["use_eyear"] - self.stn_list["use_syear"] + 1
-                year_filter = available_years >= min_year_val
-                self.stn_list["Flag"] = self.stn_list["Flag"] & year_filter
+                min_year_val = float(self.min_year)
+                if min_year_val > 0:
+                    available_years = self.stn_list["use_eyear"] - self.stn_list["use_syear"] + 1
+                    year_filter = available_years >= min_year_val
+                    self.stn_list["Flag"] = self.stn_list["Flag"] & year_filter
             except (ValueError, AttributeError):
                 pass
 

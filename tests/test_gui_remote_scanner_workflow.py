@@ -135,13 +135,13 @@ def test_register_scanned_datasets_remote_writes_remote_user_registry(monkeypatc
 
     script = captured["script"]
     assert result["catalog_path"].endswith("reference_catalog.yaml")
-    assert "register_scanned_datasets_batch(datasets)" in script
+    assert "register_scanned_datasets_batch(datasets, on_progress=progress.append)" in script
     assert '_data_root = os.path.abspath(os.path.expanduser("~/Reference"))' in script
     assert 'os.environ["OPENBENCH_REF_ROOT"] = _data_root' in script
     assert "remember_reference_root(_data_root)" in script
     assert '"~/OpenBench/src"' in script
     remember_index = script.index("remember_reference_root(_data_root)")
-    register_index = script.index("register_scanned_datasets_batch(datasets)")
+    register_index = script.index("register_scanned_datasets_batch(datasets, on_progress=progress.append)")
     assert remember_index < register_index
     assert "/remote/ref/Grid/LowRes/Water" in script
     assert captured["python_path"] == "/remote/python"
@@ -1102,6 +1102,23 @@ def test_remote_scan_script_generates_station_fulllists(monkeypatch):
     compile(script, "<remote-scan-script>", "exec")  # assembled f-string must be valid Python
 
 
+def test_geba_remote_rescan_uses_variable_lists_only(tmp_path, monkeypatch):
+    from openbench.data.registry import scanner
+    from openbench.gui.pages import _scan_worker
+
+    monkeypatch.setenv("OPENBENCH_REF_ROOT", str(tmp_path))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    name = "OpenBench_Net_Radiation_Monthly"
+    variant = scanner.ScannedDataset(name, "Station", "Energy", "stn", str(tmp_path))
+    captured = _capture_remote_json(monkeypatch)
+    _scan_worker.scan_reference_datasets_remote(object(), str(tmp_path), only_names={name}, selected_variants=[variant])
+    calls = []
+    monkeypatch.setattr(scanner, "resolve_station_nc_dir", lambda *args: calls.append(args))
+    exec(compile(captured["script"], "<remote-geba>", "exec"), {})
+    assert not calls
+    assert not _scan_worker.remote_scan_caveats([variant])
+
+
 def test_remote_scan_caveats_skips_station_datasets_with_remote_fulllist():
     from openbench.data.registry.scanner import ScannedDataset
     from openbench.gui.pages._scan_worker import remote_scan_caveats
@@ -1963,7 +1980,7 @@ def test_register_scanned_datasets_worker_runs_off_gui_thread(qapp, monkeypatch)
 
     ran_on_gui_thread = []
 
-    def fake_register(datasets):
+    def fake_register(datasets, *, on_progress):
         assert datasets == ["demo"]
         ran_on_gui_thread.append(QThread.currentThread() == qapp.thread())
         return "/tmp/reference_catalog.yaml"

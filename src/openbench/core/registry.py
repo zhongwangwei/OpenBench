@@ -76,7 +76,7 @@ _RESULT_UNITS.update(
         "1",
     )
 )
-_RESULT_UNITS.update(dict.fromkeys(("bias", "mean_absolute_error", "rmse", "ubrmse", "crmsd"), "input"))
+_RESULT_UNITS.update(dict.fromkeys(("bias", "mean_absolute_error", "rmse", "ubrmse", "crmsd", "crps"), "input"))
 _RESULT_UNITS.update(dict.fromkeys(("mse", "rss", "ssq"), "squared"))
 _RESULT_UNITS.update(
     dict.fromkeys(
@@ -165,6 +165,19 @@ METRIC_LABELS = {
     "MFM_eta": "Model Fidelity Metric Distribution Component (MFM-η)",
     "MFM": "Model Fidelity Metric (MFM)",
     "index_agreement": "Index of Agreement (IOA)",
+    "POD": "Probability of Detection (POD / Hit Rate)",
+    "FAR": "False Alarm Ratio (FAR)",
+    "CSI": "Critical Success Index (CSI / Threat Score)",
+    "ETS": "Equitable Threat Score (ETS / GSS)",
+    "HSS": "Heidke Skill Score (HSS)",
+    "FBI": "Frequency Bias Index (FBI)",
+    "Persistence_SS": "Persistence Skill Score (PSS)",
+    "FSS": "Fractions Skill Score (FSS)",
+    "ACC": "Anomaly Correlation Coefficient (ACC)",
+    "CRPS": "Continuous Ranked Probability Score (CRPS)",
+    "Spread_Skill_Ratio": "Ensemble Spread–Skill Ratio (SSR)",
+    "Brier_Score": "Brier Score (BS)",
+    "BSS": "Brier Skill Score (BSS)",
 }
 
 SCORE_LABELS = {
@@ -175,6 +188,7 @@ SCORE_LABELS = {
     "nSpatialScore": "Normalized Spatial Score (nSpatialScore)",
     "Overall_Score": "Overall Score (OS)",
     "nSeasonalityScore": "Normalized Seasonality Score (nSeasonalityScore)",
+    "Forecast_Score": "Forecast Score (Short-Range Composite)",
 }
 
 
@@ -245,6 +259,24 @@ METRICS_ITEMS = {
         IMPLEMENTED_METRICS,
     ),
     "Inundation": _filtered(["Inundation_CSI"], IMPLEMENTED_METRICS),
+    "Forecast": _filtered(
+        [
+            "POD",
+            "FAR",
+            "CSI",
+            "ETS",
+            "HSS",
+            "FBI",
+            "Persistence_SS",
+            "FSS",
+            "ACC",
+            "CRPS",
+            "Spread_Skill_Ratio",
+            "Brier_Score",
+            "BSS",
+        ],
+        IMPLEMENTED_METRICS,
+    ),
     "Variability": _filtered(["rv", "rSD", "pc_max", "pc_min", "pc_ampli"], IMPLEMENTED_METRICS),
     "Other": [],
 }
@@ -264,6 +296,7 @@ SCORES_ITEMS = {
         ],
         IMPLEMENTED_SCORES,
     ),
+    "Forecast Scoring": _filtered(["Forecast_Score"], IMPLEMENTED_SCORES),
     "Other": [],
 }
 

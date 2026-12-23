@@ -120,6 +120,17 @@ def test_remote_snapshot_does_not_call_local_registry_or_write_paths(monkeypatch
     assert "~/OpenBench/src" in calls[0][1]
 
 
+def test_remote_snapshot_collapses_old_colm_profiles():
+    from openbench.gui.remote_registry import RemoteRegistrySnapshot
+
+    target = ("direct", "alice", "login", 22)
+    payload = _snapshot(models=[_model("CoLM"), _model("CoLM2024")])
+    payload["model_aliases"] = {"colm": "colm2024", "mymodel": "colm2024"}
+    registry = RemoteRegistrySnapshot(FakeController(FakeSSH(target)), target, payload)
+    assert [model.name for model in registry.list_models()] == ["CoLM"]
+    assert registry.get_model("CoLM2024") is registry.get_model("CoLM") is registry.get_model("mymodel")
+
+
 def test_remote_snapshot_never_expands_paths_from_local_environment(monkeypatch):
     from openbench.gui.remote_registry import RemoteRegistrySnapshot
 
@@ -127,6 +138,7 @@ def test_remote_snapshot_never_expands_paths_from_local_environment(monkeypatch)
     reference = _ref().to_dict()
     reference["root_dir"] = "${OPENBENCH_REF_ROOT}/Grid/RemoteRef"
     reference["fulllist"] = "$OPENBENCH_REF_ROOT/stations.csv"
+    reference["variables"]["Runoff"]["fulllist"] = "$OPENBENCH_REF_ROOT/runoff.csv"
 
     registry = RemoteRegistrySnapshot(
         FakeController(FakeSSH(("direct", "alice", "login", 22))),
@@ -135,8 +147,10 @@ def test_remote_snapshot_never_expands_paths_from_local_environment(monkeypatch)
     )
 
     remote_ref = registry.get_reference("RemoteRef_LowRes")
+    assert remote_ref is not None
     assert remote_ref.root_dir == "${OPENBENCH_REF_ROOT}/Grid/RemoteRef"
     assert remote_ref.fulllist == "$OPENBENCH_REF_ROOT/stations.csv"
+    assert remote_ref.variables["Total_Runoff"].fulllist == "$OPENBENCH_REF_ROOT/runoff.csv"
 
 
 def test_remote_registry_does_not_import_from_workspace(monkeypatch):

@@ -10,10 +10,13 @@ import json
 import logging
 import os
 import re
-from dataclasses import dataclass, replace
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import asdict, dataclass, replace
 from typing import Any
 
-from openbench.config.schema import OpenBenchConfig, is_simple_project_name
+from openbench.config.resolver import resolve_time_position
+from openbench.config.schema import OpenBenchConfig, SimulationEntry, is_simple_project_name
 from openbench.data._system_resources import effective_cpu_count
 from openbench.data.registry.schema import reference_years
 from openbench.util._nc_paths import open_nc_dataset
@@ -44,6 +47,12 @@ def _resolve_root_relative_path(path_value: str, root_dir: str | None) -> str:
     return _normalize_path(os.path.join(root_dir, expanded))
 
 
+def simulation_mesh_file(entry: SimulationEntry) -> str | None:
+    """Resolve the shared mesh against the case root, independent of stream directories."""
+    mesh = getattr(entry, "mesh_file", None)
+    return os.path.abspath(_resolve_root_relative_path(mesh, entry.root_dir)) if mesh else None
+
+
 def _resolved_vertical_datum(value, root_dir):
     from openbench.data.vertical_datum import normalize_vertical_datum_spec
 
@@ -60,6 +69,7 @@ LEGACY_GENERAL_KEYS = {
     "basedir",
     "syear",
     "eyear",
+    "date_range",
     "min_year",
     "min_lat",
     "max_lat",
@@ -67,6 +77,8 @@ LEGACY_GENERAL_KEYS = {
     "max_lon",
     "basin_mask",
     "streamflow_max_hii",
+    "forecast_threshold",
+    "fss_window",
     "num_cores",
     "auto_num_cores",
     "evaluation",
@@ -636,7 +648,9 @@ def _apply_reference_override(ref_ds, var_map, var_name: str, override: dict[str
             ds_fields[key] = _resolve_root_relative_path(ds_fields[key], None)
     if ds_fields:
         ref_ds = replace(ref_ds, **ds_fields)
-    var_overrides = override.get("variables") if isinstance(override.get("variables"), dict) else {}
+    var_overrides = override.get("variables")
+    if not isinstance(var_overrides, dict):
+        var_overrides = {}
     var_override = {}
     for key, value in var_overrides.items():
         if str(key).lower() == str(var_name).lower() and isinstance(value, dict):
@@ -646,6 +660,9 @@ def _apply_reference_override(ref_ds, var_map, var_name: str, override: dict[str
     # specific variable override below can still replace it. Never mutate the registry.
     if "years" in ds_fields and var_map is not None:
         var_map = replace(var_map, years=None)
+    if ds_fields.get("time_position") and var_map is not None:
+        # An explicit source clock outranks a variable's catalog default.
+        var_map = replace(var_map, time_position=None)
     if var_override and var_map is not None:
         var_fields = {k: v for k, v in var_override.items() if hasattr(var_map, k)}
         if var_fields.get("fulllist"):
@@ -674,6 +691,7 @@ def _resolve_varname(
     *,
     prefix: str | None = None,
     suffix: str | None = None,
+    field_cache: dict | None = None,
 ) -> tuple[str, str, str]:
     """Resolve a variable name from profile, handling fallbacks.
 
@@ -685,6 +703,7 @@ def _resolve_varname(
         root_dir: Path to the data directory to inspect. ``None`` skips inspection.
         prefix: Optional filename prefix used to select the actual input files.
         suffix: Optional filename suffix used to select the actual input files.
+        field_cache: Closed-file field names shared within one binding pass.
 
     Returns:
         (resolved_varname, resolved_varunit, convert_expr) tuple.
@@ -705,14 +724,16 @@ def _resolve_varname(
     if not root_dir or not all_names:
         return primary, primary_unit, ""
 
-    from openbench.data.coordinates import glob_nc
+    from openbench.data.coordinates import glob_nc, nc_stem
 
     nc_files = glob_nc(root_dir)
     if prefix or suffix:
         filename_prefix = str(prefix or "")
         filename_suffix = str(suffix or "")
         nc_files = [
-            path for path in nc_files if path.stem.startswith(filename_prefix) and path.stem.endswith(filename_suffix)
+            path
+            for path in nc_files
+            if (stem := nc_stem(path)).startswith(filename_prefix) and stem.endswith(filename_suffix)
         ]
     if not nc_files:
         return primary, primary_unit, ""
@@ -720,10 +741,16 @@ def _resolve_varname(
     try:
         import xarray as xr
 
-        # Use a context manager so the file handle is released even if
-        # data_vars probing or any later step inside this try block raises.
-        with open_nc_dataset(xr.open_dataset, nc_files[0], decode_timedelta=False) as ds:
-            available = {str(name): str(name) for name in ds.data_vars}
+        from openbench.data._station_match_cache import file_stamp
+
+        path = nc_files[0]
+        key = (path, file_stamp(path)) if field_cache is not None else None
+        available = field_cache.get(key) if field_cache is not None else None
+        if available is None:
+            with open_nc_dataset(xr.open_dataset, path, decode_timedelta=False) as ds:
+                available = {str(name): str(name) for name in ds.data_vars}
+            if field_cache is not None:
+                field_cache[key] = available
 
         actual_primary = get_mapping_value_case_insensitive(available, primary)
         if actual_primary is not None:
@@ -860,6 +887,13 @@ def _effective_reference_metadata(cfg, resolved_ref, override):
     return ref_ds, var_map
 
 
+def reference_time_position(cfg: OpenBenchConfig, resolved_ref) -> str:
+    """Resolve an explicit variable or dataset label before the catalog default."""
+    override = _source_override(cfg, resolved_ref.source_name) or _source_override(cfg, resolved_ref.resolved_name)
+    fields = get_mapping_value_case_insensitive(override.get("variables") or {}, resolved_ref.var_name) or {}
+    return resolve_time_position(fields, override.get("time_position"), resolved_ref.var_map, resolved_ref.ref_ds)
+
+
 def effective_reference_layout(cfg: OpenBenchConfig, resolved_ref):
     """Apply source overrides before locating a resolved reference's inputs."""
     override = _source_override(cfg, resolved_ref.source_name) or _source_override(cfg, resolved_ref.resolved_name)
@@ -868,7 +902,77 @@ def effective_reference_layout(cfg: OpenBenchConfig, resolved_ref):
     return ref_ds, var_map, root, directory
 
 
-def simulation_file_layout(sim_entry, model_profile, var_name: str) -> dict[str, Any]:
+def station_mapping_for_references(cfg, resolved_refs, var_name, layout, *, info=None):
+    """Bind a labelled crosswalk to this simulation, including its contents in the task identity."""
+    from openbench.config.resolver import reference_data_type
+    from openbench.data.native_ids import read_mapping
+
+    spec = layout["inline_vars"].get("station_mapping")
+    if not spec:
+        return None
+    if layout["data_type"] != "grid" or layout["compute"] or layout["inline_vars"].get("cama_format"):
+        raise ValueError("station_mapping requires a direct NetCDF field on native IDs or a rectilinear grid")
+    name = layout["inline_vars"].get("varname")
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError("station_mapping requires an explicit variable varname")
+    references = {}
+    for ref in resolved_refs:
+        if ref.var_name != var_name:
+            continue
+        if ref.status != "ok":
+            raise ValueError(f"station_mapping requires station references for {var_name}")
+        if reference_data_type(cfg, ref.ref_ds, ref.source_name, ref.resolved_name) != "stn":
+            # An outlet CSV selects points on a grid that can also be remapped in full.
+            if not spec.get("id_var"):
+                continue
+            raise ValueError(f"station_mapping requires station references for {var_name}")
+        references[ref.resolved_name] = ref
+    if "file" in spec:
+        mapping = read_mapping(spec, references)
+        if str(spec["file"]).lower().endswith(".nc"):
+            from openbench.data.native_ids import read_reference_pairs
+
+            if var_name != "Streamflow":
+                raise ValueError("RouteLink requires Streamflow")
+            source, ref = next(iter(references.items()))
+            if getattr(ref.ref_ds, "station_matching", None):
+                dataset, _, _, directory = effective_reference_layout(cfg, ref)
+                if dataset.station_matching.dataset_file:
+                    pairs = mapping["by_reference"]
+                    pairs[source] = read_reference_pairs(
+                        source, directory, dataset.station_matching, None, pairs[source], var_name, info, spec["id_var"]
+                    )
+        return mapping
+
+    from openbench.config.reference_coverage import simulation_probe_years
+    from openbench.data.native_ids import match_netcdf_ids
+    from openbench.data.routing import is_station_matched_item
+
+    if not references or not is_station_matched_item(var_name):
+        raise ValueError(f"{var_name}: reference_id_var requires a consolidated routing station reference")
+    sources = {}
+    for key, ref in references.items():
+        dataset, _, _, directory = effective_reference_layout(cfg, ref)
+        matching = getattr(dataset, "station_matching", None)
+        if not matching or not matching.dataset_file:
+            raise ValueError(f"{key}: reference_id_var requires a station_matching dataset_file")
+        sources[key] = (directory, matching)
+    years = layout.get("required_years") or simulation_probe_years(cfg, var_name, resolved_refs)
+    return match_netcdf_ids({**layout, "dir": _normalize_path(layout["dir"])}, years, var_name, sources, info)
+
+
+def simulation_file_layout(
+    sim_entry,
+    model_profile,
+    var_name: str,
+    *,
+    native_years=(),
+    deep=False,
+    allocation=False,
+    inspect_files=True,
+    year_window=None,
+    allow_partial=False,
+) -> dict[str, Any]:
     """Where preprocessing reads one simulation variable and how its files are named.
 
     Inline ``simulation.<label>.variables`` settings win over entry-level ones,
@@ -885,6 +989,22 @@ def simulation_file_layout(sim_entry, model_profile, var_name: str) -> dict[str,
     profile_key = get_mapping_key_case_insensitive(profile_variables, var_name) if model_profile else None
     profile_var = profile_variables[profile_key] if profile_key is not None else None
 
+    stream = inline_vars.get("stream", getattr(profile_var, "stream", None))
+    if stream is None and getattr(sim_entry, "mpas", None) and var_name == "Streamflow":
+        river_key = get_mapping_key_case_insensitive(getattr(sim_entry, "streams", None) or {}, "riverlake")
+        if river_key is not None:
+            stream = river_key
+    if stream is not None:
+        from openbench.config.loader import _bind_stream, _merge_variable_defaults
+
+        defaults = {
+            name: {k: v for k, v in fields.items() if getattr(sim_entry, k, None) is None}
+            for name, fields in (getattr(model_profile, "streams", None) or {}).items()
+        }
+        streams = _merge_variable_defaults(defaults, getattr(sim_entry, "streams", None))
+        inline_vars = _bind_stream(inline_vars, streams, stream, f"{var_name}.stream")
+        stream = inline_vars["stream"]
+
     entry_prefix = sim_entry.prefix or ""
     entry_suffix = sim_entry.suffix or ""
     # Resolve once against the case root, not the variable subdirectory.
@@ -893,6 +1013,9 @@ def simulation_file_layout(sim_entry, model_profile, var_name: str) -> dict[str,
     if fulllist:
         fulllist = os.path.abspath(_resolve_root_relative_path(str(fulllist), sim_entry.root_dir))
     sim_dir = sim_entry.root_dir
+    if (spec := inline_vars.get("station_mapping")) and "file" in spec:
+        spec = {**spec, "file": _resolve_root_relative_path(spec["file"], sim_dir)}
+        inline_vars = {**inline_vars, "station_mapping": spec}
     sub_dir = inline_vars.get("sub_dir")
     if sub_dir is None and profile_var is not None:
         sub_dir = getattr(profile_var, "sub_dir", None)
@@ -902,28 +1025,108 @@ def simulation_file_layout(sim_entry, model_profile, var_name: str) -> dict[str,
     compute_expr = inline_vars.get("compute")
     if compute_expr is None and profile_var is not None:
         compute_expr = getattr(profile_var, "compute", None)
+    # Named compute inputs must identify a separate directory or filename pattern.
+    from openbench.data.routing import CAMA_MODELS, is_routing_prefix, legacy_routing_layout, routing_variable
+
+    prefix = inline_vars.get("prefix", entry_prefix or getattr(profile_var, "prefix", "")) or ""
+    suffix = inline_vars.get("suffix", entry_suffix or getattr(profile_var, "suffix", "")) or ""
+    if (
+        compute_expr
+        and stream
+        and len(streams) > 1
+        and not getattr(sim_entry, "mpas", None)
+        and not is_routing_prefix(prefix)
+    ):
+        from openbench.config.loader import ConfigError
+
+        directory = os.path.normcase(os.path.realpath(_normalize_path(sim_dir)))
+        for name, fields in streams.items():
+            if name == stream:
+                continue
+            other = os.path.join(sim_entry.root_dir, fields.get("sub_dir") or "")
+            other_prefix = fields.get("prefix", entry_prefix) or ""
+            other_suffix = fields.get("suffix", entry_suffix) or ""
+            if prefix and other_prefix and prefix.casefold() != other_prefix.casefold():
+                continue
+            if suffix and other_suffix and suffix.casefold() != other_suffix.casefold():
+                continue
+            if os.path.normcase(os.path.realpath(_normalize_path(other))) == directory:
+                raise ConfigError(
+                    f"{var_name}: compute stream {stream!r} shares a directory with {name!r}. "
+                    "Use distinct prefixes, suffixes, or separate stream subdirectories to prevent mixing input files."
+                )
+    data_type = inline_vars.get("data_type") or sim_entry.data_type or getattr(model_profile, "data_type", "grid")
+    routing_error = None
+    if inspect_files and data_type != "stn" and str(sim_entry.model).casefold() in CAMA_MODELS:
+        from openbench.data.cama import binding
+
+        try:
+            native = binding(
+                _normalize_path(sim_dir),
+                var_name,
+                prefix,
+                inline_vars,
+                native_years,
+                deep=deep,
+                allocation=allocation,
+                year_window=year_window,
+                allow_partial=allow_partial,
+            )
+        except (OSError, ValueError, RuntimeError) as exc:
+            routing_error = str(exc)
+        else:
+            if native:
+                inline_vars = {**inline_vars, **native}
+                prefix = native["prefix"]
+    if (
+        inspect_files
+        and not routing_error
+        and data_type != "stn"
+        and routing_variable(sim_entry.model, profile_var)
+        and not is_routing_prefix(prefix)
+    ):
+        native = legacy_routing_layout(_normalize_path(sim_dir), prefix)
+        routing_error = native.pop("routing_error", None)
+        if native:
+            inline_vars = {**inline_vars, **native}
+            prefix = native["prefix"]
+    time_position = resolve_time_position(
+        inline_vars, getattr(sim_entry, "time_position", None), profile_var, model_profile
+    )
+    if inline_vars.get("cama_format") and time_position != "auto":
+        routing_error = "Native CaMa-Flood output requires time_position: auto"
+    suffix = inline_vars.get("suffix", entry_suffix or getattr(profile_var, "suffix", ""))
+    if inline_vars.get("station_mapping") and "varname" not in inline_vars and not compute_expr:
+        primary = getattr(profile_var, "varname", None)
+        if isinstance(primary, str) and not (inline_vars.get("fallbacks") or getattr(profile_var, "fallbacks", None)):
+            inline_vars = {**inline_vars, "varname": primary}
+    if inspect_files and str(suffix).startswith(".CHRTOUT_DOMAIN") and not inline_vars.get("station_mapping"):
+        routing_error = f"Set variables.{var_name}.station_mapping with id_var: feature_id and a verified reach mapping"
     prefix_fallback = inline_vars.get("prefix_fallback")
-    if prefix_fallback is None and profile_var is not None:
+    if prefix_fallback is None and profile_var is not None and not (compute_expr and stream):
         prefix_fallback = getattr(profile_var, "prefix_fallback", None)
     return {
+        "stream": stream,
+        "sub_dir": sub_dir,
+        "tim_res": inline_vars.get("tim_res")
+        or sim_entry.tim_res
+        or getattr(profile_var, "tim_res", None)
+        or getattr(model_profile, "tim_res", None),
+        "grid_res": inline_vars.get("grid_res") or sim_entry.grid_res or getattr(model_profile, "grid_res", None),
         "inline_vars": inline_vars,
+        "time_position": time_position,
         "fulllist": fulllist,
         "profile_var": profile_var,
         "dir": sim_dir,
-        "prefix": inline_vars.get(
-            "prefix", entry_prefix or (getattr(profile_var, "prefix", "") if profile_var is not None else "")
+        "prefix": prefix,
+        "suffix": suffix,
+        "data_type": data_type,
+        "routing_error": routing_error,
+        "data_groupby": inline_vars.get(
+            "data_groupby", sim_entry.data_groupby or getattr(profile_var, "data_groupby", None) or "Year"
         ),
-        "suffix": inline_vars.get(
-            "suffix", entry_suffix or (getattr(profile_var, "suffix", "") if profile_var is not None else "")
-        ),
-        "data_type": (
-            inline_vars.get("data_type")
-            or sim_entry.data_type
-            or (getattr(model_profile, "data_type", "grid") if model_profile else "grid")
-        ),
-        "data_groupby": inline_vars.get("data_groupby", sim_entry.data_groupby or "Year"),
         "compute": compute_expr,
-        "prefix_fallback": prefix_fallback,
+        "prefix_fallback": None if is_routing_prefix(prefix) or routing_error else prefix_fallback,
     }
 
 
@@ -983,6 +1186,12 @@ def build_runner_config(cfg: OpenBenchConfig) -> RunnerConfig:
         "compare_tzone": cfg.project.timezone or 0,
         "compare_grid_res": target_ctx.grid_res if target_ctx.grid_res is not None else 0.5,
     }
+    if cfg.project.date_range is not None:
+        general["date_range"] = list(cfg.project.date_range)
+    if cfg.project.forecast_threshold is not None:
+        general["forecast_threshold"] = cfg.project.forecast_threshold
+    if cfg.project.fss_window is not None:
+        general["fss_window"] = cfg.project.fss_window
 
     evaluation_items = {var: True for var in cfg.evaluation.variables}
 
@@ -1016,6 +1225,43 @@ def build_runner_config(cfg: OpenBenchConfig) -> RunnerConfig:
         statistics=list(statistics_dict.keys()),
         general=general,
     )
+
+
+_COMPARISON_ONLY_CONTEXT: ContextVar[bool] = ContextVar("openbench_comparison_only", default=False)
+
+
+@contextmanager
+def comparison_only_binding_context(enabled: bool):
+    """Propagate comparison_only into build_runner_bindings(cfg) without altering its signature."""
+    token = _COMPARISON_ONLY_CONTEXT.set(bool(enabled))
+    try:
+        yield
+    finally:
+        _COMPARISON_ONLY_CONTEXT.reset(token)
+
+
+def _restore_mpas_comparison_variables(cfg: OpenBenchConfig, sim_nml: dict) -> None:
+    """Map unprepared MPAS hist_cama_ outflw bindings to f_discharge in comparison_only mode."""
+    for sim_label, sim_entry in (getattr(cfg, "simulation", None) or {}).items():
+        if not getattr(sim_entry, "mpas", None):
+            continue
+        streams = getattr(sim_entry, "streams", None) or {}
+        variables = getattr(sim_entry, "variables", None) or {}
+        for var_name, section in sim_nml.items():
+            if var_name == "general" or not isinstance(section, dict):
+                continue
+            key = f"{sim_label}_varname"
+            value = section.get(key)
+            if not isinstance(value, str) or value.casefold() != "outflw":
+                continue
+            binding = variables.get(var_name) or {}
+            stream = binding.get("stream", "")
+            if str(stream).casefold() == "riverlake" or (
+                not stream
+                and get_mapping_key_case_insensitive(streams, "riverlake") is not None
+                and var_name == "Streamflow"
+            ):
+                section[key] = "f_discharge"
 
 
 def build_runner_bindings(cfg: OpenBenchConfig) -> RunnerBindings:
@@ -1132,7 +1378,13 @@ def build_fig_nml() -> dict[str, Any]:
     return fig_nml
 
 
-def _restore_drawing_variables(main_nl: dict, ref_nml: dict, sim_nml: dict) -> None:
+def _restore_drawing_variables(
+    main_nl: dict,
+    ref_nml: dict,
+    sim_nml: dict,
+    *,
+    prepared_aliases: dict[tuple[str, str, str], set[str]] | None = None,
+) -> None:
     """Reuse resolved names without consulting raw inputs in drawing-only mode."""
     from pathlib import Path
 
@@ -1166,6 +1418,8 @@ def _restore_drawing_variables(main_nl: dict, ref_nml: dict, sim_nml: dict) -> N
                 primary = section[key]
                 fallbacks = section.get(f"{source}_fallbacks", [])
                 candidates = [primary, *(fb["varname"] for fb in fallbacks)]
+                extra = (prepared_aliases or {}).get((role, item, source), set())
+                candidates.extend(sorted(extra))
                 previous = saved.get(role, {}).get(item, {})
                 actual = previous.get(key)
                 if actual is not None:
@@ -1223,7 +1477,7 @@ def _restore_drawing_variables(main_nl: dict, ref_nml: dict, sim_nml: dict) -> N
                             break
 
 
-def build_legacy_namelists(cfg: OpenBenchConfig) -> tuple[dict, dict, dict]:
+def build_legacy_namelists(cfg: OpenBenchConfig, *, comparison_only: bool = False) -> tuple[dict, dict, dict]:
     """Build legacy ref_nml, sim_nml, and main_nl from new config.
 
     Uses the registry to resolve reference dataset variable mappings
@@ -1236,6 +1490,7 @@ def build_legacy_namelists(cfg: OpenBenchConfig) -> tuple[dict, dict, dict]:
     from openbench.data.registry.manager import get_registry, warn_unresolved_path
 
     registry = get_registry()
+    field_cache = {}
     legacy = to_legacy_config(cfg)
 
     # --- main_nl: general settings + evaluation_items ---
@@ -1280,14 +1535,11 @@ def build_legacy_namelists(cfg: OpenBenchConfig) -> tuple[dict, dict, dict]:
             _ref_original_lists.setdefault(var_name, []).append(r.source_name)
         section: dict[str, Any] = ref_sections.get(var_name, {})
         prefix = resolved_name
+        section[f"{prefix}_time_position"] = reference_time_position(cfg, r)
 
-        ref_ds = r.ref_ds
-        var_map = r.var_map
-        source_override = _source_override(cfg, r.source_name) or _source_override(cfg, resolved_name)
         if r.status == "ok":
+            source_override = _source_override(cfg, r.source_name) or _source_override(cfg, resolved_name)
             ref_ds, var_map = _effective_reference_metadata(cfg, r, source_override)
-
-        if r.status == "ok":
             data_root, ref_dir = reference_data_dir(cfg, ref_ds, var_map, source_override)
             if not data_root:
                 logger.warning(
@@ -1307,6 +1559,7 @@ def build_legacy_namelists(cfg: OpenBenchConfig) -> tuple[dict, dict, dict]:
                 inspect_dir,
                 prefix=var_map.prefix,
                 suffix=var_map.suffix,
+                field_cache=field_cache,
             )
             section[f"{prefix}_data_type"] = ref_ds.data_type
             section[f"{prefix}_varname"] = ref_varname
@@ -1315,6 +1568,20 @@ def build_legacy_namelists(cfg: OpenBenchConfig) -> tuple[dict, dict, dict]:
                 section[f"{prefix}_compute"] = var_map.compute
             if getattr(var_map, "accumulated", None):
                 section[f"{prefix}_accumulated"] = var_map.accumulated
+            ref_pressure_level = (
+                source_override.get("pressure_level")
+                if source_override and "pressure_level" in source_override
+                else getattr(var_map, "pressure_level", None)
+            )
+            if ref_pressure_level is not None:
+                section[f"{prefix}_pressure_level"] = float(ref_pressure_level)
+            ref_filter_keys = (
+                source_override.get("filter_by_keys")
+                if source_override and "filter_by_keys" in source_override
+                else getattr(var_map, "filter_by_keys", None)
+            )
+            if isinstance(ref_filter_keys, dict) and ref_filter_keys:
+                section[f"{prefix}_filter_by_keys"] = dict(ref_filter_keys)
             if ref_convert:
                 section[f"{prefix}_convert"] = ref_convert
                 setattr(r, "convert_expr", ref_convert)
@@ -1348,16 +1615,15 @@ def build_legacy_namelists(cfg: OpenBenchConfig) -> tuple[dict, dict, dict]:
                     _resolved_vertical_datum(var_map.vertical_datum, ref_ds.root_dir or data_root)
                 )
             # Optional station-related fields
-            if var_map.fulllist:
-                section[f"{prefix}_fulllist"] = _resolve_root_relative_path(
-                    var_map.fulllist,
-                    ref_ds.root_dir or data_root,
-                )
-            elif ref_ds.fulllist:
-                section[f"{prefix}_fulllist"] = _resolve_root_relative_path(
-                    ref_ds.fulllist,
-                    ref_ds.root_dir or data_root,
-                )
+            if ref_ds.data_type == "stn" and getattr(ref_ds, "station_matching", None):
+                # Cache and resume keys must track the matcher used by runtime_info.
+                matching = asdict(ref_ds.station_matching)
+                if matching["max_uparea"] == float("inf"):
+                    matching.pop("max_uparea")  # Unbounded default is not a JSON number.
+                section[f"{prefix}_station_matching"] = matching
+            fulllist = var_map.fulllist or ref_ds.fulllist
+            if fulllist:
+                section[f"{prefix}_fulllist"] = _resolve_root_relative_path(fulllist, ref_ds.root_dir or data_root)
             if not cfg.project.only_drawing:
                 warn_unresolved_path(ref_dir, f"{prefix}.root_dir")
                 warn_unresolved_path(section.get(f"{prefix}_fulllist"), f"{prefix}.fulllist")
@@ -1388,6 +1654,10 @@ def build_legacy_namelists(cfg: OpenBenchConfig) -> tuple[dict, dict, dict]:
             section[f"{prefix}_suffix"] = ""
             section[f"{prefix}_timezone"] = 0
 
+        if cfg.evaluation.climatology:
+            clim_path = get_mapping_value_case_insensitive(cfg.evaluation.climatology, var_name)
+            if clim_path:
+                section["climatology_file"] = os.path.abspath(str(clim_path))
         ref_sections[var_name] = section
 
     # Collapse single-source lists to plain strings; keep lists when multi-source.
@@ -1403,11 +1673,20 @@ def build_legacy_namelists(cfg: OpenBenchConfig) -> tuple[dict, dict, dict]:
     ref_nml = {"general": ref_general, **ref_sections}
 
     # --- sim_nml ---
+    from openbench.config.reference_coverage import simulation_probe_years
+    from openbench.data.routing import CAMA_MODELS
+    from openbench.data.simulation_inputs import reference_targets
+
+    allocations = reference_targets(cfg, resolved_refs).allocations if not cfg.project.only_drawing else set()
     sim_general: dict[str, Any] = {}
     sim_sections: dict[str, dict[str, Any]] = {}
 
+    comparison_only = bool(comparison_only or _COMPARISON_ONLY_CONTEXT.get())
+    output_only = bool(cfg.project.only_drawing or comparison_only)
+    prepared_aliases: dict[tuple[str, str, str], set[str]] = {}
     for var_name in cfg.evaluation.variables:
         sim_sources: list[str] = []
+        native_years = None
         var_section: dict[str, Any] = {}
 
         for sim_label, sim_entry in cfg.simulation.items():
@@ -1417,7 +1696,21 @@ def build_legacy_namelists(cfg: OpenBenchConfig) -> tuple[dict, dict, dict]:
             model_profile = registry.get_model(model_name)
 
             # Determine variable mapping: inline overrides > model profile > fallback
-            layout = simulation_file_layout(sim_entry, model_profile, var_name)
+            if native_years is None and not output_only and model_name.casefold() in CAMA_MODELS:
+                native_years = simulation_probe_years(cfg, var_name, resolved_refs)
+            layout = simulation_file_layout(
+                sim_entry,
+                model_profile,
+                var_name,
+                native_years=native_years or (),
+                allocation=var_name in allocations,
+                inspect_files=not output_only,
+                allow_partial=bool(getattr(cfg.project, "date_range", None)),
+            )
+            if layout["routing_error"] and not output_only:
+                from openbench.config.loader import ConfigError
+
+                raise ConfigError(f"{sim_label} / {var_name}: {layout['routing_error']}")
             inline_vars = layout["inline_vars"]
             profile_var = layout["profile_var"]
             if profile_var is not None:
@@ -1428,12 +1721,13 @@ def build_legacy_namelists(cfg: OpenBenchConfig) -> tuple[dict, dict, dict]:
                     convert_expr = inline_vars.get("convert", "")
                 else:
                     # Resolve from profile with fallback chain
-                    inspect_dir = None if cfg.project.only_drawing else sim_entry.root_dir
+                    inspect_dir = None if cfg.project.only_drawing else layout["dir"]
                     varname, varunit, convert_expr = _resolve_varname(
                         profile_var,
                         inspect_dir,
                         prefix=layout["prefix"],
                         suffix=layout["suffix"],
+                        field_cache=field_cache,
                     )
                     varunit = inline_vars.get("varunit", varunit)
                     convert_expr = inline_vars.get("convert", convert_expr)
@@ -1454,30 +1748,46 @@ def build_legacy_namelists(cfg: OpenBenchConfig) -> tuple[dict, dict, dict]:
             var_prefix = layout["prefix"]
             var_suffix = layout["suffix"]
 
-            # Data type / resolution: inline override > sim_entry override > model profile > defaults
             data_type = layout["data_type"]
-            if inline_vars.get("grid_res") is not None:
-                grid_res = inline_vars["grid_res"]
-            elif sim_entry.grid_res is not None:
-                grid_res = sim_entry.grid_res
-            else:
-                grid_res = model_profile.grid_res if model_profile else None
-            tim_res = (
-                inline_vars.get("tim_res") or sim_entry.tim_res or (model_profile.tim_res if model_profile else "Month")
-            )
-
-            # Sim directory: root_dir plus inline sub_dir (highest priority) or profile sub_dir.
+            grid_res = layout["grid_res"]
+            tim_res = layout["tim_res"] or "Month"
             sim_dir = layout["dir"]
 
             prefix = sim_label
             var_section[f"{prefix}_model"] = model_name
+            if data_type == "grid" and (mesh_file := simulation_mesh_file(sim_entry)):
+                var_section[f"{prefix}_mesh_file"] = mesh_file
+            if inline_vars.get("station_mapping") and not cfg.project.only_drawing:
+                try:
+                    var_section[f"{prefix}_station_mapping"] = station_mapping_for_references(
+                        cfg, resolved_refs, var_name, layout
+                    )
+                except ValueError as exc:
+                    from openbench.config.loader import ConfigError
+
+                    raise ConfigError(f"{sim_label} / {var_name}: {exc}") from exc
+            for key in ("cama_format", "native_cells"):
+                if inline_vars.get(key):
+                    var_section[f"{prefix}_{key}"] = inline_vars[key]
             var_section[f"{prefix}_data_type"] = data_type
+            if (
+                output_only
+                and getattr(sim_entry, "mpas", None)
+                and str(layout.get("stream") or "").casefold() == "riverlake"
+                and isinstance(varname, str)
+                and varname.casefold() == "outflw"
+            ):
+                # prepare_entry() materializes MPAS hist_cama_ outflw as f_discharge.
+                prepared_aliases.setdefault(("simulation", var_name, prefix), set()).add("f_discharge")
+                if comparison_only and not cfg.project.only_drawing:
+                    varname = "f_discharge"
             var_section[f"{prefix}_varname"] = varname
             var_section[f"{prefix}_varunit"] = varunit
             if convert_expr:
                 var_section[f"{prefix}_convert"] = convert_expr
             var_section[f"{prefix}_data_groupby"] = layout["data_groupby"]
             var_section[f"{prefix}_tim_res"] = tim_res
+            var_section[f"{prefix}_time_position"] = layout["time_position"]
             var_section[f"{prefix}_grid_res"] = grid_res
             var_section[f"{prefix}_syear"] = cfg.project.years[0]
             var_section[f"{prefix}_eyear"] = cfg.project.years[1]
@@ -1494,11 +1804,30 @@ def build_legacy_namelists(cfg: OpenBenchConfig) -> tuple[dict, dict, dict]:
             compute_expr = layout["compute"]
             if compute_expr:
                 var_section[f"{prefix}_compute"] = compute_expr
-            accumulated = inline_vars.get("accumulated")
-            if accumulated is None and profile_var is not None:
+            if layout.get("stream"):
+                var_section[f"{prefix}_stream"] = layout["stream"]
+            if "accumulated" in inline_vars:
+                accumulated = inline_vars["accumulated"] or "none"
+            elif profile_var is not None:
                 accumulated = getattr(profile_var, "accumulated", None)
+            else:
+                accumulated = None
             if accumulated:
                 var_section[f"{prefix}_accumulated"] = accumulated
+            sim_pressure_level = (
+                inline_vars.get("pressure_level")
+                if "pressure_level" in inline_vars
+                else getattr(profile_var, "pressure_level", None)
+            )
+            if sim_pressure_level is not None:
+                var_section[f"{prefix}_pressure_level"] = float(sim_pressure_level)
+            sim_filter_keys = (
+                inline_vars.get("filter_by_keys")
+                if "filter_by_keys" in inline_vars
+                else getattr(profile_var, "filter_by_keys", None)
+            )
+            if isinstance(sim_filter_keys, dict) and sim_filter_keys:
+                var_section[f"{prefix}_filter_by_keys"] = dict(sim_filter_keys)
 
             fallback_dicts = inline_vars.get("fallbacks")
             if fallback_dicts is None and profile_var is not None:
@@ -1524,7 +1853,9 @@ def build_legacy_namelists(cfg: OpenBenchConfig) -> tuple[dict, dict, dict]:
 
     sim_nml = {"general": sim_general, **sim_sections}
 
+    if comparison_only and not cfg.project.only_drawing:
+        _restore_mpas_comparison_variables(cfg, sim_nml)
     if cfg.project.only_drawing:
-        _restore_drawing_variables(main_nl, ref_nml, sim_nml)
+        _restore_drawing_variables(main_nl, ref_nml, sim_nml, prepared_aliases=prepared_aliases)
 
     return main_nl, ref_nml, sim_nml
