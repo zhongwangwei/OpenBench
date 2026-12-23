@@ -1,0 +1,5 @@
+general:
+  dpi: 300
+  saving_format: jpg
+  font_family: DejaVu Sans
+  font_size: 12

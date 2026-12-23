@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Added
+- Add six forecast-verification comparison plots (`Performance_Diagram`, `Threshold_Skill`, `FSS_Scale`, `Reliability_Diagram`, `Rank_Histogram`, `ROC_Curve`) with pooled domain contingency/probabilistic statistics, `only_drawing` redraw support, a new GUI **Forecast** comparison category, and `openbench init` options (alongside `Lead_Time_Skill`).
+
 ## [3.3.2] - 2026-12-23
 
 ### Fixed

@@ -1337,6 +1337,28 @@ and `project.fss_window` (scalar or list, emitting `_thr*`/`_w*` extra outputs),
 supply WMO climatologies via `evaluation.climatology`, and plot skill decay
 versus lead time with the `Lead_Time_Skill` comparison.
 
+Six additional grid-only forecast-verification comparison items are available:
+
+- `Performance_Diagram` — Roebber diagram (Success Ratio vs. POD with CSI contours and FBI bias lines; uses ensemble mean for ensemble sims).
+- `Threshold_Skill` — 2×3 multi-threshold curves for ETS, CSI, HSS, POD, FAR, and FBI (auto-extends with positive reference percentiles when fewer than 3 thresholds are configured).
+- `FSS_Scale` — Fractions Skill Score versus neighborhood window size with the useful-skill line (0.5 + f₀/2).
+- `Reliability_Diagram` — ensemble reliability curve with climatology, no-skill reference line, and sharpness histogram (ensemble-only).
+- `Rank_Histogram` — Talagrand rank histogram across ensemble members (ensemble-only).
+- `ROC_Curve` — ensemble ROC curve (POFD vs. POD) with AUC (ensemble-only).
+
+```yaml
+comparison:
+  enabled: true
+  items:
+    - Lead_Time_Skill
+    - Performance_Diagram
+    - Threshold_Skill
+    - FSS_Scale
+    - Reliability_Diagram
+    - Rank_Histogram
+    - ROC_Curve
+```
+
 **8 normalized skill scores** rescale metrics onto a comparable 0–1 axis
 (1 = best): `nBiasScore`, `nRMSEScore`, `nPhaseScore`, `nIavScore`,
 `nSpatialScore`, `nSeasonalityScore`, `index_agreement`, and the combined

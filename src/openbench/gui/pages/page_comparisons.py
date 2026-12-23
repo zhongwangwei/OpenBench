@@ -18,11 +18,19 @@ COMPARISON_ITEMS = {
     ],
     "Plots": [
         "HeatMap",
-        "Lead_Time_Skill",
         "Kernel_Density_Estimate",
         "Diff_Plot",
         "Diff_Kernel_Density_Estimate",
         "RadarMap",
+    ],
+    "Forecast": [
+        "Lead_Time_Skill",
+        "Performance_Diagram",
+        "Threshold_Skill",
+        "FSS_Scale",
+        "Reliability_Diagram",
+        "Rank_Histogram",
+        "ROC_Curve",
     ],
     "Statistics": [
         "Single_Model_Performance_Index",

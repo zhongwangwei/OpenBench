@@ -755,6 +755,92 @@ class ComparisonProcessing_only_drawing(metrics, scores, statistics_calculate):
         finally:
             gc.collect()
 
+    def _redraw_forecast_verification(self, name, func_name, ref_nml, casedir, evaluation_items, option):
+        _require_uncorrected_comparison_cache(ref_nml, evaluation_items)
+        from openbench.visualization import Fig_Forecast_Verification
+
+        renderer = getattr(Fig_Forecast_Verification, func_name)
+        try:
+            dir_path = os.path.join(casedir, "comparisons", name)
+            for evaluation_item in evaluation_items:
+                ref_sources = ref_nml["general"][f"{evaluation_item}_ref_source"]
+                if isinstance(ref_sources, str):
+                    ref_sources = [ref_sources]
+                for ref_source in ref_sources:
+                    csv_path = os.path.join(dir_path, f"{name}_{evaluation_item}_{ref_source}.csv")
+                    if not os.path.exists(csv_path):
+                        _skip_unrequested_only_drawing(figure=name, reason=f"missing {csv_path}")
+                        continue
+                    renderer(csv_path, evaluation_item, ref_source, option)
+        finally:
+            gc.collect()
+
+    def scenarios_Performance_Diagram_comparison(
+        self, casedir, sim_nml, ref_nml, evaluation_items, scores, metrics, option
+    ):
+        self._redraw_forecast_verification(
+            "Performance_Diagram",
+            "make_scenarios_comparison_Performance_Diagram",
+            ref_nml,
+            casedir,
+            evaluation_items,
+            option,
+        )
+
+    def scenarios_Threshold_Skill_comparison(
+        self, casedir, sim_nml, ref_nml, evaluation_items, scores, metrics, option
+    ):
+        self._redraw_forecast_verification(
+            "Threshold_Skill",
+            "make_scenarios_comparison_Threshold_Skill",
+            ref_nml,
+            casedir,
+            evaluation_items,
+            option,
+        )
+
+    def scenarios_FSS_Scale_comparison(self, casedir, sim_nml, ref_nml, evaluation_items, scores, metrics, option):
+        self._redraw_forecast_verification(
+            "FSS_Scale",
+            "make_scenarios_comparison_FSS_Scale",
+            ref_nml,
+            casedir,
+            evaluation_items,
+            option,
+        )
+
+    def scenarios_Reliability_Diagram_comparison(
+        self, casedir, sim_nml, ref_nml, evaluation_items, scores, metrics, option
+    ):
+        self._redraw_forecast_verification(
+            "Reliability_Diagram",
+            "make_scenarios_comparison_Reliability_Diagram",
+            ref_nml,
+            casedir,
+            evaluation_items,
+            option,
+        )
+
+    def scenarios_Rank_Histogram_comparison(self, casedir, sim_nml, ref_nml, evaluation_items, scores, metrics, option):
+        self._redraw_forecast_verification(
+            "Rank_Histogram",
+            "make_scenarios_comparison_Rank_Histogram",
+            ref_nml,
+            casedir,
+            evaluation_items,
+            option,
+        )
+
+    def scenarios_ROC_Curve_comparison(self, casedir, sim_nml, ref_nml, evaluation_items, scores, metrics, option):
+        self._redraw_forecast_verification(
+            "ROC_Curve",
+            "make_scenarios_comparison_ROC_Curve",
+            ref_nml,
+            casedir,
+            evaluation_items,
+            option,
+        )
+
     def scenarios_Taylor_Diagram_comparison(self, casedir, sim_nml, ref_nml, evaluation_items, scores, metrics, option):
         _require_uncorrected_comparison_cache(ref_nml, evaluation_items)
         try:

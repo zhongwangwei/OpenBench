@@ -22,6 +22,18 @@ from openbench.util.converttype import Convert_Type
 _LEAD_WINDOW_RE = re.compile(r"^(?P<base>.+?)_(?P<start>\d+(?:p\d+)?)h_(?P<end>\d+(?:p\d+)?)h$", re.IGNORECASE)
 _LEAD_HOUR_RE = re.compile(r"^(?P<base>.+?)_(?P<lead>\d+(?:p\d+)?)h$", re.IGNORECASE)
 
+FORECAST_COMPARISON_ITEMS = frozenset(
+    {
+        "Lead_Time_Skill",
+        "Performance_Diagram",
+        "Threshold_Skill",
+        "FSS_Scale",
+        "Reliability_Diagram",
+        "Rank_Histogram",
+        "ROC_Curve",
+    }
+)
+
 
 def _as_list(value):
     return value if isinstance(value, list) else [value]

@@ -9,6 +9,7 @@ from openbench.core._comparison_common import CommonComparisonMixin
 from openbench.core._comparison_diagrams import DiagramComparisonMixin
 from openbench.core._comparison_diff import DiffPlotComparisonMixin
 from openbench.core._comparison_distributions import DistributionComparisonMixin
+from openbench.core._comparison_forecast import ForecastVerificationComparisonMixin
 from openbench.core._comparison_heatmap import HeatMapComparisonMixin
 from openbench.core._comparison_lead_time import LeadTimeSkillComparisonMixin
 from openbench.core._comparison_parallel import ParallelCoordinatesComparisonMixin
@@ -35,6 +36,12 @@ make_scenarios_comparison_Kernel_Density_Estimate = visualization_callable(
     "make_scenarios_comparison_Kernel_Density_Estimate"
 )
 make_scenarios_comparison_Lead_Time_Skill = visualization_callable("make_scenarios_comparison_Lead_Time_Skill")
+make_scenarios_comparison_Performance_Diagram = visualization_callable("make_scenarios_comparison_Performance_Diagram")
+make_scenarios_comparison_Threshold_Skill = visualization_callable("make_scenarios_comparison_Threshold_Skill")
+make_scenarios_comparison_FSS_Scale = visualization_callable("make_scenarios_comparison_FSS_Scale")
+make_scenarios_comparison_Reliability_Diagram = visualization_callable("make_scenarios_comparison_Reliability_Diagram")
+make_scenarios_comparison_Rank_Histogram = visualization_callable("make_scenarios_comparison_Rank_Histogram")
+make_scenarios_comparison_ROC_Curve = visualization_callable("make_scenarios_comparison_ROC_Curve")
 make_scenarios_comparison_parallel_coordinates = visualization_callable(
     "make_scenarios_comparison_parallel_coordinates"
 )
@@ -62,6 +69,7 @@ class ComparisonProcessing(
     DistributionComparisonMixin,
     DiffPlotComparisonMixin,
     HeatMapComparisonMixin,
+    ForecastVerificationComparisonMixin,
     LeadTimeSkillComparisonMixin,
     ParallelCoordinatesComparisonMixin,
     PortraitComparisonMixin,

@@ -9,6 +9,12 @@ validation_nml:
 comparison_nml:
   HeatMap_source: ./nml/nml-yaml/fignml/HeatMap_source.yaml
   Lead_Time_Skill_source: ./nml/nml-yaml/fignml/Lead_Time_Skill.yaml
+  Performance_Diagram_source: ./nml/nml-yaml/fignml/Performance_Diagram.yaml
+  Threshold_Skill_source: ./nml/nml-yaml/fignml/Threshold_Skill.yaml
+  FSS_Scale_source: ./nml/nml-yaml/fignml/FSS_Scale.yaml
+  Reliability_Diagram_source: ./nml/nml-yaml/fignml/Reliability_Diagram.yaml
+  Rank_Histogram_source: ./nml/nml-yaml/fignml/Rank_Histogram.yaml
+  ROC_Curve_source: ./nml/nml-yaml/fignml/ROC_Curve.yaml
   Taylor_Diagram_source: ./nml/nml-yaml/fignml/Taylor_Diagram.yaml
   Target_Diagram_source: ./nml/nml-yaml/fignml/Target_Diagram.yaml
   Kernel_Density_Estimate_source: ./nml/nml-yaml/fignml/Kernel_Density_Estimate.yaml

@@ -349,8 +349,9 @@ class _CommonStations:
 @contextmanager
 def common_station_comparisons(handler, context, root, items, *, redraw=False, errors=None, comparison_vars=None):
     from openbench.core._comparison_helpers import _comparison_sim_groups
+    from openbench.core._comparison_lead_time import FORECAST_COMPARISON_ITEMS
 
-    if comparison_vars is not None and set(comparison_vars) <= {"Lead_Time_Skill"}:
+    if comparison_vars is not None and set(comparison_vars) <= FORECAST_COMPARISON_ITEMS:
         yield
         return
 
