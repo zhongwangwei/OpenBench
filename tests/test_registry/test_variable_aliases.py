@@ -31,13 +31,17 @@ def test_water_aliases_normalize_only_equivalent_logical_names(name, canonical):
 @pytest.mark.parametrize(
     ("old", "canonical", "sources"),
     [
-        ("Sensible_Heat_Flux", "Sensible_Heat", {"GEBA"}),
-        ("Latent_Heat_Flux", "Latent_Heat", {"GEBA"}),
-        ("FCH4", "Methane", {"CH4_FluxnetANN", "FLUXNET-CH4_Monthly"}),
+        ("Sensible_Heat_Flux", "Sensible_Heat", {"OpenBench_Sensible_Heat_Daily"}),
+        ("Latent_Heat_Flux", "Latent_Heat", {"OpenBench_Latent_Heat_Daily"}),
+        ("FCH4", "Methane", {"OpenBench_Wetland_Methane_Emission_Monthly", "FLUXNET-CH4_Monthly"}),
         ("Crop_Yield_Maize", "Crop_Yield_Corn", {"GDHY2019ver_LowRes"}),
-        ("Lake_Level", "Lake_Water_Level", {"G_REALM_LakeLevel", "OBRefGen_G_REALM_daily"}),
-        ("Lake_Area", "Lake_Water_Area", {"ReaLSAT_LakeArea", "OBRefGen_ReaLSAT_monthly"}),
-        ("Longwave_Incoming_Radiation", "Surface_Downward_LW_Radiation", {"GEBA", "ERA5LAND_LowRes"}),
+        ("Lake_Level", "Lake_Water_Level", {"G_REALM_LakeLevel", "OpenBench_LakeLevel_Daily"}),
+        ("Lake_Area", "Lake_Water_Area", {"ReaLSAT_LakeArea", "OpenBench_LakeArea_Monthly"}),
+        (
+            "Longwave_Incoming_Radiation",
+            "Surface_Downward_LW_Radiation",
+            {"OpenBench_Surface_Downward_LW_Radiation_Monthly", "ERA5LAND_LowRes"},
+        ),
         ("SMAP_L4_0p25", "Baseflow", {"SMAP_L4_0p25_MidRes"}),
     ],
 )
@@ -311,7 +315,7 @@ def test_builtin_canopy_evaporation_keeps_evaporation_not_intercepted_precipitat
     for name in ("CLM5", "ELM", "E3SM"):
         assert models[name].variables["Canopy_Evaporation"] == _mapping("QVEGE", "mm s-1")
         assert "Canopy_Evaporation_Canopy_Transpiration" in models[name].variables
-    colm = models["CoLM2024"].variables["Canopy_Evaporation"]
+    colm = models["CoLM"].variables["Canopy_Evaporation"]
     assert colm.compute == "ds['f_fevpl'] - ds['f_etr']"
     assert colm.varname == "Canopy_Evaporation"
     assert colm.varunit == "mm s-1"

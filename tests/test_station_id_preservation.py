@@ -370,32 +370,55 @@ def test_station_sidecar_metadata_keeps_zeros_for_any_id_column_case(tmp_path):
     assert row["LAT"] == 10.7639
 
 
-def test_hydroweb_finds_station_file_named_by_unpadded_id(tmp_path):
-    from types import SimpleNamespace
+def test_literal_na_station_ids_survive_csv_without_changing_numeric_gaps(tmp_path):
+    from openbench.util.station_ids import read_station_csv
 
-    from openbench.data.custom.HydroWeb_filter import process_station
+    path = tmp_path / "ids.csv"
+    path.write_text("ID,site_id,lon\nNA,NULL,NA\n001,NaN,15\n")
+    frame = read_station_csv(path)
+    assert frame.ID.tolist() == ["NA", "001"]
+    assert frame.site_id.tolist() == ["NULL", "NaN"]
+    assert frame.lon.isna().tolist() == [True, False]
 
-    river = tmp_path / "output" / "river"
-    river.mkdir(parents=True)
-    xr.Dataset(coords={"time": pd.date_range("2000-01-01", "2003-12-31", freq="D")}).to_netcdf(
-        river / "hydroprd_river_9463.nc"
-    )
-    info = SimpleNamespace(
-        compare_tim_res="D",
-        ref_dir=str(tmp_path),
-        debug_mode=False,
-        sim_syear=2000,
-        sim_eyear=2003,
-        syear=2000,
-        eyear=2003,
-        min_year=1,
-        min_lon=-180,
-        max_lon=180,
-        min_lat=-90,
-        max_lat=90,
-    )
 
-    result = process_station({"ID": "0000000009463", "lon": 10.0, "lat": 20.0}, info)
+def test_read_station_csv_accepts_keep_default_na_and_scalar_na_values(tmp_path):
+    import numpy as np
 
-    assert result["Flag"] is True
-    assert result["ref_dir"] == f"{tmp_path}/output/river/hydroprd_river_9463.nc"
+    from openbench.util.station_ids import read_station_csv
+
+    path = tmp_path / "ids.csv"
+    path.write_text("ID,lon,lat\nNA,-999,10\n001,15,NA\n")
+
+    default_on = read_station_csv(path, keep_default_na=True, na_values=-999)
+    assert default_on.ID.tolist() == ["NA", "001"]
+    assert default_on.lon.isna().tolist() == [True, False]
+    assert default_on.lat.isna().tolist() == [False, True]
+
+    dict_none = read_station_csv(path, na_values={"lon": None})
+    assert dict_none.ID.tolist() == ["NA", "001"]
+    assert dict_none.lat.isna().tolist() == [False, True]
+
+    default_off = read_station_csv(path, keep_default_na=False)
+    assert default_off.lat.tolist() == ["10", "NA"]
+
+    array_na = read_station_csv(path, na_values=np.array(["-999"]))
+    assert array_na.ID.tolist() == ["NA", "001"]
+    assert array_na.lon.isna().tolist() == [True, False]
+
+    index_na = read_station_csv(path, na_values={"lon": pd.Index(["-999"])})
+    assert index_na.ID.tolist() == ["NA", "001"]
+    assert index_na.lon.isna().tolist() == [True, False]
+
+    first_row = read_station_csv(path, nrows=1)
+    assert first_row.ID.tolist() == ["NA"]
+
+    int_off = read_station_csv(path, keep_default_na=0)
+    assert int_off.lat.tolist() == ["10", "NA"]
+
+
+def test_missing_id_cannot_select_all_stations(tmp_path):
+    from tests.test_station_gap_classification import _processor
+
+    ds = xr.Dataset({"flow": (("station", "time"), [[1.0], [2.0]])}, coords={"station": ["A", "B"]})
+    with pytest.raises(ValueError, match="station ID"):
+        _processor(tmp_path)._select_merged_station_data(ds, pd.Series({"ID": "  "}), "ref")

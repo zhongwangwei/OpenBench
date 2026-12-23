@@ -28,7 +28,8 @@ def _resample(data: xr.Dataset | xr.DataArray, freq: str, how: str) -> xr.Datase
     if relabeled is not None:
         return relabeled
     with without_flox():
-        return getattr(data.resample(time=freq), how)()
+        grouped = data.resample(time=freq)
+        return grouped.sum(min_count=1) if how == "sum" else grouped.mean()
 
 
 def _relabel_single_value_periods(data: xr.Dataset | xr.DataArray, freq: str, how: str):
@@ -36,9 +37,8 @@ def _relabel_single_value_periods(data: xr.Dataset | xr.DataArray, freq: str, ho
 
     Same-frequency inputs (e.g. daily to daily) only need the period labels;
     reducing one value per group cost about a third of a year's regridding.
-    The result matches ``resample().mean()`` / ``.sum()``: dtype, attributes and
-    encodings come from resampling the first two steps, and a lone NaN sums to
-    0 as it does there. Gaps, repeated periods, unsorted time, coordinates along
+    The probe supplies dtype, attributes and encodings. A lone NaN stays
+    missing for both sums and means. Gaps, repeated periods, unsorted time, coordinates along
     time or variables without a numeric time axis take the regular path.
     """
     if "time" not in data.dims or data.sizes["time"] < 2:
@@ -65,12 +65,11 @@ def _relabel_single_value_periods(data: xr.Dataset | xr.DataArray, freq: str, ho
             counts = data["time"].resample(time=freq).count().to_series()
         if len(counts) != len(index) or not (counts == 1).all():
             return None
-        probe = getattr(data.isel(time=slice(0, 2)).resample(time=freq), how)()
+        grouped = data.isel(time=slice(0, 2)).resample(time=freq)
+        probe = grouped.sum(min_count=1) if how == "sum" else grouped.mean()
     result = data.assign_coords(time=counts.index)
     result["time"].attrs = dict(probe["time"].attrs)
     result["time"].encoding = dict(probe["time"].encoding)
-    if how == "sum":
-        result = result.fillna(0)
     if isinstance(result, xr.Dataset):
         for name in variables:
             result[name] = result[name].transpose(*probe[name].dims).astype(probe[name].dtype, copy=False)
@@ -87,15 +86,15 @@ class TimeCoreMixin:
     """Split temporal processing helpers."""
 
     @staticmethod
-    def _frequency_rank(freq: str) -> int | None:
+    def _frequency_rank(freq: str) -> float | None:
         """Return temporal coarseness rank; lower means finer resolution."""
         text = str(freq or "").strip().lower()
         if text in {"climatology-year", "climatology-month"}:
             return None
-        match = re.match(r"\d*\s*([a-zA-Z]+)", text)
-        unit = match.group(1).lower() if match else text
+        match = re.match(r"(\d*)\s*([a-zA-Z]+)", text)
+        unit = match.group(2).lower() if match else text
         if unit in {"h", "hr", "hour", "hourly"}:
-            return 0
+            return int(match.group(1) or 1) / 24
         if unit in {"d", "day", "daily"}:
             return 1
         if unit in {"w", "wk", "week", "weekly"}:
@@ -107,7 +106,7 @@ class TimeCoreMixin:
         return None
 
     @staticmethod
-    def _infer_time_rank(data: xr.Dataset | xr.DataArray) -> int | None:
+    def _infer_time_rank(data: xr.Dataset | xr.DataArray) -> float | None:
         """Infer source temporal coarseness from its time coordinate."""
         if "time" not in getattr(data, "coords", {}):
             return None
@@ -121,8 +120,8 @@ class TimeCoreMixin:
         if deltas.empty:
             return None
         median_days = deltas.median() / pd.Timedelta(days=1)
-        if median_days <= 1 / 12:
-            return 0
+        if median_days <= 0.5:
+            return median_days
         if median_days <= 1.5:
             return 1
         if median_days <= 10:
@@ -156,6 +155,13 @@ class TimeCoreMixin:
         # for exact timestamp alignment.
         self._guard_against_temporal_upsampling(data, self.compare_tim_res, context)
         item = re.sub(r"[\s-]+", "_", str(getattr(self, "item", "") or "").lower())
+        if item in {"diurnal_min_temperature", "diurnal_max_temperature"}:
+            if (self._frequency_rank(target_freq) or 1) < 1:
+                raise ValueError("Diurnal temperature extremes require a daily or coarser comparison")
+            if (self._infer_time_rank(data) or 1) < 1:
+                with without_flox():
+                    days = data.resample(time="1D")
+                    data = days.min() if item == "diurnal_min_temperature" else days.max()
         units = str(getattr(data, "attrs", {}).get("units", "") or "").lower().strip()
         if isinstance(data, xr.Dataset) and not units:
             data_units = {
@@ -219,6 +225,10 @@ class TimeCoreMixin:
         return result
 
     def check_coordinate(self, ds: xr.Dataset) -> xr.Dataset:
+        from openbench.data.coordinates import normalize_ecmwf_cds_coords, normalize_horizontal
+
+        ds = normalize_ecmwf_cds_coords(ds)
+        ds = normalize_horizontal(ds)
         # Rename both coordinates and dimensions (e.g., WRF south_north → lat).
         # Prefer dimension coordinates when several CABLE-style names point to
         # the same target (x + longitude → lon, y + latitude → lat).
@@ -285,7 +295,9 @@ class TimeCoreMixin:
             try:
                 result = ds.transpose("time", "lon", "lat")
             except (ValueError, KeyError):
-                result = ds.squeeze([dim for dim, size in ds.sizes.items() if dim != "time" and size == 1])
+                result = ds.squeeze(
+                    [dim for dim, size in ds.sizes.items() if dim not in {"time", "_station_point"} and size == 1]
+                )
         if isinstance(result, xr.Dataset) and var_name and var_name in result:
             return result[var_name]
         elif isinstance(result, xr.Dataset):
@@ -302,20 +314,32 @@ class TimeCoreMixin:
         match = re.match(r"(\d*)\s*([a-zA-Z]+)", text)
         multiple = int(match.group(1) or 1) if match else 1
         unit = match.group(2).lower() if match else text
+        date_range = getattr(self, "date_range", None)
+        if date_range and len(date_range) == 2:
+            from openbench.data._processing_transforms import effective_date_bounds
+
+            eff_start, eff_end = effective_date_bounds(syear, eyear, date_range)
+            if eff_start is None or eff_end is None:
+                return
+            start_str, end_str = eff_start.strftime("%Y-%m-%d %H:%M:%S"), eff_end.strftime("%Y-%m-%d %H:%M:%S")
+        else:
+            start_str, end_str = f"{syear}-01-01 00:00:00", f"{eyear}-12-31 23:59:59"
         if unit in {"m", "me", "mon", "month", "monthly"}:
-            expected = pd.period_range(f"{syear}-01", f"{eyear}-12", freq="M")[::multiple]
+            expected = pd.period_range(start_str[:7], end_str[:7], freq="M")[::multiple]
             present = pd.PeriodIndex(pd.to_datetime(ds["time"].values), freq="M")
             label = f"{multiple}-month" if multiple > 1 else "month"
         elif unit in {"d", "day", "daily"}:
-            expected = pd.DatetimeIndex(pd.date_range(f"{syear}-01-01", f"{eyear}-12-31 23:59:59", freq=f"{multiple}D"))
+            expected = pd.DatetimeIndex(pd.date_range(start_str[:10], end_str, freq=f"{multiple}D"))
             present = pd.DatetimeIndex(pd.to_datetime(ds["time"].values)).floor("D")
             label = f"{multiple}-day" if multiple > 1 else "day"
         elif unit in {"h", "hr", "hour", "hourly"}:
-            expected = pd.DatetimeIndex(pd.date_range(f"{syear}-01-01", f"{eyear}-12-31 23:59:59", freq=f"{multiple}h"))
-            present = pd.DatetimeIndex(pd.to_datetime(ds["time"].values)).floor("h")
+            expected = pd.DatetimeIndex(pd.date_range(start_str, end_str, freq=f"{multiple}h"))
+            present = pd.DatetimeIndex(pd.to_datetime(ds["time"].values)).floor(f"{multiple}h")
+            if present.has_duplicates:
+                raise ValueError("strict time alignment requires unique hourly intervals")
             label = f"{multiple}-hour" if multiple > 1 else "hour"
         elif unit in {"y", "ye", "yr", "year", "annual", "yearly", "a"}:
-            expected = pd.period_range(str(syear), str(eyear), freq="Y")[::multiple]
+            expected = pd.period_range(start_str[:4], end_str[:4], freq="Y")[::multiple]
             present = pd.PeriodIndex(pd.to_datetime(ds["time"].values), freq="Y")
             label = f"{multiple}-year" if multiple > 1 else "year"
         else:
@@ -332,19 +356,42 @@ class TimeCoreMixin:
         self, ds: xr.Dataset, syear: int, eyear: int, tim_res: str, datasource: str, *, source_files=None
     ) -> xr.Dataset:
         """Checks and fills missing time values in an xarray Dataset with specified comparison scales."""
+        from openbench.data.time_position import apply_time_position, get_time_position
+
+        position = get_time_position(self, datasource, ds, tim_res)
+        source = getattr(self, f"{datasource}_source", datasource)
+        # Direct stations have already resolved the original clock.
+        grid = datasource != "stat" and getattr(self, f"{datasource}_data_type", "") != "stn"
+        if grid and not self._is_climatology_frequency_value(tim_res):
+            bounded = "_ob_interval_start" in ds.coords
+            shifted = False
+            if bounded:
+                ds = ds.assign_coords(time=ds["_ob_interval_start"].values).drop_vars("_ob_interval_start")
+            elif "time" in ds.indexes and hasattr(ds.time, "dt"):
+                before_times = ds.indexes["time"]
+                ds = apply_time_position(
+                    ds,
+                    position=position,
+                    tim_res=tim_res,
+                    source_files=source_files,
+                    model=getattr(self, f"{source}_model", source) if datasource == "sim" else None,
+                    item=getattr(self, "item", ""),
+                    native_name=getattr(ds, "name", ""),
+                    years=(syear, eyear),
+                )
+                shifted = not ds.indexes["time"].equals(before_times)
+            if (bounded or position == "end" or shifted) and "time" in ds.indexes and hasattr(ds.time, "dt"):
+                years = ds.time.dt.year
+                ds = ds.isel(time=(years >= syear) & (years <= eyear))
         ds = self.check_time(ds, syear, eyear, tim_res)
         if self._is_climatology_frequency_value(tim_res):
             return ds
-        # Apply model-specific time adjustments before strict coverage validation;
-        # strict must still run before make_time_integrity fills missing steps.
-        if datasource != "stat" and getattr(self, f"{datasource}_data_type", "") != "stn":
-            ds = self.apply_model_specific_time_adjustment(
-                ds, datasource, syear, eyear, tim_res, source_files=source_files
-            )
         if isinstance(ds.indexes.get("time"), xr.CFTimeIndex):
             ds = normalize_cftime_axis(ds, source_path=datasource)
         elif datasource == "stat":
             ds["time"] = pd.DatetimeIndex(ds["time"].values)
         self._validate_strict_time_coverage(ds, syear, eyear, tim_res)
+        if position == "instant":
+            return ds
         ds = self.make_time_integrity(ds, syear, eyear, tim_res, datasource)
         return ds

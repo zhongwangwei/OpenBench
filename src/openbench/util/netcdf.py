@@ -162,10 +162,10 @@ def _compression_encoding(
     encoding: dict[str, dict[str, Any]] = {
         str(name): dict(value) for name, value in (kwargs.get("encoding") or {}).items()
     }
-    compression = {"zlib": True, "complevel": _netcdf_compression_level(), "shuffle": True}
+    defaults = {"zlib": True, "complevel": _netcdf_compression_level(), "shuffle": True}
     for name in _compressible_variables(data):
         variable_encoding = encoding.setdefault(name, {})
-        for key, value in compression.items():
+        for key, value in defaults.items():
             variable_encoding.setdefault(key, value)
     return encoding
 
@@ -276,13 +276,20 @@ def write_file_atomic(
     suffix: str = ".tmp",
 ) -> None:
     """Run ``writer(temp_path)`` then atomically replace ``output_path``."""
+    with atomic_output_path(output_path, suffix=suffix) as tmp_path:
+        writer(tmp_path)
+
+
+@contextmanager
+def atomic_output_path(output_path: str | os.PathLike[str], *, suffix: str = ".tmp"):
+    """Publish a same-directory temporary file only after its writer closes successfully."""
     target = Path(output_path)
     target.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=suffix, dir=str(target.parent))
     os.close(fd)
     tmp_path = Path(tmp_name)
     try:
-        writer(tmp_path)
+        yield tmp_path
         _fsync_file(tmp_path)
         os.replace(tmp_path, target)
         directories = _BATCH_DIRECTORIES.get()

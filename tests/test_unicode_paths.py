@@ -128,11 +128,15 @@ def test_long_windows_path_with_spaces_round_trips():
     assert yaml.safe_load(init_cmd._yaml_inline(path)) == path
 
 
-def test_pasted_quoted_directories(project_dir, monkeypatch):
-    pasted = f'"{project_dir}"'
+@pytest.mark.parametrize("quote", ['"', "'"])
+def test_pasted_quoted_directories(project_dir, monkeypatch, quote):
+    pasted = f"{quote}{project_dir}{quote}"
     monkeypatch.setattr(init_cmd, "_wizard_prompt", lambda *args, **kwargs: pasted)
     assert init_cmd._resolve_reference_root() == project_dir
     assert init_cmd._parse_simulation_roots(pasted) == [str(project_dir)]
+    second = project_dir / "模拟, 第二套"
+    second.mkdir()
+    assert init_cmd._parse_simulation_roots(f"{pasted}, {quote}{second}{quote}") == [str(project_dir), str(second)]
     assert init_cmd._expand_project_output_dir(pasted) == str(project_dir)
 
 

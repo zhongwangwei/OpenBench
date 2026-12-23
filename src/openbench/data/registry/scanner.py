@@ -29,6 +29,12 @@ from typing import Any, Optional
 import yaml
 
 from openbench.data.registry._tim_res import _TIM_RES_RANK, _tim_res_rank  # noqa: F401 (re-exported)
+from openbench.data.registry.station_names import (
+    canonical_station_name,
+    canonical_station_overlays,
+    is_station_product,
+    station_products,
+)
 from openbench.config.schema import DEFAULT_NUM_CORES
 from openbench.config.user_settings import resolve_home_dir, resolve_reference_root
 from openbench.util.names import AmbiguousNameError, canonical_variable_name
@@ -39,7 +45,16 @@ from openbench.util._nc_paths import open_nc_dataset, open_nc_header
 logger = logging.getLogger(__name__)
 
 # NetCDF file discovery — supports .nc and .nc4
-from openbench.data.coordinates import NC_SUFFIXES, list_nc_directory, valid_station_location
+from openbench.data.coordinates import (
+    NC_SUFFIXES,
+    is_metadata_path,
+    list_nc_directory,
+    mesh_location,
+    nc_stem,
+    native_field_dims,
+    spatial_geometry,
+    valid_station_location,
+)
 
 from openbench.data.registry._filename_dates import (
     _classify_filename_date,
@@ -239,7 +254,10 @@ def _safe_load_catalog(catalog_path: Path) -> dict:
         return {}
     try:
         with open(catalog_path, encoding="utf-8") as f:
-            return yaml.safe_load(f) or {}
+            catalog = yaml.safe_load(f) or {}
+        if catalog_path.name in {"reference_catalog.yaml", "reference_profiles.yaml"} and isinstance(catalog, dict):
+            return canonical_station_overlays(catalog, strict=False)
+        return catalog
     except Exception as e:
         raise RuntimeError(
             f"Failed to load existing catalog at {catalog_path}: {e}\n"
@@ -546,6 +564,7 @@ def get_reference_profile(dataset_name: str) -> dict | None:
 
     Returns profile dict or None.
     """
+    dataset_name = canonical_station_name(dataset_name)
     profiles = _load_reference_profiles()
     # 1. Exact match
     if dataset_name in profiles:
@@ -608,15 +627,6 @@ def _public_existing_var_fields(existing_var: dict) -> dict:
     return {key: value for key, value in existing_var.items() if not str(key).startswith("_")}
 
 
-def _has_custom_station_filter(dataset_name: str) -> bool:
-    """Return True when a station dataset is handled by custom filter code."""
-    try:
-        custom_dir = files("openbench.data.custom")
-    except Exception:
-        return False
-    return (custom_dir / f"{dataset_name}_filter.py").is_file()
-
-
 @dataclass
 class ScannedDataset:
     """A discovered dataset with its location and resolution info."""
@@ -637,11 +647,15 @@ class ScannedDataset:
     remote_inspection_error: str = ""  # why remote NC metadata/data_groupby inspection degraded
     remote_fulllist: str = ""  # station fulllist CSV generated on the remote host
     remote_fulllist_error: str = ""  # why remote station fulllist generation failed
+    time_position: str | None = None
 
     def __post_init__(self):
         # Kept outside dataclass fields so a serialized remote scan cannot
         # make its file paths authoritative on the receiving computer.
         self._locally_scanned = False
+        if self.data_type == "stn":
+            variable = next(iter(self.variables)) if len(self.variables) == 1 else None
+            self.name = canonical_station_name(self.name, variable)
 
     @property
     def registry_name(self) -> str:
@@ -1000,7 +1014,9 @@ def _matching_nc_files(directory: Path, pattern: str | list[str] | tuple[str, ..
         for file_path in search:
             if file_path.is_file() and file_path.suffix in NC_SUFFIXES and _casefold_match(file_path, pat):
                 files[file_path] = None
-    return sorted(files, key=lambda path: path.relative_to(directory).as_posix())
+    return sorted(
+        (path for path in files if not is_metadata_path(path)), key=lambda path: path.relative_to(directory).as_posix()
+    )
 
 
 def _profile_var_names(profile: dict, fallback: str) -> list[str]:
@@ -1060,6 +1076,22 @@ def _scan_station_profile_layout(
         return None, set()
 
     variables = {vn: nc_sub_dir for vn in _profile_var_names(profile, profile_name)}
+    if len(files) == 1 and len(variables) > 1 and not matching and is_station_product("", files[0].stem):
+        from openbench.data.file_lookup import file_candidate_names
+        from openbench.data.station_header_cache import station_header
+
+        try:
+            fields = station_header(files[0]).timed
+        except (OSError, RuntimeError, ValueError, OverflowError):
+            # Keep unreadable products visible so registration can report the error.
+            fields = ()
+        if fields:
+            available = {}
+            for vn, mapping in profile["variables"].items():
+                names = file_candidate_names(mapping.get("varname", vn), mapping.get("fallbacks"))
+                if mapping.get("compute") or any(name.lower() in fields for name in names):
+                    available[vn] = nc_sub_dir
+            variables = available or variables
     file_glob = scan.get("file_glob")
     file_globs = {vn: file_glob for vn in variables} if file_glob else {}
     scanned = ScannedDataset(
@@ -1509,7 +1541,9 @@ def _reference_dataset_dirs(
     return list(dict.fromkeys(directories))
 
 
-def _find_reference_nc_dirs(directories: list[Path], max_workers: int) -> dict[Path, tuple[Path | None, int, str]]:
+def _find_reference_nc_dirs(
+    directories: list[Path], max_workers: int, consumed_dirs: set[Path]
+) -> dict[Path, tuple[Path | None, int, str]]:
     """Locate independent dataset trees concurrently while preserving order."""
     if not directories:
         return {}
@@ -1517,7 +1551,7 @@ def _find_reference_nc_dirs(directories: list[Path], max_workers: int) -> dict[P
     workers = min(max(1, int(max_workers)), len(directories))
 
     def find(directory):
-        return _find_nc_dir_with_descent(directory, max_descent=DEFAULT_NC_DESCENT)
+        return _find_nc_dir_with_descent(directory, max_descent=DEFAULT_NC_DESCENT, consumed_dirs=consumed_dirs)
 
     if workers == 1:
         return {directory: find(directory) for directory in directories}
@@ -1571,6 +1605,7 @@ def _discover_reference_directory(ref_root: Path, on_progress, on_skip, max_work
     nc_locations = _find_reference_nc_dirs(
         _reference_dataset_dirs(ref_root, consumed_dirs, selected_scope=selected_scope),
         max_workers=max_workers,
+        consumed_dirs=consumed_dirs,
     )
 
     # Scan grid data: Grid/[{Res}/]<Category>/<Variable>/<Dataset>/*.nc
@@ -1682,7 +1717,7 @@ def _discover_reference_directory(ref_root: Path, on_progress, on_skip, max_work
 
                         if status == "missing" or nc_dir is None:
                             # Warn if deeper levels still have NC files (beyond supported depth)
-                            if _has_deeper_nc(dataset_dir):
+                            if _has_deeper_nc(dataset_dir, consumed_dirs):
                                 logger.warning(
                                     "Skipped '%s': NC files found in deeper subdirectories "
                                     "(beyond supported 3-level depth). Move files up or register manually.",
@@ -1795,7 +1830,7 @@ def _discover_reference_directory(ref_root: Path, on_progress, on_skip, max_work
                         continue
 
                     if status == "missing" or nc_dir is None:
-                        if _has_deeper_nc(dataset_dir):
+                        if _has_deeper_nc(dataset_dir, consumed_dirs):
                             logger.warning(
                                 "Skipped station '%s': NC files found in deeper "
                                 "subdirectories (beyond supported 3-level depth). "
@@ -1925,6 +1960,7 @@ class _StationListPlan:
     directory: Path
     original: str | None
     verify_legacy: bool = False
+    clock: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -1973,7 +2009,7 @@ def _publish_registration(catalog_path: Path, catalog: dict, pending: _PendingRe
             staging.callback(cleanup, scratch)
             staged = scratch / "stations.csv"
             try:
-                generate_station_list(nc_dir, staged)
+                generate_station_list(nc_dir, staged, **plan.clock)
             except (ValueError, RuntimeError, OSError) as exc:
                 raise ValueError(f"Cannot prepare station list for {target.stem} under {nc_dir}: {exc}") from exc
             digest = _list_digest(staged)
@@ -2005,6 +2041,59 @@ def _publish_registration(catalog_path: Path, catalog: dict, pending: _PendingRe
                 rollback.callback(target.unlink, missing_ok=True)
         _backup_then_write(catalog_path, catalog, separate_files="warn")
         rollback.pop_all()
+
+
+class InvalidStationProduct(ValueError):
+    """An unusable merged product should not replace a working registration."""
+
+
+def validate_station_products(descriptor: dict, *, scanned=False):
+    """Check each merged file once, without reading observation values."""
+    if descriptor.get("data_type") != "stn" or descriptor.get("station_matching"):
+        return
+    root = _expand_path(descriptor["root_dir"])
+    products = {}
+    for name, mapping in descriptor["variables"].items():
+        prefix = mapping.get("prefix", descriptor.get("prefix", ""))
+        if not prefix or not is_station_product("", prefix):
+            continue
+        path = root / (mapping.get("sub_dir") or "") / (prefix + (mapping.get("suffix") or "") + ".nc")
+        products.setdefault(path, {})[name] = mapping
+    for path, mappings in products.items():
+        from openbench.data.compute import compute_dependency_names
+        from openbench.data.file_lookup import file_candidate_names
+        from openbench.data.merged_station_index import checked_station_fields
+
+        candidates = {}
+        compute_deps = {}
+        for name, mapping in mappings.items():
+            expr = mapping.get("compute")
+            if expr:
+                deps = compute_dependency_names(expr)
+                compute_deps[name] = deps
+                candidates[name] = deps
+            else:
+                candidates[name] = file_candidate_names(mapping.get("varname", name), mapping.get("fallbacks"))
+        try:
+            fields = checked_station_fields(
+                path, [v for names in candidates.values() for v in names], all_candidates=True
+            )
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise InvalidStationProduct(f"{path}: {exc}") from exc
+        missing = [
+            name
+            for name, names in candidates.items()
+            if (
+                any(v.lower() not in fields for v in compute_deps[name])
+                if name in compute_deps
+                else fields.isdisjoint(v.lower() for v in names)
+            )
+        ]
+        if missing:
+            if not scanned or len(missing) == len(mappings):
+                raise InvalidStationProduct(f"{path}: missing station fields for {', '.join(missing)}")
+            for name in missing:
+                del descriptor["variables"][name]
 
 
 def register_scanned_dataset(
@@ -2039,7 +2128,7 @@ def register_scanned_dataset(
 
     # Serialize across concurrent scan processes; load-modify-write inside lock
     with _catalog_write_lock(catalog_path):
-        catalog = _safe_load_catalog(catalog_path)
+        catalog = canonical_station_overlays(_safe_load_catalog(catalog_path), strict=False)
         builtin_catalog = _load_builtin_catalog_for_user_overlay(catalog_path)
         pending = _PendingRegistration()
         base_descriptor = builtin_catalog.get(scanned.registry_name)
@@ -2095,10 +2184,11 @@ def register_scanned_datasets_batch(
 
     # Serialize across concurrent scan processes; load-modify-write inside lock
     with _catalog_write_lock(catalog_path):
-        catalog = _safe_load_catalog(catalog_path)
+        catalog = canonical_station_overlays(_safe_load_catalog(catalog_path), strict=False)
         builtin_catalog = _load_builtin_catalog_for_user_overlay(catalog_path)
         pending = _PendingRegistration(on_progress=on_progress)
 
+        skipped = 0
         # Build all descriptors (this is where NC inspection happens)
         for i, scanned in enumerate(datasets):
             if on_progress:
@@ -2110,14 +2200,25 @@ def register_scanned_datasets_batch(
                 base_descriptor,
                 catalog.get(scanned.registry_name),
             )
-            _register_to_dict(
-                scanned,
-                catalog,
-                existing_descriptor=existing,
-                on_multi_var=on_multi_var,
-                station_list_dir=_station_list_dir_for_catalog(scanned, catalog_path),
-                pending=pending,
-            )
+            try:
+                _register_to_dict(
+                    scanned,
+                    catalog,
+                    existing_descriptor=existing,
+                    on_multi_var=on_multi_var,
+                    station_list_dir=_station_list_dir_for_catalog(scanned, catalog_path),
+                    pending=pending,
+                )
+            except InvalidStationProduct as exc:
+                skipped += 1
+                if skipped == len(datasets):
+                    raise
+                message = f"Skipped {scanned.registry_name}: {exc}"
+                if on_progress:
+                    on_progress(message)
+                else:
+                    logger.warning(message)
+                continue
             _store_catalog_descriptor(
                 catalog,
                 scanned.registry_name,
@@ -2151,6 +2252,8 @@ def _register_to_dict(
     """
     from openbench.data.registry.manager import _migrate_legacy_entry_aliases
 
+    if station_products(scanned.registry_name):
+        raise ValueError("Scan individual station products before registering them.")
     existing_descriptor = _migrate_legacy_entry_aliases(
         existing_descriptor, context=f"existing scan catalog:{scanned.registry_name}"
     )
@@ -2169,7 +2272,18 @@ def _register_to_dict(
     variables = _apply_profile_overrides(scanned, descriptor, variables, prov, existing_descriptor)
 
     # Stage 5: finalize (grid_res, provenance, fulllist)
+    position = getattr(scanned, "time_position", None) or (existing_descriptor or {}).get("time_position")
+    if position:
+        descriptor["time_position"] = position
     descriptor["variables"] = variables
+    # Bundled station profiles can share one prefix across all bindings.
+    prefix = (existing_descriptor or {}).get("prefix")
+    if descriptor["data_type"] == "stn" and is_station_product("", prefix):
+        for mapping in variables.values():
+            mapping.setdefault("prefix", prefix)
+    # Enriched metadata can come from either GUI. Only a remote preview may lack local files.
+    if pending is not None or not getattr(scanned, "detected_data_groupby", ""):
+        validate_station_products(descriptor, scanned=True)
     _finalize_descriptor(scanned, descriptor, prov, existing_descriptor, station_list_dir, pending)
 
     # Stage 6: preserve user-edited descriptor-level fields (free-text /
@@ -2450,6 +2564,7 @@ def _build_variables(
     )
     profile_replaces_placeholder_variables = bool(profile_vars) and not any(vn in profile_vars for vn in scanned_vars)
     seen = set()
+    inspections = {}
     # Retain the chosen raw key for remote inspection/file-glob lookups.
     for var_name, sub_dir in sorted(
         scanned.variables.items(), key=lambda item: item[0] != canonical_variable_name(item[0])
@@ -2476,7 +2591,10 @@ def _build_variables(
         nc_info = (getattr(scanned, "nc_inspections", None) or {}).get(var_name)
         file_glob = getattr(scanned, "file_globs", {}).get(var_name)
         if nc_info is None and dataset_path.is_dir():
-            nc_info = _inspect_nc_file(dataset_path, file_glob=file_glob)
+            key = dataset_path, tuple(file_glob) if isinstance(file_glob, list) else file_glob
+            if key not in inspections:
+                inspections[key] = _inspect_nc_file(dataset_path, file_glob=file_glob)
+            nc_info = inspections[key]
         if not nc_info and getattr(scanned, "_locally_scanned", False) and scanned.file_count:
             raise RuntimeError(
                 f"No matching NetCDF files remain for {scanned.registry_name}:{var_name} under {dataset_path}. Please rescan."
@@ -2491,11 +2609,7 @@ def _build_variables(
                 )
 
             if isinstance(nc_info, _LocalInspection):
-                if (
-                    scanned.data_type == "grid"
-                    and nc_info.get("empty_samples")
-                    and not _has_custom_station_filter(scanned.registry_name)
-                ):
+                if scanned.data_type == "grid" and nc_info.get("empty_samples"):
                     raise RuntimeError(
                         f"No data variables found for {scanned.registry_name} under {dataset_path}: {nc_info['empty_samples']}"
                     )
@@ -2507,12 +2621,15 @@ def _build_variables(
             if len(all_vars) > 1 and on_multi_var and existing_var is None and not suppress_multi_var_prompt:
                 chosen = on_multi_var(var_name, sub_dir, all_vars)
                 if chosen:
+                    nc_info = dict(nc_info)
                     nc_info["varname"] = chosen
                     for av in all_vars:
                         if av["name"] == chosen:
                             nc_info["varunit"] = av["unit"]
                             break
 
+            if nc_info.get("merged_station") and existing_var and "prefix" not in existing_var:
+                var_entry["prefix"] = nc_info["prefix"]
             if existing_var is None:
                 if nc_info.get("varname"):
                     var_entry["varname"] = nc_info["varname"]
@@ -2779,6 +2896,8 @@ def _apply_profile_overrides(
         if profile.get("data_groupby"):
             descriptor["data_groupby"] = profile["data_groupby"]
             prov["data_groupby"] = "profile"
+        if profile.get("time_position"):
+            descriptor["time_position"] = profile["time_position"]
         if profile.get("fulllist"):
             descriptor["fulllist"] = profile["fulllist"]
         if profile.get("station_matching"):
@@ -2858,6 +2977,14 @@ def _apply_profile_overrides(
 # ---------------------------------------------------------------------------
 
 
+def has_variable_station_lists(descriptor: dict) -> bool:
+    """A shared station list would reintroduce empty stations from other variables."""
+    variables = descriptor.get("variables")
+    if not isinstance(variables, dict) or not variables:
+        return False
+    return all(isinstance(m, dict) and m.get("fulllist") for m in variables.values())
+
+
 def _finalize_descriptor(
     scanned,
     descriptor: dict,
@@ -2890,10 +3017,18 @@ def _finalize_descriptor(
     # relative paths are interpreted relative to root_dir, matching the
     # register-profile CLI docs.
     if final_dtype == "stn":
-        if descriptor.get("fulllist") or descriptor.get("station_matching"):
+        if descriptor.get("fulllist") or descriptor.get("station_matching") or has_variable_station_lists(descriptor):
             return
 
-        if _has_custom_station_filter(scanned.registry_name):
+        variables = descriptor.get("variables", {})
+        if is_station_product(scanned.registry_name) or (
+            variables
+            and all(is_station_product("", m.get("prefix")) and not m.get("suffix") for m in variables.values())
+        ):
+            # A generic remote list can include stations belonging to other files.
+            # Keep only a pre-existing, explicitly configured subset.
+            if existing_descriptor and existing_descriptor.get("fulllist"):
+                descriptor["fulllist"] = existing_descriptor["fulllist"]
             return
 
         # Remote-scanned dataset: the CSV was generated on the remote host
@@ -2902,11 +3037,6 @@ def _finalize_descriptor(
         # directory with NC files or an existing local fulllist exists.
         if getattr(scanned, "remote_fulllist", ""):
             descriptor["fulllist"] = scanned.remote_fulllist
-            return
-
-        # Per-variable lists already select the correct merged NetCDF file.
-        variables = descriptor.get("variables", {})
-        if variables and all(mapping.get("fulllist") for mapping in variables.values()):
             return
 
         lists_dir = station_list_dir or _expand_path(scanned.root_dir) / "station_lists"
@@ -2923,6 +3053,9 @@ def _finalize_descriptor(
 
         nc_dir = resolve_station_nc_dir(scanned.root_dir, scanned.variables)
         if _glob_nc(nc_dir):
+            clock = {}
+            if descriptor.get("time_position", "auto") != "auto":
+                clock = {"position": descriptor["time_position"], "tim_res": descriptor.get("tim_res")}
             if pending is not None:
                 if output_csv in pending.lists or output_csv.parent != lists_dir:
                     raise ValueError(f"Invalid or duplicate station list target: {output_csv}")
@@ -2935,11 +3068,11 @@ def _finalize_descriptor(
                 # Before digests were recorded a hand-curated list could also
                 # occupy the default path. Adopt only byte-identical lists.
                 legacy = bool(descriptor.get("fulllist")) and not recorded
-                pending.lists[output_csv] = _StationListPlan(nc_dir, original, legacy)
+                pending.lists[output_csv] = _StationListPlan(nc_dir, original, legacy, clock)
             else:
                 try:
                     lists_dir.mkdir(parents=True, exist_ok=True)
-                    generate_station_list(nc_dir, output_csv)
+                    generate_station_list(nc_dir, output_csv, **clock)
                 except Exception as e:
                     logger.warning("Failed to generate station list for %s: %s", scanned.name, e)
                     return
@@ -3038,12 +3171,22 @@ def _is_reference_scan_excluded_dir(path: Path) -> bool:
     )
 
 
-def _has_deeper_nc(directory: Path) -> bool:
-    """A skip report only needs evidence of one file, even for a huge tree."""
-    return any(path.suffix in NC_SUFFIXES and path.is_file() for path in directory.rglob("*"))
+def _has_deeper_nc(directory: Path, consumed_dirs: set[Path] | None = None) -> bool:
+    """Prune registered subtrees before looking for an unsupported deeper file."""
+    for root, children, filenames in os.walk(directory):
+        if consumed_dirs:
+            children[:] = [child for child in children if Path(root, child) not in consumed_dirs]
+        if any(
+            name.endswith(NC_SUFFIXES) and not is_metadata_path(Path(root, name)) and Path(root, name).is_file()
+            for name in filenames
+        ):
+            return True
+    return False
 
 
-def _find_nc_dir_with_descent(start: Path, max_descent: int = 2) -> tuple[Path | None, int, str]:
+def _find_nc_dir_with_descent(
+    start: Path, max_descent: int = 2, *, consumed_dirs: set[Path] | None = None
+) -> tuple[Path | None, int, str]:
     """Find a unique NC-bearing directory up to ``max_descent`` levels down.
 
     Supported NC locations are ``start/*.nc``, ``start/X/*.nc`` and
@@ -3065,6 +3208,8 @@ def _find_nc_dir_with_descent(start: Path, max_descent: int = 2) -> tuple[Path |
         if depth == max_descent:
             return
         for sub in _iter_dirs(cur):
+            if consumed_dirs and sub in consumed_dirs:
+                continue
             collect(sub, depth + 1)
             if len(matches) > 1:
                 return
@@ -3157,6 +3302,57 @@ def _detect_data_type_from_nc(nc_file: Path) -> str | None:
         return None
 
 
+def is_native_identifier(name, dims):
+    if len(dims) != 1:
+        return False
+    axis = dims[0].lower()
+    key = name.lower()
+    if mesh_location(dims) == "edge":
+        return key in {"edgeid", "edge_id", "indextoedgeid"}
+    if axis == "feature_id":
+        return key == "feature_id"
+    if axis in {"reach", "reaches", "nreach", "nreaches", "link", "links", "river", "rivers"}:
+        return key in {"link", "reach_id", "reachid", "river_id", "link_id"}
+    if axis in {"reservoir", "reservoirs", "lake", "lakes"}:
+        return key in {"resv_grand_id", "grand_id", "reservoir_id", "lake_id", "lakeid"}
+    return False
+
+
+def native_id_fields(nc, *, xarray=False):
+    """Pair series with identifier candidates on the same axis without reading values."""
+    attr = "dims" if xarray else "dimensions"
+    axes: dict[str, list[str]] = {}
+    for name, var in nc.variables.items():
+        dims = getattr(var, attr)
+        if is_native_identifier(name, dims):
+            axes.setdefault(dims[0], []).append(name)
+    if not axes:
+        return {}
+    fields = {}
+    for name in nc.variables:
+        dims = native_field_dims(nc.variables, name)
+        if len(dims) == 2 and "time" in dims:
+            axis = dims[0] if dims[1] == "time" else dims[1]
+            if axis in axes:
+                fields[name] = axes[axis]
+    return fields
+
+
+def scan_geometry(nc, *, xarray=False):
+    """Only report layouts that must not infer spacing from a latitude vector."""
+    from openbench.data.colm_unstructured import is_elmindex_dataset
+
+    if is_elmindex_dataset(nc):
+        return "curvilinear"
+    geometry = spatial_geometry(nc, xarray=xarray)
+    if geometry in {"curvilinear", "unstructured"}:
+        return geometry
+    if geometry == "unknown" and "time" in (nc.dims if xarray else nc.dimensions):
+        if native_id_fields(nc, xarray=xarray):
+            return "indexed"
+    return None
+
+
 def detect_open_data_type(nc, *, xarray: bool = False) -> str:
     """Classify a NetCDF handle without reopening it for a second header check."""
     sizes = nc.sizes if xarray else {k: v.size for k, v in nc.dimensions.items()}
@@ -3181,6 +3377,9 @@ def detect_open_data_type(nc, *, xarray: bool = False) -> str:
 
     if STN_DIM_NAMES & set(dims.keys()):
         return "stn"
+
+    if scan_geometry(nc, xarray=xarray):
+        return "grid"
 
     lat_size = 0
     for name in LAT_NAMES:
@@ -3272,6 +3471,12 @@ def _inspect_nc_file(
                 if len(set(votes)) > 1:
                     result["inconsistent_data_type"] = sorted(set(votes))
                 _inspect_primary_variables(samples[primary_file], result)
+                geometry = scan_geometry(samples[primary_file])
+                if votes[0] == "grid" and geometry:
+                    result["geometry"] = geometry
+                    result["nc_source"] = getattr(samples[primary_file], "source", "")
+                    if geometry == "indexed":
+                        result["title"] = getattr(samples[primary_file], "TITLE", "")
                 empty = [
                     path.name
                     for path, nc in samples.items()
@@ -3282,11 +3487,32 @@ def _inspect_nc_file(
                 if errors:
                     result["unreadable_samples"] = "; ".join(errors)
                 _inspect_sample_coordinates(samples.values(), dataset_dir, nc_files, result)
+                if result.get("geometry"):
+                    result.pop("detected_grid_res", None)
     except Exception as e:
         result["inspection_failed"] = str(e)
         logger.debug("NC inspection failed for %s: %s", primary_file.name, e)
 
-    fname = primary_file.stem
+    fname = nc_stem(primary_file)
+    if len(nc_files) == 1 and result.get("detected_data_type") == "stn" and is_station_product("", fname):
+        from openbench.data.coordinates import STN_DIM_NAMES
+
+        # A year can be part of a product name, not a time partition.
+        fields = [
+            var
+            for var in result.get("all_data_vars", [])
+            if "time" in var["dims"] and STN_DIM_NAMES.intersection(dim.lower() for dim in var["dims"])
+        ]
+        if fields:
+            result.update(
+                merged_station=True,
+                all_data_vars=fields,
+                prefix=fname,
+                suffix="",
+                varname=fields[0]["name"],
+                varunit=fields[0]["unit"],
+            )
+        return result
     date_match = _filename_split_match(fname)
     if date_match:
         result["prefix"] = fname[: date_match.start("token")]
@@ -3312,6 +3538,10 @@ def _inspect_nc_file(
 
 def _data_variable_names(nc, result: dict) -> list[str]:
     skip_vars = {
+        "Times",
+        "XTIME",
+        "XLAT",
+        "XLONG",
         "time_bnds",
         "time_bounds",
         "lat_bnds",
@@ -3326,6 +3556,17 @@ def _data_variable_names(nc, result: dict) -> list[str]:
         "geolon",
     }
     known_coord_var_names = {
+        "clat",
+        "clon",
+        "vlat",
+        "vlon",
+        "latvertex",
+        "lonvertex",
+        "nodeid",
+        "latedge",
+        "lonedge",
+        "elat",
+        "elon",
         "lat",
         "latitude",
         "lon",
@@ -3363,8 +3604,9 @@ def _data_variable_names(nc, result: dict) -> list[str]:
         if v not in skip_vars
         and v not in coord_names
         and v.lower() not in known_coord_var_names
+        and not is_native_identifier(v, nc.variables[v].dimensions)
         and (
-            len(nc.variables[v].dimensions) >= min_dims
+            len(native_field_dims(nc.variables, v)) >= min_dims
             or (
                 len(nc.variables[v].dimensions) == 1
                 and nc.variables[v].dimensions[0].lower() in {"grid_index", "grid_cell", "ncol", "cell"}
@@ -3375,6 +3617,7 @@ def _data_variable_names(nc, result: dict) -> list[str]:
 
 def _inspect_primary_variables(nc, result: dict) -> None:
     data_vars = _data_variable_names(nc, result)
+    ids = native_id_fields(nc)
     result["all_data_vars"] = []
     for dv in data_vars:
         var = nc.variables[dv]
@@ -3384,7 +3627,8 @@ def _inspect_primary_variables(nc, result: dict) -> None:
             {
                 "name": dv,
                 "unit": unit,
-                "dims": list(var.dimensions),
+                "dims": list(native_field_dims(nc.variables, dv)),
+                **({"id_vars": ids[dv]} if dv in ids else {}),
                 "long_name": getattr(var, "long_name", ""),
                 "standard_name": getattr(var, "standard_name", ""),
             }
@@ -3515,7 +3759,7 @@ def _inspect_sample_coordinates(samples, dataset_dir: Path, nc_files: list[Path]
         logger.debug("NC tim_res/grid_res detection failed: %s", e)
 
 
-def generate_station_list(dataset_dir: Path, output_csv: Path | None = None) -> Path:
+def generate_station_list(dataset_dir: Path, output_csv: Path | None = None, *, position="auto", tim_res=None) -> Path:
     """Auto-generate a station list CSV from a directory of station NC files.
 
     Scans all .nc files in the directory, extracts station ID, lat, lon,
@@ -3529,6 +3773,8 @@ def generate_station_list(dataset_dir: Path, output_csv: Path | None = None) -> 
     Args:
         dataset_dir: Directory containing station NC files
         output_csv: Output CSV path. Defaults to dataset_dir/station_list.csv
+        position: Native interval label convention.
+        tim_res: Native frequency when labels denote interval ends.
 
     Returns:
         Path to the generated CSV file.
@@ -3543,15 +3789,19 @@ def generate_station_list(dataset_dir: Path, output_csv: Path | None = None) -> 
         raise FileNotFoundError(f"No NC files found in {dataset_dir}")
 
     rows = []
-
+    clock = {} if position == "auto" else {"position": position, "tim_res": tim_res}
     for nc_file in nc_files:
-        row = _parse_single_station_file(nc_file)
+        row = _parse_single_station_file(nc_file, **clock)
         if row:
             rows.append(row)
             continue
-        merged = _parse_merged_station_file(nc_file, dataset_dir, strict=True)
+        merged = _parse_merged_station_file(nc_file, dataset_dir, strict=True, **clock)
         if not merged:
             raise ValueError(f"Could not extract station info from {nc_file}")
+        from openbench.util.station_ids import station_id_key
+
+        if len({station_id_key(row[0]) for row in merged}) != len(merged):
+            raise ValueError(f"Ambiguous duplicate station IDs in {nc_file}")
         rows.extend(merged)
 
     df = pd.DataFrame(rows, columns=["ID", "SYEAR", "EYEAR", "LON", "LAT", "DIR"])
@@ -3702,21 +3952,51 @@ def _merged_station_dimension(ds, time_dim: str | None) -> str | None:
     return None
 
 
-def _station_year_bounds(raw, units, calendar) -> tuple[int, int] | tuple[str, str]:
-    """Read the valid extent of a CF axis, decoding only its two extrema."""
+def _station_year_bounds(axis, variables, *, position="auto", tim_res=None) -> tuple[int, int] | tuple[str, str]:
+    """Read the represented years, decoding only extrema for ordinary point labels."""
     import netCDF4
     import numpy as np
 
+    units = getattr(axis, "units", "")
+    calendar = getattr(axis, "calendar", "standard")
     if not units or "since" not in units.lower():
         return "", ""
+    raw = axis.values if hasattr(axis, "dims") else axis[:]
+    if position == "auto":
+        names = {
+            getattr(axis, "bounds", ""),
+            "time_bnds",
+            "time_bounds",
+            "history_window_seconds",
+            "history_window_end_minutes",
+        }
+        fields = names.intersection(variables)
+        if fields:
+            import xarray as xr
+            from openbench.data.station_scanner import station_clock, _dataset_year_range
+
+            metadata = xr.Dataset(coords={"time": ("time", raw, {"units": units, "calendar": calendar})})
+            if getattr(axis, "bounds", None):
+                metadata.time.attrs["bounds"] = axis.bounds
+            for name in fields:
+                var = variables[name]
+                dims = var.dims if hasattr(var, "dims") else var.dimensions
+                dims = tuple("time" if d == axis.name else d for d in dims)
+                attrs = {k: getattr(var, k) for k in ("units", "calendar") if hasattr(var, k)}
+                metadata[name] = (dims, var.values if hasattr(var, "dims") else var[:], attrs)
+            return _dataset_year_range(station_clock(xr.decode_cf(metadata, decode_timedelta=False)))
     values = np.ma.masked_invalid(raw, copy=False)
     if not values.count():
         return "", ""
     first, last = netCDF4.num2date([values.min(), values.max()], units, calendar)
+    if position == "end":
+        from openbench.data.time_position import position_labels
+
+        first, last = position_labels([first, last], tim_res, position=position)
     return first.year, last.year
 
 
-def _parse_single_station_file(nc_file: Path) -> list | None:
+def _parse_single_station_file(nc_file: Path, **clock) -> list | None:
     """Extract station info from a single-station NC file (fast, metadata only)."""
     try:
         import netCDF4
@@ -3784,9 +4064,7 @@ def _parse_single_station_file(nc_file: Path) -> list | None:
                 (v for k, v in nc.variables.items() if k.lower() in {"time", "t"} and v.dimensions == (k,)), None
             )
             if time_var is not None and "since" in str(getattr(time_var, "units", "")).lower():
-                syear, eyear = _station_year_bounds(
-                    time_var[:], time_var.units, getattr(time_var, "calendar", "standard")
-                )
+                syear, eyear = _station_year_bounds(time_var, nc.variables, **clock)
             if syear == "":
                 years = [
                     int(m.group("year"))
@@ -3804,7 +4082,7 @@ def _parse_single_station_file(nc_file: Path) -> list | None:
     return None
 
 
-def _parse_merged_station_file(nc_file: Path, dataset_dir: Path, *, strict: bool = False) -> list:
+def _parse_merged_station_file(nc_file: Path, dataset_dir: Path, *, strict: bool = False, **clock) -> list:
     """Filter invalid rows for inspection, but never publish a partial station list."""
     rows: list[list] = []
     station_id = None
@@ -3828,6 +4106,7 @@ def _parse_merged_station_file(nc_file: Path, dataset_dir: Path, *, strict: bool
             lat_var = _find_var(ds, LAT_NAMES)
             lon_var = _find_var(ds, LON_NAMES)
             id_names = ("station_id", "source_station_id", "site_id", "station_name", "site")
+            raw_ds = ds
             # List generation needs no VLEN provenance that CF decoding would pad to its longest string.
             ds = xr.decode_cf(
                 ds[[name for name in (*id_names, lat_var, lon_var, time_dim, stn_dim) if name in ds.variables]],
@@ -3848,9 +4127,7 @@ def _parse_merged_station_file(nc_file: Path, dataset_dir: Path, *, strict: bool
             eyear: int | str = ""
             if time_dim in ds.variables and ds.sizes[time_dim] > 0:
                 time = ds[time_dim]
-                syear, eyear = _station_year_bounds(
-                    time.values, time.attrs.get("units"), time.attrs.get("calendar", "standard")
-                )
+                syear, eyear = _station_year_bounds(time, raw_ds, **clock)
 
             for i in range(n_stations):
                 station_id = None

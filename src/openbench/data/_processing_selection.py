@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+from copy import copy
 from functools import partial
 import glob
 import logging
 import os
 import sys
-from typing import Callable, List
+from typing import Callable, Iterable, List
 
 import xarray as xr
 
@@ -36,8 +37,7 @@ except ImportError:  # pragma: no cover - mirrors processing.py fallback
     cached_glob = lambda pattern, **kwargs: sorted(glob.glob(pattern))
     open_dataset_chunked = xr.open_dataset
 
-    def open_mfdataset_chunked(paths, *args, **kwargs):
-        return open_nc_mfdataset(xr.open_mfdataset, paths, *args, **kwargs)
+    open_mfdataset_chunked = partial(open_nc_mfdataset, xr.open_mfdataset)
 
 
 def _processing_attr(name, fallback):
@@ -53,8 +53,340 @@ def _convert_type():
     return _processing_attr("Convert_Type", Convert_Type)
 
 
+def _open_monthly_field(path, *, field, **options):
+    """Decode just a direct rectilinear field and its clock in wide history files."""
+    from openbench.data.wrf import is_wrf_grid
+
+    store = xr.backends.NetCDF4DataStore.open(path)
+    try:
+        nc = store.ds
+        variables = nc.variables
+        axes = ("time", "lat", "lon")
+        # Unknown coordinates and layouts need the full dataset for discovery.
+        if (
+            field not in variables
+            or variables[field].dimensions != axes
+            or not all(k in variables and variables[k].dimensions == (k,) for k in axes)
+            or is_wrf_grid(nc)
+            or "coordinates" in nc.ncattrs()
+            or any("coordinates" in variables[k].ncattrs() for k in (*axes, field))
+        ):
+            ds = xr.open_dataset(store, **options)
+            ds.encoding.setdefault("source", str(path))
+            return ds
+        names = [field, *axes, "time_bnds", "time_bounds", "history_window_end_minutes", "history_window_seconds"]
+        bound = getattr(variables["time"], "bounds", None)
+        if bound:
+            names.append(bound)
+        raw = xr.Dataset(
+            {k: store.open_store_variable(k, variables[k]) for k in dict.fromkeys(names) if k in variables},
+            attrs=store.get_attrs(),
+        )
+        ds = xr.decode_cf(raw, **options)
+        ds.encoding["source"] = str(path)
+        ds.set_close(store.close)
+        return ds
+    except BaseException:
+        store.close()
+        raise
+
+
+def open_field_dataset(
+    path,
+    *,
+    cama_format=None,
+    native_points=None,
+    group=None,
+    chunked=False,
+    force_chunking=False,
+    cache=None,
+    required=None,
+    alternatives=(),
+    years=None,
+    item=None,
+    native_selection=None,
+    monthly_field=None,
+    mesh_file=None,
+    expand_vars: Iterable[str] | None = None,
+    filter_by_keys: dict | None = None,
+):
+    """Open one file or a coordinate-combined NetCDF list, preserving auxiliary coordinates. The caller owns the handle."""
+    if cama_format:
+        from openbench.data.cama import open_native
+
+        if group is not None or cama_format not in ("bin", "nc") or not str(path).endswith(f".{cama_format}"):
+            raise ValueError(f"Expected one native CaMa-Flood {cama_format} file, got {path}")
+        if native_selection is not None:
+            raise ValueError("CaMa-Flood station sampling requires paired grid indices")
+        return open_native(path, points=native_points)
+    if native_points is not None:
+        raise ValueError("CaMa-Flood station sampling requires a native format")
+
+    options: dict[str, object] = {"decode_timedelta": False}
+    if cache is not None:
+        options["cache"] = cache
+    if group is not None:
+        options["group"] = group
+    coverage = None
+    opener: Callable
+    if isinstance(path, list):
+        from openbench.data.coordinates import with_cell_coordinates
+        from openbench.data.time_coverage import ComputeTimeCoverage
+        from openbench.data.wrf import is_wrf_grid, normalize_clock, with_mass_coordinates
+
+        def open_collection(paths, **kwargs):
+            nonlocal coverage
+            # A failed decode may already have seen some files. Start each pass fresh.
+            coverage = ComputeTimeCoverage(required, years) if required or alternatives else None
+            layouts: set[tuple[str, ...]] = set()
+
+            def preprocess(dataset):
+                from openbench.data.coordinates import normalize_ecmwf_cds_coords
+
+                dataset = normalize_ecmwf_cds_coords(dataset)
+                # Annual files can repeat identical numeric offsets with different origins.
+                # Decode while the individual source filename and time units still exist.
+                if kwargs.get("decode_times") is False and "time" in dataset.coords:
+                    calendar = str(dataset.time.attrs.get("calendar", "standard")).strip().lower()
+                    if calendar in {"standard", "gregorian", "proleptic_gregorian"}:
+                        dataset = decode_nonstandard_time(dataset, source_path=dataset.encoding.get("source"))
+                if is_wrf_grid(dataset):
+                    dataset = with_mass_coordinates(normalize_clock(dataset))
+                else:
+                    from openbench.data.colm_unstructured import expand_elmindex_to_wrf_grid, is_elmindex_dataset
+
+                    if is_elmindex_dataset(dataset):
+                        if not mesh_file:
+                            raise ValueError(
+                                "Unstructured CoLM (element/elmindex) data requires simulation.<label>.mesh_file "
+                                "pointing to the coupled CWRF wrfout file"
+                            )
+                        dataset = expand_elmindex_to_wrf_grid(dataset, mesh_file, variables=expand_vars)
+                if native_selection:
+                    dataset = native_selection(dataset)
+                dataset = with_cell_coordinates(dataset, layouts=layouts)
+                if alternatives:
+                    # Only compare shards supplying alternative physical fields.
+                    # A static mesh or an unrelated diagnostic can have its own axis.
+                    fields = {
+                        name
+                        for name, field in dataset.data_vars.items()
+                        if name.casefold() in alternatives and "time" in field.dims
+                    }
+                    if fields:
+                        coverage.add(fields, fields, dataset.indexes.get("time"))
+                    return dataset
+                return coverage.observe(dataset) if coverage else dataset
+
+            # Expose changed cell coordinates to the fixed-grid checks after combining time slices.
+            kwargs.update(join="outer", coords="different", compat="no_conflicts")
+            return open_mfdataset_chunked(paths, combine="by_coords", preprocess=preprocess, **kwargs)
+
+        opener = open_collection
+    elif monthly_field is not None:
+        opener = partial(open_nc_dataset, _open_monthly_field, field=monthly_field)
+    elif not chunked:
+        opener = partial(open_nc_dataset, _xr().open_dataset)
+    elif force_chunking:
+        # Each shard is read separately. Let xarray plan bounded chunks from
+        # the same open handle, avoiding a second metadata open per file.
+        opener = partial(open_nc_dataset, _xr().open_dataset, chunks="auto")
+    else:
+        opener = open_dataset_chunked
+    from openbench.data.coordinates import is_grib_name
+
+    is_grib = any(is_grib_name(p) for p in path) if isinstance(path, list) else is_grib_name(path)
+    if is_grib:
+        try:
+            import cfgrib  # noqa: F401
+        except ImportError as exc:
+            raise ImportError(
+                "Reading GRIB/GRIB2 files requires optional dependencies: pip install 'colm-openbench[grib]'"
+            ) from exc
+        options["engine"] = "cfgrib"
+        if filter_by_keys:
+            options["backend_kwargs"] = {"filter_by_keys": dict(filter_by_keys)}
+        if not isinstance(path, list):
+            opener = partial(open_nc_dataset, _xr().open_dataset)
+    try:
+        dataset = opener(path, **options)
+    except (ValueError, OSError):
+        options["decode_times"] = False
+        dataset = opener(path, **options)
+    try:
+        from openbench.data.coordinates import normalize_ecmwf_cds_coords
+
+        dataset = normalize_ecmwf_cds_coords(dataset)
+        if options.get("decode_times") is False:
+            source = path[0] if isinstance(path, list) and path else path
+            dataset = decode_nonstandard_time(dataset, source_path=str(source))
+        if not isinstance(path, list):
+            from openbench.data.colm_unstructured import expand_elmindex_to_wrf_grid, is_elmindex_dataset
+
+            if is_elmindex_dataset(dataset):
+                if not mesh_file:
+                    raise ValueError(
+                        "Unstructured CoLM (element/elmindex) data requires simulation.<label>.mesh_file "
+                        "pointing to the coupled CWRF wrfout file"
+                    )
+                dataset = expand_elmindex_to_wrf_grid(dataset, mesh_file, variables=expand_vars)
+        if native_selection and not isinstance(path, list):
+            selected = native_selection(dataset)
+            if selected is not dataset:
+                selected.set_close(dataset.close)
+                dataset = selected
+        if alternatives and coverage and len(coverage.fields) > 1:
+            # Independent fields aligned by xarray may have acquired synthetic
+            # NaNs. Never evaluate one as if it covered the entire time axis.
+            for name in alternatives.values():
+                actual = get_xarray_key_case_insensitive(dataset, name)
+                if actual in coverage.fields:
+                    coverage.required = {actual}
+                    break
+        if coverage and (issue := coverage.mismatch()):
+            window = f" ({years[0]}–{years[-1]})" if years else ""
+            raise ComputeIntegrityError(f"{item or 'compute'}{window}: {issue}")
+        return dataset
+    except Exception:
+        dataset.close()
+        raise
+
+
+def _in_declared_unit(data, unit, declared, item):
+    """Normalize a native fallback before concatenating it with primary fields."""
+    from openbench.data.unit import UnitProcessing
+
+    source = UnitProcessing.lookup_key(unit, item)
+    target = UnitProcessing.lookup_key(declared, item)
+    if not source or not target or source == target:
+        return data
+    base = UnitProcessing.base_unit(source)
+    if not base or base != UnitProcessing.base_unit(target):
+        raise ValueError(f"{item}: cannot combine {unit!r} and {declared!r} without an explicit conversion")
+    converted, _ = UnitProcessing.convert_unit(data, source)
+    if target != base:
+        # Unit table conversions are affine. Preserve per-step calendar factors
+        # when inverting the declared scale, without allocating a full grid.
+        zero = xr.zeros_like(data.time, dtype=float) if "time" in data.dims else 0.0
+        offset, _ = UnitProcessing.convert_unit(zero, target)
+        one, _ = UnitProcessing.convert_unit(zero + 1, target)
+        converted = (converted - offset) / (one - offset)
+    return converted.rename(data.name).assign_attrs({**data.attrs, "units": declared})
+
+
 class SelectionMixin:
     """Variable extraction plus prefix/fallback file discovery."""
+
+    # Supplied by the assembled dataset processor.
+    apply_custom_filter: Callable
+    item: str
+    sim_grid_res: float | None
+
+    def _fallback_field(self, ds, datasource, requested):
+        """Return the selected field, its expression and resulting unit for this file."""
+        from openbench.data.registry.manager import get_registry
+
+        source = getattr(self, f"{datasource}_source", "")
+        unit = getattr(self, f"{datasource}_varunit", "")
+        item = getattr(self, "item", "")
+        profile = get_registry().get_model(getattr(self, f"{source}_model", source))
+        key = get_mapping_key_case_insensitive(profile.variables, item) if profile else None
+        mapping = profile.variables[key] if key else None
+        candidates = list(getattr(self, f"{source}_fallbacks", None) or [])
+        if mapping:
+            fallbacks = mapping.fallbacks or []
+            # The adapter may have selected a fallback from the first header.
+            # A later file can contain only the original primary field.
+            if isinstance(mapping.varname, str) and any(
+                fb.varname.casefold() == requested.casefold() for fb in fallbacks
+            ):
+                candidates.insert(0, {"varname": mapping.varname, "varunit": mapping.varunit})
+            candidates.extend(fallbacks)
+        for candidate in candidates:
+            fb = candidate if isinstance(candidate, dict) else candidate.to_dict()
+            name = fb.get("varname")
+            actual = get_xarray_key_case_insensitive(ds, name) if name else None
+            if actual is not None:
+                expression = fb.get("convert")
+                native = fb.get("varunit")
+                return actual, expression, (unit or native) if expression else (native or unit)
+        # A standard item already represents the derived quantity.
+        standard = get_xarray_key_case_insensitive(ds, item) if item else None
+        if standard is not None:
+            return standard, None, unit
+        raise KeyError(f"Variable '{requested}' not in dataset. Available: {list(ds.variables)}")
+
+    def _direct_monthly_field(self, datasource, varname):
+        from openbench.data.custom import has_variable_filter
+        from openbench.data._processing_transforms import ProcessingTransformMixin
+
+        store = getattr(xr.backends, "NetCDF4DataStore", None)
+        source = getattr(self, f"{datasource}_source", "")
+        model = getattr(self, f"{source}_model", source)
+        if (
+            len(varname) != 1
+            or not isinstance(model, str)
+            or not hasattr(store, "open_store_variable")
+            or not hasattr(store, "open")
+            or getattr(self.apply_custom_filter, "__func__", None) is not ProcessingTransformMixin.apply_custom_filter
+            or getattr(self, f"_fb_convert_{datasource}", None)
+            or self._compute_expressions_for_file_lookup(datasource)
+            or has_variable_filter(model)
+        ):
+            return None
+        return varname[0]
+
+    def _elmindex_expand_vars(self, varname: List[str], datasource: str) -> set[str] | None:
+        """Return all variable names needed when expanding an unstructured CoLM file."""
+        from openbench.data._processing_transforms import ProcessingTransformMixin
+        from openbench.data.custom import has_variable_filter
+        from openbench.data.registry.manager import get_registry
+
+        source = getattr(self, f"{datasource}_source", "")
+        model = getattr(self, f"{source}_model", source)
+        if getattr(self.apply_custom_filter, "__func__", None) is not ProcessingTransformMixin.apply_custom_filter:
+            return None
+        if isinstance(model, str) and has_variable_filter(model):
+            return None
+
+        needed: set[str] = set()
+        for name in varname or []:
+            if name:
+                needed.add(str(name))
+        item = getattr(self, "item", "")
+        if item:
+            needed.add(str(item))
+        for name in self._candidate_varnames_for_file_lookup(varname, datasource):
+            if name:
+                needed.add(str(name))
+
+        for expr in self._compute_expressions_for_file_lookup(datasource):
+            if not compute_inputs_known(expr):
+                return None
+            needed.update(compute_dependency_names(expr))
+
+        fb_exprs: list[str] = []
+        active_fb = getattr(self, f"_fb_convert_{datasource}", None)
+        if active_fb:
+            fb_exprs.append(str(active_fb))
+        for fb in getattr(self, f"{source}_fallbacks", None) or []:
+            conv = fb.get("convert") if isinstance(fb, dict) else getattr(fb, "convert", None)
+            if conv:
+                fb_exprs.append(str(conv))
+        profile = get_registry().get_model(model) if isinstance(model, str) else None
+        key = get_mapping_key_case_insensitive(profile.variables, item) if profile and item else None
+        mapping = profile.variables[key] if key else None
+        if mapping and mapping.fallbacks:
+            for fb in mapping.fallbacks:
+                if getattr(fb, "convert", None):
+                    fb_exprs.append(str(fb.convert))
+
+        for expr in fb_exprs:
+            if not compute_inputs_known(expr):
+                return None
+            needed.update(compute_dependency_names(expr))
+
+        return needed or None
 
     def select_var(
         self,
@@ -68,6 +400,7 @@ class SelectionMixin:
         load: bool = True,
         return_source: bool = False,
         force_chunking: bool = False,
+        monthly_limit: int = 0,
     ) -> xr.Dataset:
         if not load and not return_source:
             raise ValueError("select_var(load=False) requires return_source=True so the caller can close the dataset")
@@ -76,53 +409,97 @@ class SelectionMixin:
         # this, every call leaks an open NetCDF/HDF5 handle — which under
         # joblib.Parallel turns into HDF5 lock errors on the next call.
         src_ds = None
-        original_convert = getattr(self, f"_fb_convert_{datasource}", None)
-        filter_succeeded = False
+        declared_unit = getattr(self, f"{datasource}_varunit", "")
         ds = None
         try:
-            if isinstance(VarFile, list):
-                from openbench.data.time_coverage import ComputeTimeCoverage
+            cama_format = (
+                getattr(self, f"{getattr(self, 'sim_source', '')}_cama_format", None) if datasource == "sim" else None
+            )
+            required: set[str] = set()
+            selection: Callable | None = None
+            native_ids = getattr(self, "native_station_ids", None)
+            allocating = (
+                datasource == "sim"
+                and getattr(self, "sim_data_type", None) == "grid"
+                and getattr(self, "station_matching_method", None) == "cama_allocation"
+            )
+            if datasource == "sim" and native_ids:
+                from openbench.data.native_ids import select_targets
 
-                required: set[str] = set()
-                if len(VarFile) > 1 and datasource != "stat":
-                    for expression in self._compute_expressions_for_file_lookup(datasource):
-                        required.update(compute_required_inputs(expression)[0])
+                selection = partial(select_targets, name=varname[0], mapping=native_ids)
+            elif allocating and not cama_format:
+                from openbench.data.routing import validate_allocation_product
 
-                def open_inputs(**options):
-                    # A failed decode can already have seen some files. Start each pass fresh.
-                    coverage = ComputeTimeCoverage(required, range(syear, eyear + 1)) if required else None
-                    if coverage:
-                        options.update(preprocess=coverage.observe, join="outer")
-                    dataset = open_mfdataset_chunked(VarFile, combine="by_coords", decode_timedelta=False, **options)
-                    return dataset, coverage
+                def check_product(dataset):
+                    # A multi-file merge retains only the first file's global attributes.
+                    validate_allocation_product(dataset.attrs.get("id"), dataset.encoding.get("source", VarFile))
+                    return dataset
 
-                try:
-                    src_ds, coverage = open_inputs()
-                except (ValueError, OSError):
-                    src_ds, coverage = open_inputs(decode_times=False)
-                    source_path = str(VarFile[0]) if VarFile else None
-                    src_ds = decode_nonstandard_time(src_ds, source_path=source_path)
-                if coverage and (issue := coverage.mismatch()):
-                    item = getattr(self, "item", datasource)
-                    raise ComputeIntegrityError(f"{item} ({syear}–{eyear}): {issue}")
-            else:
-                # A small compressed file can still decode to a large grid.
-                # For lazy multi-file years, chunk before filters or casts run.
-                opener: Callable
-                if load:
-                    opener = partial(open_nc_dataset, _xr().open_dataset)
-                elif force_chunking and open_dataset_chunked is xr.open_dataset:
-                    opener = partial(open_nc_dataset, _xr().open_dataset, chunks="auto")
-                elif force_chunking:
-                    opener = partial(open_dataset_chunked, size_threshold=0)
-                else:
-                    opener = open_dataset_chunked
-                try:
-                    src_ds = opener(VarFile, decode_timedelta=False)
-                except (ValueError, OSError):
-                    src_ds = opener(VarFile, decode_times=False, decode_timedelta=False)
-                    src_ds = decode_nonstandard_time(src_ds, source_path=str(VarFile))
+                selection = check_product
+            elif datasource == "sim" and not cama_format:
+                from openbench.data.coordinates import te_cell_centers
+
+                selection = te_cell_centers
+
+            alternatives: dict[str, str] = {}
+            if isinstance(VarFile, list) and len(VarFile) > 1 and not cama_format and datasource != "stat":
+                expressions = self._compute_expressions_for_file_lookup(datasource)
+                for expression in expressions:
+                    required.update(compute_required_inputs(expression)[0])
+                if not expressions and not native_ids:
+                    names = self._candidate_varnames_for_file_lookup(varname, datasource)
+                    if len(names) > 1:
+                        names.append(getattr(self, "item", ""))
+                        for name in names:
+                            if name:
+                                alternatives.setdefault(name.casefold(), name)
+
+            # Inspect decoded sizes on the same handle. Small monthly fields
+            # need no Dask graph for the other variables in the history file.
+            mesh_file = (
+                getattr(self, f"{getattr(self, 'sim_source', '')}_mesh_file", None) if datasource == "sim" else None
+            )
+            inspect_size = monthly_limit > 0 and not (native_ids or cama_format or isinstance(VarFile, list))
+            src_name = getattr(self, f"{datasource}_source", "")
+            filter_by_keys = getattr(self, f"{src_name}_filter_by_keys", None)
+            if filter_by_keys is None:
+                filter_by_keys = getattr(self, f"{datasource}_filter_by_keys", None)
+            src_ds = open_field_dataset(
+                VarFile,
+                cama_format=cama_format,
+                chunked=not load and not inspect_size,
+                force_chunking=force_chunking,
+                required=required,
+                alternatives=alternatives,
+                years=range(syear, eyear + 1) if required or alternatives else None,
+                item=getattr(self, "item", datasource),
+                native_selection=selection,
+                monthly_field=self._direct_monthly_field(datasource, varname)
+                if inspect_size and not allocating and str(VarFile).lower().endswith(".nc")
+                else None,
+                mesh_file=mesh_file,
+                expand_vars=self._elmindex_expand_vars(varname, datasource) if mesh_file else None,
+                filter_by_keys=filter_by_keys,
+            )
             ds = src_ds
+            if inspect_size and any(v.nbytes > monthly_limit for v in ds.variables.values()):
+                ds = ds.chunk("auto")
+            from openbench.data.wrf import is_wrf_grid
+
+            wrf = is_wrf_grid(ds)
+            if wrf:
+                from openbench.data.wrf import mass_grid, normalize_clock
+
+                ds = mass_grid(normalize_clock(ds), self._candidate_varnames_for_file_lookup(varname, datasource))
+                wrf_source = ds
+            else:
+                from openbench.data.coordinates import horizontal_pair, with_cell_coordinates
+
+                pair = horizontal_pair(ds.variables)
+                if pair and all(ds[name].ndim >= 2 for name in pair):
+                    ds = ds.set_coords(list(pair))
+                elif pair and not isinstance(VarFile, list):
+                    ds = with_cell_coordinates(ds)
         except Exception as e:
             logging.error(f"Failed to open dataset: {VarFile}")
             logging.error(f"Error: {str(e)}")
@@ -137,123 +514,71 @@ class SelectionMixin:
         # workers re-opening the same NC file then hit HDF5 lock errors).
         try:
             full_ds = ds
+            # Compute and user filters may replace the active name, unit or
+            # expression. Keep their changes local to this file, including on errors.
+            reader = copy(self)
+            setattr(reader, f"{datasource}_varname", list(varname))
             try:
-                ds = self.apply_custom_filter(datasource, ds, varname)
-                ds = _convert_type().convert_nc(ds)
-                filter_succeeded = True
-            except Exception as error:
-                if isinstance(error, ComputeError) and not isinstance(error, MissingComputeVariable):
-                    raise
-                if not varname or len(varname) == 0:
-                    logging.error("Variable name list is empty")
-                    raise ValueError("Variable name list cannot be empty")
-
-                # Check if variable exists in dataset; if not, try normalized fallback varnames from model profile
-                target_var = varname[0]
-                actual_target_var = get_xarray_key_case_insensitive(ds, target_var)
-                if actual_target_var is None:
-                    fallback_found = False
-                    try:
-                        source = getattr(self, f"{datasource}_source", "")
-                        runtime_fallbacks = getattr(self, f"{source}_fallbacks", None) or []
-                        primary_unit = getattr(self, f"{datasource}_varunit", "")
-                        for fb in runtime_fallbacks:
-                            fb_var = fb.get("varname") if isinstance(fb, dict) else getattr(fb, "varname", "")
-                            actual_fb_var = get_xarray_key_case_insensitive(ds, fb_var) if fb_var else None
-                            if actual_fb_var is not None:
-                                logging.warning(
-                                    "Variable '%s' not found, using fallback '%s'", target_var, actual_fb_var
-                                )
-                                target_var = actual_fb_var
-                                actual_target_var = actual_fb_var
-                                setattr(self, f"{datasource}_varname", [target_var])
-                                fb_convert = (
-                                    fb.get("convert", "") if isinstance(fb, dict) else getattr(fb, "convert", "")
-                                )
-                                fb_unit = fb.get("varunit", "") if isinstance(fb, dict) else getattr(fb, "varunit", "")
-                                if fb_convert:
-                                    setattr(self, f"_fb_convert_{datasource}", fb_convert)
-                                    setattr(self, f"{datasource}_varunit", primary_unit or fb_unit)
-                                elif fb_unit:
-                                    setattr(self, f"{datasource}_varunit", fb_unit)
-                                fallback_found = True
-                                break
-
-                        if not fallback_found:
-                            model = getattr(self, f"{source}_model", source)
-                            from openbench.data.registry.manager import get_registry
-
-                            mgr = get_registry()
-                            profile = mgr.get_model(model)
-                            item = getattr(self, "item", "")
-                            profile_key = get_mapping_key_case_insensitive(profile.variables, item) if profile else None
-                            if profile and profile_key is not None:
-                                var_mapping = profile.variables[profile_key]
-                                # Try fallbacks
-                                if var_mapping.fallbacks:
-                                    for fb in var_mapping.fallbacks:
-                                        actual_fb_var = get_xarray_key_case_insensitive(ds, fb.varname)
-                                        if actual_fb_var is not None:
-                                            logging.warning(
-                                                "Variable '%s' not found, using fallback '%s'",
-                                                target_var,
-                                                actual_fb_var,
-                                            )
-                                            target_var = actual_fb_var
-                                            actual_target_var = actual_fb_var
-                                            setattr(self, f"{datasource}_varname", [target_var])
-                                            if fb.convert:
-                                                setattr(self, f"_fb_convert_{datasource}", fb.convert)
-                                                setattr(
-                                                    self,
-                                                    f"{datasource}_varunit",
-                                                    var_mapping.varunit or fb.varunit,
-                                                )
-                                            elif fb.varunit:
-                                                setattr(self, f"{datasource}_varunit", fb.varunit)
-                                            fallback_found = True
-                                            break
-                    except Exception as e:
-                        logging.debug("Fallback lookup failed: %s", e)
-
-                    # Final fallback: the data file may already carry the OpenBench
-                    # standard variable name (e.g. 'Net_Ecosystem_Exchange') instead
-                    # of the model's native name (f_nee/f_respc). This is common when
-                    # users pre-process model output to standard names — the same way
-                    # CoLM's Surface_Albedo profile uses 'Surface_Albedo' as its
-                    # primary varname. If the standard item-named variable is present,
-                    # use it directly and DROP any adapter-resolved convert expression:
-                    # the data is already the final derived quantity, so re-applying a
-                    # native-variable convert (e.g. f_respc → NEE) would corrupt it.
-                    if not fallback_found:
-                        item = getattr(self, "item", "")
-                        actual_item_var = get_xarray_key_case_insensitive(ds, item) if item else None
-                        if actual_item_var is not None:
-                            logging.warning(
-                                "Variable '%s' not found, using standard item-named "
-                                "variable '%s' already present in the data file",
-                                target_var,
-                                actual_item_var,
-                            )
-                            target_var = actual_item_var
-                            actual_target_var = actual_item_var
-                            setattr(self, f"{datasource}_varname", [target_var])
-                            if hasattr(self, f"_fb_convert_{datasource}"):
-                                delattr(self, f"_fb_convert_{datasource}")
-                            fallback_found = True
-
-                    if not fallback_found:
-                        available_vars = list(ds.data_vars) + list(ds.coords)
-                        logging.error(f"Variable '{varname[0]}' not found in dataset")
-                        logging.error(f"Available variables: {available_vars}")
-                        raise KeyError(f"Variable '{varname[0]}' not in dataset")
+                selected = reader.apply_custom_filter(datasource, ds, varname)
+            except (KeyError, MissingComputeVariable) as error:
+                if not varname:
+                    raise ValueError("Variable name list cannot be empty") from error
+                target = get_xarray_key_case_insensitive(ds, varname[0])
+                if target is None:
+                    target, fb_convert, unit = self._fallback_field(ds, datasource, varname[0])
+                    logging.warning("Variable '%s' not found, using fallback '%s'", varname[0], target)
                 else:
-                    target_var = actual_target_var
+                    unit = declared_unit
+                    fb_convert = getattr(self, f"_fb_convert_{datasource}", None)
+                if self._may_be_compute_input(datasource, error, target):
+                    raise
+                selected = ds[target]
+            else:
+                fb_convert = getattr(reader, f"_fb_convert_{datasource}", None)
+                unit = getattr(reader, f"{datasource}_varunit", declared_unit)
+            ds = _convert_type().convert_nc(selected)
+            if not fb_convert and unit and declared_unit and unit != declared_unit:
+                ds = _in_declared_unit(ds, unit, declared_unit, self.item)
+            pressure_level = getattr(self, f"{getattr(self, f'{datasource}_source', '')}_pressure_level", None)
+            if pressure_level is None:
+                pressure_level = getattr(self, f"{datasource}_pressure_level", None)
+            if pressure_level is not None:
+                from openbench.data.coordinates import select_pressure_level
 
-                if self._may_be_compute_input(datasource, error, target_var):
-                    # An input of a failed derivation is not the derived quantity.
-                    raise error
-                ds = _convert_type().convert_nc(ds[target_var])
+                ds = select_pressure_level(ds, pressure_level)
+
+            if wrf:
+                for level in ("bottom_top", "bottom_top_stag", "soil_layers_stag"):
+                    if ds.sizes.get(level, 0) > 1:
+                        raise ValueError(f"WRF {ds.name}: explicitly select a {level} level in compute")
+
+            if allocating:
+                from openbench.data.routing import validate_allocation_grid
+
+                validate_allocation_grid(ds.coords, ds.dims, VarFile, self.sim_grid_res)
+
+            # The chosen DataArray cannot carry a two-dimensional CF bounds variable.
+            if datasource != "stat" and "time" in ds.coords:
+                from openbench.data.time_position import get_time_position, interval_starts
+
+                position = get_time_position(self, datasource, ds, tim_res)
+                starts = (
+                    interval_starts(src_ds, cell_methods=ds.attrs.get("cell_methods", ""))
+                    if position == "auto"
+                    else None
+                )
+                if wrf and position == "end":
+                    from openbench.data.wrf import DIAGNOSTIC_MEANS, diagnostic_starts, diagnostic_valid_mask
+
+                    if str(ds.name).upper() in DIAGNOSTIC_MEANS:
+                        valid = diagnostic_valid_mask(wrf_source)
+                        if valid is not None and not valid.all():
+                            ds = ds.isel(time=valid)
+                            starts = diagnostic_starts(wrf_source.isel(time=valid), ds.time.values)
+                        else:
+                            starts = diagnostic_starts(wrf_source, ds.time.values)
+                if starts is not None:
+                    ds = ds.assign_coords(_ob_interval_start=("time", starts))
         except Exception as error:
             if isinstance(error, ComputeError):
                 error.args = (f"{VarFile} ({syear}–{eyear}): {error}", *error.args[1:])
@@ -269,11 +594,6 @@ class SelectionMixin:
         # variable in the NC file by name (e.g., 'f_assim', 'f_respc').
         # NOTE: This must be outside the except block so it runs even when the
         # primary varname is found without error (adapter-resolved fallbacks).
-        fb_convert = getattr(self, f"_fb_convert_{datasource}", None)
-        # A successful compute clears conversion only for this file; later files
-        # may need the adapter-selected independent raw fallback again.
-        if filter_succeeded and original_convert is not None and not hasattr(self, f"_fb_convert_{datasource}"):
-            setattr(self, f"_fb_convert_{datasource}", original_convert)
         if fb_convert:
             try:
                 from openbench.data.compute import convert_fallback
@@ -283,6 +603,8 @@ class SelectionMixin:
                     ds.values = converted
                 else:
                     ds.data = converted
+                if declared_unit:
+                    ds.attrs["units"] = declared_unit
                 logging.info("Applied fallback conversion: %s", fb_convert)
                 # The expression yields a DERIVED quantity (e.g. NEE from
                 # f_respc and f_assim), but `ds` still carries the source
@@ -433,15 +755,20 @@ class SelectionMixin:
         source = getattr(self, f"{datasource}_source", "") or (
             getattr(self, "sim_source", "") or getattr(self, "ref_source", "")
         )
+        if datasource == "sim" and (fmt := getattr(self, f"{source}_cama_format", None)):
+            path = os.path.join(dirx, f"{prefix}{year}.{fmt}")
+            return ([path] if os.path.isfile(path) else []), False
         files, used_compute = select_data_files(
             dirx,
             prefix,
             suffix,
             year,
             prefix_fallback=getattr(self, f"{source}_prefix_fallback", None),
+            stream=getattr(self, f"{source}_stream", None) if datasource == "sim" else None,
             data_groupby=getattr(self, f"{datasource}_data_groupby", None) or "year",
             candidate_varnames=self._candidate_varnames_for_file_lookup(varname, datasource),
             dependencies=self._compute_dependency_varnames_for_file_lookup(datasource),
+            **getattr(self, "_year_lookup", {}).get(year, {}),
         )
         return files, used_compute
 

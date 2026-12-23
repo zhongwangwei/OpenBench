@@ -1,5 +1,4 @@
 import gc
-import importlib
 import logging
 import os
 from pathlib import Path
@@ -10,8 +9,9 @@ import xarray as xr
 from joblib import Parallel, delayed
 
 from openbench.core._overall_diagnostics import NAMES, optional_diagnostics, prepare_diagnostics, write_diagnostics
+from openbench.data._station_match_cache import remember_station_field, station_field_key
 from openbench.data._system_resources import effective_cpu_count, get_system_resources
-from openbench.data.station_missing import StationDataUnavailable
+from openbench.data.station_missing import StationDataUnavailable, requested_station_field
 from openbench.data.time_utils import align_station_times, normalize_station_time
 
 from openbench.util._nc_paths import open_nc_dataset
@@ -109,6 +109,57 @@ except ImportError:
 
 
 _MFM_METRIC_NAMES = {"MFM", "MFM_omega", "MFM_varphi", "MFM_eta"}
+_ENSEMBLE_METRICS = frozenset({"CRPS", "Spread_Skill_Ratio", "Brier_Score", "BSS"})
+_THRESHOLD_METRICS = frozenset({"POD", "FAR", "CSI", "ETS", "HSS", "FBI", "Brier_Score", "BSS"})
+
+
+def _threshold_tag(thr: float) -> str:
+    text = f"{float(thr):g}".replace("-", "m").replace(".", "p")
+    return f"_thr{text}"
+
+
+def _load_climatology_for_acc(path: str, target: xr.DataArray, item: str | None = None) -> xr.DataArray:
+    """Load and align a climatology field onto ``target``'s time and grid for WMO ACC."""
+    from openbench.util.names import select_data_array
+
+    with open_nc_dataset(xr.open_dataset, path) as ds:
+        var_name = next(iter(ds.data_vars)) if len(ds.data_vars) == 1 else None
+        clim = (
+            select_data_array(ds, var_name, item)
+            if item
+            else (ds[var_name] if var_name else ds[next(iter(ds.data_vars))])
+        )
+        clim = Convert_Type.convert_nc(clim).load()
+
+    if "lat" in target.coords and "lon" in target.coords and "lat" in clim.coords and "lon" in clim.coords:
+        if (
+            clim.sizes.get("lat") != target.sizes.get("lat")
+            or clim.sizes.get("lon") != target.sizes.get("lon")
+            or not np.allclose(clim["lat"].values, target["lat"].values, atol=1e-6)
+            or not np.allclose(clim["lon"].values, target["lon"].values, atol=1e-6)
+        ):
+            clim = clim.interp(lat=target["lat"], lon=target["lon"])
+
+    if "month" in clim.dims and "time" in target.coords:
+        return clim.sel(month=target["time"].dt.month).drop_vars("month", errors="ignore")
+    if "dayofyear" in clim.dims and "time" in target.coords:
+        doy = target["time"].dt.dayofyear
+        if int(clim.sizes["dayofyear"]) == 365:
+            doy = doy.clip(max=365)
+        return clim.sel(dayofyear=doy).drop_vars("dayofyear", errors="ignore")
+    if "time" not in clim.dims or "time" not in target.coords:
+        return clim
+    n_clim = int(clim.sizes["time"])
+    if n_clim == 12:
+        clim_month = clim.assign_coords(time=clim["time"].dt.month).rename({"time": "month"})
+        return clim_month.sel(month=target["time"].dt.month).drop_vars("month", errors="ignore")
+    if n_clim in (365, 366):
+        clim_doy = clim.assign_coords(time=clim["time"].dt.dayofyear).rename({"time": "dayofyear"})
+        doy = target["time"].dt.dayofyear
+        if n_clim == 365:
+            doy = doy.clip(max=365)
+        return clim_doy.sel(dayofyear=doy).drop_vars("dayofyear", errors="ignore")
+    return clim
 
 
 def _mfm_shared_metric_names(metric_names) -> set[str]:
@@ -156,6 +207,21 @@ def _has_any_valid_pair(s: xr.DataArray, o: xr.DataArray) -> bool:
     except Exception as exc:
         logging.debug("Could not determine valid pair count before evaluation: %s", exc)
         return True
+
+
+def _station_pair_coverage(s, o):
+    """Count each aligned station time slot once, even with extra dimensions."""
+    valid = np.isfinite(s) & np.isfinite(o)
+    other = [dim for dim in valid.dims if dim != "time"]
+    slots = np.atleast_1d((valid.any(dim=other) if other else valid).values)
+    count = np.count_nonzero(slots)
+    index = valid.indexes.get("time")
+    if not count or index is None:
+        return count, slots.size, None, None
+    # align_station_times returns sorted labels. Read only the two endpoints.
+    first = index[slots.argmax()]
+    last = index[-1 - slots[::-1].argmax()]
+    return count, slots.size, getattr(first, "year", None), getattr(last, "year", None)
 
 
 def _scalar_plot_value(value, *, label: str, station_id: object) -> float:
@@ -241,7 +307,7 @@ class _TaskMetrics(metrics, scores):
     def _unmasked_metrics(self, s, o):
         # Persistence needs obs[t-1] even when sim[t-1] is missing. Compute
         # from the aligned pair before masking either series at that time.
-        return {"cp": self.cp(s, o)} if "cp" in self.metrics else {}
+        return {name: getattr(self, name)(s, o) for name in ("cp", "Persistence_SS") if name in self.metrics}
 
     def _shared_metrics(self, s, o):
         shared = {}
@@ -267,6 +333,8 @@ class Evaluation_grid(_TaskMetrics):
             return None
         if shared_metrics is not None and metric in shared_metrics:
             self._save_metric_array(metric, shared_metrics[metric])
+        elif metric in _ENSEMBLE_METRICS and getattr(self, "_ensemble_sim", None) is not None:
+            self.process_metric(metric, self._ensemble_sim, self._ensemble_obs)
         else:
             self.process_metric(metric, s, o)
         return metric
@@ -387,6 +455,39 @@ class Evaluation_grid(_TaskMetrics):
         self._save_metric_array(metric, _grid_output_array(pb, o, metric, sim=s), vkey)
         if metric == "Inundation_CSI":
             self._save_inundation_spatial_csi(s, o, vkey)
+        raw_thr = getattr(self, "forecast_threshold", None)
+        thresholds = (
+            [float(v) for v in raw_thr]
+            if isinstance(raw_thr, (list, tuple)) and raw_thr
+            else ([float(raw_thr)] if raw_thr is not None else [0.1])
+        )
+        if metric in _THRESHOLD_METRICS and len(thresholds) > 1:
+            for thr in thresholds[1:]:
+                pb_extra = getattr(self, metric)(s, o, threshold=thr)
+                self._save_metric_array(
+                    metric,
+                    _grid_output_array(pb_extra, o, metric, sim=s),
+                    f"{vkey}{_threshold_tag(thr)}",
+                )
+        elif metric == "FSS":
+            raw_win = getattr(self, "fss_window", None)
+            windows = (
+                [int(v) for v in raw_win]
+                if isinstance(raw_win, (list, tuple)) and raw_win
+                else ([int(raw_win)] if raw_win is not None else [3])
+            )
+            if len(thresholds) > 1 or len(windows) > 1:
+                primary = (thresholds[0], windows[0])
+                for thr in thresholds:
+                    for win in windows:
+                        if (thr, win) == primary:
+                            continue
+                        pb_extra = self.FSS(s, o, threshold=thr, window=win)
+                        self._save_metric_array(
+                            metric,
+                            _grid_output_array(pb_extra, o, metric, sim=s),
+                            f"{vkey}{_threshold_tag(thr)}_w{win}",
+                        )
 
     def _prepare_shared_metrics(self, s, o):
         shared = self._shared_metrics(s, o)
@@ -410,7 +511,11 @@ class Evaluation_grid(_TaskMetrics):
                 if name in shared:
                     fields[name] = shared[name]
                 elif hasattr(self, name):
-                    fields[name] = _grid_output_array(getattr(self, name)(s, o), o, name, sim=s)
+                    if name in _ENSEMBLE_METRICS and getattr(self, "_ensemble_sim", None) is not None:
+                        s_in, o_in = self._ensemble_sim, self._ensemble_obs
+                    else:
+                        s_in, o_in = s, o
+                    fields[name] = _grid_output_array(getattr(self, name)(s_in, o_in), o_in, name, sim=s_in)
             # Separate threaded reductions from serialized NetCDF writes. Writing
             # from a metric worker can otherwise block another worker's HDF5 read.
             (ready,) = dask.compute(fields, num_workers=workers)
@@ -572,6 +677,27 @@ class Evaluation_grid(_TaskMetrics):
                 # repeated evaluations must not permanently re-difference TWS.
                 s = s - s.shift(time=1)
 
+            ens_dim = self._ensemble_dim(s)
+            prev_ensemble_sim = getattr(self, "_ensemble_sim", None)
+            prev_ensemble_obs = getattr(self, "_ensemble_obs", None)
+            prev_climatology = getattr(self, "climatology", None)
+            self._ensemble_sim = None
+            self._ensemble_obs = None
+            if ens_dim is not None:
+                self._ensemble_sim = s
+                self._ensemble_obs = o
+                s = s.mean(dim=ens_dim, skipna=True)
+                logging.info(
+                    "Detected ensemble dimension %r (size=%d); routing %s to ensemble members and deterministic metrics to ensemble mean",
+                    ens_dim,
+                    int(self._ensemble_sim.sizes[ens_dim]),
+                    sorted(_ENSEMBLE_METRICS.intersection(self.metrics)),
+                )
+
+            clim_file = getattr(self, "climatology_file", None)
+            if clim_file and "ACC" in self.metrics:
+                self.climatology = _load_climatology_for_acc(clim_file, o, item=getattr(self, "item", None))
+
             if not _has_any_valid_pair(s, o):
                 logging.warning(
                     "Skipping %s evaluation for sim=%s ref=%s: no shared finite sim/ref pairs",
@@ -585,10 +711,13 @@ class Evaluation_grid(_TaskMetrics):
 
             # Parallel processing of metrics if configured and beneficial.
             # Honor project.num_cores instead of the old hard-coded max=4.
+            pair_nbytes = int(s.nbytes + o.nbytes)
+            if self._ensemble_sim is not None:
+                pair_nbytes = int(self._ensemble_sim.nbytes + o.nbytes)
             metric_workers = _metric_worker_count(
                 getattr(self, "num_cores", 1),
                 len(self.metrics),
-                int(s.nbytes + o.nbytes),
+                pair_nbytes,
             )
             unmasked = self._unmasked_metrics(s, o)
             if len(self.metrics) + len(self.scores) > 1 or "Overall_Score" in self.scores:
@@ -627,6 +756,10 @@ class Evaluation_grid(_TaskMetrics):
             make_plot_index_grid(self)
         finally:
             self._prepared_pair = None
+            self._ensemble_sim = locals().get("prev_ensemble_sim", None)
+            self._ensemble_obs = locals().get("prev_ensemble_obs", None)
+            if "prev_climatology" in locals():
+                self.climatology = prev_climatology
             if ref_ds is not None:
                 ref_ds.close()
             if sim_ds is not None:
@@ -725,20 +858,11 @@ class Evaluation_stn(_TaskMetrics):
         except AttributeError:
             model = source
 
-        try:
-            custom_module = importlib.import_module(f"openbench.data.custom.{model}_filter")
-        except ModuleNotFoundError as exc:
-            module_name = f"openbench.data.custom.{model}_filter"
-            if exc.name != module_name and not module_name.startswith(f"{exc.name}."):
-                raise
-            logging.warning(
-                "Variable '%s' missing in %s dataset for %s, no custom filter available",
-                canonical_name,
-                datasource,
-                model,
-            )
+        from openbench.data.custom import variable_filter
+
+        _, custom_filter = variable_filter(model)
+        if custom_filter is None:
             return None
-        custom_filter = getattr(custom_module, f"filter_{model}")
 
         attr_value = getattr(self, attr_name)
         attr_is_sequence = isinstance(attr_value, (list, tuple, np.ndarray))
@@ -751,35 +875,19 @@ class Evaluation_stn(_TaskMetrics):
                 datasource,
                 model,
             )
-            updated_self, filtered_data = custom_filter(self, dataset)
+            _, filtered_data = custom_filter(self, dataset)
             if filtered_data is None:
                 return None
-            fallback_ds = self._convert_filtered_data_to_dataset(filtered_data, canonical_name)
-            return fallback_ds
+            if isinstance(filtered_data, xr.Dataset):
+                filtered_data = requested_station_field(filtered_data, getattr(self, attr_name))
+            if not isinstance(filtered_data, xr.DataArray):
+                filtered_data = xr.DataArray(filtered_data)
+            return filtered_data.to_dataset(name=canonical_name)
         finally:
             if attr_is_sequence:
                 setattr(self, attr_name, list(original_attr))
             else:
                 setattr(self, attr_name, original_attr)
-
-    @staticmethod
-    def _convert_filtered_data_to_dataset(filtered_data, canonical_name):
-        if isinstance(filtered_data, xr.Dataset):
-            if canonical_name in filtered_data:
-                return filtered_data[[canonical_name]]
-            data_vars = list(filtered_data.data_vars)
-            if data_vars:
-                return filtered_data[[data_vars[0]]]
-            return None
-
-        data_array = filtered_data
-        if not isinstance(data_array, xr.DataArray):
-            data_array = xr.DataArray(data_array)
-
-        if not getattr(data_array, "name", None) or data_array.name != canonical_name:
-            data_array = data_array.rename(canonical_name)
-
-        return data_array.to_dataset(name=canonical_name)
 
     def _normalize_time_coordinate(self, data_array):
         return normalize_station_time(data_array, getattr(self, "compare_tim_res", ""))
@@ -787,7 +895,7 @@ class Evaluation_stn(_TaskMetrics):
     def _align_station_times(self, s, o, station_id):
         return align_station_times(s, o, station_id, getattr(self, "compare_tim_res", ""))
 
-    def make_evaluation_parallel(self, station_list, iik):
+    def _read_station_pair(self, station_list, iik):
         sim_ds = None
         ref_ds = None
         try:
@@ -817,8 +925,11 @@ class Evaluation_stn(_TaskMetrics):
                 raise StationDataUnavailable("; ".join(reasons))
 
             # Open datasets (station files are small, no chunking needed)
+            sim_key, ref_key = station_field_key(sim_path), station_field_key(ref_path)
             sim_ds = open_dataset_chunked(sim_path, use_chunking=False)
             ref_ds = open_dataset_chunked(ref_path, use_chunking=False)
+            remember_station_field(sim_key, sim_ds)
+            remember_station_field(ref_key, ref_ds)
             s_ds = self._load_station_dataset(sim_ds, "sim")
             o_ds = self._load_station_dataset(ref_ds, "ref")
             from openbench.data.vertical_datum import harmonize_station_vertical_datum
@@ -841,123 +952,322 @@ class Evaluation_stn(_TaskMetrics):
             # Keep even a single time step indexed so data-gap checks still apply.
             s = s.squeeze([dim for dim in s.dims if dim != "time" and s.sizes[dim] == 1])
             o = o.squeeze([dim for dim in o.dims if dim != "time" and o.sizes[dim] == 1])
-            o = Convert_Type.convert_nc(o)
-            s = Convert_Type.convert_nc(s)
 
             # Align by common timestamps to avoid dimension conflicts
             station_id = station_list["ID"][iik]
             s, o = self._align_station_times(s, o, station_id)
-            if not _has_any_valid_pair(s, o):
-                raise StationDataUnavailable("no shared finite sim/ref pairs")
-            unmasked = self._unmasked_metrics(s, o)
-            s, o = self._prepared_pair = _apply_pairwise_valid_mask(s, o)
-
-            row = {}
-            score_names = getattr(self, "scores", []) or []
-            needs_station_network = "nSpatialScore" in score_names or "Overall_Score" in score_names
-            if needs_station_network:
-                row["_station_sim_mean"] = _station_scalar_value(
-                    self._spatial_time_mean(s).values,
-                    label="simulation mean",
-                    station_id=station_id,
-                )
-                row["_station_ref_mean"] = _station_scalar_value(
-                    self._spatial_time_mean(o).values,
-                    label="reference mean",
-                    station_id=station_id,
-                )
-            shared = self._shared_metrics(s, o)
-            shared.update(unmasked)
-            for name in ("KGESS", "RMSE", "correlation"):
-                value = getattr(self, name)(s, o)
-                row[name] = value.values if hasattr(value, "values") else value
-
-            for metric in self.metrics:
-                if metric in row:
-                    continue
-                if hasattr(self, metric):
-                    # Defensive: a custom or partially-failing metric may
-                    # return a plain scalar / None instead of an xr.DataArray.
-                    # Take .values when available, otherwise the result
-                    # itself; fall back to NaN for None so the row stays
-                    # numeric and downstream pd.concat / mean works.
-                    pb = shared[metric] if metric in shared else getattr(self, metric)(s, o)
-                    if pb is None:
-                        row[f"{metric}"] = np.nan
-                    elif hasattr(pb, "values"):
-                        row[f"{metric}"] = pb.values
-                    else:
-                        row[f"{metric}"] = pb
-                else:
-                    raise ValueError(f"No such metric: {metric}")
-
-            components = self._overall_nonspatial_components(s, o) if "Overall_Score" in score_names else []
-            by_name = {name: component for name, (component, _) in zip(NAMES, components)}
-            for score in score_names:
-                if hasattr(self, score):
-                    if score == "nSpatialScore":
-                        # A spatial score is undefined for one station.  It is
-                        # calculated once from all successful station means.
-                        row[score] = np.nan
-                        continue
-                    if score == "Overall_Score":
-                        row["_overall_components"] = [
-                            _station_scalar_value(component.values, label=name, station_id=station_id)
-                            for name, (component, _) in zip(NAMES, components)
-                        ]
-                        pb, numerator, denominator = self._weighted_score_components(components)
-                        row["_overall_nonspatial_numerator"] = _station_scalar_value(
-                            numerator.values,
-                            label="Overall Score non-spatial numerator",
-                            station_id=station_id,
-                        )
-                        row["_overall_nonspatial_denominator"] = _station_scalar_value(
-                            denominator.values,
-                            label="Overall Score non-spatial denominator",
-                            station_id=station_id,
-                        )
-                    else:
-                        pb = by_name[score] if score in by_name else getattr(self, score)(s, o)
-                    if pb is None:
-                        row[f"{score}"] = np.nan
-                    elif hasattr(pb, "values"):
-                        row[f"{score}"] = pb.values
-                    else:
-                        row[f"{score}"] = pb
-                else:
-                    raise ValueError(f"No such score: {score}")
-
-            # One high-resolution figure per station is most of a large station
-            # run; project.station_plots: false keeps the metrics and skips it.
-            if getattr(self, "station_plots", True):
-                if "ref_lat" in station_list:
-                    lat_lon = [station_list["ref_lat"][iik], station_list["ref_lon"][iik]]
-                else:
-                    lat_lon = [station_list["sim_lat"][iik], station_list["sim_lon"][iik]]
-                plot_stn(
-                    self,
-                    s,
-                    o,
-                    station_list["ID"][iik],
-                    self.ref_varname,
-                    _scalar_plot_value(row["RMSE"], label="RMSE", station_id=station_list["ID"][iik]),
-                    _scalar_plot_value(row["KGESS"], label="KGESS", station_id=station_list["ID"][iik]),
-                    _scalar_plot_value(row["correlation"], label="correlation", station_id=station_list["ID"][iik]),
-                    lat_lon,
-                )
-            return row
-        except StationDataUnavailable as exc:
-            return {"_skip_reason": str(exc)}
+            return s.load(), o.load(), sim_ds.attrs.get("native_id", "")
         finally:
-            self._prepared_pair = None
             if sim_ds is not None:
                 sim_ds.close()
             if ref_ds is not None:
                 ref_ds.close()
 
+    def make_evaluation_parallel(self, station_list, iik):
+        try:
+            s, o, native_id = self._read_station_pair(station_list, iik)
+            station_id = station_list["ID"][iik]
+            plot_row = (station_list, iik) if getattr(self, "station_plots", True) else None
+            result = self._station_pair_metrics(s, o, station_id, plot_row=plot_row)
+            if "qresv_in_zero_with_positive_obs" in result:
+                result["qresv_in_native_id"] = native_id
+            return result
+        except StationDataUnavailable as exc:
+            return {"_skip_reason": str(exc)}
+
+    def _station_pair_metrics(self, s, o, station_id, *, plot_row=None):
+        """Score one aligned station pair, optionally plotting the original evaluation."""
+        row: dict[str, object] = {}
+        if getattr(self, "_collect_pair_coverage", False):
+            coverage = _station_pair_coverage(s, o)
+            row["_pair_coverage"] = coverage
+            if not coverage[0]:
+                return {**row, "_skip_reason": "no shared finite sim/ref pairs"}
+        elif not _has_any_valid_pair(s, o):
+            raise StationDataUnavailable("no shared finite sim/ref pairs")
+        s, o, columns, components = self._station_reductions(s, o)
+        row.update(self._station_result(columns, components, station_id))
+        if self._diagnose_reservoir_inflow():
+            # This describes only the dates scored here, including a restricted comparison window.
+            sim = s.values
+            row["qresv_in_zero_with_positive_obs"] = bool(np.all(sim[np.isfinite(sim)] == 0) and np.any(o.values > 0))
+        # One high-resolution figure per station is most of a large station
+        # run; project.station_plots: false keeps the metrics and skips it.
+        if plot_row is not None:
+            station_list, iik = plot_row
+            if "ref_lat" in station_list:
+                lat_lon = [station_list["ref_lat"][iik], station_list["ref_lon"][iik]]
+            else:
+                lat_lon = [station_list["sim_lat"][iik], station_list["sim_lon"][iik]]
+            plot_stn(
+                self,
+                s,
+                o,
+                station_id,
+                self.ref_varname,
+                _scalar_plot_value(row["RMSE"], label="RMSE", station_id=station_id),
+                _scalar_plot_value(row["KGESS"], label="KGESS", station_id=station_id),
+                _scalar_plot_value(row["correlation"], label="correlation", station_id=station_id),
+                lat_lon,
+            )
+        return row
+
+    def _station_reductions(self, s, o):
+        """Reduce over time only. The station network is scored after all batches return."""
+        try:
+            # Accumulate long, gappy hourly series in double precision.
+            s, o = s.astype(np.float64, copy=False), o.astype(np.float64, copy=False)
+            unmasked = self._unmasked_metrics(s, o)
+            s, o = self._prepared_pair = _apply_pairwise_valid_mask(s, o)
+
+            columns = {}
+            score_names = getattr(self, "scores", []) or []
+            if "nSpatialScore" in score_names or "Overall_Score" in score_names:
+                columns["_station_sim_mean"] = self._spatial_time_mean(s).values
+                columns["_station_ref_mean"] = self._spatial_time_mean(o).values
+            shared = self._shared_metrics(s, o)
+            shared.update(unmasked)
+            # Keep custom metrics on their normal dispatch path.
+            if all(
+                getattr(getattr(self, name), "__func__", None) is getattr(metrics, name)
+                for name in ("KGE", "KGESS", "correlation")
+            ):
+                kge, corr = self._kge_and_correlation(s, o)
+                shared.update(KGE=kge, KGESS=self._kgess(kge), correlation=corr)
+            for metric in dict.fromkeys(("KGESS", "RMSE", "correlation", *self.metrics)):
+                if not hasattr(self, metric):
+                    raise ValueError(f"No such metric: {metric}")
+                value = shared[metric] if metric in shared else getattr(self, metric)(s, o)
+                columns[metric] = np.nan if value is None else getattr(value, "values", value)
+
+            components = self._overall_nonspatial_components(s, o) if "Overall_Score" in score_names else []
+            by_name = {name: value for name, (value, _) in zip(NAMES, components)}
+            for score in score_names:
+                if not hasattr(self, score):
+                    raise ValueError(f"No such score: {score}")
+                if score in ("nSpatialScore", "Overall_Score"):
+                    # Reserve the requested CSV column order until the network is scored.
+                    columns[score] = None
+                    continue
+                value = by_name[score] if score in by_name else getattr(self, score)(s, o)
+                columns[score] = np.nan if value is None else getattr(value, "values", value)
+            return s, o, columns, components
+        finally:
+            self._prepared_pair = None
+
+    def _station_result(self, columns, components, station_id, index=None):
+        # Match DataArray.values on a scalar. Pandas otherwise infers float64
+        # columns that convert_Frame rounds to float32 before export.
+        row = (
+            columns
+            if index is None
+            else {key: np.asarray(value[index]) if value is not None else None for key, value in columns.items()}
+        )
+        for key in ("_station_sim_mean", "_station_ref_mean"):
+            if key in row:
+                row[key] = _station_scalar_value(row[key], label=key, station_id=station_id)
+        if "nSpatialScore" in (getattr(self, "scores", None) or []):
+            row["nSpatialScore"] = np.nan
+        if components:
+            values = [
+                _station_scalar_value(
+                    component.values if index is None else component.values[index], label=name, station_id=station_id
+                )
+                for name, (component, _) in zip(NAMES, components)
+            ]
+            row["_overall_components"] = values
+            row["Overall_Score"], row["_overall_nonspatial_numerator"], row["_overall_nonspatial_denominator"] = (
+                self._weighted_score_components((value, weight) for value, (_, weight) in zip(values, components))
+            )
+        return row
+
+    def _diagnose_reservoir_inflow(self):
+        return getattr(self, "item", None) == "Dam_Inflow" and str(self.sim_varname[0]).casefold() == "qresv_in"
+
+    def _can_batch_stations(self):
+        # Only known time reductions can discard per-station auxiliary coordinates.
+        if (
+            getattr(self, "station_plots", True)
+            or self._diagnose_reservoir_inflow()
+            or getattr(self._station_pair_metrics, "__func__", None) is not Evaluation_stn._station_pair_metrics
+            or getattr(self.make_evaluation_parallel, "__func__", None) is not Evaluation_stn.make_evaluation_parallel
+        ):
+            return False
+        supported = {
+            "bias",
+            "RMSE",
+            "correlation",
+            "KGESS",
+            "KGE",
+            "cp",
+            "NSE",
+            "MSE",
+            "mean_absolute_error",
+            "percent_bias",
+        } | _MFM_METRIC_NAMES
+        names = set(self.metrics) | {"KGESS", "RMSE", "correlation", "KGE"}
+        requested = set(getattr(self, "scores", None) or [])
+        if "Overall_Score" in requested:
+            requested.update(NAMES)
+        elif requested & {"nPhaseScore", "nIavScore"}:
+            # Standalone seasonal scores use separate groupby reductions.
+            return False
+        if names & _MFM_METRIC_NAMES:
+            names.update(_MFM_METRIC_NAMES)
+        return (
+            names <= supported
+            and requested <= {*NAMES, "Overall_Score"}
+            and all(
+                getattr(getattr(self, name), "__func__", None) is getattr(owner, name)
+                for owner, keys in ((metrics, names), (scores, requested))
+                for name in keys
+            )
+        )
+
+    def _evaluate_station_batch(self, frame):
+        """Group consecutive equal clocks without padding or resampling different windows."""
+        # At most 2 MiB of float64 input pairs per reduction, before masks and temporaries.
+        max_slots = 131072
+        results: list[dict[str, object]] = [{} for _ in range(len(frame))]
+        pending: list[tuple[int, xr.DataArray, xr.DataArray]] = []
+
+        def flush():
+            if not pending:
+                return
+            if len(pending) == 1:
+                i, s, o = pending.pop()
+                results[i] = self._station_pair_metrics(s, o, frame["ID"][i])
+                return
+            coords = {"time": pending[0][1].indexes["time"]}
+            dims = ("station", "time")
+            sim = xr.DataArray(np.stack([s.values for _, s, _ in pending]), dims=dims, coords=coords)
+            obs = xr.DataArray(np.stack([o.values for _, _, o in pending]), dims=dims, coords=coords)
+            _, _, columns, components = self._station_reductions(sim, obs)
+            for j, (i, _, _) in enumerate(pending):
+                results[i].update(self._station_result(columns, components, frame["ID"][i], j))
+            pending.clear()
+
+        for i in range(len(frame)):
+            try:
+                s, o, _ = self._read_station_pair(frame, i)
+                if not (
+                    s.dims == o.dims == ("time",)
+                    and isinstance(s.indexes.get("time"), pd.DatetimeIndex)
+                    and s.indexes["time"].equals(o.indexes.get("time"))
+                    and s.size <= max_slots
+                ):
+                    results[i] = self._station_pair_metrics(s, o, frame["ID"][i])
+                    continue
+                coverage = _station_pair_coverage(s, o)
+                results[i]["_pair_coverage"] = coverage
+                if not coverage[0]:
+                    results[i]["_skip_reason"] = "no shared finite sim/ref pairs"
+                    continue
+                if pending and (
+                    (len(pending) + 1) * s.size > max_slots
+                    or not pending[0][1].indexes["time"].equals(s.indexes["time"])
+                ):
+                    flush()
+                pending.append((i, s, o))
+            except StationDataUnavailable as exc:
+                results[i] = {"_skip_reason": str(exc)}
+        flush()
+        return results
+
     def _evaluate_station_row(self, row):
         # Same column lookup contract as a full station list, with a single row per task.
         return self.make_evaluation_parallel({key: [value] for key, value in row.items()}, 0)
+
+    def _station_output_columns(self):
+        names = list(getattr(self, "metrics", None) or []) + list(getattr(self, "scores", None) or [])
+        return names or ["KGESS", "RMSE", "correlation"]
+
+    def _finish_station_scores(self, station_list, *, station_components=None, valid_indices=None):
+        """Compute network-wide scores in place on the supplied station population."""
+        diagnostics = None
+        score_names = getattr(self, "scores", []) or []
+        uses_station_network = "nSpatialScore" in score_names or "Overall_Score" in score_names
+        overall_without_temporal_support = False
+        internal_columns = [
+            "_overall_components",
+            "_station_sim_mean",
+            "_station_ref_mean",
+            "_overall_nonspatial_numerator",
+            "_overall_nonspatial_denominator",
+        ]
+        if uses_station_network and {"_station_sim_mean", "_station_ref_mean"}.issubset(station_list.columns):
+            sim_means = pd.to_numeric(station_list["_station_sim_mean"], errors="coerce").to_numpy(dtype=float)
+            ref_means = pd.to_numeric(station_list["_station_ref_mean"], errors="coerce").to_numpy(dtype=float)
+            finite = np.isfinite(sim_means) & np.isfinite(ref_means)
+            spatial_value = np.nan
+            if finite.sum() >= 2:
+                sim_network = xr.DataArray(sim_means[finite], dims="station")
+                ref_network = xr.DataArray(ref_means[finite], dims="station")
+                spatial = self._spatial_score_from_means(sim_network, ref_network, dim="station")
+                spatial_value = _station_scalar_value(
+                    spatial.values,
+                    label="network nSpatialScore",
+                    station_id="<network>",
+                )
+
+            if not np.isfinite(spatial_value):
+                reason = (
+                    "Station nSpatialScore requires at least two stations with finite paired means "
+                    "and non-zero simulated and reference spatial standard deviations"
+                )
+                if "nSpatialScore" in score_names:
+                    raise RuntimeError(reason)
+                logging.warning("%s; omitting the spatial component from Overall_Score", reason)
+            elif "nSpatialScore" in score_names:
+                station_list["nSpatialScore"] = spatial_value
+
+            if "Overall_Score" in score_names and {
+                "_overall_nonspatial_numerator",
+                "_overall_nonspatial_denominator",
+            }.issubset(station_list.columns):
+                numerator = pd.to_numeric(station_list["_overall_nonspatial_numerator"], errors="coerce").to_numpy(
+                    dtype=float
+                )
+                denominator = pd.to_numeric(station_list["_overall_nonspatial_denominator"], errors="coerce").to_numpy(
+                    dtype=float
+                )
+                has_nonspatial = np.isfinite(denominator) & (denominator > 0)
+                overall_without_temporal_support = not has_nonspatial.any()
+                if np.isfinite(spatial_value):
+                    numerator = numerator + spatial_value
+                    denominator = denominator + 1.0
+                station_list["Overall_Score"] = np.divide(
+                    numerator,
+                    denominator,
+                    out=np.full(numerator.shape, np.nan, dtype=float),
+                    where=has_nonspatial & np.isfinite(numerator) & np.isfinite(denominator) & (denominator > 0),
+                )
+
+                if station_components is not None:
+                    with optional_diagnostics(self):
+                        # Retain unavailable stations in diagnostics only, in their original order.
+                        fields = np.full((len(station_components), len(NAMES)), np.nan)
+                        fields[valid_indices, :-1] = [station_components[i] for i in valid_indices]
+                        fields[valid_indices, -1] = spatial_value
+                        overall = np.full(len(station_components), np.nan)
+                        overall[valid_indices] = station_list["Overall_Score"]
+                        paired = np.zeros(len(station_components), dtype=bool)
+                        paired[valid_indices] = finite
+                        diagnostics = prepare_diagnostics(
+                            [xr.DataArray(column, dims="station") for column in fields.T],
+                            xr.DataArray(overall, dims="station"),
+                            xr.DataArray(paired, dims="station"),
+                        )
+
+        station_list.drop(columns=internal_columns, errors="ignore", inplace=True)
+        requested_columns = self._station_output_columns()
+        missing_columns = [col for col in requested_columns if col not in station_list.columns]
+        if missing_columns:
+            raise RuntimeError(f"Station evaluation missing requested column(s): {missing_columns}")
+        station_list[requested_columns] = station_list[requested_columns].map(
+            lambda value: value.item() if isinstance(value, np.ndarray) and value.ndim == 0 else value
+        )
+        return overall_without_temporal_support, diagnostics
 
     def make_evaluation_P(self):
         try:
@@ -968,38 +1278,49 @@ class Evaluation_stn(_TaskMetrics):
             station_list = Convert_Type.convert_Frame(read_station_csv(stnlist, header=0))
 
             station_indices = list(range(len(station_list["ID"])))
+            self._collect_pair_coverage = True
             n_jobs = getattr(self, "num_cores", -1)
-            if n_jobs == 1:
-                results = [self.make_evaluation_parallel(station_list, iik) for iik in station_indices]
-            elif _HAS_PARALLEL_ENGINE:
-                logging.info("Using enhanced parallel engine for station evaluation")
+            batch = self._can_batch_stations() and len(station_list) > 1
+            if batch:
+                tasks = [station_list.iloc[i : i + 64].reset_index(drop=True) for i in range(0, len(station_list), 64)]
+                worker = self._evaluate_station_batch
+            else:
+                tasks = station_list.to_dict("records") if n_jobs != 1 else []
+                worker = self._evaluate_station_row
 
-                try:
+            def sequential():
+                if batch:
+                    return [worker(task) for task in tasks]
+                return [self.make_evaluation_parallel(station_list, i) for i in station_indices]
+
+            try:
+                if n_jobs == 1:
+                    results = sequential()
+                elif _HAS_PARALLEL_ENGINE:
                     max_workers = n_jobs if isinstance(n_jobs, int) and n_jobs > 0 else None
                     results = parallel_map(
-                        self._evaluate_station_row,
-                        station_list.to_dict("records"),
+                        worker,
+                        tasks,
                         max_workers=max_workers,
                         backend="concurrent",
-                        task_name="Evaluating stations",
+                        task_name="Evaluating station batches" if batch else "Evaluating stations",
                         show_progress=True,
                     )
-                except (PermissionError, OSError) as exc:
-                    logging.warning(
-                        "Parallel station evaluation unavailable (%s). Falling back to sequential execution.", exc
-                    )
-                    results = [self.make_evaluation_parallel(station_list, iik) for iik in station_indices]
-            else:
-                # Fallback to joblib — respect user core config if available
-                try:
-                    results = Parallel(n_jobs=n_jobs)(
-                        delayed(self._evaluate_station_row)(row) for row in station_list.to_dict("records")
-                    )
-                except (PermissionError, OSError) as exc:
-                    logging.warning(
-                        "Joblib station evaluation unavailable (%s). Falling back to sequential execution.", exc
-                    )
-                    results = [self.make_evaluation_parallel(station_list, iik) for iik in station_indices]
+                else:
+                    results = Parallel(n_jobs=n_jobs)(delayed(worker)(task) for task in tasks)
+            except (PermissionError, OSError) as exc:
+                if n_jobs == 1:
+                    raise
+                logging.warning(
+                    "Parallel station evaluation unavailable (%s). Falling back to sequential execution.", exc
+                )
+                results = sequential()
+            if batch:
+                if len(results) != len(tasks) or any(
+                    not isinstance(block, list) or len(block) != len(task) for task, block in zip(tasks, results)
+                ):
+                    raise RuntimeError("Station evaluation returned incomplete or invalid worker results")
+                results = [row for block in results for row in block]
 
             if len(results) != len(station_indices) or any(not isinstance(r, dict) or not r for r in results):
                 raise RuntimeError("Station evaluation returned incomplete or invalid worker results")
@@ -1012,11 +1333,44 @@ class Evaluation_stn(_TaskMetrics):
                 logging.warning("Skipping station %s: %s", entry["station"], entry["reason"])
             valid_indices = [i for i, result in enumerate(results) if "_skip_reason" not in result]
             self.station_summary = {"total": len(results), "succeeded": len(valid_indices), "skipped": skipped}
+            coverage = [result.pop("_pair_coverage", (0, 0, None, None)) for result in results]
+            paired = [entry for entry in coverage if entry[0]]
+            if len(paired) == len(valid_indices):
+                years = "unknown" if paired else "none"
+                if paired and all(c[2] is not None and c[3] is not None for c in paired):
+                    years = f"{min(c[2] for c in paired)}-{max(c[3] for c in paired)}"
+                logging.getLogger("openbench.runner.station_coverage").info(
+                    "%s (%s / %s)  %d/%d stations with finite pairs, %d/%d aligned time slots, paired years %s",
+                    self.item,
+                    self.sim_source,
+                    self.ref_source,
+                    len(paired),
+                    len(results),
+                    sum(c[0] for c in paired),
+                    sum(c[1] for c in coverage),
+                    years,
+                )
             # Keep unavailable sites durable for comparison-only runs without
             # changing the successful-only metric/score table contract.
             station_status = station_list.copy()
             station_status["status"] = ["unavailable" if "_skip_reason" in r else "ok" for r in results]
             station_status["reason"] = [r.get("_skip_reason", "") for r in results]
+            flag = "qresv_in_zero_with_positive_obs"
+            if valid_indices and flag in results[valid_indices[0]]:
+                from openbench.data.routing import COLM_INFLOW_NOTE
+
+                for key in (flag, "qresv_in_native_id"):
+                    station_status[key] = [r.get(key) for r in results]
+                logging.warning(
+                    "%s / %s: %s %d of %d stations have all-zero paired inflow with positive observations. "
+                    "Values retained. See %s in the station results.",
+                    self.sim_source,
+                    self.ref_source,
+                    COLM_INFLOW_NOTE,
+                    station_status[flag].sum(),
+                    len(valid_indices),
+                    flag,
+                )
             status_path = os.path.join(
                 self.casedir,
                 "data",
@@ -1035,7 +1389,6 @@ class Evaluation_stn(_TaskMetrics):
                 )
             # Never join diagnostic fields into user-supplied station metadata.
             station_components = [result.pop("_overall_components", None) for result in results]
-            diagnostics = None
             station_list = pd.concat(
                 [
                     station_list.iloc[valid_indices].reset_index(drop=True),
@@ -1043,88 +1396,10 @@ class Evaluation_stn(_TaskMetrics):
                 ],
                 axis=1,
             )
-            score_names = getattr(self, "scores", []) or []
-            uses_station_network = "nSpatialScore" in score_names or "Overall_Score" in score_names
-            overall_without_temporal_support = False
-            internal_columns = [
-                "_station_sim_mean",
-                "_station_ref_mean",
-                "_overall_nonspatial_numerator",
-                "_overall_nonspatial_denominator",
-            ]
-            if uses_station_network and {"_station_sim_mean", "_station_ref_mean"}.issubset(station_list.columns):
-                sim_means = pd.to_numeric(station_list["_station_sim_mean"], errors="coerce").to_numpy(dtype=float)
-                ref_means = pd.to_numeric(station_list["_station_ref_mean"], errors="coerce").to_numpy(dtype=float)
-                finite = np.isfinite(sim_means) & np.isfinite(ref_means)
-                spatial_value = np.nan
-                if finite.sum() >= 2:
-                    sim_network = xr.DataArray(sim_means[finite], dims="station")
-                    ref_network = xr.DataArray(ref_means[finite], dims="station")
-                    spatial = self._spatial_score_from_means(sim_network, ref_network, dim="station")
-                    spatial_value = _station_scalar_value(
-                        spatial.values,
-                        label="network nSpatialScore",
-                        station_id="<network>",
-                    )
-
-                if not np.isfinite(spatial_value):
-                    reason = (
-                        "Station nSpatialScore requires at least two stations with finite paired means "
-                        "and non-zero simulated and reference spatial standard deviations"
-                    )
-                    if "nSpatialScore" in score_names:
-                        raise RuntimeError(reason)
-                    logging.warning("%s; omitting the spatial component from Overall_Score", reason)
-                elif "nSpatialScore" in score_names:
-                    station_list["nSpatialScore"] = spatial_value
-
-                if "Overall_Score" in score_names and {
-                    "_overall_nonspatial_numerator",
-                    "_overall_nonspatial_denominator",
-                }.issubset(station_list.columns):
-                    numerator = pd.to_numeric(station_list["_overall_nonspatial_numerator"], errors="coerce").to_numpy(
-                        dtype=float
-                    )
-                    denominator = pd.to_numeric(
-                        station_list["_overall_nonspatial_denominator"], errors="coerce"
-                    ).to_numpy(dtype=float)
-                    has_nonspatial = np.isfinite(denominator) & (denominator > 0)
-                    overall_without_temporal_support = not has_nonspatial.any()
-                    if np.isfinite(spatial_value):
-                        numerator = numerator + spatial_value
-                        denominator = denominator + 1.0
-                    station_list["Overall_Score"] = np.divide(
-                        numerator,
-                        denominator,
-                        out=np.full(numerator.shape, np.nan, dtype=float),
-                        where=has_nonspatial & np.isfinite(numerator) & np.isfinite(denominator) & (denominator > 0),
-                    )
-
-                    with optional_diagnostics(self):
-                        # Retain unavailable stations in diagnostics only, in their original order.
-                        fields = np.full((len(results), len(NAMES)), np.nan)
-                        fields[valid_indices, :-1] = [station_components[i] for i in valid_indices]
-                        fields[valid_indices, -1] = spatial_value
-                        overall = np.full(len(results), np.nan)
-                        overall[valid_indices] = station_list["Overall_Score"]
-                        paired = np.zeros(len(results), dtype=bool)
-                        paired[valid_indices] = finite
-                        diagnostics = prepare_diagnostics(
-                            [xr.DataArray(column, dims="station") for column in fields.T],
-                            xr.DataArray(overall, dims="station"),
-                            xr.DataArray(paired, dims="station"),
-                        )
-
-            station_list = station_list.drop(columns=internal_columns, errors="ignore")
-            requested_columns = list((getattr(self, "metrics", None) or []) + (getattr(self, "scores", None) or []))
-            if not requested_columns:
-                requested_columns = ["KGESS", "RMSE", "correlation"]
-            missing_columns = [col for col in requested_columns if col not in station_list.columns]
-            if missing_columns:
-                raise RuntimeError(f"Station evaluation missing requested column(s): {missing_columns}")
-            station_list[requested_columns] = station_list[requested_columns].map(
-                lambda value: value.item() if isinstance(value, np.ndarray) and value.ndim == 0 else value
+            overall_without_temporal_support, diagnostics = self._finish_station_scores(
+                station_list, station_components=station_components, valid_indices=valid_indices
             )
+            requested_columns = self._station_output_columns()
             numeric_results = station_list[requested_columns].apply(pd.to_numeric, errors="coerce")
             empty_columns = [
                 col
@@ -1205,4 +1480,5 @@ class Evaluation_stn(_TaskMetrics):
                 )
 
         finally:
+            self.__dict__.pop("_collect_pair_coverage", None)
             gc.collect()  # Final cleanup

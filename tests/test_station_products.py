@@ -1,7 +1,6 @@
 """Imported station products keep variable-specific files and source IDs."""
 
 import ast
-import os
 from pathlib import Path
 
 import pandas as pd
@@ -16,8 +15,141 @@ from openbench.data.processing import StationDatasetProcessing
 from openbench.data.registry import manager, scanner
 from openbench.util.station_ids import read_station_csv
 
-SOURCE = "OBRefGen_Filled_LE_daily"
-VARIABLES = ("Ground_Heat", "Latent_Heat", "Net_Radiation")
+SOURCES = {
+    "Ground_Heat": "OpenBench_Ground_Heat_Daily",
+    "Latent_Heat": "OpenBench_Latent_Heat_Daily",
+    "Net_Radiation": "OpenBench_Net_Radiation_Daily",
+}
+
+
+def test_flux_products_use_their_own_dataset_prefix(tmp_path, monkeypatch):
+    from openbench.data.path_guidance import station_product_files
+
+    monkeypatch.setenv("OPENBENCH_REF_ROOT", str(tmp_path))
+    registry = manager.RegistryManager(user_dir=tmp_path / "registry")
+    for period in ("30min", "Hourly", "Daily", "Daily_Benchmark", "Hourly_Benchmark", "Monthly_Benchmark"):
+        ref = registry.get_reference("OpenBench_FLUX_" + period)
+        root = Path(ref.root_dir)
+        expected = root / f"OpenBench_FLUX_{period.lower()}_full.nc"
+        for variable in ("Sensible_Heat", "Latent_Heat"):
+            assert station_product_files(ref, ref.variables[variable], root, root) == (expected,)
+
+
+def test_variable_can_override_a_shared_station_file_prefix():
+    ref = manager._build_reference(
+        {
+            "name": "Tower",
+            "data_type": "stn",
+            "tim_res": "Day",
+            "prefix": "OpenBench_Tower_full",
+            "variables": {
+                "Sensible_Heat": {"varname": "H", "prefix": "OpenBench_Other_full"},
+                "Latent_Heat": {"varname": "LE", "prefix": ""},
+            },
+        }
+    )
+    assert ref.variables["Sensible_Heat"].prefix == "OpenBench_Other_full"
+    assert ref.variables["Latent_Heat"].prefix == ""
+
+
+@pytest.mark.parametrize(
+    "variable,legacy,products",
+    [
+        ("Methane", "CH4_FluxnetANN", ["OpenBench_Wetland_Methane_Emission_Monthly"]),
+        ("Net_Radiation", "GEBA", ["OpenBench_Net_Radiation_Monthly"]),
+        ("Surface_Downward_LW_Radiation", "GEBA", ["OpenBench_Surface_Downward_LW_Radiation_Monthly"]),
+        ("Leaf_Area_Index", "LAI_Yuan2011", ["OpenBench_Leaf_Area_Index_8day", "OpenBench_Leaf_Area_Index_Monthly"]),
+    ],
+)
+def test_station_choices_exclude_retired_filters(tmp_path, monkeypatch, variable, legacy, products):
+    import click
+
+    from openbench.cli.init_cmd import _validate_selected_reference_data
+    from openbench.config.user_settings import remember_reference_root
+    from openbench.data.path_guidance import preferred_station_sources, reference_statuses
+
+    monkeypatch.delenv("OPENBENCH_REF_ROOT", raising=False)
+    monkeypatch.setenv("OPENBENCH_HOME", str(tmp_path / "home"))
+    remember_reference_root(tmp_path)
+    registry = manager.RegistryManager(user_dir=tmp_path / "registry")
+    refs = registry.references_for_variable(variable)
+
+    def choices():
+        status = reference_statuses(registry, [variable], (2010, 2011))[variable]
+        return [ref.name for ref in preferred_station_sources(refs, lambda ref: status[ref.name] == "Local")]
+
+    assert legacy not in choices()
+    for name in products:
+        ref = registry.get_reference(name)
+        assert ref is not None
+        mapping = ref.variables[variable]
+        if variable == "Methane":
+            assert mapping == ref.variables["Wetland_Methane_Emission"]
+            assert mapping.varname == "Wetland_Methane_Emission"
+        path = Path(ref.root_dir) / (mapping.prefix + ".nc")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        assert not mapping.fulllist
+        assert path.is_relative_to(tmp_path)
+        with pytest.raises(click.ClickException, match="Missing station input"):
+            _validate_selected_reference_data({variable: [ref]})
+        xr.Dataset(
+            {mapping.varname: (("station", "time"), [[1.0, 2.0]])},
+            coords={"time": pd.date_range("2010", periods=2, freq="YS")},
+        ).to_netcdf(path)
+        assert _validate_selected_reference_data({variable: [ref]}) == []
+    result = choices()
+    assert legacy not in result and all(result.count(name) == 1 for name in products)
+    assert registry.get_reference(legacy) is None
+    path.unlink()
+    assert legacy not in choices()
+
+
+def test_standard_station_choices_are_variable_specific(tmp_path):
+    from openbench.data.path_guidance import preferred_station_sources
+
+    registry = manager.RegistryManager(user_dir=tmp_path)
+    for name in ("Sensible_Heat", "Latent_Heat"):
+        refs = registry.references_for_variable(name)
+        assert "GEBA" not in [ref.name for ref in preferred_station_sources(refs, lambda ref: True)]
+    for name in ("Dam_Inflow", "Dam_Outflow", "Dam_Water_Storage", "Dam_Water_Elevation"):
+        refs = registry.references_for_variable(name)
+        choices = preferred_station_sources(refs, lambda ref: True)
+        products = [ref.name for ref in choices if "ResOpsUS" in ref.name]
+        expected = {"Dam_Inflow": "Inflow", "Dam_Outflow": "Outflow", "Dam_Water_Storage": "Storage"}
+        assert products == ([f"OpenBench_ResOpsUS_{expected[name]}_Daily"] if name in expected else [])
+        assert refs == preferred_station_sources(refs, lambda ref: False)
+
+
+def test_init_writes_standard_methane_source_and_rescan_keeps_both_bindings(tmp_path, monkeypatch):
+    from click.testing import CliRunner
+
+    from openbench.cli.main import cli
+    from tests.test_cli_stubs import _init_options_input
+
+    root = tmp_path / "Reference"
+    monkeypatch.setenv("OPENBENCH_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("OPENBENCH_REF_ROOT", str(root))
+    source = "OpenBench_Wetland_Methane_Emission_Monthly"
+    ref = manager.RegistryManager(user_dir=tmp_path / "registry").get_reference(source)
+    assert ref is not None
+    mapping = ref.variables["Methane"]
+    path = Path(ref.root_dir) / (mapping.prefix + ".nc")
+    path.parent.mkdir(parents=True)
+    xr.Dataset(
+        {mapping.varname: (("station", "time"), [[0.05]], {"units": mapping.varunit})},
+        coords={"station_id": ("station", ["ANN-002"]), "time": pd.date_range("2010-01-16", periods=1)},
+    ).to_netcdf(path)
+    output = tmp_path / "config.yaml"
+    answers = f"test\n\n2010\n2011\nMethane\n\n\nCoLM\n{tmp_path}\n\n\n" + _init_options_input()
+    result = CliRunner().invoke(cli, ["init", "--ref-root", str(root), "-o", str(output)], input=answers)
+    assert result.exit_code == 0, result.output
+    assert yaml.safe_load(output.read_text())["reference"] == {"Methane": source}
+    variants = [v for group in scanner.scan_reference_directory(root) for v in group.variants.values()]
+    catalog = scanner.register_scanned_datasets_batch(variants, catalog_path=tmp_path / "scan.yaml")
+    scanned = manager._build_reference(yaml.safe_load(catalog.read_text())[source])
+    for key in ("Methane", "Wetland_Methane_Emission"):
+        assert scanned.variables[key].varname == mapping.varname
+        assert scanned.variables[key].fulllist == mapping.fulllist
 
 
 def _fixture(tmp_path, monkeypatch):
@@ -26,15 +158,15 @@ def _fixture(tmp_path, monkeypatch):
     monkeypatch.setenv("OPENBENCH_HOME", str(tmp_path / "home"))
     registry = manager.RegistryManager(user_dir=tmp_path / "registry")
     monkeypatch.setattr(manager, "get_registry", lambda: registry)
-    reference = registry.get_reference(SOURCE)
     cfg = OpenBenchConfig(
         project=ProjectConfig(name="station_import", output_dir=str(tmp_path / "output"), years=[2001, 2001]),
-        evaluation=EvaluationConfig(variables=list(VARIABLES)),
-        reference=ReferenceConfig(sources={name: SOURCE for name in VARIABLES}),
+        evaluation=EvaluationConfig(variables=list(SOURCES)),
+        reference=ReferenceConfig(sources=SOURCES.copy()),
         simulation={},
     )
     expected = {}
-    for index, name in enumerate(VARIABLES, start=1):
+    for index, name in enumerate(SOURCES, start=1):
+        reference = registry.get_reference(SOURCES[name])
         mapping = reference.variables[name]
         _, directory = reference_data_dir(cfg, reference, mapping, None)
         path = Path(directory) / (mapping.prefix + ".nc")
@@ -50,47 +182,50 @@ def _fixture(tmp_path, monkeypatch):
                 "time": pd.date_range("2001-01-01", periods=1),
             },
         ).to_netcdf(path)
-        station_list = Path(os.path.expandvars(mapping.fulllist))
-        station_list.parent.mkdir(parents=True, exist_ok=True)
-        pd.DataFrame(
-            {
-                "ID": ["0001", "0002"],
-                "SYEAR": [2001, 2001],
-                "EYEAR": [2001, 2001],
-                "LON": [-72.0, -73.0],
-                "LAT": [42.0, 43.0],
-                "DIR": [path.name, path.name],
-            }
-        ).to_csv(station_list, index=False)
-        expected[name] = (path, station_list, values[1][0])
-    assert len({row[0] for row in expected.values()}) == len(VARIABLES)
-    assert len({row[1] for row in expected.values()}) == len(VARIABLES)
+        expected[name] = (path, values[1][0])
+    assert len({row[0] for row in expected.values()}) == len(SOURCES)
     return root, registry, cfg, expected
 
 
-def test_imported_variable_lists_reach_runtime_without_crossing_files(tmp_path, monkeypatch):
-    _, _, cfg, expected = _fixture(tmp_path, monkeypatch)
-    _, references, _ = build_legacy_namelists(cfg)
+@pytest.mark.parametrize("sim_type", ["grid", "stn"])
+def test_imported_products_reach_runtime_without_external_lists(tmp_path, monkeypatch, sim_type, caplog):
+    from openbench.config.runtime_info import GeneralInfoReader
 
-    for name, (path, station_list, expected_value) in expected.items():
+    _, _, cfg, expected = _fixture(tmp_path, monkeypatch)
+    main, references, _ = build_legacy_namelists(cfg)
+    for name, (path, expected_value) in expected.items():
+        source = SOURCES[name]
         section = references[name]
-        assert Path(section[f"{SOURCE}_fulllist"]) == station_list
-        assert section[f"{SOURCE}_prefix"] == path.stem
-        rows = read_station_csv(station_list)
-        assert rows["ID"].tolist() == ["0001", "0002"]
-        assert len(rows) == 2
-        selected_path = Path(section[f"{SOURCE}_dir"]) / rows.iloc[1]["DIR"]
+        assert not section.get(f"{source}_fulllist")
+        assert section[f"{source}_prefix"] == path.stem
+        sim = {
+            "Sim_data_type": sim_type,
+            "Sim_varname": name,
+            "Sim_syear": 2001,
+            "Sim_eyear": 2001,
+            "Sim_tim_res": "Day",
+        }
+        if sim_type == "stn":
+            csv = tmp_path / "sim.csv"
+            csv.write_text("ID,SYEAR,EYEAR,LON,LAT,DIR\n0002,2001,2001,-73,43,sim.nc\n")
+            sim["Sim_fulllist"] = str(csv)
+        info = GeneralInfoReader(main, {"general": {}, name: sim}, references, [], [], [], [], name, "Sim", source)
+        rows = read_station_csv(info.ref_fulllist)
+        assert rows["ID"].tolist() == (["0002"] if sim_type == "stn" else ["0001", "0002"])
+        assert "ref_fulllist namelist error" not in caplog.text
+        assert "Custom filter for OpenBench_" not in caplog.text
+        selected_path = Path(rows.iloc[-1]["ref_dir"])
         assert selected_path == path
         processor = StationDatasetProcessing.__new__(StationDatasetProcessing)
-        processor.ref_varname = section[f"{SOURCE}_varname"]
+        processor.ref_varname = section[f"{source}_varname"]
         with xr.open_dataset(selected_path) as dataset:
-            selected = processor._select_merged_station_data(dataset, rows.iloc[1], "ref")
+            selected = processor._select_merged_station_data(dataset, rows.iloc[-1], "ref")
             assert selected[processor.ref_varname].item() == expected_value
 
 
-def test_profile_rescan_keeps_each_variable_station_list(tmp_path, monkeypatch):
+def test_profile_rescan_keeps_each_variable_file_without_station_lists(tmp_path, monkeypatch):
     root, registry, _, expected = _fixture(tmp_path, monkeypatch)
-    for path, _, _ in expected.values():
+    for path, _ in expected.values():
         path.with_name("._" + path.name).write_bytes(b"AppleDouble metadata, not a NetCDF dataset")
     profiles = yaml.safe_load(Path(scanner.__file__).with_name("reference_profiles.yaml").read_text())
     monkeypatch.setattr(scanner, "_REFERENCE_PROFILES", profiles)
@@ -102,22 +237,25 @@ def test_profile_rescan_keeps_each_variable_station_list(tmp_path, monkeypatch):
 
     monkeypatch.setattr(scanner, "generate_station_list", forbid_combined_list)
     variants = [variant for group in scanner.scan_reference_directory(root) for variant in group.variants.values()]
-    assert {variant.registry_name for variant in variants} == {SOURCE}
-    assert variants[0].file_count == len(VARIABLES)
+    assert {variant.registry_name for variant in variants} == set(SOURCES.values())
+    assert len(variants) == len(SOURCES)
+    assert all(v.file_count == 1 for v in variants)
     catalog = tmp_path / "rescanned.yaml"
     scanner.register_scanned_datasets_batch(variants, catalog_path=catalog)
-    # A second registration must preserve the same variable-specific bindings.
+    # Old remote scanners may also supply a combined, unfiltered list.
+    variants[0].remote_fulllist = "/remote/combined.csv"
     scanner.register_scanned_datasets_batch(variants, catalog_path=catalog)
     assert not combined_list_calls
-    raw = yaml.safe_load(catalog.read_text())[SOURCE]
-    assert not raw.get("fulllist")
-    reference = manager._build_reference(raw)
-    for name, (path, station_list, _) in expected.items():
+    entries = yaml.safe_load(catalog.read_text())
+    for name, (path, _) in expected.items():
+        raw = entries[SOURCES[name]]
+        assert not raw.get("fulllist")
+        reference = manager._build_reference(raw)
+        assert list(reference.variables) == [name]
         mapping = reference.variables[name]
-        assert mapping.fulllist == registry.get_reference(SOURCE).variables[name].fulllist
-        assert Path(os.path.expandvars(mapping.fulllist)) == station_list
+        assert mapping.fulllist == registry.get_reference(SOURCES[name]).variables[name].fulllist
+        assert not mapping.fulllist
         assert mapping.prefix == path.stem
-        assert len(read_station_csv(station_list)) == 2
 
 
 @pytest.mark.parametrize("has_storage", [False, True])
@@ -265,10 +403,11 @@ def test_resopsus_storage_matches_independently_and_preserves_station_ids(tmp_pa
         info._get_custom_filter()(info)
         station_list = read_station_csv(info.ref_fulllist)
         assert station_list["ID"].tolist() == ids
-        for station_path, value in zip(station_list["ref_dir"], values):
+        assert station_list.ref_dir.nunique() == 1
+        for station_id, station_path, value in zip(ids, station_list["ref_dir"], values):
             assert Path(station_path).parent.name == f"{path.stem}_{item}_CaMa"
             with xr.open_dataset(station_path) as station:
-                assert station[item].item() == value
+                assert station[item].sel(station=station_id).item() == value
 
 
 @pytest.mark.parametrize("model_name", ["CaMa", "CaMaFlood"])
@@ -280,9 +419,13 @@ def test_cama_models_map_resopsus_reservoir_storage(tmp_path, model_name):
 
 
 def test_new_reference_catalog_excludes_unqualified_records_and_runoff(tmp_path):
+    from openbench.data.registry.station_names import is_station_product
+
     registry = manager.RegistryManager(user_dir=tmp_path / "registry")
-    references = [reference for reference in registry.list_references() if reference.name.startswith("OBRefGen_")]
-    assert references
+    references = [reference for reference in registry.list_references() if is_station_product(reference.name)]
+    assert set(SOURCES.values()) <= {ref.name for ref in references}
+    assert "OpenBench_Snowfall_30min" not in {ref.name for ref in references}
+    filenames = [next(iter(ref.variables.values())).prefix for ref in references]
     forbidden_sources = ("GLEAM_History", "NPP_Rodal2025", "GLAST")
     forbidden_variables = {
         "Streamflow",
@@ -294,11 +437,19 @@ def test_new_reference_catalog_excludes_unqualified_records_and_runoff(tmp_path)
         "Dam_Outflow",
     }
     for reference in references:
-        assert "/Station/OBRefGen" not in reference.root_dir
+        assert reference.name.startswith("OpenBench_")
+        assert len({mapping.prefix for mapping in reference.variables.values()}) == 1
         parts = Path(reference.root_dir).parts
         assert parts[parts.index("Station") + 1] in {"Water", "Heat", "Bio", "Lake", "Anth", "Composite", "Meteo"}
         for mapping in reference.variables.values():
-            assert "/Station/station_lists/openbench_station_new/" in mapping.fulllist
+            assert not mapping.fulllist
+            stem = mapping.prefix.removesuffix("_full")
+            if not stem.startswith("OpenBench_"):
+                stem = f"OpenBench_{stem}_Daily"
+            if filenames.count(mapping.prefix) == 1:
+                assert reference.name == stem
+            else:
+                assert reference.name.startswith(stem + "_")
         assert not any(source in reference.name for source in forbidden_sources)
         assert not forbidden_variables.intersection(reference.variables)
 
@@ -307,7 +458,7 @@ def test_category_scan_ignores_received_record_directories(tmp_path, monkeypatch
     root, _, _, _ = _fixture(tmp_path, monkeypatch)
     profiles = yaml.safe_load(Path(scanner.__file__).with_name("reference_profiles.yaml").read_text())
     ignored = [
-        profile["scan"]["root_sub_dir"] for name, profile in profiles.items() if name.startswith("OBRefGen_Received_")
+        profile["scan"]["root_sub_dir"] for name, profile in profiles.items() if name.startswith("OpenBench_Received_")
     ]
     assert len(ignored) == 4
     for relative in ignored:
@@ -319,7 +470,7 @@ def test_category_scan_ignores_received_record_directories(tmp_path, monkeypatch
         ).to_netcdf(directory / "received.nc")
     monkeypatch.setattr(scanner, "_REFERENCE_PROFILES", profiles)
     variants = [variant for group in scanner.scan_reference_directory(root) for variant in group.variants.values()]
-    assert {variant.registry_name for variant in variants} == {SOURCE}
+    assert {variant.registry_name for variant in variants} == set(SOURCES.values())
 
 
 def test_imported_station_variables_are_available_in_gui_selectors():
@@ -350,3 +501,44 @@ def test_imported_station_variables_are_available_in_gui_selectors():
     assert len(model_variables) == len(set(model_variables))
     all_items = [item for items in EVALUATION_ITEMS.values() for item in items]
     assert len(all_items) == len(set(all_items))
+
+
+def test_profiled_children_and_release_copies_are_not_new_station_datasets(tmp_path):
+    station = tmp_path / "Station"
+    wtd = station / "Water/Water_Table_Depth/USGS"
+    for period in ("Daily", "Monthly"):
+        path = wtd / period.lower() / f"OpenBench_Water_Table_Depth_{period}_full.nc"
+        path.parent.mkdir(parents=True)
+        path.touch()
+    release = station / "Composite/OpenBench_FLUX/releases/v1"
+    release.mkdir(parents=True)
+    (release / "backup.nc").touch()
+    skipped: list[scanner.ScanSkip] = []
+    groups = scanner.scan_reference_directory(station, on_skip=skipped.append)
+    assert not skipped
+    assert {g.base_name for g in groups} == {"OpenBench_Water_Table_Depth_Daily", "OpenBench_Water_Table_Depth_Monthly"}
+    (wtd / "other").mkdir()
+    (wtd / "other/obs.nc").touch()
+    assert "USGS" in {g.base_name for g in scanner.scan_reference_directory(station)}
+
+
+def test_validate_station_products_checks_compute_dependencies(tmp_path):
+    path = tmp_path / "OpenBench_Demo_Daily_full.nc"
+    xr.Dataset(
+        {"a": (("station", "time"), [[1.0]]), "b": (("station", "time"), [[2.0]])},
+        coords={"station_id": ("station", ["001"]), "time": pd.date_range("2001-01-01", periods=1)},
+    ).to_netcdf(path)
+    desc = {
+        "name": "OpenBench_Demo_Daily",
+        "data_type": "stn",
+        "root_dir": str(tmp_path),
+        "prefix": "OpenBench_Demo_Daily_full",
+        "variables": {
+            "Net_Radiation": {"varname": "virtual_rn", "compute": "ds['a'] + ds['b']"},
+            "Sensible_Heat": {"varname": "virtual_h", "compute": "ds['a'] + ds['missing_field']"},
+        },
+    }
+    with pytest.raises(scanner.InvalidStationProduct, match="Sensible_Heat"):
+        scanner.validate_station_products(desc, scanned=False)
+    scanner.validate_station_products(desc, scanned=True)
+    assert list(desc["variables"]) == ["Net_Radiation"]

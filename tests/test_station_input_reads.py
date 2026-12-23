@@ -9,6 +9,32 @@ from xarray.backends.netCDF4_ import NetCDF4ArrayWrapper
 from tests.test_station_gap_classification import _processor
 
 
+def test_merged_station_skips_unrelated_numeric_metadata(tmp_path, monkeypatch):
+    path = tmp_path / "merged.nc"
+    xr.Dataset(
+        {
+            "flow": (("station", "time"), [[5.0, -9999.0], [3.0, 4.0]]),
+            "station_id": ("station", ["001", "002"]),
+            "coverage_other": ("station", [0.2, 0.8]),
+        },
+        coords={"time": pd.date_range("2001", periods=2), "height": ("station", [12.0, 34.0])},
+    ).to_netcdf(path)
+    original = NetCDF4ArrayWrapper.__getitem__
+
+    def track(self, key):
+        assert self.variable_name != "coverage_other"
+        return original(self, key)
+
+    monkeypatch.setattr(NetCDF4ArrayWrapper, "__getitem__", track)
+    proc = _processor(tmp_path)
+    proc.station_list = pd.DataFrame(dict(ID=["002", "001"], use_syear=2001, use_eyear=2001, ref_dir=str(path)))
+    saved = []
+    proc.save_station_data = lambda data, *_: saved.append(data.load())
+    proc.process_station_data({"datasource": "ref"})
+    np.testing.assert_equal([a.values.tolist() for a in saved], [[3.0, 4.0], [5.0, np.nan]])
+    assert [a.height.item() for a in saved] == [34.0, 12.0]
+
+
 @pytest.mark.parametrize("dtype", ["float32", "float64"])
 def test_direct_station_read_preserves_coordinates_without_loading_other_fields(tmp_path, monkeypatch, dtype):
     path = tmp_path / "site.nc"
@@ -137,3 +163,69 @@ def test_raw_station_read_falls_back_without_low_level_xarray_store(tmp_path, mo
         assert raw.q.values.tolist() == [[2.0, -9999.0]]
         assert raw.time.dtype.kind in "iu"
     assert _parse_merged_station_file(path, path.parent, strict=True)[0][0] == "001"
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("chunked", [False, True])
+def test_direct_batch_reads_bounded_blocks_in_list_order(tmp_path, monkeypatch, reverse, chunked):
+    from openbench.data import _processing_station_core as core
+
+    path = tmp_path / "network.nc"
+    times = pd.date_range("2001-12-31", periods=3)
+    ds = xr.Dataset(
+        {
+            "flow": (("station", "time"), np.arange(15.0).reshape(5, 3)),
+            "station_id": ("station", ["01", "02", "03", "04", "05"]),
+            "edges": (("time", "bnds"), np.column_stack([times - pd.Timedelta(days=1), times])),
+            "unrelated": (("station", "time"), np.ones((5, 3))),
+        },
+        coords={"time": times, "height": ("station", np.arange(5.0))},
+    )
+    ds.time.attrs["bounds"] = "edges"
+    ds.time.encoding["units"] = "days since 2001-01-01"
+    if reverse:
+        ds["flow"] = ds.flow.T
+    encoding = {"dtype": "int16", "scale_factor": 0.5, "_FillValue": -999}
+    if chunked:
+        encoding["chunksizes"] = (2, 5) if reverse else (5, 2)
+    ds.to_netcdf(path, encoding={"flow": encoding})
+    monkeypatch.setattr(core, "_BATCH_VALUES", 6, raising=False)
+    reads = []
+    original = NetCDF4ArrayWrapper.__getitem__
+
+    def track(self, key):
+        assert self.variable_name != "unrelated"
+        result = original(self, key)
+        if self.variable_name == "flow":
+            reads.append(result.size)
+        return result
+
+    monkeypatch.setattr(NetCDF4ArrayWrapper, "__getitem__", track)
+    proc = _processor(tmp_path)
+    proc.ref_tim_res = "Day"
+    proc.station_list = pd.DataFrame(dict(ID=["4", "01", "05", "3"], use_syear=2001, use_eyear=2001, ref_dir=str(path)))
+    saved = []
+    proc.save_station_data = lambda data, *_: saved.append(data.load())
+    proc.process_station_data({"datasource": "ref"})
+    assert [a.values.tolist() for a in saved] == [[9, 10], [0, 1], [12, 13], [6, 7]]
+    assert [a.height.item() for a in saved] == [3, 0, 4, 2]
+    assert reads == ([4, 2, 4, 2] if chunked else [6, 6])
+
+
+def test_merged_batch_keeps_compute_inputs(tmp_path):
+    path = tmp_path / "compute.nc"
+    xr.Dataset(
+        {
+            "station_id": ("station", ["x", "y"]),
+            "flow": (("station", "time"), [[8.0], [3.0]]),
+            "other": (("station", "time"), [[2.0], [1.0]]),
+        },
+        coords={"time": pd.date_range("2001", periods=1)},
+    ).to_netcdf(path)
+    proc = _processor(tmp_path)
+    proc.ref_compute = "ds['flow'] - ds['other']"
+    proc.station_list = pd.DataFrame(dict(ID=["x", "y"], use_syear=2001, use_eyear=2001, ref_dir=str(path)))
+    values = []
+    proc.save_station_data = lambda data, *_: values.append(data.item())
+    proc.process_station_data({"datasource": "ref"})
+    assert values == [6.0, 2.0]

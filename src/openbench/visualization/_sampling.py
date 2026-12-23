@@ -7,21 +7,12 @@ from typing import Any, Iterable
 
 import numpy as np
 
+from ._plot_options import _plot_options
+
 logger = logging.getLogger(__name__)
 
 _DEFAULT_MAX_SAMPLES = 50_000
 _DEFAULT_KDE_MAX_SAMPLES = 10_000
-
-
-def _plot_options(option: dict[str, Any] | None) -> dict[str, Any]:
-    if not option:
-        return {}
-    nested = option.get("visualization")
-    if isinstance(nested, dict):
-        merged = dict(option)
-        merged.update(nested)
-        return merged
-    return option
 
 
 def _limit_for(option: dict[str, Any], purpose: str) -> int:

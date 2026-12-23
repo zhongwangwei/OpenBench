@@ -208,6 +208,62 @@ def test_task_level_parallel_safe_rejects_station_tasks(tmp_path):
     )
 
 
+def test_grid_dispatch_can_be_imported_before_local_runner():
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    src = str(Path(__file__).resolve().parents[2] / "src")
+    code = """
+from unittest.mock import create_autospec
+from openbench.runner import evaluation_dispatch as dispatch, task_execution
+
+task_execution.evaluate_single = create_autospec(task_execution.evaluate_single, return_value={"status": "success"})
+assert dispatch.evaluate_task_group([{}]) == [{"status": "success"}]
+"""
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join([src, os.environ.get("PYTHONPATH", "")])}
+    subprocess.run([sys.executable, "-c", code], env=env, check=True)
+
+
+@pytest.mark.parametrize("unified_mask", [True, False])
+@pytest.mark.parametrize(
+    "method,backend", [("fork", "Agg"), ("fork", "QtAgg"), ("fork", None), ("spawn", "agg"), ("forkserver", "agg")]
+)
+def test_grid_pool_shares_imports_only_with_fork(monkeypatch, unified_mask, method, backend):
+    import importlib
+    import multiprocessing
+
+    from openbench.runner import evaluation_dispatch as dispatch
+    from openbench.runner import local
+
+    events = []
+    original = importlib.import_module
+
+    def record(name, *args, **kwargs):
+        if name in {"matplotlib", "distributed", "openbench.visualization.Fig_Basic_Plot"}:
+            events.append(name)
+            return SimpleNamespace(rcParams={"backend": backend})
+        return original(name, *args, **kwargs)
+
+    def submit(pool, func, tasks):
+        events.append("submit")
+        assert pool._initializer is dispatch.limit_native_threads
+        return []
+
+    monkeypatch.setattr(importlib, "import_module", record)
+    monkeypatch.setattr(multiprocessing, "get_start_method", lambda: method)
+    monkeypatch.setattr(dispatch.ProcessPoolExecutor, "map", submit)
+    monkeypatch.setattr(local, "_task_level_parallel_safe", lambda tasks: True)
+    monkeypatch.setattr(dispatch, "effective_cpu_count", lambda count: 2)
+    tasks = [{"var_name": item, "ref_preprocessed": True} for item in ("Sensible_Heat", "Latent_Heat")]
+    dispatch.evaluate_ready_tasks(tasks, num_cores=2, unified_mask=unified_mask, only_drawing=False)
+    expected = ["distributed", "matplotlib"] if method == "fork" else []
+    if method == "fork" and backend == "Agg":
+        expected.append("openbench.visualization.Fig_Basic_Plot")
+    assert events == [*expected, "submit"]
+
+
 def test_ready_tasks_parallelize_only_when_unified_mask_disabled(monkeypatch):
     """Task-level eval parallelism is opt-in via unified_mask=False + num_cores>1."""
     import openbench.runner.local as local_runner
@@ -5243,6 +5299,7 @@ def test_only_drawing_statistical_plot_failures_propagate(tmp_path, monkeypatch)
 
 def test_run_evaluation_closes_optional_dask_on_success(tmp_path, monkeypatch):
     import openbench.runner.local as local_runner
+    from openbench.data._system_resources import effective_cpu_count
 
     cfg = _make_cfg(tmp_path)
     handle = (object(), object())
@@ -5260,7 +5317,7 @@ def test_run_evaluation_closes_optional_dask_on_success(tmp_path, monkeypatch):
     assert calls == [
         (
             "start",
-            max(1, __import__("os").cpu_count() or 1),
+            effective_cpu_count(),
             False,
             False,
             str(tmp_path / "case" / "scratch" / "dask"),
@@ -5272,6 +5329,7 @@ def test_run_evaluation_closes_optional_dask_on_success(tmp_path, monkeypatch):
 
 
 def test_run_evaluation_passes_station_heavy_to_dask_guard(tmp_path, monkeypatch):
+    monkeypatch.setenv("OPENBENCH_DASK", "1")
     import openbench.runner.local as local_runner
 
     cfg = _make_cfg(tmp_path)
@@ -9587,3 +9645,78 @@ def test_resume_skips_dataset_preprocessing_for_reused_task(monkeypatch):
 
     assert errors == []
     assert task["ref_preprocessed"] is True
+
+
+def test_cached_sibling_joins_intersection_shared_mask_after_payload_pop(tmp_path, monkeypatch):
+    from openbench.data import processing as data_processing
+    from openbench.runner import preprocessing
+
+    class _DummyProcessor:
+        def __init__(self, info):
+            self.info = info
+
+        def prepare_source(self, datasource):
+            return None
+
+    monkeypatch.setattr(data_processing, "DatasetProcessing", _DummyProcessor)
+    applied = []
+    vtasks = [
+        {
+            "var_name": "GPP",
+            "sim_source": "SimA",
+            "ref_source": "Ref",
+            "ref_data_type": "grid",
+            "sim_data_type": "grid",
+            "cache_skipped": True,
+            "shared_unified_mask": {
+                "peers": [
+                    {"sim_source": "SimA", "namelist": {"SimA_varname": "gpp_a"}},
+                    {"sim_source": "SimB", "namelist": {"SimB_varname": "gpp_b"}},
+                ]
+            },
+        },
+        {
+            "var_name": "GPP",
+            "sim_source": "SimB",
+            "ref_source": "Ref",
+            "ref_data_type": "grid",
+            "sim_data_type": "grid",
+            "cache_skipped": False,
+            "sim_nml": {"GPP": {"SimB_varname": "gpp_b", "SimB_data_type": "grid"}},
+            "ref_nml": {"GPP": {"Ref_varname": "gpp_ref", "Ref_data_type": "grid"}},
+            "main_nl": {"general": {"casedir": str(tmp_path)}},
+            "shared_unified_mask": {
+                "peers": [
+                    {"sim_source": "SimA", "namelist": {"SimA_varname": "gpp_a"}},
+                    {"sim_source": "SimB", "namelist": {"SimB_varname": "gpp_b"}},
+                ]
+            },
+        },
+    ]
+
+    class _DummyBridge:
+        def get_data_params(self, datasource):
+            return {"data_type": "grid", "varname": ["gpp_b"]}
+
+        def prepare_source(self, datasource):
+            return None
+
+    errors = preprocessing.preprocess_variable(
+        "GPP",
+        vtasks,
+        unified_mask=False,
+        time_alignment="intersection",
+        build_bridge_runtime_info_fn=lambda *a, **k: {
+            "casedir": str(tmp_path),
+            "ref_data_type": "grid",
+            "sim_data_type": "grid",
+            "ref_varname": "gpp_ref",
+            "sim_varname": "gpp_b",
+            "__bridge__": _DummyBridge(),
+        },
+        make_phase_error_fn=lambda *a, **k: {"phase": a[0], "message": a[1]},
+        clone_or_link_ref_for_pair_fn=lambda *a, **k: None,
+        apply_unified_mask_fn=lambda info, var, ref, sims, **kw: applied.append(list(sims)),
+    )
+    assert not errors
+    assert applied and set(applied[0]) == {("SimA", "gpp_a"), ("SimB", "gpp_b")}

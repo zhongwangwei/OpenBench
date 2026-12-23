@@ -85,11 +85,11 @@ def test_flat_grid_keeps_auto_memory_bound(tmp_path, monkeypatch, tile):
     proc._extract_stn_parallel = lambda *args: None
     subset = proc._subset_grid_for_station_extraction
 
-    def check_size(ds, datasource):
+    def check_size(ds, datasource, **kwargs):
         assert np.prod(ds.q.data.chunksize) * ds.q.dtype.itemsize <= 4096
         if tile == (1, 20, 20):
             assert ds.q.data.chunksize == (2, 20, 20)
-        return subset(ds, datasource)
+        return subset(ds, datasource, **kwargs)
 
     monkeypatch.setattr(proc, "_subset_grid_for_station_extraction", check_size)
     with dask.config.set({"array.chunk-size": "4KiB"}):
@@ -128,3 +128,20 @@ def test_tile_limit_covers_auxiliary_coordinates_but_not_eager_indexes(tmp_path)
         aux = grid.chunk(layout or "auto").aux
         assert np.prod(aux.data.chunksize) * aux.dtype.itemsize <= 4096
         assert layout == {}
+
+
+@pytest.mark.parametrize("side", ["sim", "ref"])
+def test_native_station_tolerance_uses_the_grid_being_sampled(side):
+    proc = Processor()
+    proc.compare_grid_res = 0.5
+    proc.sim_grid_res, proc.ref_grid_res = (0.1, 1.0) if side == "sim" else (1.0, 0.1)
+    grid = xr.Dataset({"q": (("lat", "lon"), [[2.0]])}, coords={"lat": [0.0], "lon": [0.0]})
+    row = pd.Series(dict(ID="x", ref_lat=0.0, sim_lat=0.0, ref_lon=0.2, sim_lon=0.2))
+    with pytest.raises(StationDataUnavailable, match="outside tolerance"):
+        proc.extract_single_station_data(grid, row, side)
+    setattr(proc, f"{side}_grid_res", 1.0)
+    row["sim_lon"] = row["ref_lon"] = 0.4
+    assert proc.extract_single_station_data(grid, row, side).q.item() == 2.0
+    proc.station_snap_tolerance = 0.1
+    with pytest.raises(StationDataUnavailable, match="outside tolerance"):
+        proc.extract_single_station_data(grid, row, side)

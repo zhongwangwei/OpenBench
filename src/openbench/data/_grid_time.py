@@ -24,6 +24,10 @@ def raw_time_summary(raw, units: str, calendar: str) -> dict:
     }
     if np.issubdtype(raw.dtype, np.number):
         diffs = np.diff(raw.astype(float))
+        if 28 <= len(raw) <= 31 and CF_UNITS.fullmatch(units):
+            day = {"days": 1, "hours": 24, "minutes": 1440, "seconds": 86400}[units.split()[0]]
+            if np.all(diffs == day):
+                info["daily"] = True
         positive = diffs[np.isfinite(diffs) & (diffs > 0)]
         if positive.size:
             middle = positive.size // 2

@@ -740,7 +740,7 @@ def test_selection_ref_fallbacks_and_upper_nc4(tmp_path, monkeypatch):
         compare_tim_res = "Month"
 
         def apply_custom_filter(self, datasource, ds, varname):
-            raise RuntimeError("force fallback")
+            raise KeyError("force fallback")
 
     path = tmp_path / "ALT_2000.NC4"
     (
@@ -753,5 +753,5 @@ def test_selection_ref_fallbacks_and_upper_nc4(tmp_path, monkeypatch):
     assert dummy._find_data_files(str(tmp_path), "ALT_", 2000, "", "ref", ["missing"]) == [str(path)]
     da = dummy.select_var(2000, 2000, "Month", str(path), ["missing"], "ref")
     assert float(da.values[0]) == 2.0
-    assert dummy.ref_varname == ["Q"]
+    assert not hasattr(dummy, "ref_varname")
     assert dummy.ref_varunit == "mm day-1"

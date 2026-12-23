@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import importlib
 import logging
+import multiprocessing
 import os
 import sys
 from concurrent.futures import ProcessPoolExecutor
@@ -58,10 +60,9 @@ def task_level_parallel_safe(ready_tasks: list[dict[str, Any]]) -> bool:
 
 def evaluate_task_group(tasks: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Evaluate a serial group inside one process."""
-    evaluate_single = _local_attr("_evaluate_single")
-    if evaluate_single is None:  # pragma: no cover - defensive fallback for direct imports
-        from openbench.runner.task_execution import evaluate_single
-    return [evaluate_single(task) for task in tasks]
+    from openbench.runner.local import _evaluate_single
+
+    return [_evaluate_single(task) for task in tasks]
 
 
 def unified_mask_parallel_groups(ready_tasks: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
@@ -70,6 +71,23 @@ def unified_mask_parallel_groups(ready_tasks: list[dict[str, Any]]) -> list[list
     for task in ready_tasks:
         groups.setdefault((str(task.get("var_name", "")), str(task.get("ref_source", ""))), []).append(task)
     return list(groups.values())
+
+
+def _grid_pool(workers: int):
+    executor_cls = _local_attr("ProcessPoolExecutor", ProcessPoolExecutor)
+    if executor_cls is not ProcessPoolExecutor:
+        return executor_cls(max_workers=workers)
+    if multiprocessing.get_start_method() == "fork":
+        # Concurrent imports from NFS can stall workers on their first NetCDF write or map.
+        for module in ("distributed", "matplotlib"):
+            try:
+                package = importlib.import_module(module)
+                # Inspect a copy so an undecided backend stays undecided in the parent.
+                if module == "matplotlib" and str(package.rcParams.copy().get("backend")).lower() == "agg":
+                    importlib.import_module("openbench.visualization.Fig_Basic_Plot")
+            except (ImportError, OSError):
+                logger.debug("Deferring %s import to the grid worker", module, exc_info=True)
+    return ProcessPoolExecutor(max_workers=workers, initializer=limit_native_threads)
 
 
 def evaluate_ready_tasks(
@@ -84,12 +102,12 @@ def evaluate_ready_tasks(
     if not ready_tasks:
         return []
 
+    from openbench.runner.local import _evaluate_single as evaluate_single
+
     worker_count = _local_attr("_evaluation_task_worker_count", evaluation_task_worker_count)
-    evaluate_single = _local_attr("_evaluate_single")
     parallel_safe = _local_attr("_task_level_parallel_safe", task_level_parallel_safe)
     group_tasks = _local_attr("_unified_mask_parallel_groups", unified_mask_parallel_groups)
     evaluate_group = _local_attr("_evaluate_task_group", evaluate_task_group)
-    executor_cls = _local_attr("ProcessPoolExecutor", ProcessPoolExecutor)
 
     def serial_results(tasks):
         results = []
@@ -123,10 +141,7 @@ def evaluate_ready_tasks(
             group_workers,
             cores_per_worker,
         )
-        executor_kwargs = {"max_workers": group_workers}
-        if executor_cls is ProcessPoolExecutor:
-            executor_kwargs["initializer"] = limit_native_threads
-        with executor_cls(**executor_kwargs) as executor:
+        with _grid_pool(group_workers) as executor:
             grouped_results = executor.map(evaluate_group, groups)
             results = []
             for group in grouped_results:
@@ -143,10 +158,7 @@ def evaluate_ready_tasks(
         workers,
         cores_per_worker,
     )
-    executor_kwargs = {"max_workers": workers}
-    if executor_cls is ProcessPoolExecutor:
-        executor_kwargs["initializer"] = limit_native_threads
-    with executor_cls(**executor_kwargs) as executor:
+    with _grid_pool(workers) as executor:
         results = []
         for result in executor.map(evaluate_single, budgeted_tasks):
             emit_gui_task_completion(result)

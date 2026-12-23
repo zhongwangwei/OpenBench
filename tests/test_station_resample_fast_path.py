@@ -18,7 +18,8 @@ def test_daily_station_only_resamples_a_probe(monkeypatch, how):
     values[59] = np.nan
     data = xr.DataArray(values, dims="time", coords={"time": times}, attrs={"units": "K"})
     with without_flox():
-        expected = getattr(data.resample(time="1D"), how)()
+        groups = data.resample(time="1D")
+        expected = groups.sum(min_count=1) if how == "sum" else groups.mean()
 
     resample = xr.DataArray.resample
 
@@ -46,3 +47,37 @@ def test_daily_integrity_preserves_first_duplicate_and_fills_missing_days():
     result = processor.make_time_integrity(data, 2004, 2004, "1D", "sim")
     assert result.indexes["time"].equals(pd.date_range("2004-01-01 12:00", periods=366, freq="D"))
     np.testing.assert_equal(result.values[58:61], [1.0, np.nan, 4.0])
+
+
+@pytest.mark.parametrize("lazy", [True, False])
+def test_totals_preserve_empty_cells_and_sum_valid_samples(lazy):
+    data = xr.DataArray(
+        [[np.nan, 0.0, 2.0], [np.nan, 0.0, np.nan], [np.nan, np.nan, 3.0]],
+        dims=("time", "site"),
+        coords={"time": pd.date_range("2001-01-01", periods=3)},
+        attrs={"units": "mm"},
+    )
+    if lazy:
+        data = data.chunk({"time": 1})
+    proc = object.__new__(DatasetProcessing)
+    proc.item = "Precipitation"
+    proc.compare_tim_res = "1ME"
+    result = proc._resample_to_compare_resolution(data, "station")
+    np.testing.assert_equal(result.values, [[np.nan, 0.0, 5.0]])
+    np.testing.assert_equal(_resample(data[:1], "1D", "sum").values, data[:1].values)
+
+
+@pytest.mark.parametrize("source", ["ref", "sim"])
+def test_strict_station_rejects_missing_day_before_monthly_aggregation(tmp_path, source):
+    from tests.test_station_gap_classification import _processor
+
+    proc = _processor(tmp_path)
+    del proc._resample_to_compare_resolution, proc.check_dataset_time_integrity
+    proc.time_alignment = "strict"
+    proc.compare_tim_res = "1ME"
+    setattr(proc, f"{source}_data_type", "stn")
+    setattr(proc, f"{source}_tim_res", "Day")
+    dates = pd.date_range("2000-01-01", "2000-12-31").delete(59)
+    data = xr.Dataset({"flow": ("time", np.ones(len(dates)))}, coords={"time": dates})
+    with pytest.raises(ValueError, match="2000-02-29"):
+        proc.process_single_station_data(data, 2000, 2000, source)

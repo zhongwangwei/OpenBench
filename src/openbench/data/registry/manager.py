@@ -14,7 +14,6 @@ Same for model_catalog.yaml / models/*.yaml.
 
 from __future__ import annotations
 
-from copy import deepcopy
 from dataclasses import replace
 from importlib.resources import files
 import logging
@@ -34,8 +33,11 @@ from openbench.data.registry.schema import (
     VariableMapping,
     reference_grid_res,
 )
+from openbench.data.registry.station_names import canonical_station_name, canonical_station_overlays, station_products
 from openbench.util.names import (
     LEGACY_CORRECTED_WSE,
+    TODAYS_EARTH,
+    TODAYS_EARTH_ALIASES,
     WATER_SURFACE_ELEVATION,
     canonical_variable_name,
     corrected_wse_source_name,
@@ -55,15 +57,72 @@ REGISTRY_DIR = files("openbench.data.registry")
 
 _RESERVED_REFERENCE_FILES = {"reference_catalog.yaml", "reference_profiles.yaml"}
 _RESERVED_MODEL_FILES = {"model_catalog.yaml", "aliases.yaml"}
-_MODEL_EQUIVALENT_ALIASES = {
-    "colm": ("colm2024", "CoLM"),
-}
 
 
 def canonical_model_key(name: str) -> str:
     """Return the canonical registry key for model names that are behavioral aliases."""
     key = normalize_name(name)
-    return _MODEL_EQUIVALENT_ALIASES.get(key, (key, ""))[0]
+    if key in TODAYS_EARTH_ALIASES:
+        return TODAYS_EARTH.casefold()
+    return "colm" if key == "colm2024" else key
+
+
+def retired_colm_copy(entry) -> bool:
+    """Recognize only the exact inactive CoLM descriptor shipped alongside CoLM2024."""
+    if not isinstance(entry, dict) or entry.get("description") != "Common Land Model legacy model profile":
+        return False
+    import hashlib
+    import json
+
+    # An edited profile is user data, even when most of its fields match old defaults.
+    digest = hashlib.sha256(json.dumps(entry, sort_keys=True, default=str).encode()).hexdigest()
+    return digest == "d8615a0637fca7a6505b04ee356753e09e16d07e9f51378f5824b0d945daee14"
+
+
+def canonical_model_overlays(catalog: dict) -> dict:
+    """Read historical model overrides under their current names without rewriting user files."""
+    if not isinstance(catalog, dict):
+        return catalog
+    for alias in [name for name in catalog if normalize_name(name) in TODAYS_EARTH_ALIASES]:
+        catalog = dict(catalog)
+        entry = catalog.pop(alias)
+        key = get_mapping_key_case_insensitive(catalog, TODAYS_EARTH)
+        if key is not None:
+            entry = _merge_model_spellings(entry, catalog.pop(key), TODAYS_EARTH)
+        if isinstance(entry, dict) and "name" in entry:
+            entry = {**entry, "name": TODAYS_EARTH}
+        catalog[TODAYS_EARTH] = entry
+    key = get_mapping_key_case_insensitive(catalog, "CoLM")
+    if key is not None and retired_colm_copy(catalog[key]):
+        catalog = dict(catalog)
+        del catalog[key]
+        key = None
+    legacy = get_mapping_key_case_insensitive(catalog, "CoLM2024")
+    if legacy is None:
+        return catalog
+    result = dict(catalog)
+    entry = result.pop(legacy)
+    if isinstance(entry, dict) and "name" in entry:
+        entry = {**entry, "name": "CoLM"}
+    if key is not None:
+        # CoLM2024 was the active profile in catalogs containing both spellings.
+        entry = _merge_model_spellings(result.pop(key), entry, "CoLM")
+    result["CoLM"] = entry
+    return result
+
+
+def _merge_model_spellings(previous, entry, name):
+    from openbench.data.registry.scanner import _deep_merge_profile_dicts
+
+    if not isinstance(previous, dict) or not isinstance(entry, dict):
+        raise ValueError(f"Invalid duplicate {name} model entries")
+    if previous.get("_deleted") or entry.get("_deleted"):
+        return entry
+    removed = [*previous.get("_delete_variables", []), *entry.get("_delete_variables", [])]
+    merged = _deep_merge_profile_dicts(previous, entry)
+    if removed:
+        merged["_delete_variables"] = list(dict.fromkeys(removed))
+    return merged
 
 
 def _get_user_dir() -> Path:
@@ -274,20 +333,8 @@ class RegistryManager:
             self._merge_model_dir(user_dir / "models")
             self._load_user_model_aliases(user_dir / "models" / "aliases.yaml")
 
-        self._sync_model_equivalent_aliases()
-
         # Build variable → references index (O(1) lookup instead of O(n) scan)
         self._build_var_index()
-
-    def _sync_model_equivalent_aliases(self) -> None:
-        """Keep legacy model names behaviorally identical to their canonical profile."""
-        for alias_key, (source_key, alias_name) in _MODEL_EQUIVALENT_ALIASES.items():
-            source = self._models.get(source_key)
-            if source is None:
-                continue
-            alias = deepcopy(source)
-            alias.name = alias_name
-            self._models[alias_key] = alias
 
     def _build_var_index(self) -> None:
         """Pre-build variable → reference keys index for fast lookup."""
@@ -402,7 +449,8 @@ class RegistryManager:
         try:
             with open(path, encoding="utf-8-sig") as f:
                 catalog = yaml.safe_load(f) or {}
-            for name, data in catalog.items():
+            canonical_entries = canonical_station_overlays(catalog, strict=False)
+            for name, data in canonical_entries.items():
                 try:
                     data = _migrate_legacy_entry_aliases(data, context=f"{path}:{name}")
                     key = normalize_name(name)
@@ -439,7 +487,7 @@ class RegistryManager:
                     entries = {data["name"]: data}
                 else:
                     entries = data
-                for name, entry in entries.items():
+                for name, entry in canonical_station_overlays(entries, strict=False).items():
                     entry = _migrate_legacy_entry_aliases(entry, context=f"{path}:{name}")
                     key = normalize_name(name)
                     if isinstance(entry, dict) and entry.get("_deleted"):
@@ -463,7 +511,7 @@ class RegistryManager:
         try:
             with open(path, encoding="utf-8-sig") as f:
                 catalog = yaml.safe_load(f) or {}
-            for name, data in catalog.items():
+            for name, data in canonical_model_overlays(catalog).items():
                 try:
                     data = _migrate_legacy_entry_aliases(data, context=f"{path}:{name}")
                     key = normalize_name(name)
@@ -495,7 +543,7 @@ class RegistryManager:
                 return
             for alias, canonical in aliases.items():
                 alias_key = normalize_name(alias)
-                canonical_key = normalize_name(canonical)
+                canonical_key = canonical_model_key(canonical)
                 if alias_key and canonical_key:
                     self._model_aliases[alias_key] = canonical_key
         except Exception as e:
@@ -517,7 +565,7 @@ class RegistryManager:
                     entries = {data["name"]: data}
                 else:
                     entries = data
-                for name, entry in entries.items():
+                for name, entry in canonical_model_overlays(entries).items():
                     entry = _migrate_legacy_entry_aliases(entry, context=f"{path}:{name}")
                     key = normalize_name(name)
                     if key in self._models:
@@ -567,7 +615,7 @@ class RegistryManager:
         (empty string for exact matches, human-readable for auto-resolve).
         """
         # Case-insensitive lookup
-        key = normalize_name(name)
+        key = normalize_name(canonical_station_name(name, var_name))
 
         # Try alias first
         key = self.REFERENCE_ALIASES.get(key, key)
@@ -612,7 +660,7 @@ class RegistryManager:
             E.g., {'LowRes': ..., 'MidRes': ..., 'HigRes': ...}
         """
         variants = {}
-        base_key = normalize_name(base_name)
+        base_key = normalize_name(canonical_station_name(base_name))
         base_key = self.REFERENCE_ALIASES.get(base_key, base_key)
         if base_key in self._corrected_reference_conflicts:
             return variants
@@ -637,7 +685,7 @@ class RegistryManager:
 
     # Alias map: alternative names → canonical name (all lowercase)
     MODEL_ALIASES: dict[str, str] = {
-        "colm": "colm2024",
+        "colm2024": "colm",
         "cama-flood": "cama",
         "camaflood": "cama",
         "cama_flood": "cama",
@@ -676,15 +724,9 @@ class RegistryManager:
     def model_write_target(self, name: str) -> Optional[str]:
         """Name of the profile that an edit of ``name`` is saved onto, or None if unknown.
 
-        An equivalent alias (``CoLM``) is a copy rebuilt from its canonical profile,
-        so edits go to ``CoLM2024``. Otherwise a real profile of that name wins over
-        an alias of the same spelling: bundled ``CaMaFlood`` is its own profile even
-        though ``camaflood`` also names CaMa. Remaining aliases redirect.
+        Real profiles take precedence over spelling aliases, e.g. CaMaFlood.
         """
-        key = normalize_name(name)
-        if key in _MODEL_EQUIVALENT_ALIASES:
-            target = self._models.get(_MODEL_EQUIVALENT_ALIASES[key][0])
-            return target.name if target is not None else None
+        key = canonical_model_key(name)
         if key in self._models:
             return self._models[key].name
         canonical = self._model_aliases.get(key)
@@ -693,7 +735,7 @@ class RegistryManager:
         return None
 
     def get_model(self, name: str) -> Optional[ModelProfile]:
-        key = normalize_name(name)
+        key = canonical_model_key(name)
         # Try direct lookup first
         result = self._models.get(key)
         if result:
@@ -719,17 +761,14 @@ class RegistryManager:
         from openbench.data.registry.scanner import _catalog_write_lock
 
         catalog_path = get_writable_model_catalog_path()
-        # An alias saves onto the profile it names, as ``openbench model register``
-        # does; written under ``CoLM`` the edit would be replaced by the alias copy.
-        # A real profile keeps its own name (see model_write_target).
         target = self.model_write_target(name)
-        if target is not None and normalize_name(target) != normalize_name(name):
+        if target is not None and (normalize_name(target) != normalize_name(name) or target == "CoLM"):
             name = target
             profile = replace(profile, name=name)
         # Hold the cross-process lock across read->modify->write so concurrent
         # writers (GUI + CLI, HPC shared registry) cannot lose each other's edits.
         with _catalog_write_lock(catalog_path):
-            catalog = self._read_catalog(catalog_path)
+            catalog = canonical_model_overlays(self._read_catalog(catalog_path))
             existing_key = next(
                 (candidate for candidate in catalog if normalize_name(candidate) == normalize_name(name)),
                 None,
@@ -746,7 +785,6 @@ class RegistryManager:
             check_saved_entry_against_separate_files("models", catalog_path, name, profile)
             self._write_catalog(catalog_path, catalog)
         self._models[normalize_name(name)] = profile
-        self._sync_model_equivalent_aliases()
         logger.info("Saved model '%s' to %s", name, catalog_path)
 
     def delete_model(self, name: str) -> None:
@@ -758,7 +796,7 @@ class RegistryManager:
         target = self.model_write_target(name)
         canonical = normalize_name(target) if target is not None else canonical_model_key(name)
         with _catalog_write_lock(catalog_path):
-            catalog = self._read_catalog(catalog_path)
+            catalog = canonical_model_overlays(self._read_catalog(catalog_path))
             catalog_key = None
             for candidate in list(catalog):
                 if normalize_name(candidate) in {key, canonical}:
@@ -784,13 +822,16 @@ class RegistryManager:
         from openbench.data.registry.overlay_audit import check_saved_entry_against_separate_files
         from openbench.data.registry.scanner import _catalog_write_lock
 
+        name = canonical_station_name(name)
+        if station_products(name):
+            raise ValueError("Select an individual station product before saving.")
         if normalize_name(name) in self._corrected_references:
             raise ValueError(
                 f"'{name}' is derived from another reference. Edit the original reference or use a new name."
             )
         catalog_path = get_writable_reference_catalog_path()
         with _catalog_write_lock(catalog_path):
-            catalog = self._read_catalog(catalog_path)
+            catalog = canonical_station_overlays(self._read_catalog(catalog_path), strict=False)
             existing_key = next(
                 (candidate for candidate in catalog if normalize_name(candidate) == normalize_name(name)),
                 None,
@@ -803,7 +844,7 @@ class RegistryManager:
                 raise ValueError(
                     f"Reference name '{name}' conflicts with existing catalog entry '{existing_name}' case-insensitively"
                 )
-            dataset = replace(dataset, variables=_canonicalize_variable_mappings(dataset.variables))
+            dataset = replace(dataset, name=name, variables=_canonicalize_variable_mappings(dataset.variables))
             snapshot = dataset.to_dict()
             snapshot["root_dir"] = dataset.root_dir
             snapshot["fulllist"] = dataset.fulllist
@@ -811,8 +852,10 @@ class RegistryManager:
             bundled_key = get_mapping_key_case_insensitive(bundled_data, name)
             raw_base = bundled_data[bundled_key] if bundled_key else None
             if raw_base:
-                # Omission inherits bundled fields; explicitly cleared binding
-                # years need a null tombstone to retain dataset-level fallback.
+                # Omission inherits bundled fields; explicitly cleared values need
+                # a null tombstone so reload does not restore bundled defaults.
+                if dataset.time_position is None and raw_base.get("time_position") is not None:
+                    snapshot["time_position"] = None
                 bundled_variables = _canonical_variable_overlays(raw_base.get("variables"))
                 for var_name, mapping in dataset.variables.items():
                     base_key = get_mapping_key_case_insensitive(bundled_variables, var_name)
@@ -821,6 +864,10 @@ class RegistryManager:
                         snapshot["variables"][var_name]["vertical_datum"] = None
                     if mapping.years is None and base_mapping.get("years") is not None:
                         snapshot["variables"][var_name]["years"] = None
+                    if mapping.time_position is None and base_mapping.get("time_position") is not None:
+                        snapshot["variables"][var_name]["time_position"] = None
+                    if mapping.grid_res is None and base_mapping.get("grid_res") is not None:
+                        snapshot["variables"][var_name]["grid_res"] = None
             raw_overlay = _migrate_legacy_entry_aliases(
                 catalog.get(existing_key, {}) if existing_key else {}, context=f"{catalog_path}:{name}"
             )
@@ -854,11 +901,14 @@ class RegistryManager:
         from openbench.data.registry.scanner import _catalog_write_lock
 
         catalog_path = get_writable_reference_catalog_path()
+        name = canonical_station_name(name)
+        if station_products(name):
+            raise ValueError("Select an individual station product before deleting.")
         key = normalize_name(name)
         if key in self._corrected_references:
             raise ValueError(f"'{name}' is derived from another reference. Edit the original reference to remove it.")
         with _catalog_write_lock(catalog_path):
-            catalog = self._read_catalog(catalog_path)
+            catalog = canonical_station_overlays(self._read_catalog(catalog_path), strict=False)
             catalog_key = get_mapping_key_case_insensitive(catalog, name)
             bundled = self._is_bundled("references", key)
             if catalog_key is not None and not bundled:
@@ -902,6 +952,13 @@ class RegistryManager:
         # An explicit save can canonicalize a legacy entry. Keep its competing
         # definitions recoverable using the scanner's existing backup protocol.
         previous = RegistryManager._read_catalog(path)
+        if (path.name == "model_catalog.yaml" and previous != canonical_model_overlays(previous)) or (
+            path.name == "reference_catalog.yaml" and previous != canonical_station_overlays(previous, strict=False)
+        ):
+            from openbench.data.registry.scanner import _backup_then_write
+
+            _backup_then_write(path, catalog)
+            return
         for entry in previous.values():
             variables = entry.get("variables") if isinstance(entry, dict) else None
             if isinstance(variables, dict) and len(variables) != len({canonical_variable_name(v) for v in variables}):
@@ -965,6 +1022,8 @@ def model_snapshot_overlay(profile: ModelProfile, bundled: ModelProfile | None =
     snapshot = profile.to_dict()
     snapshot["grid_res"] = profile.grid_res
     snapshot["time_offset"] = profile.time_offset or None
+    if bundled and bundled.time_position:
+        snapshot["time_position"] = profile.time_position
     snapshot["variables"] = {}
     variables = _canonicalize_variable_mappings(profile.variables)
     for name, mapping in variables.items():
@@ -980,8 +1039,20 @@ def model_snapshot_overlay(profile: ModelProfile, bundled: ModelProfile | None =
             "vertical_datum",
         ):
             data.setdefault(key, getattr(mapping, key))
+        if bundled:
+            for key in ("time_position", "stream", "tim_res", "data_groupby"):
+                if getattr(bundled.variables.get(name), key, None) is not None:
+                    data[key] = getattr(mapping, key)
         snapshot["variables"][name] = data
     if bundled is not None:
+        if bundled.streams:
+            streams = snapshot.setdefault("streams", {})
+            for key, fields in bundled.streams.items():
+                current = get_mapping_key_case_insensitive(streams, key)
+                if current is None:
+                    streams[key] = None
+                else:
+                    streams[current] = {**dict.fromkeys(fields), **streams[current]}
         if profile.time_offset:
             offsets = dict(profile.time_offset)
             for key, original in (bundled.time_offset or {}).items():
@@ -1109,8 +1180,17 @@ def _normalize_legacy_varname_list(var_data: dict) -> tuple[str, list[FallbackVa
     return primary, combined or None
 
 
-def _build_reference(data: dict, *, ref_root: str | None = None) -> ReferenceDataset:
+def _build_reference(data: dict, *, ref_root: str | None = None, expand_paths: bool = True) -> ReferenceDataset:
     """Build a ReferenceDataset from a raw dict."""
+    name = data.get("name")
+    if not name:
+        raise ValueError("Reference dataset missing 'name' field")
+
+    def path(value, field):
+        if not expand_paths:
+            return value
+        return _expand_env_path(value, context=f"{name}.{field}", ref_root=ref_root)
+
     variables = {}
     for var_name, var_data in (data.get("variables") or {}).items():
         years = var_data.get("years")
@@ -1125,15 +1205,16 @@ def _build_reference(data: dict, *, ref_root: str | None = None) -> ReferenceDat
             VariableMapping(
                 varname=primary_varname,
                 varunit=var_data.get("varunit", ""),
-                prefix=var_data.get("prefix", ""),
+                prefix=var_data.get("prefix", data.get("prefix", "")),
                 suffix=var_data.get("suffix", ""),
                 sub_dir=var_data.get("sub_dir"),
-                fulllist=var_data.get("fulllist"),
+                fulllist=path(var_data.get("fulllist"), f"{var_name}.fulllist"),
                 max_uparea=var_data.get("max_uparea"),
                 min_uparea=var_data.get("min_uparea"),
                 fallbacks=fallbacks,
                 compute=var_data.get("compute"),
                 accumulated=var_data.get("accumulated"),
+                time_position=var_data.get("time_position"),
                 prefix_fallback=var_data.get("prefix_fallback"),
                 vertical_datum=var_data.get("vertical_datum"),
                 years=var_data.get("years"),
@@ -1141,9 +1222,6 @@ def _build_reference(data: dict, *, ref_root: str | None = None) -> ReferenceDat
             ),
         )
 
-    name = data.get("name")
-    if not name:
-        raise ValueError("Reference dataset missing 'name' field")
     data_type = data.get("data_type")
     if not data_type:
         raise ValueError(f"Reference '{name}' missing 'data_type' field")
@@ -1175,11 +1253,12 @@ def _build_reference(data: dict, *, ref_root: str | None = None) -> ReferenceDat
         tim_res=tim_res,
         data_groupby=data.get("data_groupby", "Year"),
         timezone=data.get("timezone", 0),
+        time_position=data.get("time_position"),
         years=years,
         variables=variables,
         grid_res=grid_res,
-        fulllist=_expand_env_path(data.get("fulllist"), context=f"{name}.fulllist", ref_root=ref_root),
-        root_dir=_expand_env_path(data.get("root_dir"), context=f"{name}.root_dir", ref_root=ref_root),
+        fulllist=path(data.get("fulllist"), "fulllist"),
+        root_dir=path(data.get("root_dir"), "root_dir"),
         station_matching=station_matching,
         _provenance=data.get("_provenance"),
     )
@@ -1189,32 +1268,20 @@ def _build_model(data: dict) -> ModelProfile:
     """Build a ModelProfile from a raw dict."""
     variables = {}
     for var_name, var_data in (data.get("variables") or {}).items():
-        primary_varname, fallbacks = _normalize_legacy_varname_list(var_data)
         _add_canonical_variable(
-            variables,
-            var_name,
-            VariableMapping(
-                varname=primary_varname,
-                varunit=var_data.get("varunit", ""),
-                prefix=var_data.get("prefix", ""),
-                suffix=var_data.get("suffix", ""),
-                sub_dir=var_data.get("sub_dir"),
-                fallbacks=fallbacks,
-                compute=var_data.get("compute"),
-                accumulated=var_data.get("accumulated"),
-                prefix_fallback=var_data.get("prefix_fallback"),
-                vertical_datum=var_data.get("vertical_datum"),
-            ),
+            variables, var_name, _merge_variable_mapping(None, var_data, include_reference_fields=False)
         )
 
     return ModelProfile(
         name=data["name"],
+        streams=data.get("streams") or {},
         description=data.get("description", ""),
         data_type=data.get("data_type", "grid"),
         grid_res=data.get("grid_res"),
         tim_res=data.get("tim_res", "Month"),
         variables=variables,
         time_offset=data.get("time_offset"),
+        time_position=data.get("time_position"),
     )
 
 
@@ -1293,19 +1360,22 @@ def _merge_variable_mapping(
         "fallbacks": fallbacks,
         "compute": merged.get("compute"),
         "accumulated": merged.get("accumulated"),
+        "time_position": merged.get("time_position"),
         "prefix_fallback": merged.get("prefix_fallback"),
         "vertical_datum": merged.get("vertical_datum"),
     }
     if include_reference_fields:
         kwargs.update(
             {
-                "fulllist": merged.get("fulllist"),
+                "fulllist": _expand_env_path(merged.get("fulllist"), context="variable.fulllist"),
                 "max_uparea": merged.get("max_uparea"),
                 "min_uparea": merged.get("min_uparea"),
                 "years": merged.get("years"),
                 "grid_res": merged.get("grid_res"),
             }
         )
+    else:
+        kwargs.update({key: merged.get(key) for key in ("stream", "tim_res", "data_groupby")})
     return VariableMapping(**kwargs)
 
 
@@ -1359,14 +1429,28 @@ def _deep_merge_model(existing: ModelProfile, overlay: dict) -> ModelProfile:
                 else:
                     time_offset[k] = v
 
+    streams = existing.streams
+    if "streams" in overlay:
+        from openbench.config.loader import _merge_variable_defaults
+
+        if not isinstance(overlay["streams"], dict):
+            raise ValueError(f"{name}.streams must be a mapping")
+        keys = overlay["streams"]
+        if len({normalize_name(key) for key in keys}) != len(keys):
+            raise ValueError(f"{name}.streams contains duplicate stream names ignoring case")
+        streams = _merge_variable_defaults(streams, keys)
+        streams = {key: fields for key, fields in streams.items() if fields is not None}
+
     return ModelProfile(
         name=name,
+        streams=streams,
         description=description,
         data_type=data_type,
         grid_res=grid_res,
         tim_res=tim_res,
         variables=variables,
         time_offset=time_offset or None,
+        time_position=overlay.get("time_position", existing.time_position),
     )
 
 
@@ -1457,6 +1541,7 @@ def _deep_merge_reference(existing: ReferenceDataset, overlay: dict) -> Referenc
         tim_res=tim_res,
         data_groupby=data_groupby,
         timezone=timezone,
+        time_position=overlay.get("time_position", existing.time_position),
         years=years,
         variables=variables,
         grid_res=grid_res,

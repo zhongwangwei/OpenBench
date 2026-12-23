@@ -14,7 +14,8 @@ _DATE_TOKEN = re.compile(
     r"(?P<token>"
     r"(?P<year>(?:19|20)\d{2})"
     r"(?:[-_/]?(?P<month>0[1-9]|1[0-2])"
-    r"(?:[-_/]?(?P<day>0[1-9]|[12]\d|3[01]))?"
+    r"(?:[-_/]?(?P<day>0[1-9]|[12]\d|3[01])"
+    r"(?:(?:[_T](?=\d{2}[:.])|(?=\d{4}(?:\.CHRTOUT_DOMAIN\d+)?$))(?P<hour>[01]\d|2[0-3])[:.]?(?P<minute>[0-5]\d)(?:[:.](?P<second>[0-5]\d))?)?)?"
     r")?"
     r")"
     r"(?!\d)"
@@ -82,6 +83,9 @@ def _is_year_range_endpoint(stem: str, match) -> bool:
     return False
 
 
+_CESM_SECONDS_SUFFIX = re.compile(r"-\d{5}")
+
+
 def _filename_split_match(stem: str):
     """Pick the date token that should split a filename into prefix/suffix.
 
@@ -91,8 +95,27 @@ def _filename_split_match(stem: str):
       * the rightmost remaining token wins so a single year/month/day token
         following the experiment name acts as the file's own date marker.
 
+    Additionally, CESM/CAM6 hindcast filenames embed an earlier init-date
+    token inside the case name followed by a trailing history-file date token
+    (e.g. ``f.th2.20220301.6m.cam.h0.2022-03`` or
+    ``f.th2.20220301.6m.cam.h1.2022-03-01-00000``). When non-trivial text
+    separates an earlier match from a trailing file-date token (optionally
+    followed by CESM seconds-of-day ``-SSSSS``), prefer the trailing token
+    even if the earlier init token has finer granularity.
+
     Returns ``None`` when no match is available.
     """
+    all_matches = list(_iter_date_tokens(stem))
+    if len(all_matches) > 1:
+        tail = all_matches[-1]
+        trailing = stem[tail.end("token") :]
+        between = stem[all_matches[-2].end("token") : tail.start("token")]
+        if (
+            not _is_year_range_endpoint(stem, tail)
+            and (not trailing or _CESM_SECONDS_SUFFIX.fullmatch(trailing))
+            and any(ch.isalpha() for ch in between)
+        ):
+            return tail
     matches = _most_specific_date_matches(stem)
     if not matches:
         return None
@@ -104,15 +127,15 @@ def _filename_split_match(stem: str):
 
 
 def _classify_filename_date(stem: str) -> str:
-    """Return the most-specific date granularity in a filename stem.
+    """Return the date granularity of the active filename date token.
 
     Order: day > month > year > none. Tokens preceded by letters (e.g., the
     "v" in "v2010") are excluded so version markers don't masquerade as years.
     """
-    matches = _most_specific_date_matches(stem)
-    if not matches:
+    match = _filename_split_match(stem)
+    if match is None:
         return "none"
-    return _date_granularity(matches[0])
+    return _date_granularity(match)
 
 
 __all__ = [

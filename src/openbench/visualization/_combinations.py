@@ -7,21 +7,12 @@ import logging
 import math
 from typing import Any, Iterable, Iterator, Sequence
 
+from ._plot_options import _plot_options
+
 logger = logging.getLogger(__name__)
 
 _DEFAULT_MAX_COMBINATIONS = 100
 _FAST_MAX_COMBINATIONS = 25
-
-
-def _plot_options(option: dict[str, Any] | None) -> dict[str, Any]:
-    if not option:
-        return {}
-    nested = option.get("visualization")
-    if isinstance(nested, dict):
-        merged = dict(option)
-        merged.update(nested)
-        return merged
-    return option
 
 
 def _default_limit(plotting_mode: str) -> int | None:

@@ -26,7 +26,10 @@ def station_case(tmp_path, monkeypatch):
     ref_root = tmp_path / "ref"
     ref_root.mkdir()
     (ref_root / "stations.csv").write_text("ID,SYEAR,EYEAR,LON,LAT,DIR\nS1,2001,2002,10,20,S1.nc\n")
-    (ref_root / "S1.nc").touch()
+    import netCDF4
+
+    with netcdf_write_path(ref_root / "S1.nc") as path, netCDF4.Dataset(path, "w") as nc:
+        nc.createDimension("time", 1)
     names = ["Latent_Heat", "Sensible_Heat"]
     variables = {name: VariableMapping(name, varunit="W m-2") for name in names}
     ref = _ref("DemoRef", str(ref_root), data_type="stn", fulllist="stations.csv")
@@ -41,6 +44,9 @@ def station_case(tmp_path, monkeypatch):
 @pytest.mark.parametrize("absolute", [False, True])
 def test_sim_fulllist_check_and_runtime_agree(tmp_path, station_case, inline, absolute):
     entry = station_case["simulation"]["Sim"]
+    from shutil import copyfile
+
+    copyfile(tmp_path / "ref/S1.nc", tmp_path / "simulation/S1.nc")
     expected = tmp_path / "simulation/sites.csv"
     value = str(expected) if absolute else "sites.csv"
     if inline:

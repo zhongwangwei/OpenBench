@@ -12,10 +12,71 @@ import xarray as xr
 
 from openbench.data._processing_config import USE_NEW_FREQ_ALIASES
 from openbench.data._processing_utils import performance_monitor
+from openbench.data.field_metadata import FieldMetadata
 from openbench.data.unit import UnitProcessing, warn_if_file_unit_differs
 from openbench.util.names import get_mapping_key_case_insensitive, get_xarray_key_case_insensitive
 
-ACCUMULATION_MODES = ("year", "run")
+ACCUMULATION_MODES = ("year", "day", "run")
+
+_RATE_ACCUM_UNITS = frozenset({"mm hr-1", "mm h-1", "mm hour-1", "m hr-1", "j m-2 hr-1", "j m-2 h-1"})
+
+
+def _infer_step_delta(time_coord) -> pd.Timedelta:
+    """Infer positive median cadence from a time coordinate (fallback 1h)."""
+    try:
+        idx = time_coord.to_index()
+        if len(idx) >= 2:
+            diffs = pd.Series(idx).diff().dropna()
+            pos = diffs[diffs > pd.Timedelta(0)]
+            if not pos.empty:
+                return pd.Timedelta(pos.median())
+    except Exception:
+        pass
+    return pd.Timedelta(hours=1)
+
+
+def _first_of_day_mask(time_values, step: pd.Timedelta):
+    """Return boolean array marking the first accumulation step of each UTC day.
+
+    ECMWF daily-reset totals label hour 01:00 UTC as the first hour of day D and
+    00:00 UTC of day D+1 as the 24th hour of day D. Subtracting 1 second places
+    both end-labeled (01:00..00:00) and midpoint-labeled (00:30..23:30) records
+    inside the correct accumulation day.
+    """
+    from datetime import timedelta
+
+    if isinstance(time_values, xr.DataArray):
+        index = time_values.to_index()
+    else:
+        index = time_values
+    if isinstance(index, xr.CFTimeIndex):
+        sec_delta = timedelta(seconds=1)
+        step_sec = step.total_seconds()
+        return np.array(
+            [
+                ((t - sec_delta).hour * 3600 + (t - sec_delta).minute * 60 + (t - sec_delta).second) < step_sec
+                for t in index
+            ],
+            dtype=bool,
+        )
+    shifted = pd.DatetimeIndex(index) - pd.Timedelta(seconds=1)
+    day_key = shifted.floor("D")
+    return np.asarray((shifted - day_key) < step, dtype=bool)
+
+
+def _day_keys(time_coord):
+    from datetime import timedelta
+
+    index = time_coord.to_index()
+    if isinstance(index, xr.CFTimeIndex):
+        keys = [(t - timedelta(seconds=1)) for t in index]
+        return xr.DataArray(
+            np.array([(t.year, t.month, t.day) for t in keys], dtype="int64").dot([10000, 100, 1]),
+            dims=time_coord.dims,
+            coords={time_coord.name: time_coord},
+        )
+    shifted = time_coord - pd.Timedelta(seconds=1)
+    return shifted.dt.floor("D")
 
 
 def deaccumulate(data, mode: str):
@@ -23,9 +84,12 @@ def deaccumulate(data, mode: str):
 
     ``mode="year"``: the total restarts on 1 January (e.g. CoLM ``f_sum_irrig``),
     so the first step of a year keeps its value when it falls in January and is
-    missing otherwise. ``mode="run"``: the total runs from the start of the
-    simulation (e.g. WRF ``RAINNC``), so the first step is missing. A step that
-    goes negative, from a restart or a bucket reset, is set to missing.
+    missing otherwise. ``mode="day"``: the total restarts daily at 00:00 UTC
+    (e.g. ERA5-Land hourly ``tp``/``ssrd``), so the first step of a day
+    (e.g. 01:00 UTC) keeps its value while 00:00 UTC belongs to the prior day.
+    ``mode="run"``: the total runs from the start of the simulation (e.g. WRF
+    ``RAINNC`` or IFS ``tp``), so the first step is missing. A step that goes
+    negative, from a restart or a bucket reset, is set to missing.
     """
     if mode not in ACCUMULATION_MODES:
         raise ValueError(f"Unknown accumulation mode {mode!r}; expected one of {ACCUMULATION_MODES}")
@@ -42,10 +106,89 @@ def deaccumulate(data, mode: str):
         year = time.dt.year
         new_year = year != year.shift(time=1)
         step = xr.where(new_year, data.where(time.dt.month == 1), step)
+    elif mode == "day":
+        delta = _infer_step_delta(time)
+        day_key = _day_keys(time)
+        new_day = day_key != day_key.shift(time=1)
+        first_of_day = xr.DataArray(_first_of_day_mask(time, delta), dims=("time",), coords={"time": time})
+        step = xr.where(new_day, data.where(first_of_day), step)
     step = step.where(step >= 0)
     step.name = data.name
     step.attrs = dict(data.attrs)
     return step.transpose(*data.dims)
+
+
+def _adjacent_steps(index, step):
+    """Month lengths vary, so compare calendar periods instead of elapsed days."""
+    n, unit = step
+    if unit in {"ME", "YE"}:
+        periods = index.year if unit == "YE" else index.year * 12 + index.month
+        return periods[1:] - periods[:-1] == n
+    return index[1:] - index[:-1] == pd.Timedelta(n, unit=unit)
+
+
+def running_amounts(data, item, tim_res, unit, *, seed=None, raw_index=None, mode: str = "run"):
+    """Difference adjacent native observations before time rounding or aggregation."""
+    from openbench.data.time_utils import _parse_time_res
+
+    if mode not in {"run", "day"}:
+        raise ValueError(f"running_amounts supports 'run' or 'day', got {mode!r}")
+    step = _parse_time_res(tim_res)
+    unit_lower = str(unit).strip().lower()
+    rate = unit_lower in _RATE_ACCUM_UNITS
+    if not step or step[0] <= 0 or (rate and step[1] not in {"h", "D", "W"}):
+        raise ValueError(f"Running total needs a supported output interval, got {tim_res!r}")
+    if not data.sizes.get("time"):
+        return data
+    if mode == "day" and step[1] in {"ME", "YE"}:
+        raise ValueError(f"Daily-reset accumulation requires a sub-monthly cadence, got {tim_res!r}")
+    step_delta = pd.Timedelta(*step) if step[1] not in {"ME", "YE"} else None
+    if seed is not None:
+        if set(seed.dims) != set(data.dims):
+            raise ValueError("Running total dimensions differ across the year boundary")
+        # Only the predecessor's value participates; preserve current-year metadata.
+        joined = xr.concat([seed, data.drop_vars("_ob_interval_start", errors="ignore")], dim="time", join="exact")
+        joined.attrs = dict(data.attrs)
+        amounts = deaccumulate(joined, mode).isel(time=slice(1, None)).assign_coords(time=data.time)
+        valid = _adjacent_steps(joined.indexes["time"], step)
+        if mode == "day":
+            valid = valid | _first_of_day_mask(data.indexes["time"], step_delta)
+    else:
+        amounts = deaccumulate(data, mode)
+        index = data.indexes["time"] if raw_index is None else raw_index
+        valid = np.r_[False, _adjacent_steps(index, step)]
+        if mode == "day":
+            valid = valid | _first_of_day_mask(index, step_delta)
+    amounts = amounts.where(xr.DataArray(valid, dims="time"))
+    if rate:
+        amounts = (amounts / (step_delta / pd.Timedelta(hours=1))).assign_attrs({**data.attrs, "units": unit})
+    return amounts
+
+
+def _is_date_only_str(value: str) -> bool:
+    return bool(re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(value).strip()))
+
+
+def effective_date_bounds(syear: int, eyear: int, date_range) -> tuple[pd.Timestamp | None, pd.Timestamp | None]:
+    """Intersect [syear, eyear] calendar years with an optional project date_range."""
+    year_start = pd.Timestamp(f"{int(syear):04d}-01-01 00:00:00")
+    year_end = pd.Timestamp(f"{int(eyear):04d}-12-31 23:59:59.999999")
+    if not date_range or len(date_range) != 2:
+        return year_start, year_end
+    raw_start, raw_end = str(date_range[0]).strip(), str(date_range[1]).strip()
+    start_ts = pd.Timestamp(raw_start)
+    end_ts = pd.Timestamp(raw_end)
+    if _is_date_only_str(raw_end):
+        end_ts = end_ts + pd.Timedelta(days=1) - pd.Timedelta(microseconds=1)
+    if start_ts.tzinfo is not None:
+        start_ts = start_ts.tz_convert("UTC").tz_localize(None)
+    if end_ts.tzinfo is not None:
+        end_ts = end_ts.tz_convert("UTC").tz_localize(None)
+    eff_start = max(year_start, start_ts)
+    eff_end = min(year_end, end_ts)
+    if eff_start > eff_end:
+        return None, None
+    return eff_start, eff_end
 
 
 class ProcessingTransformMixin:
@@ -54,6 +197,8 @@ class ProcessingTransformMixin:
         # Config sections key per-variable fields by the source name (like fallbacks).
         source_key = getattr(self, f"{datasource}_source", None)
         mode = getattr(self, f"{source_key}_accumulated", "") if source_key else ""
+        if str(mode).strip().lower() == "none":
+            return ""
         if not mode:
             from openbench.data.registry.manager import get_registry
 
@@ -108,13 +253,14 @@ class ProcessingTransformMixin:
         normalized = ((lon_vals + 180) % 360) - 180 if np.nanmax(lon_vals) > 180 else lon_vals
         attrs = dict(lon.attrs)
         ds = ds.assign_coords(lon=xr.DataArray(normalized, dims=lon.dims, attrs=attrs))
-        ds = ds.sortby("lon")
-
-        sorted_lon = np.asarray(ds["lon"].values)
-        _, unique_indices = np.unique(sorted_lon, return_index=True)
-        if len(unique_indices) != len(sorted_lon):
-            logging.warning("Duplicate longitude coordinates after normalization; keeping first seam cell")
-            ds = ds.isel(lon=np.sort(unique_indices))
+        # Even an identity sort copies every eager field indexed by longitude.
+        if not np.all(normalized[1:] > normalized[:-1]):
+            ds = ds.sortby("lon")
+            sorted_lon = np.asarray(ds["lon"].values)
+            _, unique_indices = np.unique(sorted_lon, return_index=True)
+            if len(unique_indices) != len(sorted_lon):
+                logging.warning("Duplicate longitude coordinates after normalization; keeping first seam cell")
+                ds = ds.isel(lon=np.sort(unique_indices))
 
         if "valid_min" in ds["lon"].attrs:
             ds["lon"].attrs["valid_min"] = -180.0
@@ -180,6 +326,9 @@ class ProcessingTransformMixin:
 
         if hasattr(result, "name"):
             result.name = item
+        if compute_unit and isinstance(result, xr.DataArray):
+            # Arithmetic can inherit the first operand's units in xarray.
+            result = result.assign_attrs(units=compute_unit)
         result = self._reduce_patch_dimension(result, ds)
 
         setattr(self, f"{datasource}_varname", [item])
@@ -212,37 +361,28 @@ class ProcessingTransformMixin:
             if computed is not None:
                 return computed
 
-            # Priority 2: filter module (user ~/.openbench/custom/ → built-in)
+            # A matched filter is a required transformation. Only an absent
+            # filter allows direct extraction of the raw field.
             try:
-                from openbench.data.custom import load_filter
+                from openbench.data.custom import variable_filter
 
-                filter_module = load_filter(source_name)
-                filter_func = None
-                if filter_module:
-                    filter_func = getattr(filter_module, f"filter_{source_name}", None)
-                # Fallback: strip version suffix (CoLM2024 → CoLM)
-                if filter_func is None:
-                    import re as _re
-
-                    base_name = _re.sub(r"[\d.]+$", "", source_name)
-                    if base_name and base_name != source_name:
-                        filter_module = filter_module or load_filter(base_name)
-                        if filter_module:
-                            filter_func = getattr(filter_module, f"filter_{base_name}", None)
-                if filter_module and filter_func:
+                _, filter_func = variable_filter(source_name)
+                if filter_func:
                     logging.info("Applying filter for %s", source_name)
                     result = filter_func(self, ds)
-                    ds_or_da = result[1] if isinstance(result, tuple) else result
-                    if isinstance(ds_or_da, xr.Dataset):
-                        current_varname = getattr(self, f"{datasource}_varname")
-                        var_to_extract = current_varname[0] if isinstance(current_varname, list) else current_varname
-                        actual_extract = get_xarray_key_case_insensitive(ds_or_da, var_to_extract)
-                        if actual_extract is not None:
-                            return self._reduce_patch_dimension(ds_or_da[actual_extract], ds_or_da)
-                    elif ds_or_da is not None:
-                        return self._reduce_patch_dimension(ds_or_da, ds)
-            except Exception as e:
-                logging.debug("Filter failed for %s: %s", source_name, e)
+                    filtered = result[1] if isinstance(result, tuple) else result
+                    if isinstance(filtered, xr.Dataset):
+                        names = getattr(self, f"{datasource}_varname")
+                        name = names[0] if isinstance(names, list) else names
+                        actual = get_xarray_key_case_insensitive(filtered, name)
+                        if actual is None:
+                            raise KeyError(f"Filter output lacks {name!r}")
+                        return self._reduce_patch_dimension(filtered[actual], filtered)
+                    if filtered is None:
+                        raise ValueError("Filter returned no data")
+                    return self._reduce_patch_dimension(filtered, ds)
+            except Exception as exc:
+                raise RuntimeError(f"Custom filter failed for {source_name}: {exc}") from exc
 
             # Priority 3: direct extraction
             current_varname = getattr(self, f"{datasource}_varname")
@@ -252,13 +392,18 @@ class ProcessingTransformMixin:
                 return self._reduce_patch_dimension(ds[actual_extract], ds)
 
             raise KeyError(f"Variable '{var_to_extract}' not found in dataset")
-        return ds
 
     @performance_monitor
     def select_timerange(self, ds: xr.Dataset, syear: int, eyear: int) -> xr.Dataset:
         if eyear < syear:
             logging.error(f"Error: Invalid time range (syear={syear}, eyear={eyear})")
             raise ValueError(f"Invalid time range: eyear ({eyear}) must be >= syear ({syear})")
+        date_range = getattr(self, "date_range", None)
+        if date_range and len(date_range) == 2:
+            start_ts, end_ts = effective_date_bounds(syear, eyear, date_range)
+            if start_ts is None or end_ts is None or start_ts > end_ts:
+                return ds.isel(time=slice(0, 0)) if "time" in ds.dims else ds
+            return ds.sel(time=slice(start_ts, end_ts))
         return ds.sel(time=slice(str(syear), str(eyear)))
 
     @performance_monitor
@@ -314,7 +459,8 @@ class ProcessingTransformMixin:
 
             item = getattr(self, "item", None)
             source = getattr(self, f"{datasource}_source", None) or datasource or "data"
-            warn_if_file_unit_differs(getattr(data_array, "attrs", {}).get("units"), varunit, item, source)
+            if isinstance(data_array, xr.DataArray):
+                warn_if_file_unit_differs(FieldMetadata(data_array).units, varunit, item, source)
 
             # 进行单位转换
             unit_key = UnitProcessing.lookup_key(varunit, item)

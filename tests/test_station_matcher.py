@@ -9,7 +9,7 @@ import pytest
 import xarray as xr
 
 
-def test_station_matching_duplicate_station_ids_do_not_overwrite_scratch_files(tmp_path):
+def test_station_matching_duplicate_station_ids_retain_distinct_scratch_series(tmp_path):
     from openbench.data.station_matcher import run_station_matching
 
     dataset_path = tmp_path / "stations.nc"
@@ -42,13 +42,11 @@ def test_station_matching_duplicate_station_ids_do_not_overwrite_scratch_files(t
 
     run_station_matching(info, str(dataset_path), method="direct")
 
-    paths = list(info.stn_list["ref_dir"])
-    assert len(paths) == 2
-    assert len(set(paths)) == 2
-    assert all("__idx" in path for path in paths)
-    for path in paths:
-        with xr.open_dataset(path) as station_ds:
-            assert "discharge" in station_ds
+    assert info.stn_list["ID"].tolist() == ["101_idx0", "101_idx1"]
+    assert info.stn_list.ref_dir.nunique() == 1
+    with xr.open_dataset(info.stn_list.ref_dir.iloc[0]) as station_ds:
+        np.testing.assert_array_equal(station_ds.discharge.sel(station="101_idx0"), [1, 2])
+        np.testing.assert_array_equal(station_ds.discharge.sel(station="101_idx1"), [3, 4])
 
 
 def test_station_matching_uses_source_qualified_ids_for_consolidated_sources(tmp_path):
@@ -346,7 +344,7 @@ def test_station_matching_honors_station_dim_for_transposed_discharge(tmp_path):
     run_station_matching(info, str(dataset_path), method="direct", station_dim="station")
 
     with xr.open_dataset(info.stn_list.loc[info.stn_list["ID"] == "B", "ref_dir"].iloc[0]) as station_ds:
-        np.testing.assert_allclose(station_ds["discharge"].values, [10.0, 20.0, 30.0])
+        np.testing.assert_allclose(station_ds["discharge"].sel(station="B").values, [10.0, 20.0, 30.0])
 
 
 def test_station_extraction_manual_fallback_uses_cyclic_longitude_distance():
@@ -534,6 +532,32 @@ def _uparea_info(tmp_path, sim_grid_res):
         min_lat=-90,
         max_lat=90,
     )
+
+
+@pytest.mark.parametrize(("method", "expected"), [("direct", [0, 4, 5]), ("cama_allocation", [0])])
+def test_invalid_locations_are_excluded_before_reading_flow(tmp_path, monkeypatch, method, expected):
+    from openbench.data import station_matcher
+
+    source = _uparea_stations(tmp_path, [2000.0] * 6)
+    path = tmp_path / "locations.nc"
+    with xr.open_dataset(source) as ds:
+        ds.assign(
+            lon=("station", [190, np.nan, 10, 400, 10, 10]),
+            lat=("station", [20, 20, np.nan, 20, 20, 20]),
+            cama_lon_03min=("station", [191, 10, 10, 10, 400, 10]),
+            cama_lat_03min=("station", [20, 20, 20, 20, 20, np.nan]),
+        ).to_netcdf(path)
+    read = station_matcher._station_time_flow_values
+
+    def check_candidates(*args, **kwargs):
+        assert kwargs["station_indices"].tolist() == expected
+        return read(*args, **kwargs)
+
+    monkeypatch.setattr(station_matcher, "_station_time_flow_values", check_candidates)
+    info = _uparea_info(tmp_path, 0.05)
+    station_matcher.run_station_matching(info, str(path), method=method, n_jobs=1)
+    assert info.stn_list["ID"].tolist() == [str(i) for i in expected]
+    assert info.stn_list["ref_lon"].iloc[0] == (-170 if method == "direct" else -169)
 
 
 @pytest.mark.parametrize(("method", "field"), [("cama_allocation", "HII"), ("direct", "hii")])
@@ -770,3 +794,95 @@ def test_station_matching_never_reads_discharge_for_a_missing_sediment_variable(
             info, str(tmp_path / "discharge_only.nc"), area_var="upstream_area", varname=varname, n_jobs=1
         )
     assert not hasattr(info, "stn_list")
+
+
+def test_native_id_filters_before_read_and_keys_cache_by_observation_ids(tmp_path, monkeypatch):
+    from openbench.data import station_matcher
+    from openbench.data._station_match_cache import station_match_session
+
+    source = _uparea_stations(tmp_path, [1, 2, 3, 500])
+    path = tmp_path / "gauges.nc"
+    with xr.open_dataset(source) as ds:
+        ds.assign(
+            station_id=("station", ["01", "1", "02", "03"], {"cf_role": "timeseries_id"}),
+            HII=("station", [0, 2, 4, 0]),
+        ).to_netcdf(path)
+    info = _uparea_info(tmp_path, None)
+    read = station_matcher._station_time_flow_values
+    seen = []
+
+    def capture(*args, **kwargs):
+        seen.append(kwargs["station_indices"].tolist())
+        return read(*args, **kwargs)
+
+    monkeypatch.setattr(station_matcher, "_station_time_flow_values", capture)
+    with station_match_session():
+        for key in ("01", "01", "1"):
+            info.native_station_ids = {"id_var": "reach", "ids": {key: "4", "02": "1", "03": "2"}}
+            station_matcher.run_station_matching(
+                info, path, method="native_id", varname_falls_back=True, max_hii=2, max_uparea=100, n_jobs=1
+            )
+            assert info.stn_list.ID.tolist() == [key]
+    assert seen == [[0], [1]]
+
+
+def test_native_id_rejects_index_qualified_observations(tmp_path):
+    from openbench.data.station_matcher import run_station_matching
+
+    source = _uparea_stations(tmp_path, [1, 2])
+    path = tmp_path / "duplicates.nc"
+    with xr.open_dataset(source) as ds:
+        ds.assign_coords(station=["01", "01"]).to_netcdf(path)
+    info = _uparea_info(tmp_path, None)
+    info.native_station_ids = {"id_var": "lake", "ids": {"01_idx0": "4"}}
+    with pytest.raises(ValueError, match="Duplicate station IDs"):
+        run_station_matching(info, path, method="native_id", n_jobs=1)
+
+
+def test_native_station_mapping_selects_exact_csv_ids_per_reference(tmp_path, monkeypatch):
+    from openbench.config.runtime_info import ConfigurationError, GeneralInfoReader
+
+    station_file = tmp_path / "sites.csv"
+    station_file.write_text("ID,LON,LAT,SYEAR,EYEAR,DIR\n01,5,6,2000,2001,a.nc\n1,5,6,2000,2001,b.nc\n")
+    reader = object.__new__(GeneralInfoReader)
+    reader.__dict__.update(vars(_uparea_info(tmp_path, None)), ref_source="Obs", item="Lake_Water_Level")
+    monkeypatch.setattr(reader, "_get_custom_filter", lambda: None)
+    mapping = {"id_var": "lake_id", "by_reference": {"Obs": {"01": "4"}}}
+    sim = {reader.item: {"SimA_data_type": "grid", "SimA_station_mapping": mapping}}
+    ref = {reader.item: {"Obs_data_type": "stn", "Obs_fulllist": str(station_file)}}
+    reader._set_source_attributes(sim, ref, reader.item, "SimA", "Obs")
+    reader._process_station_data()
+    assert reader.native_station_ids == {"id_var": "lake_id", "ids": {"01": "4"}}
+    assert reader.stn_list.ID.tolist() == ["01"]
+    mapping["by_reference"].clear()
+    with pytest.raises(ConfigurationError, match="Obs"):
+        reader._set_source_attributes(sim, ref, reader.item, "SimA", "Obs")
+
+
+def test_native_id_reservoir_bypasses_angular_allocation(tmp_path, monkeypatch):
+    from openbench.config.runtime_info import GeneralInfoReader
+    from openbench.data.registry import manager
+
+    registry = manager.RegistryManager(user_dir=tmp_path / "registry")
+    monkeypatch.setattr(manager, "get_registry", lambda: registry)
+    xr.Dataset(
+        {
+            "Dam_Inflow": (("station", "time"), [[1.0], [2.0]]),
+            "lon": ("station", [10, 11]),
+            "lat": ("station", [20, 21]),
+            "upstream_area": ("station", [5.0, 10.0]),
+        },
+        coords={"station_id": ("station", ["001", "1"]), "time": pd.date_range("2000-01-01", periods=1)},
+    ).to_netcdf(tmp_path / "OpenBench_ResOpsUS_Daily_full.nc")
+    reader = GeneralInfoReader.__new__(GeneralInfoReader)
+    reader.__dict__.update(
+        vars(_uparea_info(tmp_path, None)),
+        item="Dam_Inflow",
+        ref_source="OpenBench_ResOpsUS_Inflow_Daily",
+        ref_dir=str(tmp_path),
+        ref_varname="Dam_Inflow",
+        native_station_ids={"id_var": "dam_id", "ids": {"001": "12"}},
+    )
+    reader._filter_stations()
+    assert reader.station_matching_method == "native_id"
+    assert reader.stn_list.ID.tolist() == ["001"]

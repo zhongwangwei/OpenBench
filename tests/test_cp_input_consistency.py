@@ -77,3 +77,23 @@ def test_station_cp_uses_unmasked_observed_lag(tmp_path, metrics, scores):
     assert result["RMSE"] == pytest.approx(0.5)
     if scores:
         assert result["_station_ref_mean"] == pytest.approx((sum(OBS) - OBS[2]) / 6)
+
+
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
+def test_station_hourly_errors_accumulate_in_double_precision(tmp_path, dtype):
+    ev = _evaluator(evaluation.Evaluation_stn, tmp_path, ["RMSE", "bias"], [])
+    ev.station_plots = False
+    ev.compare_tim_res = "Hour"
+    folder = tmp_path / "data" / "stn_Ref_Sim"
+    folder.mkdir(parents=True)
+    time = pd.date_range("2011", "2012-12-31 23:00", freq="h")
+    obs = np.arange(len(time), dtype=dtype) % 24
+    sim = obs + 1
+    sim[0] = 10000
+    obs[1] = np.nan
+    for side, data in (("sim", sim), ("ref", obs)):
+        xr.Dataset({"q": ("time", data)}, coords={"time": time}).to_netcdf(folder / f"Runoff_{side}_A_2011_2012.nc")
+    result = ev.make_evaluation_parallel({"ID": ["A"], "use_syear": [2011], "use_eyear": [2012]}, 0)
+    error = sim.astype(float) - obs
+    assert result["RMSE"] == pytest.approx(np.sqrt(np.nanmean(error**2)), rel=1e-11)
+    assert result["bias"] == pytest.approx(np.nanmean(error), rel=1e-11)

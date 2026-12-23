@@ -18,6 +18,7 @@ from openbench.core._comparison_helpers import (
     _load_station_pair,
     _station_evaluation_frame,
 )
+from openbench.core._comparison_stations import ensure_redraw_group
 from openbench.data.station_missing import StationDataUnavailable
 from openbench.core._comparison_portrait_calculations import (
     process_portrait_metric,
@@ -128,6 +129,7 @@ def _station_portrait_values(
                     logging.debug("Station %s has no %s/%s value: %s", row["ID"], name, season, exc)
         return values
 
+    ensure_redraw_group(basedir, item, ref_source)
     results = handler._run_parallel_or_serial(
         (delayed(process_station)(row) for _, row in stations.iterrows()), item=item
     )

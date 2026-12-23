@@ -20,7 +20,9 @@ from joblib import Parallel, delayed
 
 from openbench.data._station_pool import preprocessing_parallel
 
-from openbench.data.station_missing import StationDataUnavailable
+from openbench.data.field_metadata import FieldMetadata
+from openbench.data.simulation_inputs import source_plan
+from openbench.data.routing import validate_station_geometry
 from openbench.util.converttype import Convert_Type
 from openbench.util.netcdf import write_netcdf_atomic as _write_netcdf_atomic
 
@@ -71,6 +73,7 @@ def _regrid_worker_budget(
     time_length: int,
     data_bytes: int,
     backend: str,
+    allow_disk_fallback: bool = False,
 ) -> tuple[int, str]:
     """Return a conservative, explainable process budget for yearly regridding."""
     requested = max(1, int(requested))
@@ -86,6 +89,8 @@ def _regrid_worker_budget(
     dense_weight_bytes = (source_shape[0] * target_shape[0] + source_shape[1] * target_shape[1]) * 8
     estimated_peak = data_bytes * 3 + target_bytes * 4 + dense_weight_bytes * 2
     usable_memory = max(1, int(float(available_memory_gb) * (1024**3) * 0.5))
+    if allow_disk_fallback and estimated_peak > usable_memory:
+        return 0, "insufficient memory for in-memory remapping"
     memory_cap = max(1, usable_memory // max(1, estimated_peak))
 
     backend_cap = 4 if backend == "openbench_conservative" else 8
@@ -117,12 +122,46 @@ class GridProcessingCoreMixin:
     create_target_grid: Callable[[], xr.Dataset]
     _grids_match: Callable[[xr.Dataset, xr.Dataset], bool]
     preprocess_yearly_files: Callable[..., int | None]
+    preprocess_non_yearly_files: Callable[..., int | None]
     station_list: pd.DataFrame
     ref_data_type: str
     sim_data_type: str
     num_cores: int
+    item: str
+    debug_mode: bool
+    ref_source: str
+    sim_source: str
+    ref_varname: list[str]
+    sim_varname: list[str]
+    minyear: int
+    maxyear: int
+    min_lat: float
+    max_lat: float
+    min_lon: float
+    max_lon: float
+    check_all: Callable
+    check_coordinate: Callable
+    remap_data: Callable
+    save_remapped_data: Callable
+    _is_climatology_mode: Callable[[], bool]
+    _resample_to_compare_resolution: Callable
+    _extract_stn_parallel: Callable
+    process_extracted_data: Callable
 
     def process_grid_data(self, data_params: Dict[str, Any]) -> None:
+        plan = source_plan(self, data_params)
+        if plan.action == "sample_indexed_grid":
+            from openbench.data.cama import extract_stations
+
+            extract_stations(self, data_params, plan.cama_format)
+            return
+        if plan.action == "sample_cells":
+            from openbench.data.mpas_stations import extract_native_stations
+
+            if extract_native_stations(self, data_params, plan.native_cells):
+                return
+            if plan.native_cells:
+                raise ValueError(f"Missing or invalid native cell data for {self.sim_source}")
         # A compute replaces ``{source}_varname`` with the item name in whichever
         # process evaluates it (this one for Single files or a single core), so
         # scratch files are named from the configured varname captured here.
@@ -180,6 +219,8 @@ class GridProcessingCoreMixin:
     def prepare_grid_data(self, data_params: Dict[str, Any]) -> set[int] | None:
         if data_params["data_groupby"] == "single":
             self.process_single_file(data_params)
+        elif data_params["data_groupby"] == "month" and source_plan(self, data_params).action == "remap":
+            return self.process_yearly_files(data_params, monthly=True)
         elif data_params["data_groupby"] != "year":
             self.process_non_yearly_files(data_params)
         else:
@@ -202,12 +243,48 @@ class GridProcessingCoreMixin:
         )
         setattr(self, f"{data_params['datasource']}_data_groupby", "year")
 
+    def _year_processors(self, params, years):
+        """Share one nested directory walk, shipping only a year's candidates and its two boundaries."""
+        from openbench.data.file_lookup import netcdf_inventory, year_file_paths
+
+        root = params["data_dir"]
+        source = getattr(self, f"{params['datasource']}_source", "")
+        if len(years) < 2 or getattr(self, f"{source}_cama_format", None):
+            for year in years:
+                yield year, self
+            return
+
+        prefix = params["prefix"]
+        direct = year_file_paths(root, prefix, years[0], params["suffix"], direct_only=True)
+        if direct:
+            worker = copy(self)
+            worker._year_lookup = {years[0]: {"named_matches": {prefix: direct}}}
+            yield years[0], worker
+            for year in years[1:]:
+                yield year, self
+            return
+
+        # Use a broad filename/path prefilter. The normal selector still enforces
+        # ordering, dated folders, stream restrictions and compute dependencies.
+        inventory = netcdf_inventory(root)
+        first = len(os.path.join(root, ""))
+        by_year = {}
+        for year in years:
+            for y in (year - 1, year, year + 1):
+                if y not in by_year:
+                    token = str(y)
+                    by_year[y] = {"inventory": [path for path in inventory if path.find(token, first) >= 0]}
+            worker = copy(self)
+            worker._year_lookup = by_year.copy()
+            yield year, worker
+            del by_year[year - 1]
+
     def process_non_yearly_files(self, data_params: Dict[str, Any]) -> None:
         logging.debug("Combining data to yearly files...")
         years = range(self.minyear, self.maxyear + 1)
         workers = min(self.num_cores, max(1, len(years)))
         preprocessing_parallel(_parallel(), workers)(
-            _delayed()(self.check_all)(
+            _delayed()(processor.check_all)(
                 data_params["data_dir"],
                 year,
                 year,
@@ -220,12 +297,19 @@ class GridProcessingCoreMixin:
                 data_params["prefix"],
                 data_params["datasource"],
             )
-            for year in years
+            for year, processor in self._year_processors(data_params, years)
         )
 
-    def _prepare_matching_year(self, data, source, year, workers):
-        """Avoid a NetCDF round trip for small annual fields on the target grid."""
-        if data.nbytes > 16 * 1024**2 or set(data.coords) != {"time", "lat", "lon"}:
+    def _prepare_matching_year(self, data, source, year, workers, *, monthly=False):
+        """Avoid a NetCDF round trip for small annual fields within the remap budget."""
+        from openbench.data._processing_time_core import _TEMPORAL_RESOLUTION_ATTR
+        from openbench.data._processing_yearly import _REDUCED_YEAR_MEMORY
+        from openbench.data._system_resources import _cgroup_available_memory
+
+        if set(data.coords) != {"time", "lat", "lon"}:
+            return None
+        reduced = data.time.attrs.get(_TEMPORAL_RESOLUTION_ATTR) == self.compare_tim_res
+        if data.nbytes > (_REDUCED_YEAR_MEMORY if reduced else 16 * 1024**2):
             return None
         if isinstance(data, xr.DataArray):
             if not data.name or data.name in data.coords:
@@ -235,29 +319,36 @@ class GridProcessingCoreMixin:
             return None
         if data.time.encoding.get("units") or "units" in data.time.attrs:
             return None
+        available = float(getattr(self, "system_resources", {}).get("available_memory_gb", 4.0)) * 1024**3
+        quota = _cgroup_available_memory()
+        if quota is not None:
+            available = min(available, quota)
+        # Even matching grids need room for the input and conversion in each worker.
+        if 2 * data.nbytes * workers > available * 0.5:
+            return None
         target = self.create_target_grid()
         # Match the coordinate precision used by _make_grid_parallel without
         # converting or reading the field. A match avoids remapping entirely.
         grid = Convert_Type.convert_nc(data[["lat", "lon"]])
-        if not self._grids_match(grid, target):
-            # A reversed latitude axis still needs the conservative remapper.
-            # Only skip the intermediate file, never reorder the source here.
+        if not self._grids_match(grid, target) or data.nbytes > 16 * 1024**2:
+            # Reuse the reduced field only if the full preprocessing pool fits.
             if (
                 data.lat.dims != ("lat",)
                 or data.lon.dims != ("lon",)
-                or not self._grids_match(data, target.isel(lat=slice(None, None, -1)))
+                or (not (monthly or reduced) and not self._grids_match(data, target.isel(lat=slice(None, None, -1))))
             ):
                 return None
             shape = (data.sizes["lat"], data.sizes["lon"])
             budget, _ = _regrid_worker_budget(
                 requested=workers,
                 year_count=workers,
-                available_memory_gb=float(getattr(self, "system_resources", {}).get("available_memory_gb", 4.0)),
+                available_memory_gb=available / 1024**3,
                 source_shape=shape,
-                target_shape=shape,
+                target_shape=(target.sizes["lat"], target.sizes["lon"]),
                 time_length=data.sizes["time"],
                 data_bytes=data.nbytes,
                 backend="openbench_conservative",
+                allow_disk_fallback=True,
             )
             if budget < workers:
                 return None
@@ -288,18 +379,20 @@ class GridProcessingCoreMixin:
             return None
         return partial(self._make_grid_parallel, source, "", "", self.casedir, year, workers, prepared=prepared)
 
-    def process_yearly_files(self, data_params: Dict[str, Any]) -> set[int]:
+    def process_yearly_files(self, data_params: Dict[str, Any], *, monthly=False) -> set[int]:
         years = range(self.minyear, self.maxyear + 1)
         workers = min(self.num_cores, max(1, len(years)))
-        pure_grid = self.ref_data_type == self.sim_data_type == "grid"
+        pure_grid = source_plan(self, data_params).action == "remap"
         backend = getattr(self, "regrid_backend", "openbench_conservative") or "openbench_conservative"
         prepare_remap = None
         if pure_grid and backend == "openbench_conservative" and workers > 0:
             # Preprocessing can use the full pool. Years needing more expensive
             # remapping defer to the separately budgeted second pass.
-            prepare_remap = self._prepare_matching_year
+            prepare_remap = (
+                partial(self._prepare_matching_year, monthly=True) if monthly else self._prepare_matching_year
+            )
         finished = preprocessing_parallel(_parallel(), workers)(
-            _delayed()(self.preprocess_yearly_files)(
+            _delayed()(processor.preprocess_non_yearly_files if monthly else processor.preprocess_yearly_files)(
                 data_params["data_dir"],
                 year,
                 year,
@@ -313,7 +406,7 @@ class GridProcessingCoreMixin:
                 prepare_remap=prepare_remap,
                 regrid_workers=workers,
             )
-            for year in years
+            for year, processor in self._year_processors(data_params, years)
         )
         return {year for year in finished if year is not None}
 
@@ -326,7 +419,8 @@ class GridProcessingCoreMixin:
             logging.error(f"Invalid data_source: {data_source}. Expected 'ref' or 'sim'.")
             raise ValueError(f"Invalid data_source: {data_source}. Expected 'ref' or 'sim'.")
 
-        if self.ref_data_type != "stn" and self.sim_data_type != "stn":
+        remap = source_plan(self, data_params).action == "remap"
+        if remap:
             # Use this run's worker results, never the presence of old scratch files.
             finished = data_params.get("finished_years", ())
             pending = [year for year in years if year not in finished]
@@ -368,7 +462,7 @@ class GridProcessingCoreMixin:
                 f"Missing {len(missing_files)} configured-year scratch file(s) for {data_source}: {examples}"
             )
 
-        if self.ref_data_type == "stn" or self.sim_data_type == "stn":
+        if not remap:
             logging.info(
                 "Station-involved workflow: extracting directly from %d configured-year file(s); "
                 "skipping flat NetCDF combine",
@@ -389,6 +483,8 @@ class GridProcessingCoreMixin:
         data_dir: str,
     ) -> tuple[int, str]:
         requested = max(1, int(getattr(self, "num_cores", 1) or 1))
+        if requested == 1 or len(years) == 1:
+            return 1, f"requested={requested} years={len(years)}"
         backend = str(getattr(self, "regrid_backend", "openbench_conservative") or "openbench_conservative").lower()
         available_memory_gb = float(getattr(self, "system_resources", {}).get("available_memory_gb", 4.0))
         source_shape = (1, 1)
@@ -404,6 +500,8 @@ class GridProcessingCoreMixin:
                     lat_name = find_lat_name(sample.dims) or find_lat_name(sample.coords) or "lat"
                     lon_name = find_lon_name(sample.dims) or find_lon_name(sample.coords) or "lon"
                     source_shape = (int(sample.sizes.get(lat_name, 1)), int(sample.sizes.get(lon_name, 1)))
+                    if "lat" in sample.coords and "lon" in sample.coords and sample.lat.dims == sample.lon.dims:
+                        source_shape = sample.lat.shape if sample.lat.ndim == 2 else (sample.lat.size, 1)
                     time_length = int(sample.sizes.get("time", 1))
                     data_bytes = int(sample.nbytes)
             except (OSError, ValueError, KeyError) as exc:
@@ -440,7 +538,7 @@ class GridProcessingCoreMixin:
             )
 
         # Only cleanup temp files if we created them (i.e., when processing grid data)
-        if self.ref_data_type != "stn" and self.sim_data_type != "stn":
+        if source_plan(self, data_params).action == "remap":
             self.cleanup_temp_files(data_params)
 
     def get_output_filename(self, data_params: Dict[str, Any]) -> str:
@@ -471,7 +569,7 @@ class GridProcessingCoreMixin:
         data_params: Dict[str, Any],
         yearly_files: List[str] | None = None,
     ) -> None:
-        if self.ref_data_type == "stn" or self.sim_data_type == "stn":
+        if source_plan(self, data_params).action != "remap":
             logging.debug(f"Extracting station data for {data_params['datasource']} data")
             self.extract_station_data(data_params, source_files=yearly_files)
 
@@ -489,6 +587,8 @@ class GridProcessingCoreMixin:
         limit = parse_bytes(config.get("array.chunk-size"))
         try:
             if source_files:
+                from openbench.data.coordinates import with_cell_coordinates
+
                 # Apply the same limit to yearly scratch files as to flat grids.
                 # Select chunks when opening, before Dask creates source tasks.
                 with open_nc_dataset(
@@ -499,8 +599,11 @@ class GridProcessingCoreMixin:
                     xr.open_mfdataset,
                     source_files,
                     chunks=chunks,
+                    preprocess=partial(with_cell_coordinates, layouts=set()),
                     combine="by_coords",
                     join="outer",
+                    coords="different",
+                    compat="no_conflicts",
                     decode_timedelta=False,
                 )
             else:
@@ -510,16 +613,33 @@ class GridProcessingCoreMixin:
                 if not source_files:
                     ds = ds.chunk(_merged_native_time_chunks(ds, max_bytes=limit) or "auto")
                 datasource = data_params["datasource"]
+                if source_plan(self, data_params).action == "sample_ids":
+                    from openbench.data.native_ids import save_targets
+
+                    save_targets(self, ds.sortby("time"))
+                    return
                 ds = Convert_Type.convert_nc(ds)
-                for batch in self._station_grid_batches(ds, datasource):
-                    points, axes = batch._subset_grid_for_station_extraction(ds, datasource)
+                # Reuse fixed cell centres for normalization, lookup and every point batch.
+                axes = FieldMetadata(ds).station_axes()
+                if axes and ds[axes[0]].dims == ds[axes[1]].dims:
+                    for coord in axes[:2]:
+                        ds.variables[coord].load(scheduler="synchronous")
+                if (
+                    "lat" in ds.coords
+                    and "lon" in ds.coords
+                    and (ds.lat.ndim > 1 or ds.lon.ndim > 1 or ds.lat.dims == ds.lon.dims)
+                ):
+                    ds = self.check_coordinate(ds)
+                for batch, indexers in self._station_grid_batches(ds, datasource):
+                    points, axes = batch._subset_grid_for_station_extraction(ds, datasource, indexers=indexers)
                     if source_files and "time" in points.coords:
                         points = points.sortby("time")
                     # Only one source block should be decoded at a time. Release
                     # each detached point batch before selecting the next one.
                     points.load(scheduler="synchronous")
+                    located = axes is not None and ds[axes[0]].dims == ds[axes[1]].dims
                     preprocessing_parallel(_parallel(), self.num_cores)(
-                        batch._station_extraction_jobs(datasource, points, axes)
+                        batch._station_extraction_jobs(datasource, points, axes, located)
                     )
                     del points
         finally:
@@ -534,25 +654,29 @@ class GridProcessingCoreMixin:
 
     def _station_grid_batches(self, ds: xr.Dataset, datasource: str):
         """Keep the usual one-pass selection, splitting only large point series."""
-        from openbench.data.coordinates import find_lat_name, find_lon_name
-
-        lat, lon = find_lat_name(ds.coords), find_lon_name(ds.coords)
-        if not lat or not lon or ds[lat].dims != (lat,) or ds[lon].dims != (lon,):
-            yield self
+        metadata = FieldMetadata(ds)
+        axes = metadata.station_axes()
+        if axes is not None:
+            validate_station_geometry(self, datasource, metadata.geometry)
+        if len(self.station_list) == 0:
             return
+        if axes is None:
+            yield self, None
+            return
+        _, _, lat, lon = axes
 
         # Reserve space for source chunks, Dask intermediates and the worker
         # copies. Non-spatial coordinates such as time are shared by all rows.
         available = float(getattr(self, "system_resources", {}).get("available_memory_gb", 4.0))
         budget = min(128 * 1024**2, int(available * 1024**3 / 16))
         per_point = sum(
-            var.nbytes // max(1, var.sizes.get(lat, 1) * var.sizes.get(lon, 1))
+            var.nbytes // max(1, var.sizes.get(lat, 1) * (1 if lon == lat else var.sizes.get(lon, 1)))
             for var in ds.variables.values()
             if lat in var.dims or lon in var.dims
         )
         size = max(1, budget // max(1, per_point))
         if len(self.station_list) <= size or ds.sizes[lat] * ds.sizes[lon] == 1:
-            yield self
+            yield self, None
             return
         # Interleaved stations can otherwise reread every source tile in
         # every batch. Use the largest spatial field's actual chunk edges.
@@ -561,23 +685,38 @@ class GridProcessingCoreMixin:
             key=lambda v: v.nbytes,
             default=None,
         )
+        yield from self._station_index_batches(ds, datasource, axes, size, field)
+
+    def _station_index_batches(self, ds, datasource, axes, size, field=None):
+        """Locate once on the fixed grid, then pass only local indices to each batch."""
+        lat, lon, y, x = axes
+        valid, rows, cols = self._station_grid_indices(ds, datasource, lat, lon)
+        valid, rows = np.asarray(valid, dtype=np.intp), np.asarray(rows, dtype=np.intp)
+        cols = None if cols is None else np.asarray(cols, dtype=np.intp)
         stations = self.station_list
-        if field is not None and (len(field.chunksizes[lat]) > 1 or len(field.chunksizes[lon]) > 1):
-            valid, rows, cols = self._station_grid_indices(ds, datasource, lat, lon)
-            if valid:
-                y = np.searchsorted(np.cumsum(field.chunksizes[lat]), rows, side="right")
-                x = np.searchsorted(np.cumsum(field.chunksizes[lon]), cols, side="right")
-                # Keep gaps in place. Only reorder the temporary view, never
-                # the input table or the row identities used for output.
-                order = np.arange(len(stations))
-                order[valid] = np.asarray(valid)[np.lexsort((x, y))]
-                stations = stations.iloc[order]
+        if len(valid) and field is not None and (len(field.chunksizes[y]) > 1 or len(field.chunksizes[x]) > 1):
+            tiles = np.searchsorted(np.cumsum(field.chunksizes[y]), rows, side="right")
+            if cols is None:
+                order = np.argsort(tiles, kind="stable")
+            else:
+                column_tiles = np.searchsorted(np.cumsum(field.chunksizes[x]), cols, side="right")
+                order = np.lexsort((column_tiles, tiles))
+                cols = cols[order]
+            # Leave gaps in place and apply the same permutation to stations and cells.
+            permutation = np.arange(len(stations))
+            permutation[valid] = valid[order]
+            stations = stations.iloc[permutation]
+            rows = rows[order]
         for start in range(0, len(stations), size):
             batch = copy(self)
             batch.station_list = stations.iloc[start : start + size]
-            yield batch
+            lo, hi = valid.searchsorted([start, start + size])
+            yield (
+                batch,
+                batch._point_indexers(y, x, valid[lo:hi] - start, rows[lo:hi], None if cols is None else cols[lo:hi]),
+            )
 
-    def _station_extraction_jobs(self, datasource, ds, axes):
+    def _station_extraction_jobs(self, datasource, ds, axes, located):
         from math import ceil
 
         from joblib import effective_n_jobs
@@ -596,11 +735,37 @@ class GridProcessingCoreMixin:
                 # explicit index, when present, holds sorted source positions.
                 lo, hi = (start, stop) if positions is None else positions.searchsorted([start, stop])
                 grid = ds.isel(_station_point=slice(lo, hi))
-            yield _delayed()(worker._extract_station_batch)(datasource, grid, axes, start)
+            yield _delayed()(worker._extract_station_batch)(datasource, grid, axes, start, located)
 
-    def _extract_station_batch(self, datasource, grid, axes, start):
+    def _prepare_station_points(self, grid):
+        """Reduce small, co-temporal point batches once, keeping each time series contiguous."""
+        if (
+            grid.sizes.get("_station_point", 0) < 2
+            or set(grid.dims) != {"_station_point", "time"}
+            or grid.nbytes > 8 * 1024**2
+            or not {"use_syear", "use_eyear"}.issubset(self.station_list)
+            or any(set(v.dims) != set(grid.dims) for v in grid.data_vars.values())
+            or not hasattr(self, "process_extracted_data")
+            or self._is_climatology_mode()
+        ):
+            return None
+        windows = self.station_list[["use_syear", "use_eyear"]].drop_duplicates()
+        if len(windows) != 1:
+            return None
+        points = grid.transpose("_station_point", "time")
+        for field in points.data_vars.values():
+            field.data = np.ascontiguousarray(field.data)
+        start, end = windows.iloc[0]
+        return self.process_extracted_data(points, int(start), int(end))
+
+    def _extract_station_batch(self, datasource, grid, axes, start, located=False):
         from openbench.util.netcdf import batch_directory_sync
 
+        prepared = self._prepare_station_points(grid) if axes is not None else None
+        options = {}
+        if prepared is not None:
+            grid = prepared
+            options["prepared"] = True
         positions = grid.indexes.get("_station_point")
         with batch_directory_sync():
             for i in range(len(self.station_list)):
@@ -611,55 +776,66 @@ class GridProcessingCoreMixin:
                     else:
                         j = i if positions is None else positions.get_loc(start + i)
                         point = grid.isel(_station_point=j).expand_dims(list(axes), axis=[-2, -1])
-                self._extract_stn_parallel(datasource, point, self.station_list.iloc[i : i + 1], 0)
+                        if located:
+                            # CellLocator already checked distance on the native grid.
+                            self._extract_stn_parallel(datasource, point, self.station_list, i, located=True, **options)
+                            continue
+                self._extract_stn_parallel(datasource, point, self.station_list.iloc[i : i + 1], 0, **options)
 
     def _subset_grid_for_station_extraction(
-        self, dataset: xr.Dataset, datasource: str
+        self, dataset: xr.Dataset, datasource: str, *, indexers=None
     ) -> tuple[xr.Dataset, tuple[str, str] | None]:
         """Pair row and column indices so only the requested points are loaded."""
-        from openbench.data.coordinates import find_lat_name, find_lon_name
-
-        lat = find_lat_name(dataset.coords)
-        lon = find_lon_name(dataset.coords)
-        if not lat or not lon or dataset[lat].dims != (lat,) or dataset[lon].dims != (lon,):
+        metadata = FieldMetadata(dataset)
+        axes = metadata.station_axes()
+        if axes is None:
             return dataset, None
+        lat, lon, y, x = axes
+        validate_station_geometry(self, datasource, metadata.geometry)
         stations = self.station_list
-        if stations.empty or (dataset.sizes[lat] == 1 and dataset.sizes[lon] == 1):
+        if stations.empty or (y != x and dataset.sizes[y] == 1 and dataset.sizes[x] == 1):
             return dataset, None
 
-        valid_rows, rows, cols = self._station_grid_indices(dataset, datasource, lat, lon)
-        if not valid_rows:
+        if indexers is None:
+            indexers = self._station_grid_indexers(dataset, datasource, lat, lon, y, x)
+        if not indexers:
             return xr.Dataset(), None
-        points = dataset.isel(
-            {
-                lat: xr.DataArray(rows, dims="_station_point"),
-                lon: xr.DataArray(cols, dims="_station_point"),
-            }
-        )
-        if len(valid_rows) != len(stations):
-            # Keep original row positions without expanding missing stations
-            # into time series or shifting valid neighbors.
-            points = points.assign_coords(_station_point=valid_rows)
-        return points, (lat, lon)
+        return dataset.isel(indexers), (lat, lon)
+
+    def _station_grid_indexers(self, dataset, datasource, lat, lon, y, x):
+        """Pair indices once per fixed grid and keep missing rows out of the read."""
+        return self._point_indexers(y, x, *self._station_grid_indices(dataset, datasource, lat, lon))
+
+    def _point_indexers(self, y, x, valid_rows, rows, cols):
+        if not len(valid_rows):
+            return {}
+        coords = {"_station_point": valid_rows} if len(valid_rows) != len(self.station_list) else None
+        indexers = {y: xr.DataArray(rows, dims="_station_point", coords=coords)}
+        if y != x:
+            indexers[x] = xr.DataArray(cols, dims="_station_point", coords=coords)
+        return indexers
 
     def _station_grid_indices(self, dataset, datasource, lat, lon):
-        from openbench.data._processing_station_extract import _cyclic_lon_delta, _nearest_longitudes, _station_target
+        from openbench.data._processing_station_extract import _cyclic_lon_delta, _nearest_longitudes, station_targets
 
-        stations = self.station_list
-        lat_values, lon_values = dataset[lat].values, dataset[lon].values
-        valid_rows, locations = [], []
-        for i, (_, row) in enumerate(stations.iterrows()):
-            try:
-                location = _station_target(row, datasource)
-            except StationDataUnavailable:
-                # The per-station worker records a skip for this row. Keep
-                # it out of nearest-neighbor lookup and out of the grid read.
-                continue
-            valid_rows.append(i)
-            locations.append(location)
-        if not locations:
+        valid_rows, targets = station_targets(self.station_list, datasource)
+        if not len(valid_rows):
             return [], [], []
-        targets = np.asarray(locations)
+        if dataset[lat].dims == dataset[lon].dims:
+            from openbench.data.unstructured import CellLocator
+
+            # Curvilinear and unstructured meshes intentionally default to native cell
+            # spacing (tolerance=None), independent of compare_grid_res, unless an
+            # explicit station_snap_tolerance override is configured.
+            locator = CellLocator.from_field(
+                dataset, lat, lon, target_count=len(targets), tolerance=getattr(self, "station_snap_tolerance", None)
+            )
+            nearest, supported, valid = locator.query(*targets.T)
+            supported &= valid
+            if dataset[lat].ndim == 1:
+                return valid_rows[supported], nearest[supported], None
+            rows, cols = np.unravel_index(nearest[supported], dataset[lat].shape)
+            return valid_rows[supported], rows, cols
         try:
             # Match xarray.sel(method="nearest"), including ties at cell edges.
             rows = dataset.indexes[lat].get_indexer(targets[:, 0], method="nearest")
@@ -667,6 +843,7 @@ class GridProcessingCoreMixin:
             if (rows < 0).any():
                 raise ValueError("Grid index has unmatched coordinates")
         except (KeyError, ValueError, pd.errors.InvalidIndexError):
+            lat_values, lon_values = dataset[lat].values, dataset[lon].values
             rows = [int(np.argmin(np.abs(lat_values - y))) for y in targets[:, 0]]
             cols = [int(np.argmin(_cyclic_lon_delta(lon_values, x))) for x in targets[:, 1]]
         return valid_rows, rows, cols
@@ -715,22 +892,25 @@ class GridProcessingCoreMixin:
         )
         with source as data:
             data = Convert_Type.convert_nc(data)
-            data = self.preprocess_grid_data(data)
+            data = self.check_coordinate(data)
             read_seconds = time.perf_counter() - total_start
+            geometry = FieldMetadata(data).geometry
             source_shape = (int(data.sizes.get("lat", 0)), int(data.sizes.get("lon", 0)))
+            if geometry in {"curvilinear", "unstructured"}:
+                source_shape = data.lat.shape if data.lat.ndim == 2 else (data.lat.size, 1)
             # 1. Clip to evaluation region to reduce memory
             crop_start = time.perf_counter()
             from openbench.data.coordinates import find_lat_name, find_lon_name
 
             lat_name = find_lat_name(data.dims) or find_lat_name(data.coords) or "lat"
             lon_name = find_lon_name(data.dims) or find_lon_name(data.coords) or "lon"
-            if lat_name in data and len(data[lat_name]) > 1:
+            if geometry == "rectilinear" and lat_name in data and data[lat_name].ndim == 1 and len(data[lat_name]) > 1:
                 lat_vals = data[lat_name].values
                 if lat_vals[0] > lat_vals[-1]:
                     data = data.sel({lat_name: slice(self.max_lat + 1, self.min_lat - 1)})
                 else:
                     data = data.sel({lat_name: slice(self.min_lat - 1, self.max_lat + 1)})
-            if lon_name in data:
+            if geometry == "rectilinear" and lon_name in data and data[lon_name].ndim == 1:
                 data = data.sel({lon_name: slice(self.min_lon - 1, self.max_lon + 1)})
             crop_seconds = time.perf_counter() - crop_start
             # 2. Resample BEFORE remap: e.g. daily→monthly first, then remap
@@ -744,13 +924,19 @@ class GridProcessingCoreMixin:
             target_shape = (int(target_grid.sizes.get("lat", 0)), int(target_grid.sizes.get("lon", 0)))
             backend = str(getattr(self, "regrid_backend", "openbench_conservative") or "openbench_conservative").lower()
             same_grid = backend == "openbench_conservative" and self._grids_match(data, target_grid)
-            conservative = None
             if not same_grid and backend == "openbench_conservative":
                 from openbench.data.regrid.methods import conservative
 
                 conservative.reset_weight_cache_activity()
+            else:
+                conservative = None
             regrid_start = time.perf_counter()
-            remapped_data = self.remap_data(data)
+            mesh = (
+                getattr(self, f"{self.sim_source}_mesh_file", None)
+                if data_source == "sim" and geometry == "unstructured"
+                else None
+            )
+            remapped_data = self.remap_data(data, mesh_file=mesh) if mesh else self.remap_data(data)
             remapped_data = self._apply_configured_grid_basin_mask(remapped_data)
             regrid_seconds = time.perf_counter() - regrid_start
             weight_cache = conservative.consume_weight_cache_activity() if conservative is not None else "n/a"
@@ -781,23 +967,3 @@ class GridProcessingCoreMixin:
                 str(same_grid).lower(),
                 weight_cache,
             )
-
-    def preprocess_grid_data(self, data: xr.Dataset) -> xr.Dataset:
-        data = self.check_coordinate(data)
-        if data["lon"].ndim == 2 and data["lat"].ndim == 2:
-            # This first pass regularizes a curvilinear grid over its own
-            # extent. Its cell centres generally differ from create_target_grid;
-            # remap_data therefore still performs the evaluation-grid remap.
-            # If they happen to match exactly, the shared same-grid check skips it.
-            try:
-                from openbench.data.regrid.regrid_wgs84 import convert_to_wgs84_xesmf
-                from openbench.data.regrid.xesmf_cache import default_weight_cache_dir
-
-                data = convert_to_wgs84_xesmf(data, self.compare_grid_res, cache_dir=default_weight_cache_dir(self))
-            except (ImportError, ValueError, RuntimeError) as e:
-                logging.debug(f"xesmf regridding failed, falling back to scipy: {e}")
-                from openbench.data.regrid.regrid_wgs84 import convert_to_wgs84_scipy
-
-                data = convert_to_wgs84_scipy(data, self.compare_grid_res)
-
-        return self._normalize_longitude_axis(data)

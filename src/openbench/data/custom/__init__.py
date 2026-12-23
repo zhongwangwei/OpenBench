@@ -5,15 +5,13 @@ Three variable resolution mechanisms (priority high → low):
 2. filter:  Python file in user directory (pip/conda safe)
 3. direct:  ds[varname] extraction (pip/conda safe)
 
-Filter search order:
-1. User: ~/.openbench/custom/<name>_filter.py  (or OPENBENCH_CUSTOM_DIR)
-2. Built-in: openbench/data/custom/<name>_filter.py (remaining package filters; most station matching is registry-driven)
+User extensions live in ~/.openbench/custom/ or OPENBENCH_CUSTOM_DIR.
 """
 
-import importlib
 import importlib.util
 import logging
 import os
+import re
 from pathlib import Path
 from types import ModuleType
 from typing import Optional
@@ -31,56 +29,59 @@ def _get_user_custom_dir() -> Path:
     return get_user_config_dir() / "custom"
 
 
+def _is_user_filter(path: Path) -> bool:
+    """Ignore only proven untouched copies installed by older init versions."""
+    if not path.is_file():
+        return False
+    from openbench.config.user_settings import _file_sha256, _read_seed_manifest
+
+    if path.parent.name != "custom":
+        return True
+    entry = _read_seed_manifest(path.parent.parent).get(f"custom/{path.name}")
+    return not (isinstance(entry, dict) and entry.get("sha256") == _file_sha256(path))
+
+
 def load_filter(name: str) -> Optional[ModuleType]:
-    """Load a filter module by name.
-
-    Searches user directory first, then built-in package.
-
-    Args:
-        name: Filter name (e.g., 'CoLM', 'GRDC_Monthly')
-
-    Returns:
-        Loaded module, or None if not found.
-    """
-    # 1. User directory first (overrides built-in)
+    """Search the user's directory for an exact or versionless spelling."""
     user_dir = _get_user_custom_dir()
-    user_file = user_dir / f"{name}_filter.py"
-    if user_file.exists():
-        spec = importlib.util.spec_from_file_location(f"openbench_user_filter.{name}_filter", user_file)
-        if spec is None or spec.loader is None:
-            raise ImportError(f"Cannot load user filter: {user_file}")
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
-        logger.debug("Loaded user filter: %s", user_file)
-        return mod
-
-    # 2. Built-in package
-    try:
-        return importlib.import_module(f"openbench.data.custom.{name}_filter")
-    except ModuleNotFoundError as exc:
-        module_name = f"openbench.data.custom.{name}_filter"
-        if exc.name != module_name and not module_name.startswith(f"{exc.name}."):
-            raise
-
-    # 3. Fallback: strip trailing version digits (CoLM2024 → CoLM, BCC_AVIM2 → BCC_AVIM)
-    import re
-
-    base_name = re.sub(r"[\d.]+$", "", name)
-    if base_name and base_name != name:
-        user_file_base = user_dir / f"{base_name}_filter.py"
-        if user_file_base.exists():
-            spec = importlib.util.spec_from_file_location(f"openbench_user_filter.{base_name}_filter", user_file_base)
+    for candidate in dict.fromkeys((name, re.sub(r"[\d.]+$", "", name))):
+        if not candidate:
+            continue
+        user_file = user_dir / f"{candidate}_filter.py"
+        if _is_user_filter(user_file):
+            spec = importlib.util.spec_from_file_location(f"openbench_user_filter.{candidate}_filter", user_file)
             if spec is None or spec.loader is None:
-                raise ImportError(f"Cannot load user filter: {user_file_base}")
+                raise ImportError(f"Cannot load user filter: {user_file}")
             mod = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(mod)
-            logger.debug("Loaded user filter (base name): %s", user_file_base)
+            logger.debug("Loaded user filter: %s", user_file)
             return mod
-        try:
-            return importlib.import_module(f"openbench.data.custom.{base_name}_filter")
-        except ModuleNotFoundError as exc:
-            module_name = f"openbench.data.custom.{base_name}_filter"
-            if exc.name != module_name and not module_name.startswith(f"{exc.name}."):
-                raise
-
     return None
+
+
+def _filter_candidates(name: str):
+    base = re.sub(r"[\d.]+$", "", name)
+    candidates = [name, base]
+    if name.casefold() in {"colm", "colm2024"}:
+        candidates.extend(("CoLM", "CoLM2024"))
+    return tuple(dict.fromkeys(filter(None, candidates)))
+
+
+def has_variable_filter(name: str) -> bool:
+    """Check for a possible extension without executing it during read planning."""
+    folder = _get_user_custom_dir()
+    return any(_is_user_filter(folder / f"{key}_filter.py") for key in _filter_candidates(name))
+
+
+def variable_filter(name: str):
+    """Use the requested custom filter first, including the legacy CoLM2024 spelling."""
+    module = load_filter(name)
+    for candidate in _filter_candidates(name):
+        if candidate != name and module is None:
+            module = load_filter(candidate)
+        fn = getattr(module, f"filter_{candidate}", None)
+        if callable(fn):
+            return module, fn
+    if module is not None:
+        raise AttributeError(f"No filter function for {name}")
+    return None, None

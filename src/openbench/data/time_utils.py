@@ -467,11 +467,13 @@ def normalize_station_time(data_array, compare_tim_res):
         return data_array
     unit = parsed[1]
 
-    try:
-        times = pd.to_datetime(data_array["time"].values)
-    except Exception as err:
-        logging.debug(f"Station time normalization skipped: {err}")
-        return data_array
+    times = data_array.indexes.get("time")
+    if not isinstance(times, xr.CFTimeIndex):
+        try:
+            times = pd.to_datetime(data_array["time"].values)
+        except Exception as err:
+            logging.debug(f"Station time normalization skipped: {err}")
+            return data_array
 
     if times.size == 0:
         return data_array
@@ -479,8 +481,13 @@ def normalize_station_time(data_array, compare_tim_res):
     normalized = None
     if unit == "D":
         normalized = (times.floor("D") + pd.Timedelta(hours=12)).values
-    elif unit == "h":
-        normalized = (times.floor("h") + pd.Timedelta(minutes=30)).values
+    elif unit == "h" and parsed[0] > 0:
+        interval = pd.Timedelta(hours=parsed[0])
+        normalized = (times.floor(f"{parsed[0]}h") + interval / 2).values
+    elif isinstance(times, xr.CFTimeIndex) and unit in {"ME", "YE"}:
+        # Retain native calendar dates, including February 30 on a 360-day clock.
+        offset = pd.Timedelta(days=14 if unit == "ME" else 182, hours=12)
+        normalized = [day.replace(month=day.month if unit == "ME" else 1, day=1) + offset for day in times.floor("D")]
     elif unit == "ME":
         normalized = (times.to_period("M").to_timestamp(how="start") + pd.Timedelta(days=14, hours=12)).values
     elif unit == "YE":
@@ -495,10 +502,89 @@ def normalize_station_time(data_array, compare_tim_res):
     return data_array
 
 
+def station_gap_index(clock, compare_tim_res):
+    """Expand only clocks that are a subset of one configured, consistently stamped cadence."""
+    parsed = _parse_time_res(compare_tim_res)
+    if not parsed or parsed[0] <= 0 or len(clock) < 2 or not isinstance(clock, (pd.DatetimeIndex, xr.CFTimeIndex)):
+        return None
+    n, unit = parsed
+    start, end = clock[0], clock[-1]
+    clamp_day = None
+    if unit in {"D", "h", "W"}:
+        step = pd.Timedelta(hours=n * {"D": 24, "h": 1, "W": 168}[unit])
+        # Most station series are complete. Avoid building a second long time axis.
+        if (end - start) // step < len(clock):
+            return None
+        freq = f"{n * 7}D" if unit == "W" else f"{n}{unit}"
+        offset = pd.Timedelta(0)
+    else:
+        months = n * (12 if unit == "YE" else 1)
+        if (end.year - start.year) * 12 + end.month - start.month < months * len(clock):
+            return None
+        if unit == "YE" and (clock.dayofyear == 183).all():
+            # Annual centres fall a day earlier in July during leap years.
+            offset = pd.Timedelta(days=182)
+            freq = f"{months}MS"
+        else:
+            month_end = (clock.day == clock.days_in_month).all()
+            if not month_end and start.day > 28:
+                # Adding a fixed Timedelta(days=start.day - 1) to Feb 1 overflows into March.
+                # Clamp each generated month-start to min(start.day, days_in_month).
+                clamp_day = start.day
+                offset = pd.Timedelta(0)
+                freq = f"{months}MS"
+            else:
+                offset = pd.Timedelta(days=0 if month_end else start.day - 1)
+                freq = f"{months}ME" if month_end else f"{months}MS"
+    if isinstance(clock, xr.CFTimeIndex):
+        if hasattr(xr, "date_range"):
+            target = xr.date_range(
+                start.replace(day=1) if clamp_day else start - offset,
+                end.replace(day=1) if clamp_day else end - offset,
+                freq=freq,
+                calendar=clock.calendar,
+                use_cftime=True,
+            )
+        else:
+            target = xr.cftime_range(
+                start.replace(day=1) if clamp_day else start - offset,
+                end.replace(day=1) if clamp_day else end - offset,
+                freq=freq.replace("ME", "M"),
+                calendar=clock.calendar,
+            )
+        if clamp_day:
+            target = xr.CFTimeIndex(
+                [t.replace(day=min(clamp_day, t.daysinmonth)) for t in target],
+                calendar=clock.calendar,
+            )
+    else:
+        offset_freq = pd.offsets.MonthEnd(months) if freq.endswith("ME") else freq
+        target = pd.date_range(
+            start.replace(day=1) if clamp_day else start - offset,
+            end.replace(day=1) if clamp_day else end - offset,
+            freq=offset_freq,
+        )
+        if clamp_day:
+            target = pd.DatetimeIndex([t.replace(day=min(clamp_day, t.days_in_month)) for t in target])
+    if offset:
+        target = target + offset
+    return (
+        target
+        if len(target) > len(clock) and target.is_unique and target.is_monotonic_increasing and clock.isin(target).all()
+        else None
+    )
+
+
 def align_station_times(
     s: xr.DataArray, o: xr.DataArray, station_id, compare_tim_res=""
 ) -> tuple[xr.DataArray, xr.DataArray]:
-    """Align station series exactly first; normalize only as a fallback."""
+    """Prefer exact matches unless unique period labels recover more pairs."""
+
+    def complete(left, right):
+        target = station_gap_index(left.indexes["time"], compare_tim_res)
+        if target is None:
+            return left, right
+        return left.reindex(time=target), right.reindex(time=target)
 
     def already_aligned(left, right):
         a, b = left.indexes.get("time"), right.indexes.get("time")
@@ -517,19 +603,25 @@ def align_station_times(
         )
 
     if already_aligned(s, o):
-        return s, o
+        return complete(s, o)
 
     # Keep CF calendars intact; pandas cannot represent e.g. 360-day dates.
-    common_times = np.intersect1d(s["time"].values, o["time"].values)
-    if common_times.size:
-        return s.sel(time=common_times).sortby("time"), o.sel(time=common_times).sortby("time")
+    exact = np.intersect1d(s["time"].values, o["time"].values)
+    if exact.size and (exact.size == min(s.sizes["time"], o.sizes["time"]) or not compare_tim_res):
+        return complete(s.sel(time=exact).sortby("time"), o.sel(time=exact).sortby("time"))
 
     s_norm = normalize_station_time(s, compare_tim_res)
     o_norm = normalize_station_time(o, compare_tim_res)
     if already_aligned(s_norm, o_norm):
-        return s_norm, o_norm
+        return complete(s_norm, o_norm)
 
     common_times = np.intersect1d(s_norm["time"].values, o_norm["time"].values)
+    if exact.size and (
+        common_times.size <= exact.size
+        or s_norm.indexes["time"].has_duplicates
+        or o_norm.indexes["time"].has_duplicates
+    ):
+        return complete(s.sel(time=exact).sortby("time"), o.sel(time=exact).sortby("time"))
     if common_times.size:
         crowded = [
             side
@@ -549,7 +641,7 @@ def align_station_times(
             common_times.size,
             compare_tim_res,
         )
-        return s_norm.sel(time=common_times).sortby("time"), o_norm.sel(time=common_times).sortby("time")
+        return complete(s_norm.sel(time=common_times).sortby("time"), o_norm.sel(time=common_times).sortby("time"))
     raise StationDataUnavailable(
         f"Station {station_id} has no overlapping time steps after exact or normalized alignment"
     )

@@ -223,9 +223,16 @@ def run_evaluation_impl(
 
     os.environ.setdefault("HDF5_USE_FILE_LOCKING", "FALSE")
 
-    from openbench.config.adapter import build_runner_bindings
+    from openbench.config.adapter import build_runner_bindings, comparison_only_binding_context
 
-    bindings = build_runner_bindings(cfg)
+    with comparison_only_binding_context(comparison_only):
+        bindings = build_runner_bindings(cfg)
+    if comparison_only and not getattr(getattr(cfg, "project", None), "only_drawing", False):
+        sim_nml = getattr(getattr(bindings, "namelists", None), "simulation", None)
+        if isinstance(sim_nml, dict):
+            from openbench.config.adapter import _restore_mpas_comparison_variables
+
+            _restore_mpas_comparison_variables(cfg, sim_nml)
     runner_cfg = bindings.runner_cfg
     general = runner_cfg.general
 
@@ -284,7 +291,11 @@ def run_evaluation_impl(
     # Station preprocessing writes this digest into a completion marker; resume
     # reuses artifacts only when the marker matches the current inputs/config.
     for task in tasks:
-        task["preprocess_signature"] = _resume_signature_digest(task.get("hash_payload"))
+        payload = task.get("hash_payload")
+        task["preprocess_signature"] = _resume_signature_digest(payload)
+        shared_mask = payload.get("shared_unified_mask") if isinstance(payload, dict) else None
+        if shared_mask:
+            task["shared_unified_mask"] = shared_mask
     if resume and not comparison_only and not only_drawing:
         _mark_resumable_preprocessing(output_dir, tasks, _station_preprocessed_inputs_ready)
     try:

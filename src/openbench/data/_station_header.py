@@ -44,7 +44,7 @@ class StationIndex:
         self.used: dict = {}
         try:
             data = json.loads(self.path.read_bytes())
-            if isinstance(data, dict) and data.get("version") == 1 and isinstance(data.get("rows"), dict):
+            if isinstance(data, dict) and data.get("version") == 2 and isinstance(data.get("rows"), dict):
                 self.rows = data["rows"]
         except (OSError, ValueError, RecursionError):
             pass
@@ -106,7 +106,7 @@ class StationIndex:
         from openbench.util.netcdf import write_file_atomic
 
         try:
-            data = json.dumps({"version": 1, "rows": self.used}, allow_nan=False)
+            data = json.dumps({"version": 2, "rows": self.used}, allow_nan=False)
             write_file_atomic(self.path, lambda p: p.write_text(data, encoding="utf-8"))
         except (OSError, TypeError, ValueError) as exc:
             logger.debug("Could not save station metadata index: %s", exc)
@@ -138,10 +138,14 @@ def fast_station_header(path: Path) -> tuple[StationMetadata, dict] | None:
                 return None
             # CoLM subgrid patches can share a single site's clock and location.
             allowed_dims.add("patch")
-            bounds = getattr(axis, "bounds", "time_bnds")
+            if {"history_window_seconds", "history_window_end_minutes"} & nc.variables.keys():
+                return None
+            bounds = getattr(axis, "bounds", "time_bnds" if "time_bnds" in nc.variables else "time_bounds")
+            if hasattr(axis, "bounds") and bounds not in nc.variables:
+                return None
             for name, field in nc.variables.items():
                 field_units = str(getattr(field, "units", ""))
-                if name == bounds and name in {"time_bnds", "time_bounds"}:
+                if name == bounds:
                     if (
                         field.ndim != 2
                         or field.dimensions[0] != "time"
@@ -168,6 +172,13 @@ def fast_station_header(path: Path) -> tuple[StationMetadata, dict] | None:
             raw = axis[:]
             if np.ma.is_masked(raw) or not np.isfinite(raw).all():
                 return None
+            if bounds in nc.variables:
+                edges = nc.variables[bounds][:]
+                if np.ma.is_masked(edges) or not np.isfinite(edges).all() or not (edges[:, 1] > edges[:, 0]).all():
+                    return None
+                # Keep native dates in previews if bounds belong to a different epoch.
+                if ((edges[:, 0] <= raw) & (raw <= edges[:, 1])).all():
+                    raw = edges[:, 0]
             start, end = netCDF4.num2date(
                 [raw.min(), raw.max()], units=units, calendar=calendar, only_use_cftime_datetimes=False
             )

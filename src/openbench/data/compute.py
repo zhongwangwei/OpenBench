@@ -22,6 +22,7 @@ from typing import Any
 
 import numpy as np
 
+from openbench.data.coordinates import edge_scalar_issue, mesh_location, mixed_location_message
 from openbench.util.names import get_xarray_key_case_insensitive
 
 logger = logging.getLogger(__name__)
@@ -93,7 +94,7 @@ def _listed_dataset_use(node: ast.Name, parents: dict[int, ast.AST]) -> bool:
 
 
 @lru_cache(maxsize=256)
-def _inputs_known(expression: str) -> bool:
+def _inputs_known(expression: str, subset: bool) -> bool:
     steps = [step.strip() for step in expression.split(";") if step.strip()]
     trees = _parsed_steps(expression)
     if len(trees) != len(steps):
@@ -101,12 +102,17 @@ def _inputs_known(expression: str) -> bool:
     for tree in trees:
         parents = {id(child): node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
         for node in ast.walk(tree):
+            if subset and (
+                isinstance(node, (ast.In, ast.NotIn))
+                or (isinstance(node, ast.Attribute) and node.attr in {"sum_prefix", "dims", "sizes"})
+            ):
+                return False
             if isinstance(node, ast.Name) and node.id == "ds" and not _listed_dataset_use(node, parents):
                 return False
     return True
 
 
-def compute_inputs_known(expression: Any) -> bool:
+def compute_inputs_known(expression: Any, *, subset: bool = False) -> bool:
     """True when :func:`compute_dependency_names` lists every variable the expression can read.
 
     Every ``;`` step must parse, and ``ds`` may appear only as ``ds['name']``,
@@ -114,8 +120,9 @@ def compute_inputs_known(expression: Any) -> bool:
     ``'name' in ds`` or a metadata attribute such as ``ds.dims``. A computed
     key (``ds[key]``), a list (``ds[['a']]``), ``ds.data_vars[...]`` or ``ds``
     passed on may read any variable, so no raw variable is provably independent.
+    For a subset, membership, dimensions and prefix checks need the full dataset.
     """
-    return _inputs_known(str(expression or ""))
+    return _inputs_known(str(expression or ""), subset)
 
 
 def compute_required_inputs(expression: Any) -> tuple[list[str], list[list[str]]]:
@@ -207,15 +214,28 @@ class _CaseInsensitiveDatasetProxy:
 
     def __init__(self, dataset: Any):
         self._dataset = dataset
+        self._location: str | None = None
+
+    def _operand(self, field):
+        # Check only executed branches, before xarray can broadcast two independent mesh axes.
+        for dim in getattr(field, "dims", ()):
+            location = mesh_location((dim,))
+            if location:
+                if self._location and self._location != location:
+                    raise ComputeIntegrityError(mixed_location_message((self._location, location)))
+                if location == "edge" and (issue := edge_scalar_issue(field, dim, operand=True)):
+                    raise ComputeIntegrityError(issue)
+                self._location = location
+        return field
 
     def __getitem__(self, key: Any) -> Any:
         if isinstance(key, str):
             actual = get_xarray_key_case_insensitive(self._dataset, key)
             try:
-                return self._dataset[actual if actual is not None else key]
+                return self._operand(self._dataset[actual if actual is not None else key])
             except KeyError as exc:
                 raise MissingComputeVariable(f"Variable {key!r} not found in dataset") from exc
-        return self._dataset[key]
+        return self._operand(self._dataset[key])
 
     def __contains__(self, key: Any) -> bool:
         """Support profile expressions such as ``'var' in ds``.
@@ -267,9 +287,9 @@ class _CaseInsensitiveDatasetProxy:
                 f"{numbered[extra[0]]} found beyond the {parts} parts summed for {prefix!r}; "
                 "set the part count to the run's number of parts"
             )
-        total = self._dataset[numbered[1]]
+        total = self[numbered[1]]
         for index in range(2, parts + 1):
-            total = total + self._dataset[numbered[index]]
+            total = total + self[numbered[index]]
         return total
 
     def get(self, key: Any, default: Any = _NO_DEFAULT) -> Any:
@@ -286,13 +306,13 @@ class _CaseInsensitiveDatasetProxy:
         if name.startswith("_"):
             raise AttributeError(name)
         try:
-            return getattr(self._dataset, name)
+            return self._operand(getattr(self._dataset, name))
         except AttributeError:
             # ``ds.var`` reads a data variable like ``ds['var']``: case-insensitive,
             # and a missing one is a missing input, not an arbitrary failure.
             actual = get_xarray_key_case_insensitive(self._dataset, name)
             if actual is not None:
-                return self._dataset[actual]
+                return self._operand(self._dataset[actual])
             raise _MissingComputeAttribute(f"Variable {name!r} not found in dataset") from None
 
 
@@ -437,9 +457,9 @@ def fallback_inputs(expression, dataset, *, exclude=None):
 
 def convert_fallback(expression, value, dataset, *, load=True, exclude=None):
     names = fallback_inputs(expression, dataset, exclude=exclude)
-    namespace = {"np": np, "value": value.values if load else value.data}
-    for name in names:
-        namespace[name] = dataset[name].values if load else dataset[name].data
+    proxy = _CaseInsensitiveDatasetProxy(dataset)
+    fields = {"value": proxy._operand(value), **{name: proxy[name] for name in names}}
+    namespace = {"np": np, **{name: field.values if load else field.data for name, field in fields.items()}}
     return eval(expression, {"__builtins__": {}}, namespace)  # noqa: S307
 
 

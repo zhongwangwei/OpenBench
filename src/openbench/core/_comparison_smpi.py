@@ -19,6 +19,7 @@ from openbench.core._comparison_helpers import (
     _station_evaluation_frame,
     _write_csv_atomic,
 )
+from openbench.core._comparison_stations import ensure_redraw_group
 from openbench.core._smpi_bootstrap import bootstrap_means
 from openbench.core._smpi_bootstrap import normalized_difference as _smpi_normalized_diff
 from openbench.data.station_missing import StationDataUnavailable
@@ -188,6 +189,7 @@ class SingleModelPerformanceIndexComparisonMixin:
                                 except StationDataUnavailable as exc:
                                     return {"reason": str(exc)}
 
+                            ensure_redraw_group(basedir, evaluation_item, ref_source)
                             results = self._run_parallel_or_serial(
                                 (
                                     delayed(_process_station_data_parallel)(

@@ -69,8 +69,7 @@ def _validate_metadata(ds: xr.Dataset, metadata: DiffMetadata, path: Path) -> No
     declared_type = data_array.attrs.get("score") or data_array.attrs.get("metric")
     if declared_type not in (None, "") and str(declared_type) != metadata.item_type:
         raise ValueError(
-            f"{path}: variable metadata declares {declared_type!r}, "
-            f"but filename declares {metadata.item_type!r}"
+            f"{path}: variable metadata declares {declared_type!r}, but filename declares {metadata.item_type!r}"
         )
 
 

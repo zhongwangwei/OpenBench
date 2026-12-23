@@ -130,11 +130,36 @@ def test_large_dataset_auto_chunking_uses_native_file_chunks(tmp_path, monkeypat
     xr.Dataset({"foo": ("time", np.arange(24, dtype="float32"))}).to_netcdf(
         path, encoding={"foo": {"chunksizes": (6,)}}
     )
-    seen = {}
-    monkeypatch.setattr(loader.os.path, "getsize", lambda _path: loader.CHUNK_SIZE_THRESHOLD + 1)
-    monkeypatch.setattr(loader, "_open_dataset_with_fallback", lambda _path, **kwargs: seen.update(kwargs) or object())
+    opens, closes = [], []
+    original = loader.open_nc_dataset
 
-    loader.open_dataset(str(path))
+    def tracked(*args, **kwargs):
+        ds = original(*args, **kwargs)
+        opens.append(ds)
+        close = ds._close
 
-    # Native chunk boundaries are kept; small time chunks merge only in whole multiples.
-    assert seen["chunks"] == {"time": 24}
+        def finish():
+            closes.append(1)
+            close()
+
+        ds.set_close(finish)
+        return ds
+
+    monkeypatch.setattr(loader, "open_nc_dataset", tracked)
+    with loader.open_dataset(str(path), size_threshold=0) as ds:
+        assert ds.foo.chunks == ((24,),)
+        assert not closes
+        np.testing.assert_array_equal(ds.foo.values, np.arange(24))
+    assert len(opens) == len(closes) == 1
+
+
+def test_auto_chunks_respect_auxiliary_coordinate_budget(tmp_path, monkeypatch):
+    from openbench.util import dataset_loader as loader
+
+    path = tmp_path / "mesh.nc"
+    ds = xr.Dataset({"q": ("time", np.arange(16))}, coords={"aux": (("time", "vertex"), np.ones((16, 32)))})
+    ds.to_netcdf(path, encoding={"q": {"chunksizes": (1,)}, "aux": {"chunksizes": (1, 4)}})
+    monkeypatch.setattr(loader, "NATIVE_TIME_CHUNK_TARGET_BYTES", 128)
+    with loader.open_dataset(str(path), size_threshold=0) as result:
+        assert result.aux.chunks[1] == (4,) * 8
+        xr.testing.assert_identical(result, ds)

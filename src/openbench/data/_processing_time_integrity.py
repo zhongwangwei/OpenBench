@@ -33,7 +33,18 @@ class TimeIntegrityWorkflowMixin:
         if match:
             num_value, time_unit = match.groups()
             num_value = int(num_value) if num_value else 1
-            time_index = pd.date_range(start=f"{syear}-01-01T00:00:00", end=f"{eyear}-12-31T23:59:59", freq=tim_res)
+            date_range = getattr(self, "date_range", None)
+            if date_range and len(date_range) == 2:
+                from openbench.data._processing_transforms import effective_date_bounds
+
+                eff_start, eff_end = effective_date_bounds(syear, eyear, date_range)
+                if eff_start is None or eff_end is None:
+                    return ds.isel(time=slice(0, 0)) if "time" in ds.dims else ds
+                range_start, range_end = eff_start, eff_end
+            else:
+                range_start = pd.Timestamp(f"{syear}-01-01T00:00:00")
+                range_end = pd.Timestamp(f"{eyear}-12-31T23:59:59")
+            time_index = pd.date_range(start=range_start, end=range_end, freq=tim_res)
             if time_unit.lower() in ["m", "month", "mon", "me"]:
                 # Normalize to monthly resolution without enforcing a specific day match.
                 # Set times to 15th for plotting/consistency, but do NOT reindex/fill missing months.
@@ -71,7 +82,9 @@ class TimeIntegrityWorkflowMixin:
                         logging.debug("Could not set calendar attribute for monthly data; proceeding.")
                         pass
                 # For monthly data: only check by Year-Month presence and avoid reindexing/filling.
-                expected_months = pd.period_range(start=f"{syear}-01", end=f"{eyear}-12", freq="M")
+                expected_months = pd.period_range(
+                    start=range_start.strftime("%Y-%m"), end=range_end.strftime("%Y-%m"), freq="M"
+                )
                 # Build a PeriodIndex from the existing timestamps for robust monthly comparison
                 try:
                     present_months = pd.PeriodIndex(pd.to_datetime(ds["time"].values), freq="M")
@@ -127,7 +140,9 @@ class TimeIntegrityWorkflowMixin:
                     except Exception:
                         logging.debug("Could not set calendar attribute for daily data; proceeding.")
                         pass
-                expected_days = pd.period_range(start=f"{syear}-01-01", end=f"{eyear}-12-31", freq="D")
+                expected_days = pd.period_range(
+                    start=range_start.strftime("%Y-%m-%d"), end=range_end.strftime("%Y-%m-%d"), freq="D"
+                )
                 try:
                     present_days = pd.PeriodIndex(pd.to_datetime(ds["time"].values), freq="D")
                 except Exception:
@@ -142,53 +157,28 @@ class TimeIntegrityWorkflowMixin:
                     )
                     ds = ds.reindex(time=time_index)
                 return ds
-            elif time_unit.lower() in ["h", "hour", "1h", "1hour"]:
-                # Normalize to hourly resolution (set to HH:30), and fill missing hours by reindexing.
-                hour_mid = pd.to_datetime(pd.Series(time_index).dt.floor("h").dt.strftime("%Y-%m-%dT%H:30:00"))
-                try:
-                    ds["time"] = pd.to_datetime(pd.Series(ds["time"]).dt.floor("h").dt.strftime("%Y-%m-%dT%H:30:00"))
-                except (ValueError, AttributeError, TypeError):
-                    try:
-                        ds["time"] = pd.to_datetime(ds["time"].values)
-                        ds["time"] = pd.to_datetime(
-                            pd.Series(ds["time"]).dt.floor("h").dt.strftime("%Y-%m-%dT%H:30:00")
-                        )
-                    except Exception:
-                        ds["time"] = hour_mid
-                # Use mid-hour index for comparison/fill
-                time_index = hour_mid
-                time_var = ds.time
-                # Remove duplicates potentially created by normalization
-                try:
-                    _, index_unique = np.unique(ds["time"], return_index=True)
-                    ds = ds.isel(time=np.sort(index_unique))
-                    time_var = ds.time
-                except Exception as e:
-                    logger.warning("Failed to remove duplicate hourly timestamps: %s", e)
-                try:
-                    time_var.encoding["calendar"] = "proleptic_gregorian"
-                except Exception:
-                    try:
-                        new_time = xr.DataArray(
-                            time_var.values, dims=["time"], attrs={"calendar": "proleptic_gregorian"}
-                        )
-                        ds = ds.assign_coords(time=new_time)
-                        time_var = ds.time
-                    except Exception:
-                        logging.debug("Could not set calendar attribute for hourly data; proceeding.")
-                        pass
-                expected_hours = pd.period_range(start=f"{syear}-01-01", end=f"{eyear}-12-31 23:00:00", freq="h")
-                try:
-                    present_hours = pd.PeriodIndex(pd.to_datetime(ds["time"].values), freq="h")
-                except Exception:
-                    present_hours = pd.to_datetime(pd.Series(ds["time"].values))
-                    present_hours = present_hours.dt.to_period("h")
-                missing_hours = expected_hours.difference(pd.PeriodIndex(present_hours, freq="h"))
-                if len(missing_hours) > 0:
-                    logging.info(
-                        f"Hourly data has {len(missing_hours)} missing hour(s) between {syear} and {eyear}; filling missing hours with NaN."
-                    )
-                    ds = ds.reindex(time=time_index)
+            elif time_unit.lower() in ["h", "hr", "hour", "hourly"]:
+                # Inputs may label the start or midpoint of each interval.
+                midpoint = pd.Timedelta(hours=num_value / 2)
+                labels = pd.DatetimeIndex(ds["time"].values).floor(f"{num_value}h") + midpoint
+                ds = ds.assign_coords(time=labels)
+                if labels.has_duplicates:
+                    ds = ds.isel(time=~labels.duplicated())
+                expected = time_index + midpoint
+                # A one-day mesh forecast can cost tens of GB if padded to a
+                # full year before sampling. Retain gaps within its observed span.
+                if (
+                    len(labels)
+                    and getattr(self, "time_alignment", "intersection") == "intersection"
+                    and "lat" in ds.coords
+                    and "lon" in ds.coords
+                    and ds.lat.dims == ds.lon.dims
+                    and ds.lat.ndim
+                ):
+                    expected = expected[(expected >= labels.min()) & (expected <= labels.max())]
+                if not ds.indexes["time"].equals(expected):
+                    ds = ds.reindex(time=expected)
+                ds.time.encoding["calendar"] = "proleptic_gregorian"
                 return ds
             elif time_unit.lower() in ["y", "year", "1y", "1year", "ye", "1ye", "a", "1a"]:
                 time_index = pd.to_datetime(pd.Series(time_index).dt.strftime("%Y-01-01T00:00:00"))

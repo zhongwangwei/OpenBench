@@ -140,7 +140,10 @@ def shift_calendar_time(stamp, unit: str, amount: int):
     shifted = stamp.replace(year=stamp.year + years, month=month + 1, day=1)
     from calendar import monthrange
 
-    last = shifted.daysinmonth if hasattr(shifted, "daysinmonth") else monthrange(shifted.year, shifted.month)[1]
+    if hasattr(shifted, "days_in_month"):
+        last = shifted.days_in_month
+    else:
+        last = shifted.daysinmonth if hasattr(shifted, "daysinmonth") else monthrange(shifted.year, shifted.month)[1]
     return shifted.replace(day=min(last, stamp.day))
 
 
@@ -160,7 +163,11 @@ class TimeAdjustmentMixin:
         import pandas as pd
         import xarray as xr
 
+        from openbench.data.time_position import get_time_position
+
         source = self.sim_source if datasource == "sim" else self.ref_source
+        if get_time_position(self, datasource) == "center":
+            return ds
         model = getattr(self, f"{source}_model", source)
 
         from openbench.data.registry.manager import get_registry

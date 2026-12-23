@@ -12,7 +12,7 @@ import logging
 import os
 import sys
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any, Callable, Dict
 
 import numpy as np
 import pandas as pd
@@ -21,29 +21,27 @@ from joblib import Parallel, delayed
 
 from openbench.data._station_pool import preprocessing_parallel
 
-from openbench.data.compute import ComputeError, MissingComputeVariable, convert_fallback, fallback_inputs
-from openbench.data.station_missing import StationDataUnavailable, mask_station_missing, record_station_skip
+from openbench.data.compute import (
+    ComputeError,
+    MissingComputeVariable,
+    compute_dependency_names,
+    compute_inputs_known,
+    convert_fallback,
+    fallback_inputs,
+)
+from openbench.data.coordinates import STN_DIM_NAMES
+from openbench.data.station_missing import (
+    StationDataUnavailable,
+    mask_station_missing,
+    record_station_skip,
+    requested_station_field,
+)
 from openbench.util.converttype import Convert_Type
 from openbench.util.names import get_xarray_key_case_insensitive
 from openbench.util.netcdf import batch_directory_sync, dataset_to_dataarray, open_raw_station_dataset
 from openbench.util.netcdf import write_netcdf_atomic as _write_netcdf_atomic
 from openbench.util.station_ids import station_id_key
 
-_MERGED_STATION_DIMS = {
-    "station",
-    "stations",
-    "site",
-    "sites",
-    "nstations",
-    "nstation",
-    "n_stations",
-    "n_station",
-    "location",
-    "locations",
-    "point",
-    "points",
-    "stid",
-}
 _MERGED_STATION_ID_VARS = (
     "station_id",
     "source_station_id",
@@ -98,6 +96,22 @@ def _station_value_to_string(value: Any) -> str:
 # Keep only labels and positions across batches in each joblib process.
 _ID_MAPS: OrderedDict[tuple, dict[str, int]] = OrderedDict()
 _ID_MAP_LOCK = Lock()
+_BATCH_VALUES = 2**21
+
+
+def _clock_fields(data):
+    fields = {"time_bnds", "time_bounds", "history_window_seconds", "history_window_end_minutes"}
+    if "time" in data and "bounds" in data.time.attrs:
+        fields.add(data.time.attrs["bounds"])
+    return fields
+
+
+def _station_coordinates(data, fields):
+    names = set(str(data.attrs.get("coordinates", "")).split())
+    for field in fields:
+        if field in data:
+            names.update(str(data[field].attrs.get("coordinates", "")).split())
+    return names
 
 
 def _station_positions(dataset, dim, name):
@@ -169,6 +183,9 @@ def _decode_station_cf(data):
 
 class StationProcessingCoreMixin:
     """Split station processing helpers."""
+
+    item: str
+    _accumulation_mode: Callable[[str], str]
 
     def process_station_data(self, data_params: Dict[str, Any]) -> None:
         try:
@@ -247,9 +264,128 @@ class StationProcessingCoreMixin:
                 results.append(self._make_stn_parallel(table, datasource, start))
             else:
                 with _station_source(paths[start]) as raw:
-                    results.extend(self._make_stn_parallel(table, datasource, i, raw=raw) for i in range(start, stop))
+                    rows = self._direct_station_rows(raw, datasource, table["ID"].iloc[start:stop])
+                    for i, data in enumerate(rows, start):
+                        results.append(self._make_stn_parallel(table, datasource, i, raw=raw, decoded=data))
             start = stop
         return results
+
+    def _station_target_and_conversion(self, data, datasource):
+        source = getattr(self, f"{datasource}_source", "")
+        primary = getattr(self, f"{datasource}_varname", None)
+        if not primary:
+            return None, None
+        target = get_xarray_key_case_insensitive(data, primary[0] if isinstance(primary, list) else primary)
+        expression = getattr(self, f"_fb_convert_{datasource}", None)
+        if target is None:
+            for fb in getattr(self, f"{source}_fallbacks", None) or []:
+                name = fb.get("varname") if isinstance(fb, dict) else getattr(fb, "varname", None)
+                target = get_xarray_key_case_insensitive(data, name) if name else None
+                if target is not None:
+                    conversion = fb.get("convert") if isinstance(fb, dict) else getattr(fb, "convert", None)
+                    expression = conversion or expression
+                    break
+        return target, expression
+
+    def _station_batch_fields(self, raw, datasource):
+        target, conversion = self._station_target_and_conversion(raw, datasource)
+        fields = {target} if target else set()
+        for expr in self._compute_expressions_for_file_lookup(datasource):
+            if conversion or not compute_inputs_known(expr, subset=True):
+                return set()
+            for name in compute_dependency_names(expr):
+                operand = get_xarray_key_case_insensitive(raw, name)
+                if operand is None:
+                    return set()
+                fields.add(operand)
+        if conversion and target:
+            try:
+                fields.update(fallback_inputs(conversion, raw, exclude=target))
+            except ComputeError:
+                return set()  # Preserve the per-station error context.
+        return fields
+
+    def _station_source_name(self, datasource: str) -> str:
+        source_key = getattr(self, f"{datasource}_source", "")
+        if not source_key:
+            return ""
+        return getattr(self, f"{source_key}_model", source_key)
+
+    def _apply_station_filter(self, source_name: str, datasource: str, stn_data: xr.Dataset):
+        from openbench.data.custom import variable_filter
+
+        _, filter_func = variable_filter(source_name)
+        if not filter_func:
+            return None, None
+        logging.info("Applying station filter for %s", source_name)
+        updated_self, filtered_data = filter_func(self, stn_data)
+        if updated_self is None or filtered_data is None:
+            raise RuntimeError(f"Station filter returned None for {source_name}")
+        new_var_attr = getattr(self, f"{datasource}_varname")
+        current_var_list = list(new_var_attr) if isinstance(new_var_attr, list) else [new_var_attr]
+        if isinstance(filtered_data, xr.Dataset):
+            ds = requested_station_field(filtered_data, current_var_list)
+        else:
+            ds = filtered_data
+        return ds, current_var_list
+
+    def _direct_station_rows(self, raw, datasource, ids):
+        """Batch only aligned numeric operands, applying expressions per station."""
+        from openbench.data.custom import has_variable_filter
+
+        source_name = self._station_source_name(datasource)
+        if isinstance(source_name, str) and has_variable_filter(source_name):
+            yield from (None for _ in ids)
+            return
+        fields = self._station_batch_fields(raw, datasource)
+        dim = self._merged_station_dim_for_configured_variable(raw, datasource) if fields else None
+        if (
+            not dim
+            or raw.sizes[dim] <= 1
+            or any(set(raw[name].dims) != {dim, "time"} for name in fields)
+            or "time" not in raw.coords
+            or ids.isna().any()
+            or any(not str(i).strip() for i in ids)
+        ):
+            yield from (None for _ in ids)
+            return
+
+        keep = _clock_fields(raw) | fields | _station_coordinates(raw, fields)
+        subset = raw[[k for k in raw.variables if k in keep]]
+        # The station label is used for lookup on raw, then dropped from each series.
+        if dim in subset.coords and dim not in keep:
+            subset = subset.drop_vars(dim)
+        if any(v.dtype.kind not in "iuf" or v.ndim > 2 for v in subset.variables.values()):
+            yield from (None for _ in ids)
+            return
+        steps = raw.sizes["time"]
+        widths = {}
+        for name in fields:
+            chunks = raw[name].encoding.get("preferred_chunks", {})
+            width = chunks.get("time", steps)
+            # Keep a time chunk hot across irregular site indices. Limit tiny-chunk calls.
+            if width and chunks.get(dim, 1) > 1:
+                widths[name] = width * max(1, ceil(steps / (256 * width)))
+        size = min(64, max(1, _BATCH_VALUES // max(1, steps * len(fields))))
+        for start in range(0, len(ids), size):
+            indices = []
+            for label in ids.iloc[start : start + size]:
+                index = self._merged_station_index(raw, dim, str(label).strip())
+                if index is None:
+                    raise ValueError(f"Station {label} not found in merged station file")
+                indices.append(index)
+            block = subset.isel({dim: indices})
+            for name, width in widths.items():
+                if len(indices) <= 1 or width >= steps:
+                    continue
+                field = block.variables[name]
+                field.data = np.concatenate(
+                    [field.isel(time=slice(t, t + width)).values for t in range(0, steps, width)],
+                    axis=field.get_axis_num("time"),
+                )
+            block = _decode_station_cf(block.load())
+            for i in range(len(indices)):
+                yield block.isel({dim: i}).drop_vars(dim, errors="ignore")
 
     def _remove_stale_station_temp_files(self, datasource: str) -> None:
         """Delete this task's leftover atomic-write temp files (``.<output>.*.tmp.nc``)."""
@@ -271,7 +407,8 @@ class StationProcessingCoreMixin:
     def process_single_station_data(
         self, stn_data: xr.Dataset, start_year: int, end_year: int, datasource: str
     ) -> xr.Dataset:
-        stn_data = mask_station_missing(stn_data)
+        from openbench.data.time_position import apply_time_position, get_time_position
+
         var_attr = self.ref_varname if datasource == "ref" else self.sim_varname
         var_attr_is_list = isinstance(var_attr, list)
 
@@ -295,6 +432,21 @@ class StationProcessingCoreMixin:
                 source_name = getattr(self, f"{source_key}_model")
             except AttributeError:
                 source_name = source_key
+            # Resolve the native interval while the bounds are still available.
+            # A timestamp at next January's midnight can belong to December.
+            path = stn_data.encoding.get("source")
+            raw_index = stn_data.indexes.get("time")
+            stn_data = apply_time_position(
+                stn_data,
+                position=get_time_position(self, datasource),
+                tim_res=getattr(self, f"{datasource}_tim_res", None),
+                source_files=[path] if path else None,
+                model=source_name if datasource == "sim" else None,
+                item=getattr(self, "item", ""),
+                native_name=original_varname,
+                years=(start_year, end_year),
+            )
+            stn_data = mask_station_missing(stn_data)
             corrected_reference = datasource == "ref" and bool(getattr(self, "ref_corrected_wse_from", None))
             should_compute = (
                 not corrected_reference
@@ -353,31 +505,10 @@ class StationProcessingCoreMixin:
                     raise StationDataUnavailable(f"Corrected field '{current_var_list[0]}' not found in station data.")
                 else:
                     # Priority 2: filter (station filters handle CaMA allocation etc.)
-                    from openbench.data.custom import load_filter
-
-                    stn_module = load_filter(source_name)
-                    filter_func = None
-                    if stn_module:
-                        filter_func = getattr(stn_module, f"filter_{source_name}", None)
-                    if filter_func is None:
-                        import re as _re
-
-                        base_name = _re.sub(r"[\d.]+$", "", source_name)
-                        if base_name and base_name != source_name:
-                            stn_module = stn_module or load_filter(base_name)
-                            if stn_module:
-                                filter_func = getattr(stn_module, f"filter_{base_name}", None)
-                    if stn_module and filter_func:
-                        logging.info("Applying station filter for %s", source_name)
-                        updated_self, filtered_data = filter_func(self, stn_data)
-                        if updated_self is not None and filtered_data is not None:
-                            new_var_attr = getattr(self, f"{datasource}_varname")
-                            current_var_list = list(new_var_attr) if isinstance(new_var_attr, list) else [new_var_attr]
-                            ds = filtered_data
-                        else:
-                            raise RuntimeError(f"Station filter returned None for {source_name}")
-                    elif stn_module is not None:
-                        raise AttributeError(f"No filter function for {source_name}")
+                    filtered_ds, filtered_vars = self._apply_station_filter(source_name, datasource, stn_data)
+                    if filtered_ds is not None:
+                        ds = filtered_ds
+                        current_var_list = filtered_vars
                     elif (item_var := self._station_item_variable(stn_data)) is not None:
                         current_var_list = [item_var]
                         ds = stn_data[item_var]
@@ -403,6 +534,13 @@ class StationProcessingCoreMixin:
                 if computed is not None:
                     current_var_list = [getattr(self, "item", current_var_list[0])]
                     ds = computed
+                elif not corrected_reference:
+                    filtered_ds, filtered_vars = self._apply_station_filter(source_name, datasource, stn_data)
+                    if filtered_ds is not None:
+                        ds = filtered_ds
+                        current_var_list = filtered_vars
+                    else:
+                        ds = stn_data[actual_station_var]
                 else:
                     ds = stn_data[actual_station_var]
 
@@ -436,14 +574,40 @@ class StationProcessingCoreMixin:
                 time_index = ds.indexes.get("time")
                 if not hasattr(time_index, "calendar"):
                     ds["time"] = pd.to_datetime(ds.time.values)
+                    raw_index = None
 
-            # Select the time range before resampling
-            ds = ds.sel(time=slice(f"{start_year:04d}", f"{end_year:04d}"))
+            native = getattr(self, f"{datasource}_tim_res", None)
+            accumulation = self._accumulation_mode(datasource)
+            if accumulation == "run":
+                from openbench.data._processing_transforms import running_amounts
+
+                # Keep one predecessor outside the requested years, even for end-labelled observations.
+                window = ds.indexes["time"].slice_indexer(f"{start_year:04d}", f"{end_year:04d}")
+                start = window.start or 0
+                region = slice(max(0, start - 1), window.stop)
+                ds = running_amounts(
+                    ds.isel(time=region),
+                    self.item,
+                    native,
+                    getattr(self, f"{datasource}_varunit"),
+                    raw_index=raw_index[region] if raw_index is not None else None,
+                ).isel(time=slice(start - region.start, None))
+            else:
+                ds = ds.sel(time=slice(f"{start_year:04d}", f"{end_year:04d}"))
 
             if len(ds.time) == 0:
                 raise StationDataUnavailable(f"No data found for the specified time range {start_year}-{end_year}")
 
-            ds = self._deaccumulate_if_configured(ds, datasource)
+            # A monthly mean can hide a missing day or hour in the native series.
+            if native and getattr(self, "time_alignment", None) == "strict" and not self._is_climatology_mode():
+                from openbench.data.time_utils import normalize_cftime_axis
+
+                self._validate_strict_time_coverage(
+                    normalize_cftime_axis(ds, source_path=datasource), start_year, end_year, native
+                )
+
+            if accumulation and accumulation != "run":
+                ds = self._deaccumulate_if_configured(ds, datasource)
 
             # Resample to compare_tim_res (skip for climatology — handled by Mod_Climatology)
             if not self._is_climatology_mode():
@@ -502,31 +666,26 @@ class StationProcessingCoreMixin:
 
     def _decode_station_data(self, data, datasource):
         """Select direct inputs before downcasting and masking unrelated fields."""
-        source = getattr(self, f"{datasource}_source", "")
-        primary = getattr(self, f"{datasource}_varname", None)
-        if not primary:
+        from openbench.data.custom import has_variable_filter
+
+        source_name = self._station_source_name(datasource)
+        if isinstance(source_name, str) and has_variable_filter(source_name):
             return _decode_station_cf(data)
-        target = get_xarray_key_case_insensitive(data, primary[0] if isinstance(primary, list) else primary)
-        expression = getattr(self, f"_fb_convert_{datasource}", None)
-        if target is None:
-            for fb in getattr(self, f"{source}_fallbacks", None) or []:
-                name = fb.get("varname") if isinstance(fb, dict) else getattr(fb, "varname", None)
-                target = get_xarray_key_case_insensitive(data, name) if name else None
-                if target is not None:
-                    conversion = fb.get("convert") if isinstance(fb, dict) else getattr(fb, "convert", None)
-                    expression = conversion or expression
-                    break
-            if not expression:
-                return _decode_station_cf(data)
+        target, expression = self._station_target_and_conversion(data, datasource)
         # A catalog compute can override even a same-named raw variable.
         if target is None or self._compute_expressions_for_file_lookup(datasource):
             return _decode_station_cf(data)
+        clock_fields = _clock_fields(data)
         if not expression:
-            # Keep CF coordinates and static station metadata, including
-            # provenance selected from a merged multi-station file.
+            # Decode first so CF coordinates survive. Avoid downcasting and masking
+            # hundreds of unrelated numeric station fields for each direct read.
             decoded = _decode_station_cf(data)
             if target in decoded.data_vars:
-                unused = [k for k, v in decoded.data_vars.items() if k != target and "time" in v.dims]
+                unused = [
+                    k
+                    for k, v in decoded.data_vars.items()
+                    if k != target and k not in clock_fields and ("time" in v.dims or v.dtype.kind in "iufc")
+                ]
                 if unused:
                     decoded = decoded.drop_vars(unused)
                 # load_store does not cache reads across sentinel checks.
@@ -537,9 +696,13 @@ class StationProcessingCoreMixin:
         except ComputeError as exc:
             raise RuntimeError(f"Station fallback conversion {expression!r} failed") from exc
         keep.update((target, "time", "lat", "lon", "latitude", "longitude"))
+        keep.update(clock_fields)
+        keep.update(_station_coordinates(data, keep))
         return _decode_station_cf(data.drop_vars([v for v in data.data_vars if v not in keep]))
 
-    def _make_stn_parallel(self, station_list: pd.DataFrame, datasource: str, index: int, *, raw=None) -> dict:
+    def _make_stn_parallel(
+        self, station_list: pd.DataFrame, datasource: str, index: int, *, raw=None, decoded=None
+    ) -> dict:
         station = None
         try:
             station = station_list.iloc[index]
@@ -547,8 +710,10 @@ class StationProcessingCoreMixin:
             end_year = int(station["use_eyear"])
             file_path = station["sim_dir"] if datasource == "sim" else station["ref_dir"]
             with _station_source(file_path) if raw is None else nullcontext(raw) as source:
-                stn_data = self._select_merged_station_data(source, station, datasource)
-                stn_data = Convert_Type.convert_nc(self._decode_station_data(stn_data, datasource))
+                if decoded is None:
+                    stn_data = self._select_merged_station_data(source, station, datasource)
+                    decoded = self._decode_station_data(stn_data, datasource)
+                stn_data = Convert_Type.convert_nc(decoded)
                 processed_data = self.process_single_station_data(stn_data, start_year, end_year, datasource)
                 if processed_data is None:
                     raise RuntimeError("Station processing unexpectedly returned None")
@@ -572,10 +737,6 @@ class StationProcessingCoreMixin:
 
     def _select_merged_station_data(self, stn_data: xr.Dataset, station: pd.Series, datasource: str) -> xr.Dataset:
         """Select one station from a merged station-time dataset when needed."""
-        station_id = str(station.get("ID", "")).strip()
-        if not station_id:
-            return stn_data
-
         station_dim = self._merged_station_dim_for_configured_variable(stn_data, datasource)
         if station_dim is None:
             return stn_data
@@ -583,6 +744,9 @@ class StationProcessingCoreMixin:
         if stn_data.sizes.get(station_dim, 0) <= 1:
             return stn_data.isel({station_dim: 0}, drop=True)
 
+        station_id = _station_value_to_string(station.get("ID", ""))
+        if not station_id:
+            raise ValueError("A station ID is required to select a series from a merged station file")
         index = self._merged_station_index(stn_data, station_dim, station_id)
         if index is None:
             raise ValueError(f"Station {station_id} not found in merged station file")
@@ -593,7 +757,7 @@ class StationProcessingCoreMixin:
         var_names = list(var_attr) if isinstance(var_attr, list) else [var_attr]
         configured_var = var_names[0] if var_names else None
         actual_var = get_xarray_key_case_insensitive(stn_data, configured_var) if configured_var else None
-        candidate_dims = [dim for dim in stn_data.dims if str(dim).lower() in _MERGED_STATION_DIMS]
+        candidate_dims = [dim for dim in stn_data.dims if str(dim).lower() in STN_DIM_NAMES]
 
         if actual_var is not None:
             var_dims = set(stn_data[actual_var].dims)

@@ -292,8 +292,23 @@ def open_dataset(
         logging.debug(f"Loading small file directly: {path} ({file_size / 1024 / 1024:.1f} MB)")
         return _open_dataset_with_fallback(path, **kwargs)
 
-    if chunks == "auto":
+    if chunks == "auto" and kwargs.keys() & {"chunked_array_type", "inline_array", "from_array_kwargs"}:
         chunks = _get_auto_chunks(path)
+    elif chunks == "auto":
+        # Plan against the decoded variables actually requested, including groups
+        # and packed data. Keep ambiguous layouts on xarray's per-variable chunks.
+        options = {"cache": False, **kwargs}
+        source = _open_dataset_with_fallback(path, **options)
+        try:
+            chunks = _dataset_chunks(source)
+            if chunks:
+                result = source.chunk(chunks)
+                result.set_close(source.close)
+                return result
+        except BaseException:
+            source.close()
+            raise
+        source.close()
     logging.debug(f"Loading with chunks: {path} ({file_size / 1024 / 1024:.1f} MB), chunks={chunks}")
     return _open_dataset_with_fallback(path, chunks=chunks, **kwargs)
 
@@ -373,15 +388,17 @@ def _get_auto_chunks(path: str) -> Dict[str, int]:
         # Chunk sizes depend only on the stored layout. Do not decode a raw
         # offset (e.g. "days") as a timedelta during this metadata probe.
         with open_nc_dataset(xr.open_dataset, path, decode_times=False, decode_timedelta=False) as ds:
-            dims = ds.sizes
-            if any(ds[name].encoding.get("chunksizes") for name in ds.data_vars):
-                return _merged_native_time_chunks(ds)
+            return _dataset_chunks(ds)
     except Exception as e:
         logging.warning(f"Could not inspect file for auto-chunking: {e}")
         return DEFAULT_CHUNKS.copy()
 
+
+def _dataset_chunks(ds: xr.Dataset) -> Dict[str, int]:
+    if any(var.encoding.get("chunksizes") for var in ds.data_vars.values()):
+        return _merged_native_time_chunks(ds, max_bytes=NATIVE_TIME_CHUNK_TARGET_BYTES)
     chunks = {}
-    for dim_name, dim_size in dims.items():
+    for dim_name, dim_size in ds.sizes.items():
         dim_lower = dim_name.lower()
 
         # Match dimension names to default chunks

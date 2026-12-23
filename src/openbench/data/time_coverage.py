@@ -189,3 +189,52 @@ class ComputeTimeCoverage:
             if dates is not None and not baseline.equals(dates):
                 return f"compute inputs {', '.join(names)} have different time coverage ({name} does not cover all merged dates)"
         return None
+
+
+def endpoint_bounds(nc, axis, endpoints=None):
+    """Read only the two endpoint intervals while the header is open."""
+    import netCDF4
+    import numpy as np
+
+    names = (getattr(axis, "bounds", ""), "time_bnds", "time_bounds")
+    field = next((nc.variables[name] for name in names if name in nc.variables), None)
+    try:
+        if field is None:
+            from datetime import timedelta
+
+            end = nc.variables.get("history_window_end_minutes")
+            length = nc.variables.get("history_window_seconds")
+            if end is None or length is None or end.dimensions != ("time",) or length.dimensions != ("time",):
+                return ()
+            seconds = length[[0, -1]]
+            if np.ma.is_masked(seconds) or not np.all(np.isfinite(seconds) & (seconds > 0)):
+                return ()
+            ends = netCDF4.num2date(
+                end[[0, -1]],
+                units=getattr(end, "units", "minutes since 1900-01-01"),
+                calendar=getattr(axis, "calendar", "standard"),
+            )
+            return tuple((t - timedelta(seconds=float(n)), t) for t, n in zip(ends, seconds, strict=True))
+        if field.ndim != 2 or "time" not in field.dimensions:
+            return ()
+        dim = field.dimensions.index("time")
+        if field.shape[1 - dim] != 2:
+            return ()
+        raw = field[[0, -1], :] if dim == 0 else field[:, [0, -1]].T
+        if np.ma.is_masked(raw) or not np.isfinite(raw).all():
+            return ()
+        rows = netCDF4.num2date(
+            raw,
+            units=getattr(field, "units", axis.units),
+            calendar=getattr(field, "calendar", getattr(axis, "calendar", "standard")),
+        )
+        if endpoints is None:
+            return tuple(map(tuple, rows)) if all(a < b for a, b in rows) else ()
+        # Deep checks can have interior extrema. Never pair extrema with
+        # unrelated endpoint intervals, including on a reversed axis.
+        for bounds in (rows, rows[::-1]):
+            if all(a < b and a <= stamp <= b for stamp, (a, b) in zip(endpoints, bounds)):
+                return tuple(tuple(pair) for pair in bounds)
+    except (OSError, RuntimeError, TypeError, ValueError, IndexError, OverflowError):
+        pass
+    return ()

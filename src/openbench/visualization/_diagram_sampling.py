@@ -9,21 +9,12 @@ import numpy as np
 
 from openbench.visualization._sampling import even_stride_indices
 
+from ._plot_options import _plot_options
+
 logger = logging.getLogger(__name__)
 
 _DEFAULT_MAX_DIAGRAM_POINTS = 200
 _FAST_MAX_DIAGRAM_POINTS = 75
-
-
-def _plot_options(option: dict[str, Any] | None) -> dict[str, Any]:
-    if not option:
-        return {}
-    nested = option.get("visualization")
-    if isinstance(nested, dict):
-        merged = dict(option)
-        merged.update(nested)
-        return merged
-    return option
 
 
 def _limit_for(option: dict[str, Any]) -> int | None:

@@ -6,7 +6,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from openbench.config.adapter import build_runner_bindings
+from openbench.config.adapter import build_runner_bindings, comparison_only_binding_context
 from openbench.config.schema import OpenBenchConfig
 
 
@@ -17,12 +17,13 @@ def _local_attr(name: str, default: Any = None) -> Any:
     return default
 
 
-def existing_output_preflight_errors(cfg: OpenBenchConfig) -> list[dict[str, Any]]:
+def existing_output_preflight_errors(cfg: OpenBenchConfig, *, comparison_only: bool = False) -> list[dict[str, Any]]:
     """Validate that existing task outputs satisfy the configured output contract."""
     make_phase_error = _local_attr("_make_phase_error")
     validate_inputs = _local_attr("_validate_comparison_only_inputs")
 
-    bindings = build_runner_bindings(cfg)
+    with comparison_only_binding_context(comparison_only):
+        bindings = build_runner_bindings(cfg)
     runner_cfg = bindings.runner_cfg
     output_dir = Path(runner_cfg.basedir) / runner_cfg.basename
     tasks = [
@@ -58,4 +59,4 @@ def comparison_only_preflight_errors(cfg: OpenBenchConfig) -> list[dict[str, Any
                 "comparison-only mode requires comparison.enabled: true",
             )
         ]
-    return existing_output_preflight_errors(cfg)
+    return existing_output_preflight_errors(cfg, comparison_only=True)

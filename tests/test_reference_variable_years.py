@@ -119,7 +119,15 @@ def test_cli_probes_effective_years_but_strict_keeps_project(monkeypatch, tmp_pa
     seen = []
     monkeypatch.setattr(check, "data_file_findings", lambda *a, **kw: (seen.append(kw["years"]) or [], []))
     cfg = SimpleNamespace(project=SimpleNamespace(years=[1978, 1982], time_alignment=alignment), simulation={})
-    check._reference_file_findings(cfg, SimpleNamespace(var_name="Latent_Heat"), registry=object())
+    cfg.reference = SimpleNamespace(overrides={})
+    resolved = SimpleNamespace(
+        var_name="Latent_Heat",
+        source_name=ref.name,
+        resolved_name=ref.name,
+        ref_ds=ref,
+        var_map=ref.variables["Latent_Heat"],
+    )
+    check._reference_file_findings(cfg, resolved, registry=object())
     assert seen == [expected]
 
 

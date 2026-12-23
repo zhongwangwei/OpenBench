@@ -18,6 +18,7 @@ import numpy as np
 import pandas as pd
 import xarray as xr
 
+from openbench.data._station_match_cache import cached_station_field
 from openbench.data.station_missing import StationDataUnavailable
 from openbench.data.vertical_datum import harmonize_station_vertical_datum
 from openbench.data.time_utils import align_station_times
@@ -128,6 +129,11 @@ def _station_diagram_frame(stations, results, fields, label, *, dtype="float64")
 
 def _station_evaluation_frame(basedir, item, ref_source, sim_source, kind="metrics"):
     """Reload full station membership, including recorded evaluation data gaps."""
+    from openbench.core._comparison_stations import comparison_frame
+
+    common = comparison_frame(basedir, item, ref_source, sim_source)
+    if common is not None:
+        return common.copy()
     root = Path(basedir)
     filename = f"{item}_stn_{ref_source}_{sim_source}_evaluations.csv"
     path = root / kind / filename
@@ -135,10 +141,14 @@ def _station_evaluation_frame(basedir, item, ref_source, sim_source, kind="metri
         alternative = root / ("scores" if kind == "metrics" else "metrics") / filename
         if alternative.exists():
             path = alternative
-    frame = pd.read_csv(path, dtype={"ID": str})
+    from openbench.util.station_ids import read_station_csv
+
+    frame = read_station_csv(path, extra_id_columns=("qresv_in_native_id",))
     status_path = root / "data" / f"stn_{ref_source}_{sim_source}" / f"{item}_evaluation_status.csv"
     if status_path.exists():
-        status = pd.read_csv(status_path, dtype={"ID": str, "reason": str}).fillna({"reason": ""})
+        status = read_station_csv(status_path, dtype={"reason": str}, extra_id_columns=("qresv_in_native_id",)).fillna(
+            {"reason": ""}
+        )
         values = frame.drop(columns=[col for col in status if col != "ID" and col in frame])
         frame = status.merge(values, on="ID", how="left", validate="one_to_one")
         # Never revive stale values from an earlier successful evaluation.
@@ -176,6 +186,28 @@ def _load_station_pair(
     """Load a station pair; only recorded or proven data gaps are recoverable."""
     if row.get("status") == "unavailable":
         raise StationDataUnavailable(str(row.get("reason") or "station data unavailable"))
+    from openbench.core._comparison_stations import (
+        cached_pair,
+        ensure_redraw_pair,
+        is_resolving_redraw,
+        select_common,
+    )
+
+    key = (item, ref_source, sim_source, row["ID"])
+    ensure_redraw_pair(basedir, item, ref_source, sim_source, row["ID"])
+    redraw_groups = getattr(handler, "_common_station_redraw_groups", ())
+    if (
+        (item, ref_source) in redraw_groups
+        and not is_resolving_redraw(basedir, item, ref_source, row["ID"])
+        and (item, ref_source, row["ID"]) not in getattr(handler, "_common_station_verified", ())
+    ):
+        raise RuntimeError(
+            f"Common station redraw selection for {item}/{ref_source}/{row['ID']} "
+            "was not prepared before worker execution"
+        )
+    cached = cached_pair(basedir, key)
+    if cached is not None:
+        return tuple(data.copy() for data in cached)
     arrays = []
     for role, varname in (("sim", sim_varname), ("ref", ref_varname)):
         path = (
@@ -186,10 +218,12 @@ def _load_station_pair(
         )
         if not path.exists() and path.with_suffix(".skip.txt").exists():
             raise StationDataUnavailable(path.with_suffix(".skip.txt").read_text(encoding="utf-8"))
-        with open_nc_dataset(xr.open_dataset, path) as ds:
-            data = select_data_array(ds, varname).load()
+        data = cached_station_field(path, varname)
+        if data is None:
+            with open_nc_dataset(xr.open_dataset, path) as ds:
+                data = select_data_array(ds, varname).load()
         data = data.squeeze([dim for dim in data.dims if dim != "time" and data.sizes[dim] == 1])
-        arrays.append(Convert_Type.convert_nc(data))
+        arrays.append(data)
     configs = {}
     for role, source, nml in (("ref", ref_source, ref_nml), ("sim", sim_source, sim_nml)):
         if nml is None:
@@ -211,7 +245,8 @@ def _load_station_pair(
     s, o = _apply_pairwise_valid_mask(s, o)
     if not bool(np.isfinite(s).any()):
         raise StationDataUnavailable("no shared finite sim/ref pairs")
-    return s, o
+    selection = getattr(handler, "_common_station_selections", {}).get(key)
+    return select_common((s, o), selection, getattr(handler, "compare_tim_res", ""))
 
 
 def _grid_score_mean(

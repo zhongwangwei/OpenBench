@@ -166,7 +166,6 @@ def test_corrected_reference_keeps_station_selection_but_rejects_an_implicit_dat
     reader = GeneralInfoReader.__new__(GeneralInfoReader)
     reader.ref_source = proc.ref_source
     reader.ref_corrected_wse_from = proc.ref_corrected_wse_from
-    reader._custom_filter_warnings_shown = set()
 
     assert reader._get_custom_filter() is filter_ref
     raw = xr.Dataset({proc.item: ("time", [6.0, 7.0])}, coords={"time": pd.date_range("2000-01-01", periods=2)})

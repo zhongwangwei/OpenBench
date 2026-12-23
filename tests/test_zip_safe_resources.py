@@ -160,17 +160,6 @@ def test_missing_static_dataset_message_matches_runtime_fallback(tmp_path, monke
         assert Path(dataset_path) == Path("dataset/IGBP.nc")
 
 
-def test_custom_filter_resource_access_is_zip_safe():
-    """Built-in custom filters must not be enumerated via package __file__."""
-    init_source = (ROOT / "src/openbench/cli/init_cmd.py").read_text(encoding="utf-8")
-    scanner_source = (ROOT / "src/openbench/data/registry/scanner.py").read_text(encoding="utf-8")
-
-    assert "Path(custom_package.__file__).parent" not in init_source
-    assert "Path(custom_package.__file__).parent" not in scanner_source
-    assert 'files("openbench.data.custom")' in init_source
-    assert 'files("openbench.data.custom")' in scanner_source
-
-
 def test_gui_stylesheet_resource_access_is_zip_safe():
     """GUI styles must load without relying on a filesystem package directory."""
     app_source = (ROOT / "src/openbench/gui/app.py").read_text(encoding="utf-8")
@@ -216,7 +205,7 @@ def test_ci_runs_zipimport_smoke_against_built_wheel():
     assert 'PYTHONPATH="$WHEEL" python -m openbench --help' in ci
     assert 'PYTHONPATH="$WHEEL" python -m openbench model list' in ci
     assert "ensure_user_registry_overlays(tmpdir)" in ci
-    assert '_has_custom_station_filter("GEBA")' in ci
+    assert 'assert not list((overlay / "custom").glob("*_filter.py"))' in ci
     assert "_prepare_stylesheet()" in ci
     assert "get_reference_profile" in ci
     assert "build_fig_nml()" in ci

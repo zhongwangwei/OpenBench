@@ -73,7 +73,7 @@ def test_scan_simulation_roots_discovers_cases_at_default_depth_five(tmp_path: P
     assert [case.label for case in result.cases] == ["CaseA"]
     case = result.cases[0]
     assert case.root_dir == history
-    assert case.model == "CoLM2024"
+    assert case.model == "CoLM"
     assert case.depth == 5
 
 
@@ -977,7 +977,7 @@ def test_scan_simulation_roots_auto_model_matches_existing_profile_name_in_path(
     result = scan_simulation_roots([root], model_name="auto")
 
     case = result.cases[0]
-    assert case.model == "CoLM2024"
+    assert case.model == "CoLM"
     assert case.provenance["model"] == "path"
     assert result.unresolved == []
 
@@ -992,7 +992,7 @@ def test_scan_simulation_roots_auto_model_matches_variable_case_insensitively(tm
     result = scan_simulation_roots([root], model_name="auto")
 
     case = result.cases[0]
-    assert case.model == "CoLM2024"
+    assert case.model == "CoLM"
     assert case.provenance["model"] == "variables"
     assert result.unresolved == []
 
@@ -1003,7 +1003,8 @@ def test_scan_simulation_roots_auto_model_prefers_strong_variable_match_over_gen
     from openbench.data.sim_scanner import scan_simulation_roots
 
     root = tmp_path / "simulations"
-    history = root / "colm-routing"
+    # A conflicting model token exercises the variable override even when CoLM is canonical.
+    history = root / "CLM5-routing"
     history.mkdir(parents=True, exist_ok=True)
     times = pd.date_range("2000-01-01", periods=2, freq="D")
     data = np.zeros((2, 3, 4))
@@ -1022,7 +1023,7 @@ def test_scan_simulation_roots_auto_model_prefers_strong_variable_match_over_gen
     result = scan_simulation_roots([root], model_name="auto")
 
     case = result.cases[0]
-    assert case.model == "CoLM2024"
+    assert case.model == "CoLM"
     assert case.provenance["model"] == "variables"
 
 

@@ -185,7 +185,7 @@ def station_preprocessed_inputs_ready(
     except Exception as exc:
         return False, f"station list is unreadable: {station_list_path} ({exc})"
 
-    return station_artifacts_ready(marker_path.parent, var_name, station_list)
+    return station_artifacts_ready(marker_path.parent, var_name, station_list, pair=(sim_source, ref_source))
 
 
 def _artifact_identity(stat) -> tuple[int, int, int, int, int]:
@@ -207,7 +207,9 @@ def station_artifact_snapshot(data_dir: Path, var_name: str) -> dict[str, tuple[
     return previous
 
 
-def station_artifacts_ready(data_dir: Path, var_name: str, station_list, *, previous=None) -> tuple[bool, str]:
+def station_artifacts_ready(
+    data_dir: Path, var_name: str, station_list, *, pair: tuple[str, str], previous=None
+) -> tuple[bool, str]:
     """Check both sides of each row, rejecting leftovers on a fresh run."""
     required_columns = {"ID", "use_syear", "use_eyear"}
     missing_columns = sorted(required_columns.difference(station_list.columns))
@@ -219,6 +221,8 @@ def station_artifacts_ready(data_dir: Path, var_name: str, station_list, *, prev
         return False, f"station preprocessing directory is missing: {data_dir}"
 
     missing_count = 0
+    paired = 0
+    first = last = None
     examples: list[str] = []
     rows = station_list[["ID", "use_syear", "use_eyear"]].itertuples(index=False, name=None)
     for station_id, start_year, end_year in rows:
@@ -231,6 +235,7 @@ def station_artifacts_ready(data_dir: Path, var_name: str, station_list, *, prev
         if not valid_years:
             return False, f"invalid station year bounds for {station_id!r}"
 
+        has_both = True
         for side in ("ref", "sim"):
             data_path = data_dir / f"{var_name}_{side}_{station_id}_{start_year}_{end_year}.nc"
             skip_path = data_path.with_suffix(".skip.txt")
@@ -246,10 +251,17 @@ def station_artifacts_ready(data_dir: Path, var_name: str, station_list, *, prev
             else:
                 stat = None
             if stat is not None and S_ISREG(stat.st_mode) and stat.st_size > 0:
+                if path == skip_path:
+                    has_both = False
                 continue
             missing_count += 1
             if len(examples) < 4:
                 examples.append(str(data_path))
+        if has_both:
+            paired += 1
+            start, end = int(float(start_year)), int(float(end_year))
+            first = start if first is None else min(first, start)
+            last = end if last is None else max(last, end)
 
     if missing_count:
         detail = "; ".join(examples)
@@ -257,6 +269,16 @@ def station_artifacts_ready(data_dir: Path, var_name: str, station_list, *, prev
             detail += f"; ... ({missing_count - len(examples)} more)"
         return False, f"{missing_count} preprocessed station artifact(s) missing: {detail}"
 
+    # Both files can still have gaps or no overlapping finite samples.
+    span = f"{first}-{last}" if paired else "none"
+    logging.getLogger("openbench.runner.station_coverage").info(
+        "%s (%s / %s)  %d/%d stations with both inputs, selected year span %s",
+        var_name,
+        *pair,
+        paired,
+        len(station_list),
+        span,
+    )
     return True, f"{len(station_list)} station rows have complete ref/sim preprocessing artifacts"
 
 

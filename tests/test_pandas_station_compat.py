@@ -1,7 +1,5 @@
 """Station tables retain their text IDs, column aliases and gap annotations."""
 
-from types import SimpleNamespace
-
 import pandas as pd
 import pytest
 
@@ -41,28 +39,3 @@ def test_station_columns_preserve_id_and_year_fallbacks():
     reader._rename_station_columns()
     assert reader.ref_stn_list.loc[0, "ref_dir"] == reader.sim_stn_list.loc[0, "sim_dir"] == "a.nc"
     assert reader.stn_list.loc[0, ["ID", "lon", "lat", "ref_syear", "ref_eyear"]].tolist() == ["001", 3, 5, 2001, 2003]
-
-
-def test_resops_filter_keeps_id_and_overlap(tmp_path):
-    from openbench.data.custom.ResOpsUS_filter import filter_ResOpsUS
-
-    directory = tmp_path / "list"
-    directory.mkdir()
-    (directory / "ResOpsUS_reservoir_matched_15min.csv").write_text(
-        "ID,SYEAR,EYEAR,LON,LAT,DIR,Flag\n001,2000,2003,-90,40,site.nc,True\n", encoding="utf-8"
-    )
-    info = SimpleNamespace(
-        sim_grid_res=0.25,
-        ref_dir=tmp_path,
-        sim_syear=2001,
-        sim_eyear=2005,
-        syear=2000,
-        eyear=2002,
-        min_year=1,
-        min_lat=-90,
-        max_lat=90,
-        min_lon=-180,
-        max_lon=180,
-    )
-    filter_ResOpsUS(info)
-    assert info.stn_list.loc[0, ["ID", "ref_dir", "use_syear", "use_eyear"]].tolist() == ["001", "site.nc", 2001, 2002]

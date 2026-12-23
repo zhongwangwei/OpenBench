@@ -155,3 +155,31 @@ def test_explicit_subdirectory_prefix_can_resolve_linked_inputs(tmp_path):
     file.touch()
     signed = hashing.input_file_signature({"X_dir": str(root), "X_prefix": "series/"}, "X")
     assert [f["path"] for f in signed["files"]] == [str(file.resolve())]
+
+
+def test_native_channel_signature_tracks_only_selected_domain(tmp_path):
+    folder = tmp_path / "history"
+    folder.mkdir()
+    chosen = folder / "201202290000.CHRTOUT_DOMAIN1"
+    chosen.write_bytes(b"first")
+    for name in ("201202290000.CHRTOUT_DOMAIN10", "201202290000.CHRTOUT_DOMAIN2", "other.nc", "outflw2012.bin"):
+        (folder / name).touch()
+    section = {"X_dir": str(tmp_path), "X_varname": "streamflow", "X_suffix": ".CHRTOUT_DOMAIN1"}
+    first = hashing.input_file_signature(section, "X")
+    assert [f["path"] for f in first["files"]] == [str(chosen.resolve())]
+    section["X_prefix"] = "history/"
+    assert hashing.input_file_signature(section, "X") == first
+    chosen.write_bytes(b"other")
+    assert hashing.input_file_signature(section, "X") != first
+    chosen.unlink()
+    assert not hashing.input_file_signature(section, "X")["files"]
+    with_extension = folder / "201202290000.CHRTOUT_DOMAIN1.nc"
+    with_extension.touch()
+    assert hashing.input_file_signature(section, "X")["files"][0]["path"] == str(with_extension.resolve())
+
+
+def test_netcdf_inventory_preserves_mixed_case_extensions(tmp_path):
+    names = ["a.Nc", "b.nC4", "c.NC4", "d.nc"]
+    for name in [*names, "outflw2012.bin"]:
+        (tmp_path / name).touch()
+    assert sorted(p.name for p in hashing.InputSnapshot().netcdf_files(tmp_path)) == names

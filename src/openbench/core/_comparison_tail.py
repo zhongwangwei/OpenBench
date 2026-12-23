@@ -22,6 +22,7 @@ from openbench.core._comparison_helpers import (
     _station_evaluation_frame,
     _write_csv_atomic,
 )
+from openbench.core._comparison_stations import ensure_redraw_group
 from openbench.data.station_missing import StationDataUnavailable
 from openbench.util.converttype import Convert_Type
 from openbench.util.names import select_data_array
@@ -183,6 +184,7 @@ class TailComparisonMixin:
                         for prefix in ("ref", "sim"):
                             for column in _MK_COLUMNS:
                                 output[f"{prefix}_{column}"] = np.nan
+                        ensure_redraw_group(basedir, evaluation_item, ref_source)
                         for index, row in station_list.iterrows():
                             try:
                                 s, o = _load_station_pair(
@@ -365,6 +367,7 @@ class TailComparisonMixin:
                         station_list, output = _load_station_rows(basedir, evaluation_item, ref_source, sim_source)
                         output["ref_value"] = np.nan
                         output["sim_value"] = np.nan
+                        ensure_redraw_group(basedir, evaluation_item, ref_source)
                         for index, row in station_list.iterrows():
                             try:
                                 s, o = _load_station_pair(
@@ -439,6 +442,7 @@ class TailComparisonMixin:
                         sim_varname = sim_nml[f"{evaluation_item}"][f"{sim_source}_varname"]
                         station_list, output = _load_station_rows(basedir, evaluation_item, ref_source, sim_source)
                         output["functional_response_score"] = np.nan
+                        ensure_redraw_group(basedir, evaluation_item, ref_source)
                         for index, row in station_list.iterrows():
                             try:
                                 s, o = _load_station_pair(
@@ -675,6 +679,7 @@ class TailComparisonMixin:
                 right = _station_frame(item, ref_source, sim2, ref_type, sim_type2)
                 metas = {sim1: left[1] if left else None, sim2: right[1] if right else None}
                 output, aligned = _station_output(metas)
+                ensure_redraw_group(basedir, item, ref_source)
                 for index, row in output.iterrows():
                     station_id = row["ID"]
                     row1 = _raw_row(left, station_id)

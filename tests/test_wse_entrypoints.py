@@ -63,7 +63,7 @@ def test_raw_and_corrected_columns_are_distinct_sources_for_one_evaluation_item(
     )
     registry = RegistryManager(user_dir=tmp_path)
     sources = {ref.name for ref in registry.references_for_variable("Water_Surface_Elevation")}
-    assert {"MyStations", "MyStations_Corrected", "OBRefGen_WSE_EGM2008_daily"} <= sources
+    assert {"MyStations", "MyStations_Corrected", "OpenBench_Water_Surface_Elevation_Daily"} <= sources
 
     raw = resolve_reference("Water_Surface_Elevation", "MyStations", registry)
     corrected = resolve_reference("Water_Surface_Elevation", "MyStations_Corrected", registry)

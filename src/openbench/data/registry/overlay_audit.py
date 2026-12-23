@@ -42,6 +42,7 @@ import click
 import yaml
 
 from openbench.data.registry import bundled_history
+from openbench.data.registry.station_names import canonical_station_overlays
 from openbench.util.names import canonical_variable_name, get_mapping_key_case_insensitive, normalize_name
 
 logger = logging.getLogger(__name__)
@@ -144,6 +145,7 @@ _MERGED_FIELDS = {
             "tim_res",
             "data_groupby",
             "timezone",
+            "time_position",
             "years",
             "grid_res",
             "fulllist",
@@ -161,6 +163,8 @@ _MERGED_FIELDS = {
             "data_type",
             "grid_res",
             "tim_res",
+            "time_position",
+            "streams",
             "variables",
             "time_offset",
             "_delete_variables",
@@ -183,6 +187,8 @@ _MERGED_VARIABLE_FIELDS = {
             "fallbacks",
             "compute",
             "accumulated",
+            "time_position",
+            "grid_res",
             "prefix_fallback",
             "vertical_datum",
         }
@@ -194,9 +200,13 @@ _MERGED_VARIABLE_FIELDS = {
             "prefix",
             "suffix",
             "sub_dir",
+            "stream",
+            "tim_res",
+            "data_groupby",
             "fallbacks",
             "compute",
             "accumulated",
+            "time_position",
             "prefix_fallback",
             "vertical_datum",
         }
@@ -214,6 +224,12 @@ def _sparse_delta(bundled_entry: dict, overlay_entry: dict, *, kind: str = "refe
     is dropped; a different descriptor name is preserved.
     """
     bundled_entry = bundled_entry or {}
+    if kind == "models" and normalize_name(name) == "colm":
+        from openbench.data.registry.manager import retired_colm_copy
+
+        if retired_colm_copy(overlay_entry):
+            # Compaction would turn an inactive legacy copy into a live override.
+            return overlay_entry
     original = _strip_name(overlay_entry, name or str(bundled_entry.get("name") or ""))
     try:
         base_obj = _bundled_object(kind, name or str(bundled_entry.get("name") or ""), bundled_entry)
@@ -275,6 +291,23 @@ def _sparse_delta(bundled_entry: dict, overlay_entry: dict, *, kind: str = "refe
                     trial.pop("time_offset")
                 if _same_behavior(kind, base_obj, trial, candidate):
                     candidate = trial
+    streams = candidate.get("streams")
+    if isinstance(streams, dict):
+        for stream_name in list(streams):
+            group = candidate["streams"][stream_name]
+            fields = list(group) if isinstance(group, dict) else [None]
+            for stream_field in fields:
+                trial = copy.deepcopy(candidate)
+                if stream_field is None:
+                    trial["streams"].pop(stream_name)
+                else:
+                    trial["streams"][stream_name].pop(stream_field)
+                    if not trial["streams"][stream_name]:
+                        trial["streams"].pop(stream_name)
+                if not trial["streams"]:
+                    trial.pop("streams")
+                if _same_behavior(kind, base_obj, trial, candidate):
+                    candidate = trial
     return candidate
 
 
@@ -288,6 +321,13 @@ def _classify_entry(
     """Return (kind, minimal_delta) for one overlay entry."""
     if bundled_entry is None:
         return CUSTOM, copy.deepcopy(overlay_entry)
+    if kind == "models" and normalize_name(name) == "colm":
+        from openbench.data.registry.manager import retired_colm_copy
+
+        if retired_colm_copy(overlay_entry):
+            # Inactive exact legacy copy is ignored on load; dropping it preserves
+            # behavior without mutating the entry and invalidating its fingerprint.
+            return REDUNDANT, {}
     delta = _sparse_delta(bundled_entry, overlay_entry, kind=kind, name=name)
     if not delta:
         return REDUNDANT, {}
@@ -372,9 +412,18 @@ def _load_yaml(path: Path, *, bundled: bool = False) -> dict:
         return {}
 
 
-def _bundled_lookup(bundled: dict) -> dict[str, tuple[str, dict]]:
+def _bundled_lookup(bundled: dict, kind: str = "") -> dict[str, tuple[str, dict]]:
     """Map normalized entry name -> (bundled name, bundled entry)."""
-    return {normalize_name(k): (k, v) for k, v in bundled.items() if isinstance(v, dict)}
+    lookup = {normalize_name(k): (k, v) for k, v in bundled.items() if isinstance(v, dict)}
+    if kind == "models":
+        from openbench.util.names import TODAYS_EARTH, TODAYS_EARTH_ALIASES
+
+        if "colm" in lookup:
+            lookup.setdefault("colm2024", lookup["colm"])
+        if TODAYS_EARTH.casefold() in lookup:
+            for alias in TODAYS_EARTH_ALIASES:
+                lookup.setdefault(alias, lookup[TODAYS_EARTH.casefold()])
+    return lookup
 
 
 def _historical_fields(label: str, name: str, bundled: dict, overlay: dict) -> list[str]:
@@ -426,8 +475,14 @@ def _audit_entry(label: str, bundled_ci: dict, name: str, data: dict, path: Opti
 
 def _audit_catalog(label: str, bundled_path: Path, overlay_path: Path) -> CatalogAudit:
     overlay, error = _read_overlay(overlay_path)
+    if label == "references" and error is None:
+        try:
+            overlay = canonical_station_overlays(overlay)
+        except ValueError as exc:
+            error = f"Invalid legacy station alias overlay: {exc}"
+            overlay = {}
     separate = _per_file_entries(overlay_path.parent, label)
-    bundled_ci = _bundled_lookup(_load_yaml(bundled_path, bundled=True)) if overlay or separate else {}
+    bundled_ci = _bundled_lookup(_load_yaml(bundled_path, bundled=True), label) if overlay or separate else {}
     duplicates = _duplicate_names(overlay)
     entries: list[EntryAudit] = []
     for name, data in overlay.items():
@@ -492,6 +547,12 @@ def _per_file_entries(directory: Path, kind: str) -> list[tuple[str, dict, Path]
         if not isinstance(data, dict) or not data:
             continue
         entries = {data["name"]: data} if "name" in data else data
+        if kind == "models":
+            from openbench.data.registry.manager import canonical_model_overlays
+
+            entries = canonical_model_overlays(entries)
+        elif kind == "references":
+            entries = canonical_station_overlays(entries, strict=False)
         found.extend((str(name), entry, path) for name, entry in entries.items() if isinstance(entry, dict))
     return found
 
@@ -528,7 +589,14 @@ class PruneResult:
 
 def _prune_catalog(audit: CatalogAudit, *, dry_run: bool) -> PruneResult:
     result = PruneResult(label=audit.label)
+    if audit.error:
+        return result
     overlay_raw = _load_yaml(audit.overlay_path)
+    if audit.label == "references":
+        try:
+            overlay_raw = canonical_station_overlays(overlay_raw)
+        except ValueError:
+            return result
     new_overlay: dict = copy.deepcopy(overlay_raw)
     for entry in audit.entries:
         original = overlay_raw.get(entry.name)
@@ -658,7 +726,15 @@ def separate_file_overrides(
         return []
     old_catalog, _error = _read_overlay(Path(catalog_path))
     new_catalog = new_catalog if isinstance(new_catalog, dict) else {}
-    bundled = _bundled_lookup(_bundled_catalog(kind))
+    if kind == "models":
+        from openbench.data.registry.manager import canonical_model_overlays
+
+        old_catalog = canonical_model_overlays(old_catalog)
+        new_catalog = canonical_model_overlays(new_catalog)
+    elif kind == "references":
+        old_catalog = canonical_station_overlays(old_catalog, strict=False)
+        new_catalog = canonical_station_overlays(new_catalog, strict=False)
+    bundled = _bundled_lookup(_bundled_catalog(kind), kind)
     findings = []
     for key, entries in file_entries.items():
         old_raw = [value for name, value in old_catalog.items() if normalize_name(name) == key]
@@ -793,7 +869,9 @@ def sparsify_overlay_catalog(kind: str, catalog: dict) -> dict:
     whole variable) never reach disk and cannot shadow later bundled fixes.
     Custom entries and tombstones are written as given.
     """
-    bundled_ci = _bundled_lookup(_bundled_catalog(kind))
+    bundled_ci = _bundled_lookup(_bundled_catalog(kind), kind)
+    if kind == "references":
+        catalog = canonical_station_overlays(catalog, strict=False)
     duplicates = _duplicate_names(catalog)
     sparse: dict = {}
     for name, entry in catalog.items():
@@ -842,7 +920,7 @@ def _sync_catalog(label: str, bundled_path: Path, overlay_path: Path) -> SyncRes
         and seed.get("kind") != "empty-overlay"
         and seed.get("sha256") == hashlib.sha256(overlay_path.read_bytes()).hexdigest()
     )
-    bundled_ci = {} if untouched_seed else _bundled_lookup(_load_yaml(bundled_path, bundled=True))
+    bundled_ci = {} if untouched_seed else _bundled_lookup(_load_yaml(bundled_path, bundled=True), label)
     synced: dict = {}
     for name, entry in () if untouched_seed else overlay.items():
         match = bundled_ci.get(normalize_name(name))

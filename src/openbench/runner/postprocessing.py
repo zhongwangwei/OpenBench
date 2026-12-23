@@ -49,7 +49,8 @@ def run_comparison(
     try:
         basedir = str(output_dir)
         context = bindings.build_comparison_context()
-        if bindings_only_drawing_fn(bindings):
+        redraw = bindings_only_drawing_fn(bindings)
+        if redraw:
             from openbench.visualization.Mod_Only_Drawing import (
                 ComparisonProcessing_only_drawing as ComparisonProcessing,
             )
@@ -84,50 +85,63 @@ def run_comparison(
 
         comparison_fig = context.comparison_fig
 
-        for cvar in _comparison_execution_order(comparison_vars):
-            logger.info("Running %s comparison...", cvar)
-            if cvar in basic_methods:
-                method_name = "scenarios_Basic_comparison"
-                fig_opts = dict(comparison_fig.get(cvar) or comparison_fig.get("Basic", {}))
-                fig_opts.setdefault("key", cvar)
-            else:
-                method_name = f"scenarios_{cvar}_comparison"
-                fig_opts = comparison_fig.get(cvar, {})
+        from openbench.core._comparison_stations import common_station_comparisons
 
-            if hasattr(ch, method_name):
-                try:
-                    getattr(ch, method_name)(
-                        basedir,
-                        namelists.simulation,
-                        namelists.reference,
-                        evaluation_items,
-                        score_vars,
-                        metric_vars,
-                        fig_opts,
+        common_errors = []
+        with common_station_comparisons(ch, context, basedir, evaluation_items, redraw=redraw, errors=common_errors):
+            for item, ref, exc in common_errors:
+                phase_errors.append(
+                    make_phase_error_fn(
+                        "comparison",
+                        f"common station preparation failed for {item}/{ref}: {exc}",
+                        item=item,
+                        source=ref,
                     )
-                    logger.info("Completed %s comparison", cvar)
-                except Exception as exc:
-                    logger.exception("Failed %s comparison", cvar)
+                )
+            for cvar in _comparison_execution_order(comparison_vars):
+                logger.info("Running %s comparison...", cvar)
+                if cvar in basic_methods:
+                    method_name = "scenarios_Basic_comparison"
+                    fig_opts = dict(comparison_fig.get(cvar) or comparison_fig.get("Basic", {}))
+                    fig_opts.setdefault("key", cvar)
+                else:
+                    method_name = f"scenarios_{cvar}_comparison"
+                    fig_opts = comparison_fig.get(cvar, {})
+
+                if hasattr(ch, method_name):
+                    try:
+                        getattr(ch, method_name)(
+                            basedir,
+                            namelists.simulation,
+                            namelists.reference,
+                            evaluation_items,
+                            score_vars,
+                            metric_vars,
+                            fig_opts,
+                        )
+                        logger.info("Completed %s comparison", cvar)
+                    except Exception as exc:
+                        logger.exception("Failed %s comparison", cvar)
+                        phase_errors.append(
+                            make_phase_error_fn(
+                                "comparison",
+                                f"{cvar} comparison failed: {exc}",
+                                item=cvar,
+                                source=method_name,
+                            )
+                        )
+                else:
+                    logger.warning("Comparison method %s not found, skipping", method_name)
                     phase_errors.append(
                         make_phase_error_fn(
                             "comparison",
-                            f"{cvar} comparison failed: {exc}",
+                            f"{cvar} comparison method not found",
                             item=cvar,
                             source=method_name,
                         )
                     )
-            else:
-                logger.warning("Comparison method %s not found, skipping", method_name)
-                phase_errors.append(
-                    make_phase_error_fn(
-                        "comparison",
-                        f"{cvar} comparison method not found",
-                        item=cvar,
-                        source=method_name,
-                    )
-                )
 
-            gc.collect()
+                gc.collect()
 
     except ImportError:
         logger.warning("ComparisonProcessing not available, skipping comparison phase")

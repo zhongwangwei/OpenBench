@@ -66,6 +66,35 @@ def _run(tmp_path, monkeypatch, pairs, *, omit=None, skip=None, row=("001", 2001
     return errors, calls, tasks
 
 
+def test_station_coverage_before_evaluation_and_on_resume(tmp_path, monkeypatch, capsys):
+    from openbench.cli.run import _run_file_logging
+
+    cfg = SimpleNamespace(project=SimpleNamespace(output_dir=str(tmp_path), name="logs"))
+    with _run_file_logging(cfg):
+        errors, _, tasks = _run(tmp_path, monkeypatch, [("Ref", "Sim", "stn", "grid")])
+        assert not errors
+        message = capsys.readouterr().err
+        assert message.count("Q (Sim / Ref)") == 1
+        assert "1/1 stations" in message and "2001-2002" in message
+
+        table = tmp_path / "stn_Ref_Sim_list.txt"
+        with table.open("a") as out:
+            out.write("002,1990,2020\n003,2002,2005\n")
+        folder = tmp_path / "data" / "stn_Ref_Sim"
+        for name in (
+            "ref_002_1990_2020.skip.txt",
+            "sim_002_1990_2020.nc",
+            "ref_003_2002_2005.nc",
+            "sim_003_2002_2005.nc",
+        ):
+            (folder / f"Q_{name}").write_bytes(b"artifact")
+        assert station_preprocessed_inputs_ready(tmp_path, tasks[0], build_runtime_info_fn=lambda _: {})[0]
+        message = capsys.readouterr().err
+        assert message.count("Q (Sim / Ref)") == 1
+        assert "2/3 stations" in message and "2001-2005" in message
+    assert message.strip() in (tmp_path / "logs/run.log").read_text()
+
+
 @pytest.mark.parametrize("reverse", [False, True])
 @pytest.mark.parametrize("existing", [False, True])
 @pytest.mark.parametrize(

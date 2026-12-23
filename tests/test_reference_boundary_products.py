@@ -140,7 +140,7 @@ def test_gui_selection_and_no_unverified_default_model_aliases():
     for name, model in models.items():
         variables = model.get("variables", {})
         assert not (set(WITHDRAWALS) | {"Ground_Frost_Frequency", "Wetland_Methane_Emission"}) & set(variables)
-        if name == "CoLM2024":
+        if name == "CoLM":
             assert POINTS <= set(variables)
             for logical in POINTS:
                 assert variables[logical]["varname"] == logical

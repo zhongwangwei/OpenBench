@@ -57,20 +57,21 @@ def test_nrmse_score_perfect():
     assert result > 0.99
 
 
-def test_scores_import_does_not_globally_ignore_runtime_warnings(monkeypatch):
+def test_scores_import_does_not_globally_ignore_runtime_warnings():
     """Importing scores must not hide RuntimeWarning process-wide."""
-    import importlib
-    import warnings
+    import subprocess
+    import sys
 
-    scores_module = importlib.import_module("openbench.core.scores")
-
-    monkeypatch.setattr(warnings, "filters", [])
-    importlib.reload(scores_module)
-
-    assert not any(
-        action == "ignore" and category is RuntimeWarning
-        for action, _message, category, _module, _lineno in warnings.filters
+    code = (
+        "import warnings; "
+        "warnings.filters[:] = []; "
+        "import openbench.core.scores; "
+        "assert not any("
+        "action == 'ignore' and category is RuntimeWarning "
+        "for action, _message, category, _module, _lineno in warnings.filters"
+        ")"
     )
+    subprocess.run([sys.executable, "-c", code], check=True)
 
 
 def test_scores_use_same_valid_pairs_for_normalization_terms():

@@ -65,9 +65,9 @@ def test_large_point_loads_bound_reads_without_shifting_stations(tmp_path, monke
             loads.append((grid.q.nbytes, kw.get("scheduler")))
         return real_load(grid, **kw)
 
-    def track_blocks(self, grid, source):
+    def track_blocks(self, grid, source, **kwargs):
         blocks.append(np.prod(grid.q.data.chunksize) * grid.q.dtype.itemsize)
-        return subset(self, grid, source)
+        return subset(self, grid, source, **kwargs)
 
     def capture(source, grid, table, index):
         row = table.iloc[index]
@@ -150,3 +150,78 @@ def test_interleaved_station_batches_read_each_spatial_tile_once(tmp_path, monke
     pd.testing.assert_frame_equal(proc.station_list, stations)
     assert seen == {i: values[:, 3 - s.ref_lat, s.ref_lon].tolist() for i, s in stations.iterrows()}
     assert 0 < sum(reads) <= 2 * 2 * 2 * 2
+
+
+def test_no_grid_values_loaded_for_empty_station_table(tmp_path, monkeypatch):
+    path = tmp_path / "empty.nc"
+    xr.Dataset(
+        {"q": (("time", "lat", "lon"), np.ones((2, 2, 2)))},
+        coords={"time": [0, 1], "lat": [0, 1], "lon": [0, 1]},
+    ).to_netcdf(path)
+    proc = core.GridProcessingCoreMixin()
+    proc.get_output_filename = lambda _: str(path)
+    proc.station_list = pd.DataFrame(columns=["ref_lat", "ref_lon"])
+    monkeypatch.setattr(xr.Dataset, "load", lambda *a, **kw: pytest.fail("loaded an unused grid"))
+    proc.extract_station_data({"datasource": "sim"})
+    assert not path.exists()
+
+
+@pytest.mark.parametrize("geometry", ["cells", "curve", "regular"])
+@pytest.mark.parametrize("tiled", [False, True])
+def test_one_lookup_across_small_station_batches(tmp_path, monkeypatch, geometry, tiled):
+    from xarray.backends.netCDF4_ import NetCDF4ArrayWrapper
+
+    from openbench.data.processing import DatasetProcessing
+
+    proc = DatasetProcessing.__new__(DatasetProcessing)
+    proc.num_cores = 1
+    proc.coordinate_map = {}
+    proc.system_resources = {"available_memory_gb": 16 * 48 / 1024**3}
+    proc.station_list = pd.DataFrame(
+        {"ref_lat": [0.0, np.nan, 1.1, 0.0, 1.0, np.nan], "ref_lon": [0, 9, 1, 1, 0, 6]},
+        index=list("abcdef"),
+    )
+    original = proc.station_list.copy()
+    path = tmp_path / "grid.nc"
+    proc.get_output_filename = lambda _: str(path)
+    if geometry == "regular":
+        dims, coords = ("lat", "lon"), {"lat": [0, 1], "lon": [0, 1]}
+    else:
+        dims = ("nCells",) if geometry == "cells" else ("y", "x")
+        shape = (4,) if geometry == "cells" else (2, 2)
+        coords = {
+            "lat": (dims, np.array([0, 0, 1, 1.1]).reshape(shape)),
+            "lon": (dims, np.array([0, 1, 0, 1]).reshape(shape)),
+        }
+    values = np.arange(8, dtype="f4").reshape((2, 4) if geometry == "cells" else (2, 2, 2))
+    encoding = {"chunksizes": (1,) * values.ndim} if tiled else {"contiguous": True}
+    xr.Dataset({"q": (("time", *dims), values)}, coords={"time": [0, 1], **coords}).to_netcdf(
+        path, engine="netcdf4", encoding={"q": encoding}
+    )
+    seen, lookups = {}, []
+    locate = type(proc)._station_grid_indices
+    reads = {"lat": 0, "lon": 0}
+    getitem = NetCDF4ArrayWrapper._getitem
+
+    def track(wrapper, *args, **kwargs):
+        values = getitem(wrapper, *args, **kwargs)
+        if wrapper.variable_name in reads:
+            reads[wrapper.variable_name] += values.size
+        return values
+
+    def count(self, *args):
+        lookups.append(len(self.station_list))
+        return locate(self, *args)
+
+    def capture(source, grid, table, index, **kwargs):
+        seen[table.iloc[index].name] = grid.q.values.ravel().tolist() if grid.data_vars else None
+
+    monkeypatch.setattr(type(proc), "_station_grid_indices", count)
+    monkeypatch.setattr(NetCDF4ArrayWrapper, "_getitem", track)
+    proc._extract_stn_parallel = capture
+    proc.extract_station_data({"datasource": "sim"})
+    assert seen == {"a": [0, 4], "b": None, "c": [3, 7], "d": [1, 5], "e": [2, 6], "f": None}
+    pd.testing.assert_frame_equal(proc.station_list, original)
+    assert lookups == [6]
+    if geometry != "regular":
+        assert reads == {"lat": 4, "lon": 4}

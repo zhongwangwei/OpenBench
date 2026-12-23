@@ -5,6 +5,19 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, field
 from typing import Optional, Union
 
+from openbench.util.names import get_mapping_key_case_insensitive
+
+
+def _optional_time_position(value: str | None) -> str | None:
+    from openbench.data.time_position import TIME_POSITIONS
+
+    if value is None:
+        return None
+    position = str(value).strip().lower()
+    if position not in TIME_POSITIONS:
+        raise ValueError(f"Invalid time_position {value!r}, expected one of {', '.join(TIME_POSITIONS)}")
+    return position
+
 
 @dataclass
 class FallbackVar:
@@ -52,14 +65,26 @@ class VariableMapping:
     min_uparea: Optional[float] = None
     fallbacks: Optional[list[FallbackVar]] = None  # Fallback variables with unit conversion
     compute: Optional[str] = None  # Python expression to compute variable from dataset
-    accumulated: Optional[str] = None  # "year" or "run": values are running totals to difference per step
+    accumulated: Optional[str] = None  # "year", "day", or "run": values are running totals to difference per step
     prefix_fallback: Optional[list[str]] = None  # Alternative file prefix suffixes, e.g., ["_cama_", "_unitcat_"]
     years: Optional[list[int]] = None  # Reference-only coverage; defaults to dataset years.
     grid_res: Optional[float] = None  # Reference-only spacing when a dataset has mixed grids.
 
     vertical_datum: Optional[dict] = None
+    time_position: Optional[str] = None
+    stream: Optional[str] = None
+    tim_res: Optional[str] = None
+    data_groupby: Optional[str] = None
+    pressure_level: Optional[float] = None
+    filter_by_keys: Optional[dict] = None
 
     def __post_init__(self):
+        self.time_position = _optional_time_position(self.time_position)
+        if self.tim_res is not None or self.data_groupby is not None:
+            layout = _model_streams(
+                {"variable": {"tim_res": self.tim_res, "data_groupby": self.data_groupby}}, "model"
+            )["variable"]
+            self.tim_res = layout.get("tim_res")
         if self.grid_res is not None:
             self.grid_res = float(self.grid_res)
             if not 0 < self.grid_res <= 180:
@@ -72,6 +97,11 @@ class VariableMapping:
 
     def to_dict(self) -> dict:
         d: dict = {"varname": self.varname, "varunit": self.varunit}
+        for key in ("stream", "tim_res", "data_groupby"):
+            if getattr(self, key) is not None:
+                d[key] = getattr(self, key)
+        if self.time_position:
+            d["time_position"] = self.time_position
         if self.vertical_datum is not None:
             d["vertical_datum"] = dict(self.vertical_datum)
         if self.prefix:
@@ -98,6 +128,10 @@ class VariableMapping:
             d["years"] = self.years
         if self.grid_res is not None:
             d["grid_res"] = self.grid_res
+        if self.pressure_level is not None:
+            d["pressure_level"] = self.pressure_level
+        if self.filter_by_keys is not None:
+            d["filter_by_keys"] = dict(self.filter_by_keys)
         return d
 
 
@@ -154,6 +188,10 @@ class ReferenceDataset:
     station_matching: Optional[StationMatchingConfig] = None
     _provenance: Optional[dict] = None  # field → source ("profile"/"scan"/"default"/"nc"/"existing")
     _corrected_wse_from: Optional[str] = None  # Generated reference, never a persisted catalog setting.
+    time_position: Optional[str] = None
+
+    def __post_init__(self):
+        self.time_position = _optional_time_position(self.time_position)
 
     def to_dict(self) -> dict:
         d: dict = {
@@ -165,6 +203,8 @@ class ReferenceDataset:
             "data_groupby": self.data_groupby,
             "timezone": self.timezone,
         }
+        if self.time_position:
+            d["time_position"] = self.time_position
         if self.root_dir:
             d["root_dir"] = self.root_dir
         if self.years:
@@ -191,6 +231,15 @@ def reference_grid_res(reference: ReferenceDataset, mapping: VariableMapping | N
     return getattr(mapping, "grid_res", None) or getattr(reference, "grid_res", None)
 
 
+def _model_streams(raw, label):
+    from openbench.config.loader import ConfigError, _validated_streams
+
+    try:
+        return _validated_streams(raw, label)
+    except ConfigError as exc:
+        raise ValueError(str(exc)) from exc
+
+
 @dataclass
 class ModelProfile:
     """Descriptor for a simulation model's variable mappings.
@@ -207,6 +256,21 @@ class ModelProfile:
     tim_res: str = "Month"
     variables: dict[str, VariableMapping] = field(default_factory=dict)
     time_offset: Optional[dict[str, str]] = None  # {"Month": "-15 days", "Day": "0"}
+    time_position: Optional[str] = None
+    streams: dict[str, dict] = field(default_factory=dict)
+
+    def __post_init__(self):
+        self.time_position = _optional_time_position(self.time_position)
+        if self.streams != {}:
+            self.streams = _model_streams(self.streams, f"{self.name}.streams")
+        for name, mapping in self.variables.items():
+            if mapping.stream is None:
+                continue
+            if (
+                not isinstance(mapping.stream, str)
+                or get_mapping_key_case_insensitive(self.streams, mapping.stream) is None
+            ):
+                raise ValueError(f"{self.name}.{name} references unknown stream {mapping.stream!r}")
 
     def to_dict(self) -> dict:
         d: dict = {
@@ -219,6 +283,10 @@ class ModelProfile:
         if self.tim_res:
             d["tim_res"] = self.tim_res
         d["variables"] = {name: vm.to_dict() for name, vm in self.variables.items()}
+        if self.time_position:
+            d["time_position"] = self.time_position
+        if self.streams:
+            d["streams"] = {name: dict(fields) for name, fields in self.streams.items()}
         if self.time_offset:
             d["time_offset"] = self.time_offset
         return d

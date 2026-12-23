@@ -211,6 +211,61 @@ def test_hii_threshold_changes_only_streamflow_preprocessing_signature(tmp_path)
     assert signature("Runoff") == runoff
 
 
+def test_station_matching_invalidates_only_its_source_in_task_and_resume(tmp_path, monkeypatch):
+    import json
+
+    from openbench.config.adapter import build_runner_bindings
+    from openbench.config.schema import EvaluationConfig, OpenBenchConfig, ProjectConfig, ReferenceConfig
+    from openbench.data.registry import manager
+    from openbench.runner.hashing import task_hash_payload
+    from openbench.runner.orchestration import _resume_signature_digest
+
+    daily, monthly = "OpenBench_Streamflow_Daily", "OpenBench_Streamflow_Monthly"
+    monkeypatch.setenv("OPENBENCH_REF_ROOT", str(tmp_path))
+    registry = manager.RegistryManager(user_dir=tmp_path / "registry")
+    monkeypatch.setattr(manager, "get_registry", lambda: registry)
+    cfg = OpenBenchConfig(
+        project=ProjectConfig(name="test", output_dir=str(tmp_path), years=[2001, 2001]),
+        evaluation=EvaluationConfig(variables=["Streamflow"]),
+        reference=ReferenceConfig(sources={"Streamflow": [daily, monthly]}),
+        simulation={},
+    )
+
+    def signatures():
+        bindings = build_runner_bindings(cfg)
+        json.dumps(bindings.namelists.reference["Streamflow"], allow_nan=False)
+        result = {}
+        for source in (daily, monthly):
+            payload = task_hash_payload(
+                cfg=cfg,
+                bindings=bindings,
+                var_name="Streamflow",
+                sim_source="Sim",
+                ref_source=source,
+                metric_vars=[],
+                score_vars=[],
+                comparison_vars=[],
+                statistic_vars=[],
+            )
+            result[source] = EvaluationCache.hash_config(payload), _resume_signature_digest(payload)
+        return result
+
+    before = signatures()
+    matching = registry.get_reference(daily).station_matching
+    for field, value in (
+        ("method", "direct"),
+        ("area_var", "local_area"),
+        ("dataset_file", "replacement.nc"),
+        ("max_uparea", 5000),
+    ):
+        setattr(matching, field, value)
+        after = signatures()
+        assert after[daily][0] != before[daily][0]
+        assert after[daily][1] != before[daily][1]
+        assert after[monthly] == before[monthly]
+        before = after
+
+
 def test_source_specific_section_does_not_capture_longer_source_name():
     from openbench.runner.hashing import source_specific_section
 
@@ -474,3 +529,33 @@ def test_algorithm_fingerprint_changes_with_compute_and_lookup(monkeypatch, chan
         assert hashing.algorithm_source_fingerprint() != before
     finally:
         hashing.algorithm_source_fingerprint.cache_clear()
+
+
+def test_hashing_tracks_common_stations_and_merged_station_index():
+    from openbench.runner.hashing import (
+        ALGORITHM_SOURCE_MODULES,
+        COMMON_ALGORITHM_SOURCE_MODULES,
+        STATION_ALGORITHM_SOURCE_MODULES,
+    )
+
+    assert "openbench.core._comparison_stations" in COMMON_ALGORITHM_SOURCE_MODULES
+    assert "openbench.core._comparison_stations" in ALGORITHM_SOURCE_MODULES
+    assert "openbench.util.station_ids" in COMMON_ALGORITHM_SOURCE_MODULES
+    assert "openbench.util.station_ids" in ALGORITHM_SOURCE_MODULES
+    assert "openbench.data.merged_station_index" in STATION_ALGORITHM_SOURCE_MODULES
+    assert "openbench.data.merged_station_index" in ALGORITHM_SOURCE_MODULES
+
+
+def test_hashing_tracks_mpas_modules():
+    from openbench.runner.hashing import ALGORITHM_SOURCE_MODULES
+
+    for name in (
+        "openbench.data.mpas",
+        "openbench.data.mpas_discovery",
+        "openbench.data.mpas_mesh",
+        "openbench.data.mpas_monthly",
+        "openbench.data.mpas_output",
+        "openbench.data.mpas_river",
+        "openbench.data.mpas_wind",
+    ):
+        assert name in ALGORITHM_SOURCE_MODULES

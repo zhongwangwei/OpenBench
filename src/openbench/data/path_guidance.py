@@ -1,4 +1,4 @@
-"""Offline, filename-only hints for choosing a reference data root and sources."""
+"""Offline hints for choosing a reference data root and sources."""
 
 from __future__ import annotations
 
@@ -6,18 +6,103 @@ import os
 from dataclasses import replace
 from pathlib import Path
 
-from openbench.config.adapter import UNRESOLVED_ENV_RE
+from openbench.config.adapter import UNRESOLVED_ENV_RE, _resolve_root_relative_path
 from openbench.config.reference_coverage import probe_years
 from openbench.config.schema import ZenodoFile
 from openbench.config.zenodo import _catalog_grid_matches, missing_catalog_inputs, supports_catalog_download
-from openbench.data.coordinates import NC_SUFFIXES
+from openbench.data.coordinates import NC_SUFFIXES, is_metadata_name
 from openbench.data.file_lookup import prefix_candidates, single_file_paths, year_file_paths, year_matches
 from openbench.data.registry.schema import reference_years
+from openbench.data.registry.station_names import group_products, is_station_product
 from openbench.util.exceptions import DataProcessingError
 from openbench.util.names import canonical_variable_name, get_mapping_value_case_insensitive
 
 _SCOPES = ("Grid/LowRes", "Grid/MidRes", "Grid/HigRes", "Station")
 _PREVIEW_LIMIT = 1024
+
+_STATION_REPLACEMENTS = {
+    "LAI_Yuan2011_8Day": group_products("Yuan2011_8day"),
+    "LAI_Yuan2011_Monthly": group_products("Yuan2011_monthly"),
+    "ReaLSAT_LakeArea": group_products("ReaLSAT_monthly"),
+    "G_REALM_LakeLevel": group_products("G_REALM_daily"),
+    "Transpiration_SAPFLUXNET_Daily": group_products("SAPFLUXNET_daily"),
+    "OpenBench_FLUX_30min": group_products("FLUX_30min"),
+    "OpenBench_FLUX_Hourly": group_products("FLUX_hourly"),
+    "UrbanFlux_30min": group_products("Urban_PLUMBER_30min"),
+    "UrbanFlux_Hourly": group_products("Urban_PLUMBER_hourly"),
+    "UrbanFlux_Daily": group_products("Urban_PLUMBER_daily"),
+}
+
+
+def preferred_station_sources(refs, is_local):
+    """Prefer installed products for one variable in new configurations only."""
+    by_name = {ref.name: ref for ref in refs}
+    for old, products in _STATION_REPLACEMENTS.items():
+        if old not in by_name:
+            continue
+        matches = [name for name in products if name in by_name]
+        if matches and all(is_local(by_name[name]) for name in matches):
+            # Preserve the old slot and show each installed file only once.
+            refs = [ref for ref in refs if ref.name not in matches]
+            index = refs.index(by_name[old])
+            refs[index : index + 1] = [by_name[name] for name in matches]
+    return refs
+
+
+def station_product_files(ref, mapping, root, directory):
+    """Return the merged observation file plus an optional user-supplied selection."""
+    if (
+        not mapping
+        or not getattr(mapping, "prefix", "")
+        or not is_station_product(getattr(ref, "name", ""), mapping.prefix)
+    ):
+        return ()
+    nc = Path(directory) / f"{mapping.prefix}{mapping.suffix or ''}.nc"
+    fulllist = getattr(mapping, "fulllist", None) or getattr(ref, "fulllist", None)
+    return (Path(_resolve_root_relative_path(fulllist, root)), nc) if fulllist else (nc,)
+
+
+def station_product_status(path, ref, mapping, years, *, deep=False):
+    """Preview a merged file using its field names and outer time intervals only."""
+    from openbench.config.resolver import resolve_time_position
+    from openbench.data.file_lookup import file_candidate_names
+    from openbench.data.station_header_cache import station_header
+    from openbench.data.time_position import position_labels, variable_position
+
+    try:
+        header = station_header(path, deep=deep)
+    except (OSError, ValueError, RuntimeError):
+        return "Invalid file"
+    if getattr(mapping, "compute", None):
+        return "Unknown"
+    names = file_candidate_names(mapping.varname, getattr(mapping, "fallbacks", None))
+    field = next((name.lower() for name in names if name.lower() in header.fields), None)
+    if not field:
+        return "Missing variable"
+    if field not in header.timed:
+        return "Invalid file"
+    if not years or not header.years:
+        return "Unknown"
+    position = variable_position(
+        resolve_time_position({}, None, mapping, ref), cell_methods=header.cell_methods.get(field)
+    )
+    if position == "auto" and header.bounds:
+        dates = [start for start, _ in header.bounds]
+    else:
+        try:
+            dates = position_labels(
+                header.endpoints, getattr(ref, "tim_res", None), position=position, source_files=[path], years=years
+            )
+        except (ValueError, OverflowError):
+            return "Unknown"
+    first, last = sorted(date.year for date in dates)
+    if span := reference_years(ref, mapping):
+        first, last = max(first, span[0]), min(last, span[-1])
+    if max(first, years[0]) > min(last, years[1]):
+        return "No overlapping years"
+    if first > years[0] or last < years[1]:
+        return "Partial"
+    return "Local"
 
 
 def suggest_reference_root(path: Path) -> Path | None:
@@ -36,7 +121,7 @@ def _folders(path: Path):
     try:
         with os.scandir(path) as entries:
             for entry in entries:
-                if not entry.name.startswith(".") and entry.is_dir():
+                if not entry.name.startswith(".") and not is_metadata_name(entry.name) and entry.is_dir():
                     yield Path(entry.path)
     except OSError:
         return
@@ -48,7 +133,7 @@ def _station_candidates(path: Path) -> int:
     try:
         with os.scandir(path) as entries:
             for entry in entries:
-                if entry.name.startswith("."):
+                if entry.name.startswith(".") or is_metadata_name(entry.name):
                     continue
                 if entry.name.endswith(NC_SUFFIXES) and entry.is_file():
                     return 1
@@ -84,7 +169,7 @@ def _preview_files(directory: str) -> list[str] | None:
             for i, entry in enumerate(entries):
                 if i >= _PREVIEW_LIMIT:
                     return None
-                if entry.name.startswith("."):
+                if entry.name.startswith(".") or is_metadata_name(entry.name):
                     continue
                 if entry.is_dir():
                     return None
@@ -109,13 +194,20 @@ def reference_availability(ref_ds, var_map, years: tuple[int, int], options, cac
     supported = supports_catalog_download(ref_ds, var_map, options)
     requested = probe_years(list(years), None if supported else reference_years(ref_ds, var_map))
     if not requested:
-        return "Unavailable"
+        return "No overlapping years" if getattr(ref_ds, "data_type", None) == "stn" else "Unavailable"
     if getattr(ref_ds, "data_type", None) == "stn":
         dataset_file = getattr(getattr(ref_ds, "station_matching", None), "dataset_file", None)
         if dataset_file:
             from openbench.data.station_matcher import resolve_station_dataset
 
             return "Local" if resolve_station_dataset(root, dataset_file) else "Unavailable"
+        files = station_product_files(ref_ds, var_map, root, directory)
+        if files:
+            if UNRESOLVED_ENV_RE.search(str(files[0])):
+                return "Unknown"
+            if not all(p.is_file() for p in files):
+                return "Unavailable"
+            return station_product_status(files[-1], ref_ds, var_map, years)
         return "Unknown" if Path(directory).is_dir() else "Unavailable"
     if getattr(var_map, "compute", None):
         return "Unknown" if Path(directory).is_dir() else "Unavailable"

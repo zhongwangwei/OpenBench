@@ -28,7 +28,7 @@ import numpy as np
 import pandas as pd
 
 from openbench.data._station_header import MixedStationLayout, StationMetadata as StationMetadata
-from openbench.data.coordinates import glob_nc as _glob_nc, valid_station_location
+from openbench.data.coordinates import glob_nc as _glob_nc, is_metadata_name, valid_station_location
 from openbench.util.netcdf import write_netcdf_atomic as _write_netcdf_atomic
 from openbench.util.station_ids import read_station_csv, station_id_key
 
@@ -79,7 +79,22 @@ def station_metadata(ds: xr.Dataset) -> StationMetadata:
     return StationMetadata(coords, years)
 
 
-def _read_metadata(path: Path) -> StationMetadata:
+def station_clock(ds: xr.Dataset, *, position="auto", tim_res=None) -> xr.Dataset:
+    """Measure the represented dates without rewriting the native station file."""
+    from openbench.data.time_position import apply_time_position
+
+    if "time" not in ds.coords or not hasattr(ds.time, "dt") or ds.time.isnull().any():
+        return ds
+    try:
+        return apply_time_position(ds, position=position, tim_res=tim_res)
+    except ValueError as exc:
+        if position != "auto":
+            raise
+        logger.debug("Using native station dates for preview: %s", exc)
+        return ds
+
+
+def _read_metadata(path: Path, **clock) -> StationMetadata:
     import xarray as xr
 
     from openbench.data.registry.scanner import detect_open_data_type
@@ -87,7 +102,7 @@ def _read_metadata(path: Path) -> StationMetadata:
     with open_nc_dataset(xr.open_dataset, path, decode_timedelta=False) as ds:
         if detect_open_data_type(ds, xarray=True) == "grid":
             raise MixedStationLayout(f"Found a grid among station files: {path}")
-        return station_metadata(ds)
+        return station_metadata(station_clock(ds, **clock))
 
 
 def scan_station_sim_dir(
@@ -100,6 +115,7 @@ def scan_station_sim_dir(
     read_single: Callable[[Path], StationMetadata | None] | None = None,
     is_excluded: Callable[[Path], bool] | None = None,
     progress: Callable[[str], None] | None = None,
+    clock: dict | None = None,
 ):
     """Scan a station simulation directory and return a station list DataFrame.
 
@@ -117,6 +133,7 @@ def scan_station_sim_dir(
         read_single: Optional lookup for single-file sites missing from the discovery sample.
         is_excluded: Apply discovery exclusions before inspecting or deduplicating sites.
         progress: Optional progress callback executed by the parent process.
+        clock: Native position and cadence for station year selection.
 
     Returns:
         DataFrame with station metadata, or a tuple of ``(df, dropped)`` when
@@ -128,6 +145,10 @@ def scan_station_sim_dir(
 
     metadata = _load_station_metadata(root)
     files = _glob_nc(root)
+    if clock and not read_single:
+        from functools import partial
+
+        read_single = partial(_read_metadata, **clock)
     if files:
         df, dropped = _scan_flat(files, metadata, metadata_by_path or {}, progress, read_single)
     else:
@@ -140,6 +161,7 @@ def scan_station_sim_dir(
             progress=progress,
             read_single=read_single,
             is_excluded=is_excluded,
+            clock=clock or {},
         )
 
     if return_dropped:
@@ -282,6 +304,7 @@ def _scan_nested(
     progress: Callable[[str], None] | None,
     read_single: Callable[[Path], StationMetadata | None] | None,
     is_excluded: Callable[[Path], bool] | None,
+    clock: dict,
 ) -> tuple[pd.DataFrame, list[str]]:
     """Discover sites once, retaining the first-file probe for the station list."""
     sites: list[tuple[str, list[Path]]] = []
@@ -290,7 +313,7 @@ def _scan_nested(
     for subdir in _iter_station_child_dirs(root, is_excluded):
         if is_excluded and is_excluded(subdir / "history") and (subdir / "history").is_dir():
             continue
-        nc_files = _station_nc_files(subdir, dropped=dropped, known=known, read_single=read_single)
+        nc_files = _station_nc_files(subdir, dropped=dropped, known=known, read_single=read_single, clock=clock)
         if nc_files:
             sites.append((subdir.name, nc_files))
 
@@ -323,7 +346,7 @@ def _scan_nested(
     else:
         merge_dir.mkdir(parents=True, exist_ok=True)
         args_list = [
-            (site_id, files, merge_dir, metadata, {f: known[f] for f in files if f in known})
+            (site_id, files, merge_dir, metadata, {f: known[f] for f in files if f in known}, clock)
             for site_id, files in sites
         ]
         if num_workers > 1 and len(sites) > 1:
@@ -374,7 +397,7 @@ def _iter_station_child_dirs(root: Path, is_excluded: Callable[[Path], bool] | N
         return children
 
     for child in candidates:
-        if not child.is_dir() or (is_excluded and is_excluded(child)):
+        if is_metadata_name(child.name) or not child.is_dir() or (is_excluded and is_excluded(child)):
             continue
         try:
             child_real = child.resolve(strict=False)
@@ -394,6 +417,7 @@ def _station_nc_files(
     dropped: list[str],
     known: dict[Path, StationMetadata],
     read_single: Callable[[Path], StationMetadata | None] | None = None,
+    clock: dict,
 ) -> list[Path]:
     """Return station time-series NC files for a child directory.
 
@@ -416,7 +440,7 @@ def _station_nc_files(
             if info is not None:
                 known[first] = info
         if first not in known:
-            known[first] = _read_metadata(first)
+            known[first] = _read_metadata(first, **clock)
         if known[first].years is None:
             raise ValueError("No valid time coordinate")
     except MixedStationLayout:
@@ -453,17 +477,18 @@ def _merge_site(
     output_dir: Path,
     metadata: pd.DataFrame | None,
     known: dict[Path, StationMetadata],
+    clock: dict,
 ) -> dict[str, Any] | None:
     """Merge multiple NC files for one site into a single file."""
     try:
         signature = _source_signature(nc_files)
-        summary = _combined_station_metadata(nc_files, known)
+        summary = _combined_station_metadata(nc_files, known, clock)
         record = _station_record(site_id, nc_files, summary, metadata)
         if record is None or summary.years is None:
             return None
         source_syear, source_eyear = summary.years
         merged_path = output_dir / f"sim_{site_id}_{source_syear}_{source_eyear}.nc"
-        if _merged_file_is_current(merged_path, signature, summary.years):
+        if _merged_file_is_current(merged_path, signature, summary.years, clock):
             return dict(record, sim_dir=str(merged_path))
 
         # Load before writing. ``open_mfdataset`` returns dask-backed arrays;
@@ -479,7 +504,7 @@ def _merge_site(
             coords="minimal",
             parallel=False,
         ) as ds:
-            if _dataset_year_range(ds) != summary.years:
+            if _dataset_year_range(station_clock(ds, **clock)) != summary.years:
                 raise ValueError("Merged coverage differs from the station source files")
             loaded = ds.load()
 
@@ -535,11 +560,13 @@ def _year_bounds(values) -> tuple[int, int]:
     return min(years), max(years)
 
 
-def _combined_station_metadata(nc_files: list[Path], known: dict[Path, StationMetadata]) -> StationMetadata:
+def _combined_station_metadata(
+    nc_files: list[Path], known: dict[Path, StationMetadata], clock: dict
+) -> StationMetadata:
     coords = None
     ranges = []
     for path in nc_files:
-        info = known.get(path) or _read_metadata(path)
+        info = known.get(path) or _read_metadata(path, **clock)
         if info.years is None:
             raise ValueError(f"No valid year range in {path}")
         if info.coords is not None:
@@ -565,7 +592,7 @@ def _source_signature(paths: list[Path]) -> str:
     return digest.hexdigest()
 
 
-def _merged_file_is_current(merged_file: Path, signature: str, years: tuple[int, int]) -> bool:
+def _merged_file_is_current(merged_file: Path, signature: str, years: tuple[int, int], clock: dict) -> bool:
     """Unsigned legacy merges cannot establish which source files were included."""
     import xarray as xr
 
@@ -573,7 +600,10 @@ def _merged_file_is_current(merged_file: Path, signature: str, years: tuple[int,
         return False
     try:
         with open_nc_dataset(xr.open_dataset, merged_file, decode_timedelta=False) as ds:
-            return ds.attrs.get(_SOURCE_SIGNATURE) == signature and _dataset_year_range(ds) == years
+            return (
+                ds.attrs.get(_SOURCE_SIGNATURE) == signature
+                and _dataset_year_range(station_clock(ds, **clock)) == years
+            )
     except Exception as exc:
         logger.debug("Ignoring unreadable merged station file %s: %s", merged_file, exc)
         return False
@@ -595,7 +625,7 @@ def station_metadata_paths(root: Path) -> list[Path]:
     candidates.extend(sorted(root.glob("*_stations.csv")))
     candidates.extend(sorted(root.glob("*_list.csv")))
     candidates.extend(sorted(root.glob("*_list.txt")))
-    return candidates
+    return [path for path in candidates if not is_metadata_name(path.name)]
 
 
 def _load_station_metadata(root: Path) -> pd.DataFrame | None:

@@ -73,17 +73,14 @@ def test_monthly_station_grid_stays_lazy_until_atomic_write(tmp_path, monkeypatc
 
     def check_write(ds, *args, **kwargs):
         assert not closed
-        if station:
-            assert ds.chunks is not None
-            assert max(ds.chunksizes["time"]) <= 2
-        else:
-            assert ds.chunks is None
+        assert ds.chunks is not None
+        assert max(ds.chunksizes["time"]) <= 2
         write(ds, *args, **kwargs)
 
     monkeypatch.setattr(yearly, "_write_netcdf_atomic", check_write)
     with xr.set_options(file_cache_maxsize=1):
         _preprocess(processor, tmp_path)
-    assert sorted(closed) == (sorted(files) if station else [])
+    assert sorted(closed) == sorted(files)
     with xr.open_dataset(tmp_path / "scratch" / "sim_q_2001.nc") as output:
         assert output.q.dtype == np.float32
         np.testing.assert_array_equal(output.q.values.ravel(), [3, 3, 5, 5])
@@ -91,8 +88,9 @@ def test_monthly_station_grid_stays_lazy_until_atomic_write(tmp_path, monkeypatc
 
 
 @pytest.mark.parametrize("failure", ["select", "validate", "write"])
-def test_station_year_closes_all_open_sources_on_failure(tmp_path, monkeypatch, failure):
-    processor, files, closed = _processor(tmp_path, monkeypatch)
+@pytest.mark.parametrize("station", [True, False])
+def test_year_closes_all_open_sources_on_failure(tmp_path, monkeypatch, failure, station):
+    processor, files, closed = _processor(tmp_path, monkeypatch, station=station)
 
     def fail(*args, **kwargs):
         raise RuntimeError("test error")
@@ -107,3 +105,59 @@ def test_station_year_closes_all_open_sources_on_failure(tmp_path, monkeypatch, 
     with pytest.raises(RuntimeError, match="test error"):
         _preprocess(processor, tmp_path)
     assert sorted(closed) == sorted(files[:1] if failure == "select" else files)
+
+
+def test_grid_month_does_not_open_a_second_copy_to_plan_chunks(tmp_path, monkeypatch):
+    from openbench.data._processing_selection import open_field_dataset
+
+    path = tmp_path / "many-fields.nc"
+    xr.Dataset({"q": ("time", np.arange(10.0))}).to_netcdf(path)
+    original = xr.open_dataset
+    opened = []
+
+    def counted(*args, **kwargs):
+        opened.append(args[0])
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(xr, "open_dataset", counted)
+    with open_field_dataset(path, chunked=True, force_chunking=True) as ds:
+        assert ds.q.chunks
+        np.testing.assert_array_equal(ds.q.values, np.arange(10.0))
+    assert len(opened) == 1
+
+
+@pytest.mark.parametrize("fits", [True, False])
+def test_monthly_fields_release_each_source_only_within_budget(tmp_path, monkeypatch, fits):
+    processor, files, closed = _processor(tmp_path, monkeypatch, station=False)
+    if not fits:
+        monkeypatch.setattr(yearly, "_REDUCED_YEAR_MEMORY", 1)
+    original = processor.select_var
+
+    def select(*args, **kwargs):
+        if args[3] == files[1]:
+            assert closed == (files[:1] if fits else [])
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(processor, "select_var", select)
+    with yearly.ExitStack() as stack:
+        result = processor._combine_files(files, 2001, "Month", ["q"], "sim", stack)
+        assert closed == (files if fits else [])
+        assert bool(result.chunks) != fits
+        np.testing.assert_array_equal(result.values.ravel(), [1.5, 1.5, 2.5, 2.5])
+    assert sorted(closed) == sorted(files)
+
+
+def test_small_monthly_shards_do_not_schedule_unrelated_fields(tmp_path, monkeypatch):
+    processor, files, closed = _processor(tmp_path, monkeypatch, station=False)
+    for path in files:
+        xr.Dataset({f"unused_{i}": ("time", [1.0, 2.0]) for i in range(8)}).to_netcdf(path, mode="a")
+
+    def select(source, ds, names):
+        assert all(v.chunks is None for v in ds.data_vars.values())
+        return ds[names[0]]
+
+    monkeypatch.setattr(processor, "apply_custom_filter", select)
+    with yearly.ExitStack() as stack:
+        result = processor._combine_files(files, 2001, "1ME", ["q"], "sim", stack)
+        np.testing.assert_array_equal(result.values.ravel(), [1.5, 1.5, 2.5, 2.5])
+        assert closed == files

@@ -17,6 +17,7 @@ from openbench.core._comparison_helpers import (
     _require_stat_method,
     _write_csv_atomic,
 )
+from openbench.core._comparison_stations import ensure_redraw_group
 from openbench.data.station_missing import StationDataUnavailable
 from openbench.util.converttype import Convert_Type
 from openbench.util.names import select_data_array
@@ -123,6 +124,7 @@ class BasicComparisonMixin:
                             station_list = station_list[[col for col in metadata if col in station_list]]
 
                             sim_varname = sim_nml[f"{evaluation_item}"][f"{sim_source}_varname"]
+                            ensure_redraw_group(basedir, evaluation_item, ref_source)
                             results = self._run_parallel_or_serial(
                                 (
                                     delayed(calculate_basic_parallel)(

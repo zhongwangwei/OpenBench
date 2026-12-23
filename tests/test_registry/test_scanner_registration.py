@@ -2663,10 +2663,7 @@ def test_native_nc_spacing_wins_over_resolution_bucket(tmp_path: Path):
     assert catalog["NativeFine_LowRes"]["_provenance"]["grid_res"] == "nc"
 
 
-def test_custom_filter_station_does_not_persist_generated_registry_fulllist(tmp_path: Path, monkeypatch):
-    """Datasets with custom station filters should not get package-local
-    generated fulllist paths persisted into the catalog.
-    """
+def test_former_filter_name_uses_normal_station_registration(tmp_path: Path, monkeypatch):
     import netCDF4
 
     import openbench.data.registry.scanner as scanner
@@ -2678,7 +2675,7 @@ def test_custom_filter_station_does_not_persist_generated_registry_fulllist(tmp_
         nc.createDimension("time", 1)
         nc.createVariable("FCH4", "f4", ("time",))[:] = [1.0]
 
-    monkeypatch.setattr(scanner, "generate_station_list", lambda *_: pytest.fail("Custom filter owns station list"))
+    monkeypatch.setattr(scanner, "generate_station_list", lambda directory, output: output.write_text("ID\n001\n"))
 
     scanned = ScannedDataset(
         name="CH4_FluxnetANN",
@@ -2691,7 +2688,7 @@ def test_custom_filter_station_does_not_persist_generated_registry_fulllist(tmp_
     catalog: dict = {}
     _register_to_dict(scanned, catalog)
 
-    assert "fulllist" not in catalog["CH4_FluxnetANN"]
+    assert Path(catalog["CH4_FluxnetANN"]["fulllist"]).read_text() == "ID\n001\n"
 
 
 def test_generate_station_list_handles_scalar_lat_lon(tmp_path: Path):
@@ -3567,6 +3564,42 @@ def test_profile_scan_station_direct_can_read_nested_nc_dir(monkeypatch, tmp_pat
     entry = yaml.safe_load(catalog_path.read_text(encoding="utf-8"))["NamedStation"]
     assert entry["fulllist"] == "list/stations.csv"
     assert entry["variables"]["Evapotranspiration"]["sub_dir"] == ""
+
+
+def test_usgs_pr_scans_separately_from_global_hourly_discharge(tmp_path, monkeypatch):
+    import numpy as np
+    import xarray as xr
+
+    monkeypatch.setenv("OPENBENCH_REF_ROOT", str(tmp_path))
+    monkeypatch.setenv("OPENBENCH_HOME", str(tmp_path / "home"))
+    folder = tmp_path / "Station/Water/StreamFlow/Hourly"
+    folder.mkdir(parents=True)
+    name = "USGS_PR_Hourly"
+    ds = xr.Dataset(
+        {
+            "discharge": (("station", "time"), [[1.0, 2.0]], {"units": "m3 s-1"}),
+            "lat": ("station", [18.4]),
+            "lon": ("station", [-66.8]),
+        },
+        coords={"station": ["50014800"], "time": np.array(["2011-12-31T23", "2012-01-01T00"], dtype="datetime64[ns]")},
+    )
+    ds.to_netcdf(folder / f"{name}.nc")
+    ds.to_netcdf(folder / "OpenBench_Streamflow_Hourly_full.nc")
+    groups = {g.base_name: g for g in scanner_module.scan_reference_directory(tmp_path)}
+    assert set(groups) == {name, "OpenBench_Streamflow_Hourly"}
+    assert all(group.variants["Station"].file_count == 1 for group in groups.values())
+    variant = groups[name].variants["Station"]
+    catalog = tmp_path / "catalog.yaml"
+    register_scanned_dataset(variant, catalog_path=catalog)
+    entry = yaml.safe_load(catalog.read_text(encoding="utf-8"))[name]
+    bundled = registry_manager_module.RegistryManager().get_reference(name)
+    assert entry["time_position"] == bundled.time_position == "instant"
+    assert list(entry["years"]) == list(bundled.years) == [2011, 2012]
+    assert entry["tim_res"] == bundled.tim_res == "Hour"
+    assert entry["station_matching"]["dataset_file"] == f"{name}.nc"
+    assert entry["station_matching"]["method"] == "direct"
+    assert entry["variables"]["Streamflow"]["varname"] == "discharge"
+    assert "fulllist" not in entry
 
 
 def test_profile_scan_station_shared_files_creates_named_dataset(monkeypatch, tmp_path: Path):

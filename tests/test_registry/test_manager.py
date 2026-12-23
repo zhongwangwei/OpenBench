@@ -134,7 +134,7 @@ def test_builtin_reference_catalog_omits_scanner_placeholder_variables():
         "GRFR_LowRes": {"Runoff"},
         "MCD43A3_LowRes": {"Urban"},
         "MODIS_LST_LowRes": {"Urban"},
-        "ResOpsUS": {"Dam"},
+        "OpenBench_ResOpsUS_Storage_Daily": {"Dam"},
         "TEMP_Zhang_etal_2022_LowRes": {"Urban"},
         "TRIMS_LowRes": {"Urban"},
     }
@@ -160,13 +160,17 @@ def test_fluxnet_plumber2_does_not_advertise_latent_heat_as_evapotranspiration()
     assert catalog["FLUXNET_PLUMBER2"]["variables"]["Latent_Heat"]["varunit"].lower() == "w m-2"
 
 
-def test_builtin_reference_catalog_includes_legacy_station_variable_definitions():
+def test_builtin_reference_catalog_includes_supported_legacy_station_variable_definitions():
     catalog = _load_builtin_yaml("reference_catalog.yaml")
     aliases = {"GRDC_daily": "GRDC_Daily"}
+    retired = {"CH4_FluxnetANN", "GEBA", "HydroWeb", "LAI_Yuan2011", "ResOpsUS"}
+    assert retired.isdisjoint(catalog)
     missing_entries = []
     missing_variables = {}
 
     for legacy_name, legacy_data in _load_legacy_yaml_dir("Ref_variables_definition_station").items():
+        if legacy_name in retired:
+            continue
         entry_name = aliases.get(legacy_name, legacy_name)
         if entry_name not in catalog:
             missing_entries.append(legacy_name)
@@ -217,11 +221,12 @@ def test_builtin_model_catalog_includes_legacy_model_variable_definitions():
     for legacy_name, legacy_data in _load_legacy_yaml_dir("Mod_variables_definition").items():
         if legacy_name == "empty":
             continue
-        if legacy_name not in catalog:
+        entry_name = {"TE": "Todays_Earth_Global", "CoLM2024": "CoLM"}.get(legacy_name, legacy_name)
+        if entry_name not in catalog:
             missing_entries.append(legacy_name)
             continue
 
-        missing = _legacy_variable_names(legacy_data) - _catalog_variable_names(catalog[legacy_name])
+        missing = _legacy_variable_names(legacy_data) - _catalog_variable_names(catalog[entry_name])
         if missing:
             missing_variables[legacy_name] = sorted(missing)
 
@@ -496,22 +501,21 @@ def test_gleam_plain_profile_keeps_paths_in_catalog_variants_only():
     }
 
 
-def test_station_catalog_entries_have_a_station_list_matching_filter_or_scan_profile():
-    import openbench.data.custom as custom_package
-
+def test_station_catalog_entries_have_a_station_list_matching_or_scan_profile():
     catalog = _load_builtin_yaml("reference_catalog.yaml")
     profiles = _load_builtin_yaml("reference_profiles.yaml")
-    custom_dir = Path(custom_package.__file__).parent
+    retired = {"CH4_FluxnetANN", "GEBA", "LAI_Yuan2011", "ResOpsUS", "HydroWeb"}
+    assert retired.isdisjoint(catalog)
+    assert retired.isdisjoint(profiles)
     incomplete = []
 
     for name, data in catalog.items():
         if not isinstance(data, dict) or data.get("data_type") != "stn":
             continue
         has_station_source = data.get("fulllist") or data.get("station_matching")
-        has_custom_filter = (custom_dir / f"{name}_filter.py").exists()
         scan_layout = (profiles.get(name, {}).get("scan") or {}).get("layout")
         can_generate_station_list = scan_layout in {"station_direct", "station_shared_files"}
-        if not has_station_source and not has_custom_filter and not can_generate_station_list:
+        if not has_station_source and not can_generate_station_list:
             incomplete.append(name)
 
     assert incomplete == []
@@ -1208,14 +1212,14 @@ def test_list_models():
     assert isinstance(models, list)
     assert len(models) >= 1
     names = [m.name for m in models]
-    assert "CoLM2024" in names
+    assert "CoLM" in names and "CoLM2024" not in names
 
 
 def test_get_model():
     mgr = RegistryManager()
     model = mgr.get_model("CoLM2024")
     assert model is not None
-    assert model.name == "CoLM2024"
+    assert model.name == "CoLM"
     assert "Evapotranspiration" in model.variables
     assert model.variables["Evapotranspiration"].varname == "f_fevpa"
 
@@ -1385,3 +1389,141 @@ def test_user_reference_catalog_path_follows_openbench_home(tmp_path, monkeypatc
 
     expected = tmp_path / "home" / ".openbench" / "references" / "reference_catalog.yaml"
     assert user_reference_catalog_path() == expected
+
+
+@pytest.mark.parametrize("legacy", ["TE", "TE-routing", "TE-Global"])
+def test_todays_earth_has_one_profile_with_legacy_customizations(tmp_path, legacy):
+    import yaml
+
+    folder = tmp_path / "models"
+    folder.mkdir()
+    catalog = folder / "model_catalog.yaml"
+    original = yaml.safe_dump({legacy: {"name": legacy, "description": "regional settings"}})
+    catalog.write_text(original)
+    registry = RegistryManager(user_dir=tmp_path)
+    model = registry.get_model("Todays_Earth_Global")
+    assert model is not None and model is registry.get_model(legacy)
+    assert registry.model_write_target(legacy) == model.name == "Todays_Earth_Global"
+    assert model.description == "regional settings"
+    assert model.variables["Streamflow"].varname == "outflw"
+    assert "Sensible_Heat" in model.variables
+    assert catalog.read_text() == original
+
+
+def test_todays_earth_canonical_overlay_keeps_legacy_variable_edits():
+    from openbench.data.registry.manager import canonical_model_overlays
+
+    legacy = {
+        "TE": {"description": "old", "variables": {"Streamflow": {"varname": "q"}}},
+        "Todays_Earth_Global": {"description": "new"},
+    }
+    assert canonical_model_overlays(legacy) == {
+        "Todays_Earth_Global": {"description": "new", "variables": {"Streamflow": {"varname": "q"}}}
+    }
+
+
+def test_save_reference_can_clear_bundled_time_position_and_variable_grid_res(tmp_path, monkeypatch):
+    monkeypatch.setenv("OPENBENCH_HOME", str(tmp_path))
+    registry = RegistryManager()
+    usgs = registry.get_reference("USGS_PR_Hourly")
+    assert usgs.time_position == "instant"
+    registry.save_reference("USGS_PR_Hourly", replace(usgs, time_position=None))
+
+    era = registry.get_reference("ERA5LAND_LowRes")
+    assert era.variables["Surface_Wind_Speed"].grid_res == 0.5
+    era_vars = dict(era.variables)
+    era_vars["Surface_Wind_Speed"] = replace(era_vars["Surface_Wind_Speed"], grid_res=None)
+    registry.save_reference("ERA5LAND_LowRes", replace(era, variables=era_vars))
+
+    reloaded = RegistryManager()
+    assert reloaded.get_reference("USGS_PR_Hourly").time_position is None
+    assert reloaded.get_reference("ERA5LAND_LowRes").variables["Surface_Wind_Speed"].grid_res is None
+
+
+def test_build_model_accepts_null_streams():
+    model = registry_manager_module._build_model({"name": "NullStreams", "streams": None, "variables": {}})
+    assert model.streams == {}
+
+
+def test_legacy_station_group_conflict_does_not_crash_registry_load(tmp_path, caplog):
+    refs = tmp_path / "references"
+    refs.mkdir()
+    (refs / "reference_catalog.yaml").write_text(
+        "OBRefGen_GEBA_monthly:\n"
+        "  root_dir: /old/geba\n"
+        "  variables:\n"
+        "    Unknown_Custom_Var:\n"
+        "      varname: x\n"
+        "OpenBench_Net_Radiation_Monthly:\n"
+        "  root_dir: /new/geba\n"
+        "CustomValidRef:\n"
+        "  data_type: grid\n"
+        "  tim_res: Month\n"
+        "  root_dir: /valid\n"
+        "  variables:\n"
+        "    Sensible_Heat:\n"
+        "      varname: H\n"
+        "      varunit: W m-2\n",
+        encoding="utf-8",
+    )
+    registry = RegistryManager(user_dir=tmp_path)
+    assert registry.get_reference("CustomValidRef") is not None
+    assert registry.get_reference("OpenBench_Net_Radiation_Monthly").root_dir == "/new/geba"
+    assert "Unknown_Custom_Var" in caplog.text
+    assert "legacy station group" in caplog.text
+
+
+def test_per_file_legacy_station_overlay_skips_only_unknown_variable(tmp_path, monkeypatch, caplog):
+    from dataclasses import replace
+
+    from openbench.data.registry import overlay_audit
+
+    monkeypatch.setenv("OPENBENCH_HOME", str(tmp_path))
+    refs = tmp_path / "references"
+    refs.mkdir()
+    (refs / "obrefgen_stations.yaml").write_text(
+        "OBRefGen_Urban_PLUMBER_30min:\n"
+        "  root_dir: /old/urban\n"
+        "  variables:\n"
+        "    Snowfall:\n"
+        "      varname: Snowf\n"
+        "      varunit: kg m-2 s-1\n"
+        "    Sensible_Heat:\n"
+        "      varname: Qh\n"
+        "      varunit: W m-2\n"
+        "OBRefGen_GEBA_monthly:\n"
+        "  root_dir: /old/geba\n"
+        "  variables:\n"
+        "    Net_Radiation:\n"
+        "      varname: Rnet\n"
+        "OpenBench_Net_Radiation_Monthly:\n"
+        "  root_dir: /canonical/geba\n",
+        encoding="utf-8",
+    )
+    registry = RegistryManager(user_dir=tmp_path)
+    sensible = registry.get_reference("OpenBench_Sensible_Heat_30min")
+    assert sensible is not None
+    assert sensible.root_dir == "/old/urban"
+    assert registry.get_reference("OpenBench_Net_Radiation_Monthly").root_dir == "/canonical/geba"
+    assert "Snowfall" in caplog.text
+
+    audit = overlay_audit.audit_overlays(tmp_path)
+    assert audit.references.error is None
+    assert any(entry.name == "OpenBench_Sensible_Heat_30min" for entry in audit.references.per_file)
+
+    registry.save_reference("OpenBench_Sensible_Heat_30min", replace(sensible, description="updated"))
+    registry.delete_reference("OpenBench_Sensible_Heat_30min")
+
+
+def test_legacy_station_group_does_not_overwrite_lowercase_canonical_product(tmp_path):
+    from openbench.data.registry.station_names import canonical_station_overlays
+
+    expanded = canonical_station_overlays(
+        {
+            "OBRefGen_GEBA_monthly": {"root_dir": "/old/geba"},
+            "openbench_net_radiation_monthly": {"root_dir": "/explicit/geba"},
+        },
+        strict=False,
+    )
+    assert expanded["openbench_net_radiation_monthly"]["root_dir"] == "/explicit/geba"
+    assert "OpenBench_Net_Radiation_Monthly" not in expanded

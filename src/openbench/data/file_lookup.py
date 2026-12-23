@@ -18,11 +18,28 @@ from collections.abc import Callable, Iterable
 from functools import lru_cache
 from typing import TypeVar
 
-from openbench.data.coordinates import NC_SUFFIXES, glob_nc_pattern
+from openbench.data.routing import is_routing_prefix
+from openbench.data.coordinates import (
+    NC_SUFFIXES,
+    glob_nc_pattern,
+    is_metadata_name,
+    is_metadata_path,
+    is_nc_name,
+    is_native_nc_name,
+)
 
 from openbench.util._nc_paths import open_nc_dataset
 
 _DATED_DIRECTORY = re.compile(r"(\d{4})(?:[-_]\d{2}){0,2}")
+
+
+def file_candidate_names(varname, fallbacks=()) -> list[str]:
+    names = [varname] if isinstance(varname, str) else list(varname or [])
+    names.extend(
+        fallback.get("varname", "") if isinstance(fallback, dict) else getattr(fallback, "varname", "")
+        for fallback in fallbacks or []
+    )
+    return [name for name in dict.fromkeys(names) if name]
 
 
 def is_dated_directory(name: str) -> bool:
@@ -55,6 +72,8 @@ def _has_configured_name(path: str, names: set[str]) -> bool:
 def prefix_candidates(prefix: str, prefix_fallback: Iterable[str] | None) -> list[str]:
     """Return the primary prefix followed by its ``prefix_fallback`` variants."""
     prefixes = [prefix]
+    if is_routing_prefix(prefix):
+        return prefixes
     if isinstance(prefix_fallback, str):  # a single fallback written without a list
         prefix_fallback = [prefix_fallback]
     for fallback in prefix_fallback or []:
@@ -68,9 +87,10 @@ def prefix_candidates(prefix: str, prefix_fallback: Iterable[str] | None) -> lis
 def single_file_paths(dirx: str, prefix: str, suffix: str) -> list[str]:
     """Existing ``{prefix}{suffix}`` files for ``data_groupby: Single``, in extension order."""
     paths = []
-    for ext in NC_SUFFIXES:
+    extensions = (*NC_SUFFIXES, "") if is_native_nc_name(f"{prefix}{suffix}") else NC_SUFFIXES
+    for ext in extensions:
         path = os.path.join(dirx, f"{prefix}{suffix}{ext}")
-        if os.path.exists(path):
+        if not is_metadata_path(path) and os.path.exists(path):
             paths.append(path)
     return paths
 
@@ -83,6 +103,8 @@ def iter_netcdf_paths(dirx: str):
     path is not entered; resolving every ancestor per directory instead cost
     hundreds of thousands of ``lstat`` calls on deep ``YYYY/MM/DD`` trees.
     """
+    if is_metadata_path(dirx):
+        return
     try:
         top = os.stat(dirx)
     except OSError:
@@ -97,7 +119,7 @@ def iter_netcdf_paths(dirx: str):
             continue
         subdirectories = []
         for entry in entries:
-            if entry.name.startswith("."):
+            if entry.name.startswith(".") or is_metadata_name(entry.name):
                 continue
             try:
                 is_directory = entry.is_dir()
@@ -111,7 +133,7 @@ def iter_netcdf_paths(dirx: str):
                 key = (identity.st_dev, identity.st_ino)
                 if key not in ancestors:
                     subdirectories.append((entry.path, ancestors | {key}))
-            elif entry.name.endswith(NC_SUFFIXES):
+            elif is_nc_name(entry.name):
                 yield entry.path
         stack.extend(reversed(subdirectories))
 
@@ -120,9 +142,13 @@ def has_netcdf(directory, *, recursive: bool = False) -> bool:
     """True at the first NetCDF file; no full listing, sort or per-file stat."""
     if recursive:
         return next(iter_netcdf_paths(str(directory)), None) is not None
+    if is_metadata_path(directory):
+        return False
     try:
         with os.scandir(directory) as entries:
-            return any(os.path.splitext(entry.name)[1] in NC_SUFFIXES and entry.is_file() for entry in entries)
+            return any(
+                is_nc_name(entry.name) and not is_metadata_name(entry.name) and entry.is_file() for entry in entries
+            )
     except OSError:
         return False
 
@@ -135,7 +161,11 @@ def netcdf_inventory(dirx: str) -> list[str]:
     another resolution) is a different branch: reading a year missing from the
     year folders out of it would mix branches, so it is left out.
     """
-    paths = sorted(iter_netcdf_paths(dirx))
+    return inventory_branches(dirx, sorted(iter_netcdf_paths(dirx)))
+
+
+def inventory_branches(dirx: str, paths: list[str], *, stream: str | None = None) -> list[str]:
+    # A named stream owns its directory and date partitions, not sibling streams below it.
     prefix = os.path.join(dirx, "")  # walked paths start with it; relpath per file was slow
     tops = []
     for path in paths:
@@ -143,7 +173,7 @@ def netcdf_inventory(dirx: str) -> list[str]:
         head, sep, _tail = rest.partition(os.sep)
         tops.append(head if sep else None)
     dated = {top: is_dated_directory(top) for top in set(tops) if top is not None}
-    if not any(dated.values()):
+    if not stream and not any(dated.values()):
         return paths
     return [path for path, top in zip(paths, tops) if top is None or dated[top]]
 
@@ -152,7 +182,11 @@ def unread_folders(dirx: str) -> list[str]:
     """Folders of ``dirx`` holding NetCDF files that its year-folder layout leaves unread."""
     try:
         with os.scandir(dirx) as entries:
-            children = sorted(entry.name for entry in entries if entry.is_dir() and not entry.name.startswith("."))
+            children = sorted(
+                entry.name
+                for entry in entries
+                if entry.is_dir() and not entry.name.startswith(".") and not is_metadata_name(entry.name)
+            )
     except OSError:
         return []
     dated = [child for child in children if is_dated_directory(child)]
@@ -161,7 +195,16 @@ def unread_folders(dirx: str) -> list[str]:
     return [child for child in children if child not in dated and has_netcdf(os.path.join(dirx, child), recursive=True)]
 
 
-def year_file_paths(dirx: str, prefix: str, year: int, suffix: str, *, inventory: list[str] | None = None) -> list[str]:
+def year_file_paths(
+    dirx: str,
+    prefix: str,
+    year: int,
+    suffix: str,
+    *,
+    inventory: list[str] | None = None,
+    stream: str | None = None,
+    direct_only: bool = False,
+) -> list[str]:
     """Find yearly files in runtime priority order, then nested date directories.
 
     Keep the cheap direct-directory lookup for runtime reads. Recursive misses
@@ -170,6 +213,14 @@ def year_file_paths(dirx: str, prefix: str, year: int, suffix: str, *, inventory
     from fnmatch import fnmatch
 
     name_pattern = f"{glob.escape(prefix)}{year}*{glob.escape(suffix)}"
+
+    def matches(path):
+        name = os.path.basename(path)
+        if not is_nc_name(name):
+            return False
+        stem = os.path.splitext(name)[0] if name.endswith(NC_SUFFIXES) else name
+        return fnmatch(stem, name_pattern)
+
     var_files = []
     for directory in (dirx, os.path.join(dirx, str(year))):
         if inventory is None:
@@ -180,22 +231,20 @@ def year_file_paths(dirx: str, prefix: str, year: int, suffix: str, *, inventory
                 for path in inventory
                 if os.path.normcase(os.path.normpath(os.path.dirname(path)))
                 == os.path.normcase(os.path.normpath(directory))
-                and any(fnmatch(os.path.basename(path), name_pattern + ext) for ext in NC_SUFFIXES)
+                and matches(path)
             ]
         if var_files:
             break
-    if not var_files:
+    if not var_files and not direct_only:
         if inventory is None:
             inventory = netcdf_inventory(dirx)
-        var_files = [
-            path
-            for path in inventory
-            if any(fnmatch(os.path.basename(path), name_pattern + ext) for ext in NC_SUFFIXES)
-        ]
+        var_files = [path for path in inventory if matches(path)]
+        if stream:
+            var_files = inventory_branches(dirx, var_files, stream=stream)
     if var_files:
-        pattern = re.compile(rf"^{re.escape(prefix)}{year}[^a-zA-Z]*{re.escape(suffix)}\.nc4?$", re.IGNORECASE)
+        pattern = re.compile(rf"^{re.escape(prefix)}{year}[^a-zA-Z]*{re.escape(suffix)}(?:\.nc4?)?$", re.IGNORECASE)
         var_files = [path for path in var_files if pattern.match(os.path.basename(path))]
-    if not var_files and (prefix or suffix):
+    if not var_files and (prefix or suffix) and not direct_only:
         if inventory is None:
             inventory = netcdf_inventory(dirx)
         year_dir = re.compile(rf"^{year}(?:[-_](?:0[1-9]|1[0-2]))?(?:[-_](?:0[1-9]|[12]\d|3[01]))?$")
@@ -206,6 +255,8 @@ def year_file_paths(dirx: str, prefix: str, year: int, suffix: str, *, inventory
             if any(year_dir.fullmatch(part) for part in os.path.relpath(path, dirx).split(os.sep)[:-1])
             and _has_configured_name(path, names)
         ]
+        if stream:
+            var_files = inventory_branches(dirx, var_files, stream=stream)
     return var_files
 
 
@@ -322,6 +373,7 @@ def select_data_files(
     dependencies: Iterable[str] = (),
     inventory: list[str] | None = None,
     named_matches: dict[str, list[str]] | None = None,
+    stream: str | None = None,
     read_names: Callable[[str], frozenset[str] | None] | None = None,
 ) -> tuple[list[str], bool]:
     """Select named files or compute inputs using preprocessing's lookup order.
@@ -332,6 +384,12 @@ def select_data_files(
     """
     candidates = {str(name).lower() for name in candidate_varnames if name}
     dependencies = list(dependencies)
+    if stream and named_matches:
+        named_matches = {name: inventory_branches(dirx, paths, stream=stream) for name, paths in named_matches.items()}
+    if stream and dependencies and not prefix and not suffix:
+        # A directory-only stream may supply its operands in separately named files.
+        inventory = inventory_branches(dirx, netcdf_inventory(dirx) if inventory is None else inventory, stream=stream)
+        stream = None
     prefixes = prefix_candidates(prefix, prefix_fallback)
 
     def groups_of(candidate: str) -> list[list[str]]:
@@ -339,7 +397,7 @@ def select_data_files(
             return [[path] for path in single_file_paths(dirx, candidate, suffix)]
         if named_matches is not None and candidate in named_matches:
             return [named_matches[candidate]]
-        return [year_file_paths(dirx, candidate, year, suffix, inventory=inventory)]
+        return [year_file_paths(dirx, candidate, year, suffix, inventory=inventory, stream=stream)]
 
     if year is not None and not dependencies and annual_cache_prefix(prefixes) is not None:
         # The annual archive replaces an incomplete year, never a complete native one.
@@ -351,7 +409,7 @@ def select_data_files(
 
     if candidates and len(prefixes) > 1:
         prefixes = [*prefixes[1:], prefixes[0]]
-    if not dependencies:
+    if stream or not dependencies or is_routing_prefix(prefix):
         groups = [files for candidate in prefixes for files in groups_of(candidate) if files]
         if len(groups) <= 1:
             # One candidate group is used whatever its variables (there is no
@@ -379,6 +437,8 @@ def select_data_files(
                     return files, False
             if not inspected:
                 return files, False
+    if stream:
+        return first_matches, False
     compute_files = compute_input_files(dirx, year, dependencies, inventory=inventory, read_names=read_names)
     return (compute_files, True) if compute_files else (first_matches, False)
 
@@ -412,7 +472,7 @@ def year_matches(
         by_year = {year: [] for year in requested_years}
         for path in inventory:
             basename = os.path.basename(path)
-            stem = os.path.splitext(os.path.normcase(basename))[0]
+            stem = os.path.normcase(os.path.splitext(basename)[0] if basename.endswith(NC_SUFFIXES) else basename)
             matches = set()
             if stem.startswith(normalized_prefix) and stem.endswith(normalized_suffix):
                 tail = stem[len(normalized_prefix) :]

@@ -11,6 +11,7 @@ import pandas as pd
 import xarray as xr
 
 from openbench.data._processing_utils import performance_monitor
+from openbench.data.simulation_inputs import source_plan
 from openbench.data._system_resources import calculate_optimal_chunk_size, calculate_optimal_cores, get_system_resources
 from openbench.util.converttype import Convert_Type
 from openbench.util.netcdf import write_file_atomic
@@ -370,9 +371,12 @@ class ProcessingConfigMixin:
     def _auto_generate_station_list(self, sim_dir: str) -> str:
         """Publish a reusable station list only when all sites were prepared."""
         from openbench.data.station_scanner import scan_station_sim_dir
+        from openbench.data.time_position import get_time_position
 
         merge_dir = os.path.join(self.casedir, "scratch", f"merged_{self.sim_source}")
-        df, dropped = scan_station_sim_dir(sim_dir, output_dir=merge_dir, return_dropped=True)
+        position = get_time_position(self, "sim")
+        options = {} if position == "auto" else {"clock": {"position": position, "tim_res": self.sim_tim_res}}
+        df, dropped = scan_station_sim_dir(sim_dir, output_dir=merge_dir, return_dropped=True, **options)
         if dropped:
             sites = ", ".join(sorted(dropped)[:5])
             raise RuntimeError(
@@ -436,6 +440,8 @@ class ProcessingConfigMixin:
     @performance_monitor
     def _preprocess(self, datasource: str) -> None:
         data_params = self.get_data_params(datasource)
+        plan = source_plan(self, data_params)
+        data_params["plan"] = plan
         state_names = (
             f"{datasource}_varname",
             f"{datasource}_varunit",
@@ -457,12 +463,8 @@ class ProcessingConfigMixin:
             delattr(self, f"_fb_convert_{datasource}")
 
         try:
-            if data_params["data_type"] != "stn":
-                if (
-                    getattr(self, "ref_data_type", "grid") != "stn"
-                    and getattr(self, "sim_data_type", "grid") != "stn"
-                    and getattr(self, "time_alignment", "intersection") != "strict"
-                ):
+            if plan.action != "station_series":
+                if plan.action == "remap" and getattr(self, "time_alignment", "intersection") != "strict":
                     # Grid source files are shared across pairs. Crop to the
                     # source/project range here, not the first pair's overlap.
                     self.minyear = max(int(data_params["syear"]), int(getattr(self, "syear", data_params["syear"])))

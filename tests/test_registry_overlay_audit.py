@@ -145,3 +145,65 @@ def test_reference_years_sparse_delta_drops_only_behaviorally_redundant_fields()
     cleared = {"variables": {"Latent_Heat": {"years": None}}}
     assert oa._sparse_delta(bundled, cleared) == cleared
     assert "years" not in oa._MERGED_VARIABLE_FIELDS["models"]
+
+
+def test_retired_colm_copy_prunes_idempotently_without_hash_mutation(tmp_path):
+    import subprocess
+
+    import yaml
+
+    raw = subprocess.check_output(["git", "show", "HEAD:src/openbench/data/registry/model_catalog.yaml"], text=True)
+    retired_colm = yaml.safe_load(raw)["CoLM"]
+    models_dir = tmp_path / "models"
+    models_dir.mkdir()
+    catalog_path = models_dir / "model_catalog.yaml"
+    catalog_path.write_text(yaml.safe_dump({"CoLM": retired_colm}), encoding="utf-8")
+
+    audit = oa.audit_overlays(tmp_path)
+    model_audit = next(c for c in audit.catalogs if c.label == "models")
+    assert len(model_audit.entries) == 1
+    assert model_audit.entries[0].kind == oa.REDUNDANT
+
+    first = [r for r in oa.prune_overlays(tmp_path) if r.label == "models"][0]
+    assert first.removed == ["CoLM"] and first.wrote
+    second = [r for r in oa.prune_overlays(tmp_path) if r.label == "models"][0]
+    assert not second.removed and not second.minimized and not second.wrote
+
+
+def test_overlay_audit_compacts_new_fields_and_streams():
+    bundled = {
+        "name": "StreamModel",
+        "data_type": "grid",
+        "tim_res": "Month",
+        "time_position": "end",
+        "streams": {
+            "land": {"prefix": "land_", "tim_res": "Month"},
+            "river": {"prefix": "riv_", "tim_res": "Day"},
+        },
+        "variables": {"Sensible_Heat": {"varname": "H", "stream": "land", "tim_res": "Month"}},
+    }
+    overlay = {
+        "time_position": "END",
+        "streams": {
+            "land": {"prefix": "land_", "tim_res": "Month"},
+            "river": {"prefix": "riv_custom_", "tim_res": "Day"},
+        },
+        "variables": {"Sensible_Heat": {"stream": "land", "tim_res": "month"}},
+    }
+    assert oa._sparse_delta(bundled, overlay, kind="models", name="StreamModel") == {
+        "streams": {"river": {"prefix": "riv_custom_"}}
+    }
+
+
+def test_overlay_audit_handles_invalid_legacy_station_alias(tmp_path):
+    refs_dir = tmp_path / "references"
+    refs_dir.mkdir()
+    (refs_dir / "reference_catalog.yaml").write_text(
+        "OBRefGen_GEBA_monthly:\n  data_type: stn\n  variables:\n    Custom_Var:\n      varname: x\n",
+        encoding="utf-8",
+    )
+    audit = oa.audit_overlays(tmp_path)
+    ref_audit = next(c for c in audit.catalogs if c.label == "references")
+    assert ref_audit.error is not None
+    result = [r for r in oa.prune_overlays(tmp_path) if r.label == "references"][0]
+    assert not result.wrote

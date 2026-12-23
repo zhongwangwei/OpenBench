@@ -49,7 +49,7 @@ def test_run_mode_differences_steps_and_drops_resets():
 def test_unknown_accumulation_mode_is_rejected():
     with pytest.raises(ValueError, match="accumulation mode"):
         deaccumulate(_year_to_date(np.ones(3)), "monthly")
-    with pytest.raises(ConfigError, match="accumulated must be 'year' or 'run'"):
+    with pytest.raises(ConfigError, match="accumulated must be 'year', 'day', or 'run'"):
         _validated_variables_mapping(
             {"Total_Irrigation_Amount": {"accumulated": "monthly"}}, "simulation.CaseA.variables"
         )

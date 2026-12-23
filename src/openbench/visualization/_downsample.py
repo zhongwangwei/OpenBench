@@ -14,6 +14,8 @@ from typing import Any
 import numpy as np
 import xarray as xr
 
+from ._plot_options import _plot_options
+
 logger = logging.getLogger(__name__)
 
 _PRESET_MAX_PIXELS = {
@@ -22,17 +24,6 @@ _PRESET_MAX_PIXELS = {
     "low": 300_000,
 }
 _DEFAULT_MAX_PIXELS = 1_000_000
-
-
-def _plot_options(option: dict[str, Any] | None) -> dict[str, Any]:
-    if not option:
-        return {}
-    nested = option.get("visualization")
-    if isinstance(nested, dict):
-        merged = dict(option)
-        merged.update(nested)
-        return merged
-    return option
 
 
 def _max_pixels(option: dict[str, Any], render_resolution: str) -> int:

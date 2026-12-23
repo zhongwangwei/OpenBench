@@ -135,7 +135,7 @@ def test_select_var_fallback_uses_cached_registry(monkeypatch):
     result = processing.BaseDatasetProcessing.select_var(processor, 2000, 2000, "Day", "dummy.nc", ["runoff"], "sim")
 
     np.testing.assert_array_equal(result.values, [2.0, 4.0])
-    assert processor.sim_varname == ["fallback_runoff"]
+    assert processor.sim_varname == ["runoff"]
     # convert is present, so the data is now in the PRIMARY unit (mm), not the
     # fallback's native kg — process_units must not re-convert from kg.
     assert processor.sim_varunit == "mm"
@@ -186,7 +186,7 @@ def test_select_var_fallback_conversion_can_reference_peer_variables(monkeypatch
     result = processing.BaseDatasetProcessing.select_var(processor, 2000, 2000, "Day", "dummy.nc", ["f_nee"], "sim")
 
     np.testing.assert_allclose(result.values, [12.011, 18.0165])
-    assert processor.sim_varname == ["f_respc"]
+    assert processor.sim_varname == ["f_nee"]
     # The fallback convert already applied the mol→gC molar mass (×12.011), so
     # the unit driving downstream process_units must be the PRIMARY unit
     # (g m-2 s-1), NOT the fallback's native mol m-2 s-1. Using mol m-2 s-1
@@ -216,7 +216,12 @@ def test_select_var_falls_back_to_standard_item_name(monkeypatch):
     processor.sim_varunit = "g m-2 s-1"
     # Adapter resolved f_respc from a probe file, leaving a stale convert behind.
     processor._fb_convert_sim = "value * 12.011 - f_assim * 12.011"
-    ds = xr.Dataset({"Net_Ecosystem_Exchange": xr.DataArray(np.array([1.5, 2.5]))})
+    ds = xr.Dataset(
+        {
+            "Net_Ecosystem_Exchange": xr.DataArray(np.array([1.5, 2.5])),
+            "f_assim": xr.DataArray(np.array([100.0, 100.0])),
+        }
+    )
     profile = ModelProfile(
         name="ModelA",
         description="test model",
@@ -247,9 +252,16 @@ def test_select_var_falls_back_to_standard_item_name(monkeypatch):
     result = processing.BaseDatasetProcessing.select_var(processor, 2000, 2000, "Day", "dummy.nc", ["f_respc"], "sim")
 
     # Data is used verbatim — NOT run through the f_respc convert expression.
+    # select_var operates on a shallow per-file reader copy, so the caller's
+    # stale attribute stays untouched while the per-file copy clears it.
     np.testing.assert_array_equal(result.values, [1.5, 2.5])
-    assert processor.sim_varname == ["Net_Ecosystem_Exchange"]
-    assert not hasattr(processor, "_fb_convert_sim")
+    assert processor.sim_varname == ["f_respc"]
+    assert processor._fb_convert_sim == "value * 12.011 - f_assim * 12.011"
+    # Repeating with a standard-named variable still bypasses stale convert even without f_assim.
+    result_again = processing.BaseDatasetProcessing.select_var(
+        processor, 2000, 2000, "Day", "dummy.nc", ["f_respc"], "sim"
+    )
+    np.testing.assert_array_equal(result_again.values, [1.5, 2.5])
 
 
 def test_select_var_raises_if_materialization_fails(monkeypatch):
@@ -882,8 +894,8 @@ def test_select_var_whitespace_in_compute_cannot_expose_raw_input(tmp_path, expr
         processor.select_var(2000, 2000, "Day", path, ["runoff"], "sim")
 
 
-@pytest.mark.parametrize("compute,raw_is_input", [("ds['runoff'] * 2", True), ("ds['rain'] + ds['snow']", False)])
-def test_select_var_any_derivation_failure_keeps_compute_inputs_out_of_fallback(tmp_path, compute, raw_is_input):
+@pytest.mark.parametrize("compute", ["ds['runoff'] * 2", "ds['rain'] + ds['snow']"])
+def test_select_var_filter_failure_cannot_return_raw_data(tmp_path, compute):
     import openbench.data.processing as processing
 
     path = tmp_path / "runoff.nc"
@@ -895,9 +907,5 @@ def test_select_var_any_derivation_failure_keeps_compute_inputs_out_of_fallback(
         raise RuntimeError("filter broke")
 
     processor.apply_custom_filter = broken_filter
-    if raw_is_input:
-        with pytest.raises(RuntimeError, match="filter broke"):
-            processor.select_var(2000, 2000, "Day", path, ["runoff"], "sim")
-    else:
-        out = processor.select_var(2000, 2000, "Day", path, ["runoff"], "sim")
-        np.testing.assert_allclose(out.values, [2.0])
+    with pytest.raises(RuntimeError, match="filter broke"):
+        processor.select_var(2000, 2000, "Day", path, ["runoff"], "sim")

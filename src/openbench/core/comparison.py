@@ -10,6 +10,7 @@ from openbench.core._comparison_diagrams import DiagramComparisonMixin
 from openbench.core._comparison_diff import DiffPlotComparisonMixin
 from openbench.core._comparison_distributions import DistributionComparisonMixin
 from openbench.core._comparison_heatmap import HeatMapComparisonMixin
+from openbench.core._comparison_lead_time import LeadTimeSkillComparisonMixin
 from openbench.core._comparison_parallel import ParallelCoordinatesComparisonMixin
 from openbench.core._comparison_portrait import PortraitComparisonMixin
 from openbench.core._comparison_relative import RelativeScoreComparisonMixin
@@ -33,6 +34,7 @@ make_scenarios_comparison_Diff_Plot = visualization_callable("make_scenarios_com
 make_scenarios_comparison_Kernel_Density_Estimate = visualization_callable(
     "make_scenarios_comparison_Kernel_Density_Estimate"
 )
+make_scenarios_comparison_Lead_Time_Skill = visualization_callable("make_scenarios_comparison_Lead_Time_Skill")
 make_scenarios_comparison_parallel_coordinates = visualization_callable(
     "make_scenarios_comparison_parallel_coordinates"
 )
@@ -60,6 +62,7 @@ class ComparisonProcessing(
     DistributionComparisonMixin,
     DiffPlotComparisonMixin,
     HeatMapComparisonMixin,
+    LeadTimeSkillComparisonMixin,
     ParallelCoordinatesComparisonMixin,
     PortraitComparisonMixin,
     RelativeScoreComparisonMixin,

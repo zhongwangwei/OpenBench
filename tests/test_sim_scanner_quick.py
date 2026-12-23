@@ -34,7 +34,7 @@ def headers_only(monkeypatch):
                 assert 0 < index.stop - index.start <= 3
                 assert index.stop - index.start < self.variable.size
             else:
-                assert self.variable.name == "lat" and self.dimensions == ("lat",)
+                assert self.variable.name in {"lat", "lon"} and self.dimensions == (self.variable.name,)
                 assert 0 < index.stop - index.start <= 9
             return self.variable[index]
 

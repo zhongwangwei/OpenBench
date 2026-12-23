@@ -41,6 +41,15 @@ def normalize_name(value: object) -> str:
     return unicodedata.normalize("NFC", str(value).strip()).casefold()
 
 
+TODAYS_EARTH = "Todays_Earth_Global"
+TODAYS_EARTH_TITLE = "Today's Earth - Global"
+TODAYS_EARTH_ALIASES = {"te", "te-routing", "te-global", TODAYS_EARTH_TITLE.casefold()}
+
+
+def model_display_name(name: str) -> str:
+    return TODAYS_EARTH_TITLE if name == TODAYS_EARTH else name
+
+
 def canonical_variable_name(name: str) -> str:
     """Normalize known OpenBench logical aliases, never external data identifiers."""
     return {
@@ -56,6 +65,7 @@ def canonical_variable_name(name: str) -> str:
         "total_runoff": "Total_Runoff",
         "sensible_heat_flux": "Sensible_Heat",
         "sensible_heat": "Sensible_Heat",
+        "wind_speed_10m": "Surface_Wind_Speed",
         "latent_heat_flux": "Latent_Heat",
         "latent_heat": "Latent_Heat",
         "fch4": "Methane",

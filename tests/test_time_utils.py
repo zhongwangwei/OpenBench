@@ -135,6 +135,8 @@ def test_comparison_time_freq_rejects_unsupported_resolution(configured):
     [
         ("1D", ["2000-01-01T00", "2000-01-02T00"], ["2000-01-01T12", "2000-01-02T12"]),
         ("1h", ["2000-01-01T00:00", "2000-01-01T01:00"], ["2000-01-01T00:30", "2000-01-01T01:30"]),
+        ("3Hour", ["2000-01-01T00:00", "2000-01-01T03:00"], ["2000-01-01T01:30", "2000-01-01T04:30"]),
+        ("6h", ["2000-01-01T00:00", "2000-01-01T06:00"], ["2000-01-01T03:00", "2000-01-01T09:00"]),
         ("1ME", ["2000-01-31", "2000-02-29"], ["2000-01-15", "2000-02-15"]),
         ("3ME", ["2000-03-31", "2000-06-30"], ["2000-03-01", "2000-06-01"]),
         ("1YE", ["2000-12-31", "2001-12-31"], ["2000-01-01", "2001-01-01"]),
@@ -214,3 +216,20 @@ def test_comparison_processing_stores_pandas_frequency(tmp_path, module_name, co
     }
 
     assert cls({"general": general}, [], []).compare_tim_res == expected
+
+
+@pytest.mark.parametrize(
+    ("dates", "expected"),
+    [
+        (["2020-01-30", "2020-03-30"], ["2020-01-30", "2020-02-29", "2020-03-30"]),
+        (["2019-01-30", "2019-03-30"], ["2019-01-30", "2019-02-28", "2019-03-30"]),
+    ],
+)
+def test_station_gap_index_clamps_day_30_across_february(dates, expected):
+    import pandas as pd
+
+    from openbench.data.time_utils import station_gap_index
+
+    result = station_gap_index(pd.to_datetime(dates), "Month")
+    assert result is not None
+    assert list(result.strftime("%Y-%m-%d")) == expected

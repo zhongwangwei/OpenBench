@@ -187,6 +187,13 @@ class UnitProcessing:
                 "mm 3hour-1": lambda x: x * 8,
                 "mm 3h-1": lambda x: x * 8,
                 "m hr-1": lambda x: x * 1000 * 24,
+                "m 3hr-1": lambda x: x * 1000 * 8,
+                "m 6hr-1": lambda x: x * 1000 * 4,
+                "m 12hr-1": lambda x: x * 1000 * 2,
+                "mm 6hr-1": lambda x: x * 4,
+                "mm 6h-1": lambda x: x * 4,
+                "mm 12hr-1": lambda x: x * 2,
+                "mm 12h-1": lambda x: x * 2,
                 # Daily runoff/flux depth expressed in metres of water
                 # (e.g. ERA5-Land "ro"). 1 m = 1000 mm.
                 "m day-1": lambda x: x * 1000,
@@ -200,7 +207,13 @@ class UnitProcessing:
                 "mj m-2 day-1": lambda x: x * 11.574074074074074,  # 1 / 0.0864
                 "mj m-2 d-1": lambda x: x * 11.574074074074074,  # 1 / 0.0864
                 # Daily accumulated energy, e.g. ERA5-Land monthly means of daily totals.
+                "j m-2 s-1": lambda x: x,
                 "j m-2 day-1": lambda x: x / 86400,
+                "j m-2 hr-1": lambda x: x / 3600.0,
+                "j m-2 h-1": lambda x: x / 3600.0,
+                "j m-2 3hr-1": lambda x: x / 10800.0,
+                "j m-2 6hr-1": lambda x: x / 21600.0,
+                "j m-2 12hr-1": lambda x: x / 43200.0,
             },
             "unitless": {
                 "percent": lambda x: x / 100,

@@ -213,13 +213,20 @@ def test_model_editor_preserves_hidden_fields_and_explicit_clears():
         "old",
         tim_res="Day",
         time_offset=None,
-        variables={"Soil_Evaporation": VariableMapping("old", "mm", prefix="p_", sub_dir="land", compute="a+b")},
+        time_position="end",
+        streams={"land": {"tim_res": "Day"}},
+        variables={
+            "Soil_Evaporation": VariableMapping("old", "mm", stream="land", prefix="p_", sub_dir="land", compute="a+b")
+        },
     )
     edited = ModelProfile("Demo", "new", variables={"Bare_Soil_Evaporation": VariableMapping("native", "mm")})
     merged = _merge_model_editor_profile(original, edited)
     assert merged.tim_res == "Day"
     assert merged.time_offset is None
+    assert merged.time_position is None
+    assert merged.streams == original.streams
     mapping = merged.variables["Bare_Soil_Evaporation"]
+    assert mapping.stream == "land"
     assert mapping.prefix == "p_"
     assert mapping.sub_dir == "land"
     assert mapping.compute is None
@@ -412,6 +419,7 @@ def test_new_model_does_not_inherit_the_previously_selected_profile(qapp, monkey
     page = PageRegistry.__new__(PageRegistry)
     page.model_list = _registry_list(["CLM5", "VIC5"])
     page.model_name, page.model_desc, page.model_grid_res = QLineEdit(), QLineEdit(), QLineEdit()
+    page.model_time_position = page_registry.TimePositionCombo()
     page.model_data_type = QComboBox()
     page.model_data_type.addItems(["grid", "stn"])
     page.model_var_table = QTableWidget(0, 4)
@@ -438,8 +446,10 @@ def test_new_dataset_forgets_the_previously_selected_reference(qapp):
     from PySide6.QtWidgets import QComboBox, QLineEdit, QTableWidget
 
     from openbench.gui.pages.page_registry import PageRegistry
+    from openbench.gui.widgets.time_position import TimePositionCombo
 
     page = PageRegistry.__new__(PageRegistry)
+    page.ds_time_position = TimePositionCombo()
     page.dataset_list = _registry_list(["FLUXNET_PLUMBER2", "CN05.1_MidRes"])
     for field in ("ds_name", "ds_desc", "ds_grid_res", "ds_root_dir", "ds_timezone"):
         setattr(page, field, QLineEdit())
@@ -484,6 +494,7 @@ def test_new_model_with_an_existing_name_asks_before_replacing(qapp, monkeypatch
     page = PageRegistry.__new__(PageRegistry)
     page.model_list = _registry_list(["CLM5"])
     page.model_name, page.model_desc, page.model_grid_res = QLineEdit(), QLineEdit(), QLineEdit()
+    page.model_time_position = page_registry.TimePositionCombo()
     page.model_data_type = QComboBox()
     page.model_data_type.addItems(["grid", "stn"])
     page.model_var_table = QTableWidget(0, 4)

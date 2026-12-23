@@ -21,6 +21,7 @@ from openbench.core._comparison_helpers import (
     _station_evaluation_frame,
     _write_csv_atomic,
 )
+from openbench.core._comparison_stations import ensure_redraw_group
 from openbench.data.station_missing import StationDataUnavailable
 from openbench.util.converttype import Convert_Type
 from openbench.util.names import select_data_array
@@ -237,6 +238,7 @@ class TaylorDiagramComparisonMixin:
                                         except StationDataUnavailable as exc:
                                             return {"reason": str(exc)}
 
+                                    ensure_redraw_group(casedir, evaluation_item, ref_source)
                                     results = self._run_parallel_or_serial(
                                         (
                                             delayed(_make_validation_parallel)(

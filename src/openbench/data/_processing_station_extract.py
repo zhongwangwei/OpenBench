@@ -6,6 +6,7 @@ import logging
 import os
 import sys
 from pathlib import Path
+from typing import Callable
 
 import numpy as np
 import pandas as pd
@@ -86,41 +87,74 @@ def _station_target(station: pd.Series, datasource: str) -> tuple[float, float]:
     return lat, lon
 
 
+def station_targets(stations, datasource):
+    """Return positional row numbers and valid coordinate pairs in table order."""
+    side = {"ref": "sim", "sim": "ref"}.get(datasource)
+    keys = [f"{side}_lat", f"{side}_lon"]
+    if side and all(key in stations for key in keys):
+        try:
+            pairs = stations[keys].to_numpy(dtype=float, na_value=np.nan)
+            if (np.abs(pairs) <= (90, 360)).all():
+                return np.arange(len(stations)), pairs
+        except (ValueError, TypeError, OverflowError):
+            pass
+    positions, locations = [], []
+    for i, (_, row) in enumerate(stations.iterrows()):
+        try:
+            locations.append(_station_target(row, datasource))
+            positions.append(i)
+        except StationDataUnavailable:
+            continue
+    return np.asarray(positions, dtype=np.intp), np.asarray(locations, dtype=float).reshape(-1, 2)
+
+
 class StationExtractionMixin:
     """Split station processing helpers."""
 
+    casedir: str
+    item: str
+    ref_source: str
+    sim_source: str
+    _is_climatology_mode: Callable[[], bool]
+    _resample_to_compare_resolution: Callable
+
     def _extract_stn_parallel(
-        self, datasource: str, dataset: xr.Dataset, station_list: pd.DataFrame, index: int
+        self,
+        datasource: str,
+        dataset: xr.Dataset,
+        station_list: pd.DataFrame,
+        index: int,
+        *,
+        located: bool = False,
+        prepared: bool = False,
     ) -> None:
+        station = station_list.iloc[index]
         try:
-            station = station_list.iloc[index]
-            start_year = int(station["use_syear"])
-            end_year = int(station["use_eyear"])
-
-            station_data = self.extract_single_station_data(dataset, station, datasource)
-            processed_data = self.process_extracted_data(station_data, start_year, end_year)
-
-            if processed_data is not None:
-                self.save_extracted_data(processed_data, station, datasource)
+            station_data = dataset if located else self.extract_single_station_data(dataset, station, datasource)
+            if prepared:
+                self.save_extracted_data(station_data, station, datasource)
             else:
-                reason = f"No data in time range {start_year}-{end_year}"
-                output = (
-                    Path(self.casedir)
-                    / "data"
-                    / f"stn_{self.ref_source}_{self.sim_source}"
-                    / (f"{self.item}_{datasource}_{station['ID']}_{station['use_syear']}_{station['use_eyear']}.nc")
-                )
-                record_station_skip(output, reason)
-                logging.warning("Skipping station %s (%s): %s", station["ID"], datasource, reason)
+                self._save_station_point(station_data, station, datasource)
         except StationDataUnavailable as exc:
-            output = (
-                Path(self.casedir)
-                / "data"
-                / f"stn_{self.ref_source}_{self.sim_source}"
-                / (f"{self.item}_{datasource}_{station['ID']}_{station['use_syear']}_{station['use_eyear']}.nc")
-            )
-            record_station_skip(output, str(exc))
-            logging.warning("Skipping station %s (%s): %s", station["ID"], datasource, exc)
+            self._skip_station_point(station, datasource, str(exc))
+
+    def _save_station_point(self, station_data, station, datasource):
+        start_year, end_year = int(station["use_syear"]), int(station["use_eyear"])
+        processed = self.process_extracted_data(station_data, start_year, end_year)
+        if processed is None:
+            self._skip_station_point(station, datasource, f"No data in time range {start_year}-{end_year}")
+        else:
+            self.save_extracted_data(processed, station, datasource)
+
+    def _skip_station_point(self, station, datasource, reason):
+        output = (
+            Path(self.casedir)
+            / "data"
+            / f"stn_{self.ref_source}_{self.sim_source}"
+            / (f"{self.item}_{datasource}_{station['ID']}_{station['use_syear']}_{station['use_eyear']}.nc")
+        )
+        record_station_skip(output, reason)
+        logging.warning("Skipping station %s (%s): %s", station["ID"], datasource, reason)
 
     def extract_single_station_data(self, dataset: xr.Dataset, station: pd.Series, datasource: str) -> xr.Dataset:
         if dataset is None:
@@ -128,6 +162,8 @@ class StationExtractionMixin:
             raise ValueError("Dataset cannot be None when extracting station data")
 
         target_lat, target_lon = _station_target(station, datasource)
+        if not dataset.data_vars:
+            raise StationDataUnavailable("No native grid cell within station tolerance")
 
         from openbench.data.coordinates import find_lat_name, find_lon_name
 
@@ -135,7 +171,7 @@ class StationExtractionMixin:
         lat_coord = find_lat_name(all_names) or "lat"
         lon_coord = find_lon_name(all_names) or "lon"
 
-        tolerance = self._station_snap_tolerance()
+        tolerance = self._station_snap_tolerance(datasource)
         # Paired extraction has already located each cell. Check the snap
         # distance without rebuilding two nearest-neighbor indexers per site.
         # Leave seam crossings to the cyclic fallback below.
@@ -185,15 +221,19 @@ class StationExtractionMixin:
             data = data.expand_dims({lat_coord: [lat_values[lat_idx]], lon_coord: [lon_values[lon_idx]]})
             return data
 
-    def _station_snap_tolerance(self) -> float:
+    def _station_snap_tolerance(self, datasource: str) -> float:
         explicit = getattr(self, "station_snap_tolerance", None)
         if explicit is not None:
             return float(explicit)
-        try:
-            grid_res = float(getattr(self, "compare_grid_res"))
-        except (TypeError, ValueError, AttributeError):
-            grid_res = 0.5
-        return max(grid_res / 2.0, 1e-12)
+        # Station sampling precedes remapping. Use the spacing of the sampled side.
+        for attr in (f"{datasource}_grid_res", "compare_grid_res"):
+            try:
+                spacing = float(getattr(self, attr))
+            except (AttributeError, TypeError, ValueError):
+                continue
+            if np.isfinite(spacing) and spacing > 0:
+                return max(spacing / 2, 1e-12)
+        return 0.25
 
     def process_extracted_data(self, data: xr.Dataset, start_year: int, end_year: int) -> xr.Dataset:
         data = mask_station_missing(data)

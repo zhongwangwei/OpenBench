@@ -44,6 +44,7 @@ def preprocess_variable(
     from openbench.data._station_pool import station_preprocessing_pool
     from openbench.data._system_resources import station_worker_budget
     from openbench.data.processing import DatasetProcessing
+    from openbench.data.simulation_inputs import station_pair
 
     # A path in either mapping means the grid-only preparation succeeded.
     ref_flat_paths: dict[str, str] = {}
@@ -162,7 +163,7 @@ def preprocess_variable(
                 sim_dtype = info.get("sim_data_type", "grid")
                 task["ref_data_type"] = ref_dtype
                 task["sim_data_type"] = sim_dtype
-                is_stn_path = (ref_dtype == "stn") or (sim_dtype == "stn")
+                is_stn_path = station_pair(ref_dtype, sim_dtype)
                 # Legacy bindings can omit a filtered table, bypassing the
                 # normal per-station budget in build_bridge_runtime_info.
                 if is_stn_path and var_name.casefold() == "streamflow":
@@ -210,7 +211,7 @@ def preprocess_variable(
                             processor.prepare_source(side)
                     if station_list is not None:
                         ready, reason = station_artifacts_ready(
-                            marker_path.parent, var_name, station_list, previous=previous
+                            marker_path.parent, var_name, station_list, pair=(sim_source, ref_source), previous=previous
                         )
                         if not ready:
                             raise ValueError(reason)
@@ -232,7 +233,7 @@ def preprocess_variable(
 
                 # Grid intersection must persist one shared timestamp axis
                 # even when the optional spatial unified mask is disabled.
-                if ref_dtype != "stn" and sim_dtype != "stn":
+                if not is_stn_path:
                     needs_shared_intersection = time_alignment == "intersection" and len(sibling_sims[ref_source]) > 1
                     if unified_mask or needs_shared_intersection:
                         ref_file_path_for_pair = ref_flat_paths.get(ref_source)
@@ -284,8 +285,7 @@ def preprocess_variable(
 
             except Exception as exc:
                 if (
-                    ref_dtype != "stn"
-                    and sim_dtype != "stn"
+                    not station_pair(ref_dtype, sim_dtype)
                     and time_alignment != "per_pair"
                     and (unified_mask or (time_alignment == "intersection" and len(sibling_sims[ref_source]) > 1))
                 ):
@@ -394,6 +394,24 @@ def preprocess_variable(
                 continue
             try:
                 _restore_flat_ref_if_missing(ref_source)
+                # A cached grid still constrains the shared clock even with spatial masking off.
+                if time_alignment == "intersection":
+                    cached = {
+                        t["sim_source"] for t in vtasks if t.get("cache_skipped") and t["ref_source"] == ref_source
+                    }
+                    first_task = group["tasks"][0]
+                    shared = (
+                        first_task.get("shared_unified_mask")
+                        or (first_task.get("hash_payload") or {}).get("shared_unified_mask")
+                        or {}
+                    )
+                    existing_sources = {source for source, _ in group["sims"]}
+                    for peer in shared.get("peers", ()):
+                        source = peer["sim_source"]
+                        if source in cached and source not in existing_sources:
+                            name = peer["namelist"].get(f"{source}_varname") or var_name
+                            group["sims"].append((source, name[0] if isinstance(name, list) else name))
+                            existing_sources.add(source)
                 apply_unified_mask_fn(
                     group["info"],
                     var_name,

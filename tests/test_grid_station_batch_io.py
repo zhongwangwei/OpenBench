@@ -83,3 +83,50 @@ def test_parallel_batch_with_no_valid_points_preserves_following_ids(tmp_path):
     for name, expected in (("d", 6.0), ("f", 4.0)):
         with xr.open_dataset(output / f"Flow_sim_{name}_2001_2001.nc") as ds:
             assert ds.q.item() == expected
+
+
+@pytest.mark.parametrize("item,units", [("Streamflow", "m3 s-1"), ("Precipitation", "mm"), ("Sensible_Heat", "W m-2")])
+@pytest.mark.parametrize("different_years", [False, True])
+def test_point_resampling_matches_independent_station_files(item, units, different_years):
+    from openbench.data.processing import DatasetProcessing
+
+    proc = object.__new__(DatasetProcessing)
+    proc.compare_tim_res = "1ME"
+    proc.item = item
+    proc.compare_grid_res = 1
+    proc._is_climatology_mode = lambda: False
+    proc.station_list = pd.DataFrame(
+        dict(
+            ID=list("abc"),
+            ref_lat=0.0,
+            ref_lon=[0.0, 1.0, 2.0],
+            use_syear=[2000, 2001 if different_years else 2000, 2000],
+            use_eyear=2001,
+        )
+    )
+    times = pd.date_range("2000-01-01", "2001-02-28")
+    data = np.sin(np.arange(len(times) * 3, dtype="float32")).reshape(-1, 3)
+    data[2, 0] = -9999
+    data[31:60, 2] = np.nan
+    grid = xr.Dataset(
+        {"q": (("time", "_station_point"), data, {"units": units})},
+        coords={"time": times, "lat": ("_station_point", [0.0] * 3), "lon": ("_station_point", [0.0, 1.0, 2.0])},
+    )
+    expected = []
+    for j, row in proc.station_list.iterrows():
+        point = grid.isel(_station_point=j).expand_dims(["lat", "lon"], axis=[-2, -1])
+        expected.append(proc.process_extracted_data(point, row.use_syear, row.use_eyear))
+    calls, saved = [], []
+    original = proc.process_extracted_data
+
+    def process(ds, start, end):
+        calls.append(ds.sizes.get("_station_point", 1))
+        return original(ds, start, end)
+
+    proc.process_extracted_data = process
+    proc.save_extracted_data = lambda ds, *_: saved.append(ds)
+    proc._extract_station_batch("sim", grid, ("lat", "lon"), 0)
+    assert len(saved) == 3
+    for a, b in zip(expected, saved):
+        xr.testing.assert_identical(a, b)
+    assert calls == ([1, 1, 1] if different_years else [3])

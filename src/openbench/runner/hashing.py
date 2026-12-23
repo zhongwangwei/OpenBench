@@ -24,7 +24,8 @@ from pathlib import Path
 from typing import Any, Callable
 
 import openbench
-from openbench.config.schema import OpenBenchConfig
+from openbench.config.schema import OpenBenchConfig, SimulationEntry
+from openbench.data.coordinates import is_metadata_name, is_metadata_path, is_nc_name, nc_stem
 
 logger = logging.getLogger(__name__)
 
@@ -43,12 +44,14 @@ COMMON_ALGORITHM_SOURCE_MODULES = (
     "openbench.core._comparison_distributions",
     "openbench.core._comparison_heatmap",
     "openbench.core._comparison_helpers",
+    "openbench.core._comparison_lead_time",
     "openbench.core._comparison_parallel",
     "openbench.core._comparison_portrait",
     "openbench.core._comparison_portrait_calculations",
     "openbench.core._comparison_portrait_seasonal",
     "openbench.core._comparison_relative",
     "openbench.core._comparison_smpi",
+    "openbench.core._comparison_stations",
     "openbench.core._smpi_bootstrap",
     "openbench.core._comparison_tail",
     "openbench.core._comparison_target",
@@ -84,6 +87,18 @@ COMMON_ALGORITHM_SOURCE_MODULES = (
     "openbench.data.compute",
     "openbench.data.file_lookup",
     "openbench.data.coordinates",
+    "openbench.data.field_metadata",
+    "openbench.data.interval_aggregation",
+    "openbench.data.mpas",
+    "openbench.data.mpas_discovery",
+    "openbench.data.mpas_mesh",
+    "openbench.data.mpas_monthly",
+    "openbench.data.mpas_output",
+    "openbench.data.mpas_river",
+    "openbench.data.mpas_wind",
+    "openbench.data.simulation_inputs",
+    "openbench.data.routing",
+    "openbench.data.wrf",
     "openbench.data.basin_mask",
     "openbench.data.processing",
     "openbench.data._processing_base",
@@ -96,14 +111,22 @@ COMMON_ALGORITHM_SOURCE_MODULES = (
     "openbench.data._processing_transforms",
     "openbench.data._processing_utils",
     "openbench.data._processing_yearly",
+    "openbench.data.forecast",
     "openbench.data.time_coverage",
     "openbench.data.time_utils",
+    "openbench.data.time_position",
+    "openbench.util.station_ids",
     "openbench.data.unit",
     "openbench.data.vertical_datum",
     "openbench.util.groupby",
 )
 
 GRID_ALGORITHM_SOURCE_MODULES = (
+    "openbench.data.cama",
+    "openbench.data.cell_mesh",
+    "openbench.data.colm_unstructured",
+    "openbench.data.native_intervals",
+    "openbench.data.unstructured",
     "openbench.data.regrid",
     "openbench.data.regrid.regrid",
     "openbench.data.regrid.regrid_wgs84",
@@ -120,6 +143,9 @@ GRID_ALGORITHM_SOURCE_MODULES = (
 )
 
 STATION_ALGORITHM_SOURCE_MODULES = (
+    "openbench.data.merged_station_index",
+    "openbench.data.native_ids",
+    "openbench.data.mpas_stations",
     "openbench.data._processing_station",
     "openbench.data._processing_station_core",
     "openbench.data._processing_station_extract",
@@ -315,7 +341,7 @@ def _station_fulllist_files(list_path: Path, root_path: Path) -> set[Path]:
 class InputSnapshot:
     """Reuse input discovery and sample reads only while constructing one task plan."""
 
-    selections: dict[tuple[str, ...], dict[str, Any]] = field(default_factory=dict)
+    selections: dict[tuple[str | None, ...], dict[str, Any]] = field(default_factory=dict)
     directories: dict[tuple[Path, Path], list[Path]] = field(default_factory=dict)
     station_lists: dict[tuple[Path, Path], set[Path]] = field(default_factory=dict)
     signatures: dict[Path, dict[str, Any]] = field(default_factory=dict)
@@ -323,18 +349,21 @@ class InputSnapshot:
     def netcdf_files(self, root: Path, subdir: Path = Path(".")) -> list[Path]:
         key = (root, subdir)
         if key not in self.directories:
+            if is_metadata_path(root):
+                return []
             if subdir.parts:
                 # Configured subdirectories can explicitly refer to symlinks.
                 files = root.rglob(str(subdir / "*"))
-                self.directories[key] = [p for p in files if p.name.lower().endswith((".nc", ".nc4"))]
+                self.directories[key] = [p for p in files if is_nc_name(p.name) and not is_metadata_path(p)]
             else:
                 # Walk ordinary year/region folders without following symlinks.
-                self.directories[key] = [
-                    Path(parent) / name
-                    for parent, _, names in os.walk(root)
-                    for name in names
-                    if name.lower().endswith((".nc", ".nc4"))
-                ]
+                paths = []
+                for parent, children, names in os.walk(root):
+                    children[:] = [name for name in children if not is_metadata_name(name)]
+                    paths.extend(
+                        Path(parent) / name for name in names if is_nc_name(name) and not is_metadata_name(name)
+                    )
+                self.directories[key] = paths
         return self.directories[key]
 
     def signature(self, path: Path) -> dict[str, Any] | None:
@@ -371,7 +400,9 @@ def input_file_signature(
         return {"files": []}
 
     # Different variables or source names can refer to exactly the same inputs.
-    selection = (root, fulllist, prefix, suffix, varname, repr(datum))
+    cama_format = section.get(f"{source}_cama_format")
+    mesh_file = section.get(f"{source}_mesh_file")
+    selection = (root, fulllist, prefix, suffix, varname, repr(datum), cama_format, mesh_file)
     if selection in snapshot.selections:
         return snapshot.selections[selection]
 
@@ -388,7 +419,17 @@ def input_file_signature(
             snapshot.station_lists[list_key] = _station_fulllist_files(list_path, root_path)
         candidates.update(snapshot.station_lists[list_key])
 
-    if root:
+    if root and cama_format:
+        from openbench.data.cama import metadata_files
+
+        candidates.update(root_path.glob(f"{prefix}????.{cama_format}"))
+        candidates.update(metadata_files(root_path))
+    elif root and suffix.startswith(".CHRTOUT_DOMAIN"):
+        # The domain is the complete extension. The field name appears only in the header.
+        matcher = Path(glob.escape(prefix) + "*" + glob.escape(suffix))
+        inventory = snapshot.netcdf_files(root_path, matcher.parent)
+        candidates.update(path for path in inventory if Path(nc_stem(path)).match(matcher.name))
+    elif root:
         pattern = "*".join(glob.escape(part) for part in (prefix, varname, suffix, ""))
         while "**" in pattern:
             pattern = pattern.replace("**", "*")
@@ -398,6 +439,9 @@ def input_file_signature(
         if not candidates:
             # Fall back to every NetCDF when the filename omits the configured variable.
             candidates.update(snapshot.netcdf_files(root_path))
+
+    if mesh_file:
+        candidates.add(Path(mesh_file))
 
     if datum:
         from openbench.data.vertical_datum import normalize_vertical_datum_spec
@@ -456,7 +500,17 @@ def numeric_stack_signature() -> dict[str, str]:
 def stable_hash_data(value: Any) -> Any:
     """Convert dataclass-rich config objects into JSON-stable data."""
     if is_dataclass(value) and not isinstance(value, type):
-        return stable_hash_data(asdict(value))
+        fields = asdict(value)
+        if isinstance(value, SimulationEntry):
+            # Omitted fields preserve legacy keys. Explicit auto overrides profile clocks.
+            for key in ("streams", "mpas", "forecast", "time_position", "mesh_file"):
+                if fields[key] is None:
+                    del fields[key]
+        elif value.__class__.__name__ == "ProjectConfig":
+            for key in ("date_range", "forecast_threshold", "fss_window"):
+                if fields.get(key) is None:
+                    fields.pop(key, None)
+        return stable_hash_data(fields)
     if isinstance(value, dict):
         return {key: stable_hash_data(val) for key, val in value.items()}
     if isinstance(value, (list, tuple)):
@@ -655,6 +709,22 @@ def task_hash_payload(
             **(
                 {"streamflow_max_hii": cfg.project.streamflow_max_hii}
                 if var_name.casefold() == "streamflow" and cfg.project.streamflow_max_hii is not None
+                else {}
+            ),
+            **(
+                {
+                    "climatology_file": clim_file,
+                    "climatology_signature": single_file_signature(clim_file),
+                }
+                if (
+                    cfg.evaluation.climatology
+                    and (
+                        clim_file := next(
+                            (v for k, v in cfg.evaluation.climatology.items() if k.casefold() == var_name.casefold()),
+                            None,
+                        )
+                    )
+                )
                 else {}
             ),
         },

@@ -376,13 +376,24 @@ def run_evaluation(
         cfg = prepare_zenodo(cfg, resume=resume, output_only=output_only)
         if not output_only:
             download_configured_references(cfg)
+    if not (comparison_only or getattr(project, "only_drawing", False)):
+        from openbench.data.simulation_inputs import prepare_simulations
+
+        cfg = prepare_simulations(cfg, force=force)
     io_env_defaults = _local_attr("_io_env_defaults")(_local_attr("_project_io_config")(cfg))
     dask_config = _local_attr("_project_dask_config")(cfg)
-    with station_match_session(), _local_attr("_temporary_env_defaults")(io_env_defaults):
-        station_heavy = _local_attr("_config_uses_station_data")(cfg)
+    reuse_fields = bool(getattr(getattr(cfg, "comparison", None), "enabled", False))
+    with station_match_session(reuse_fields=reuse_fields), _local_attr("_temporary_env_defaults")(io_env_defaults):
+        only_drawing = bool(getattr(project, "only_drawing", False))
+        # The station guard resolves all bindings and can trigger station matching.
+        station_heavy = (
+            not (only_drawing or comparison_only)
+            and _local_attr("_dask_distributed_requested")(dask_config)
+            and _local_attr("_config_uses_station_data")(cfg)
+        )
         dask_handle = _local_attr("_start_optional_dask_client")(
             _local_attr("_project_num_cores")(cfg),
-            only_drawing=bool(getattr(project, "only_drawing", False)),
+            only_drawing=only_drawing,
             comparison_only=comparison_only,
             local_directory=_local_attr("_project_dask_local_directory")(cfg),
             dask_config=dask_config,

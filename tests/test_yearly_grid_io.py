@@ -36,6 +36,26 @@ def _processor(tmp_path):
     return proc
 
 
+@pytest.mark.parametrize("lon", [[-1.5, -0.5], [358.5, 359.5]])
+def test_ordered_longitudes_do_not_copy_grid_values(tmp_path, lon):
+    data = xr.Dataset({"q": (("time", "lon"), [[1.0, 2.0]])}, coords={"lon": lon})
+    data.lon.attrs.update(valid_min=0.0, valid_max=360.0)
+    out = _processor(tmp_path).check_coordinate(data)
+    np.testing.assert_array_equal(out.lon, [-1.5, -0.5])
+    assert out.lon.attrs == {"valid_min": -180.0, "valid_max": 180.0}
+    assert data.lon.attrs["valid_min"] == 0.0
+    assert np.shares_memory(data.q.values, out.q.values)
+
+
+@pytest.mark.parametrize(("workers", "years"), [(1, [2001, 2002]), (4, [2001])])
+def test_serial_regrid_needs_no_scratch_header_probe(tmp_path, workers, years, monkeypatch):
+    proc = _processor(tmp_path)
+    proc.num_cores = workers
+    monkeypatch.setattr(core, "open_nc_dataset", lambda *_a, **_kw: pytest.fail("redundant scratch read"))
+    count, _ = proc._get_regrid_worker_count(years, data_source="sim", prefix="", suffix="", data_dir=str(tmp_path))
+    assert count == 1
+
+
 def test_only_matching_annual_grid_skips_intermediate_write(tmp_path, monkeypatch):
     (tmp_path / "scratch").mkdir()
     (tmp_path / "data").mkdir()

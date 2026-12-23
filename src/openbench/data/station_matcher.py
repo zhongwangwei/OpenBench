@@ -3,7 +3,7 @@
 Replaces 19 individual station filter files that share identical logic.
 Configured via ``station_matching`` block in reference_catalog.yaml.
 
-Supported matching methods:
+Catalog matching methods:
 - ``cama_allocation``: match stations to grid cells using CaMA allocation
   data, filter by area error and upstream area bounds.
 - ``direct``: use raw station coordinates (no CaMA allocation), e.g. for
@@ -13,6 +13,8 @@ Both methods drop stations whose upstream area is below the minimum a river
 needs to be resolved at the simulation resolution (``MIN_UPAREA_BY_RESOLUTION``).
 ``cama_allocation`` also drops stations whose allocation error is missing or
 larger than ``MAX_CAMA_ALLOC_ERR``. Neither limit can be set in the catalog.
+An explicit simulation station mapping selects ``native_id`` for that pair,
+using observation IDs instead of a resolution-specific allocation.
 """
 
 import logging
@@ -28,13 +30,21 @@ from joblib import Parallel, delayed
 
 from openbench.data._station_match_cache import file_stamp, lookup_match, remember_match
 from openbench.data._system_resources import effective_cpu_count, station_worker_budget
+from openbench.data.coordinates import valid_station_location
+from openbench.data.routing import (
+    ALLOCATION_MIN_AREAS,
+    RESERVOIR_STATION_MATCHED_ITEMS as RESERVOIR_STATION_MATCHED_ITEMS,
+    STATION_MATCHED_ITEMS as STATION_MATCHED_ITEMS,
+    allocation_minutes,
+    is_station_matched_item as is_station_matched_item,
+)
 from openbench.data.station_missing import missing_sentinels as _as_missing_sentinels
 from openbench.data.station_missing import valid_station_mask as _valid_flow_mask
 from openbench.util.exceptions import DataProcessingError
-from openbench.util.filenames import filename_component, station_file_path
+from openbench.util.filenames import filename_component
 from openbench.util.names import get_xarray_key_case_insensitive
-from openbench.util.netcdf import batch_directory_sync, write_file_atomic
-from openbench.util.netcdf import write_netcdf_atomic
+from openbench.util.netcdf import batch_directory_sync, write_file_atomic, write_netcdf_atomic
+from openbench.util.station_ids import station_id_key
 
 from openbench.util._nc_paths import open_nc_dataset
 
@@ -79,28 +89,10 @@ def streamflow_hii_mask(ds: xr.Dataset, station_id_var: str, max_hii: float, dat
 
 def get_resolution_suffix(sim_grid_res: float) -> str:
     """Map simulation grid resolution (degrees) to CaMA resolution suffix."""
-    res_map = {
-        0.25: "15min",
-        0.1: "06min",
-        0.0833: "05min",
-        0.05: "03min",
-        0.0167: "01min",
-    }
-    for res, suffix in res_map.items():
-        if abs(float(sim_grid_res) - res) < 0.001:
-            return suffix
-    raise ValueError(f"Unsupported CaMA station matching resolution: {sim_grid_res}")
+    return f"{allocation_minutes(sim_grid_res):02d}min"
 
 
-# Smallest upstream area (km²) a gauged river needs before it is resolved at
-# each CaMA resolution. Stations with a smaller reported area are not evaluated.
-MIN_UPAREA_BY_RESOLUTION = {
-    "15min": 3000.0,
-    "06min": 500.0,
-    "05min": 350.0,
-    "03min": 150.0,
-    "01min": 100.0,
-}
+MIN_UPAREA_BY_RESOLUTION = {f"{minutes:02d}min": area for minutes, area in ALLOCATION_MIN_AREAS.items()}
 
 
 def resolution_min_uparea(sim_grid_res) -> float:
@@ -163,24 +155,6 @@ def resolve_station_dataset(root, dataset_file: str) -> Optional[Path]:
 # older OpenBench_Streamflow file that still calls it "area".
 AREA_VAR_FALLBACKS = ("upstream_area", "area")
 
-RESERVOIR_STATION_MATCHED_ITEMS = frozenset({"dam_inflow", "dam_outflow", "dam_water_storage"})
-
-# Evaluation items whose station references are matched to the river network.
-STATION_MATCHED_ITEMS = frozenset(
-    {
-        *RESERVOIR_STATION_MATCHED_ITEMS,
-        "streamflow",
-        "discharge_for_sediment",
-        "suspended_sediment_concentration",
-        "suspended_sediment_load",
-    }
-)
-
-
-def is_station_matched_item(name) -> bool:
-    """Whether an evaluation item uses the built-in station matching."""
-    return str(name).casefold() in STATION_MATCHED_ITEMS
-
 
 def validate_storage_unit(unit: str, declared_unit: str, path: str | Path) -> None:
     """The consolidated storage series is already converted. Ignore source_units."""
@@ -220,6 +194,22 @@ def _station_area_key(ds: xr.Dataset, area_var: str, dataset_path: Path, min_upa
     return None
 
 
+def station_id_field(ds, station_id_var, dataset_path, streamflow):
+    station_id_key = _require_dataset_field(ds, station_id_var, "station_id_var", dataset_path)
+    if streamflow:
+        # Native products label the station dimension with integer indices
+        # and store the actual gauge IDs in a CF time-series coordinate.
+        cf_id = ds.get("station_id")
+        if (
+            station_id_key == "station"
+            and cf_id is not None
+            and cf_id.dims == ds[station_id_key].dims
+            and cf_id.attrs.get("cf_role") == "timeseries_id"
+        ):
+            station_id_key = "station_id"
+    return station_id_key
+
+
 def _station_id_to_string(value) -> str:
     """Return a stable station identifier without assuming it is numeric."""
     if isinstance(value, bytes):
@@ -233,7 +223,9 @@ def _station_id_to_string(value) -> str:
     return str(value)
 
 
-def _unique_station_ids(station_ids: np.ndarray, data_source_names: np.ndarray | None = None) -> list[str]:
+def _unique_station_ids(
+    station_ids: np.ndarray, data_source_names: np.ndarray | None = None, *, require_stable: bool = False
+) -> list[str]:
     """Return filename-safe station IDs that stay unique for consolidated products.
 
     Only duplicated IDs are qualified (by source name when available, otherwise
@@ -244,6 +236,8 @@ def _unique_station_ids(station_ids: np.ndarray, data_source_names: np.ndarray |
     if len(counts) == len(ids):
         return ids
 
+    if require_stable and data_source_names is None:
+        raise ValueError("Duplicate station IDs need unique source names for native ID matching")
     qualified = []
     for idx, station_id in enumerate(ids):
         if counts[station_id] == 1:
@@ -257,22 +251,12 @@ def _unique_station_ids(station_ids: np.ndarray, data_source_names: np.ndarray |
     # A qualified ID can still collide with another row (same source, or an
     # existing ID that happens to match); fall back to the row index there.
     qualified_counts = Counter(qualified)
+    if require_stable and len(qualified_counts) != len(qualified):
+        raise ValueError("Duplicate station IDs after qualifying by source for native ID matching")
     return [
         f"{station_id}_idx{idx}" if qualified_counts[station_id] > 1 else station_id
         for idx, station_id in enumerate(qualified)
     ]
-
-
-def _valid_flow_in_year_window(valid_mask: np.ndarray, times: np.ndarray, start_year: int, end_year: int) -> bool:
-    years = pd.to_datetime(times).year
-    window_mask = (years >= int(start_year)) & (years <= int(end_year))
-    return bool((valid_mask & window_mask).any())
-
-
-def _valid_flow_in_yyyymm_window(valid_mask: np.ndarray, times: np.ndarray, start_year: int, end_year: int) -> bool:
-    years = np.asarray([int(str(int(t))[:4]) for t in times])
-    window_mask = (years >= int(start_year)) & (years <= int(end_year))
-    return bool((valid_mask & window_mask).any())
 
 
 def _get_dim_case_insensitive(dims, requested: str | None) -> str | None:
@@ -337,6 +321,14 @@ def _area_within_bounds(area: float, min_uparea: float, max_uparea: float) -> bo
     return not ((area > 0 and area < min_uparea) or (area > 0 and area > max_uparea))
 
 
+def _station_longitude(lon, lat, info) -> float | None:
+    lon, lat = float(lon), float(lat)
+    if not valid_station_location(lon, lat) or not info.min_lat <= lat <= info.max_lat:
+        return None
+    lon = _normalize_lon_to_range(lon, info.min_lon, info.max_lon)
+    return lon if info.min_lon <= lon <= info.max_lon else None
+
+
 def _direct_candidate_station_indices(
     lons: np.ndarray,
     lats: np.ndarray,
@@ -347,13 +339,9 @@ def _direct_candidate_station_indices(
 ) -> np.ndarray:
     keep = []
     for idx, (lon, lat, area) in enumerate(zip(lons, lats, areas)):
-        lon_for_bounds = _normalize_lon_to_range(float(lon), info.min_lon, info.max_lon)
-        area_value = float(area) if not np.isnan(area) else -9999.0
-        if lon_for_bounds < info.min_lon or lon_for_bounds > info.max_lon:
+        if _station_longitude(lon, lat, info) is None:
             continue
-        if float(lat) < info.min_lat or float(lat) > info.max_lat:
-            continue
-        if not _area_within_bounds(area_value, min_uparea, max_uparea):
+        if not _area_within_bounds(float(area), min_uparea, max_uparea):
             continue
         keep.append(idx)
     return np.asarray(keep, dtype=int)
@@ -374,21 +362,11 @@ def _cama_candidate_station_indices(
     for idx, (lon, lat, area, cama_lon, cama_lat, alloc_err) in enumerate(
         zip(lons, lats, areas, cama_lons, cama_lats, alloc_errs)
     ):
-        lon_for_bounds = _normalize_lon_to_range(float(lon), info.min_lon, info.max_lon)
-        cama_lon = _normalize_lon_to_range(float(cama_lon), -180.0, 180.0)
-        cama_lat = float(cama_lat)
-        area_value = float(area) if not np.isnan(area) else -9999.0
-        if np.isnan(cama_lon) or np.isnan(cama_lat) or cama_lon < -180 or cama_lon > 180:
-            continue
-        if cama_lat < -90 or cama_lat > 90:
+        if _station_longitude(lon, lat, info) is None or not valid_station_location(float(cama_lon), float(cama_lat)):
             continue
         if not _alloc_err_within_limit(alloc_err):
             continue
-        if lon_for_bounds < info.min_lon or lon_for_bounds > info.max_lon:
-            continue
-        if float(lat) < info.min_lat or float(lat) > info.max_lat:
-            continue
-        if not _area_within_bounds(area_value, min_uparea, max_uparea):
+        if not _area_within_bounds(float(area), min_uparea, max_uparea):
             continue
         keep.append(idx)
     return np.asarray(keep, dtype=int)
@@ -423,178 +401,89 @@ def _station_matching_jobs(n_stations: int, requested: int | None = None) -> int
     return max(1, min(n_stations, cpu_count, 4))
 
 
-def _match_station_rows(process, flow_data, workers, **kwargs):
-    """Flush each scratch file, grouping directory syncs within each worker."""
-    count = len(flow_data)
-    batch_size = max(1, min(64, (count + workers - 1) // workers))
-
-    def batch(start):
-        with batch_directory_sync():
-            return [process(i, flow=flow_data[i, :], **kwargs) for i in range(start, min(start + batch_size, count))]
-
-    groups = Parallel(n_jobs=workers, verbose=1, prefer="threads")(
-        delayed(batch)(start) for start in range(0, count, batch_size)
-    )
-    return [row for group in groups for row in group if row is not None]
+# Bound the decoded float64 payload to 16 MiB, except for a single longer series.
+_MATCH_VALUES = 2**21
 
 
-# ---------------------------------------------------------------------------
-# CaMA allocation matching
-# ---------------------------------------------------------------------------
+def _match_blocks(indices, ids, steps):
+    # The merged reader ignores zero padding. Never put two equivalent
+    # labels in the same file, even if their original spellings differ.
+    limit = max(1, _MATCH_VALUES // steps)
+    start = 0
+    seen = set()
+    for i, idx in enumerate(indices):
+        key = station_id_key(ids[idx])
+        if not key:
+            raise ValueError(f"Missing station ID at source index {idx}")
+        if i - start == limit or key in seen:
+            yield indices[start:i]
+            start = i
+            seen.clear()
+        seen.add(key)
+    yield indices[start:]
 
 
-def _process_site_cama(
-    idx: int,
-    station_ids: np.ndarray,
-    lons: np.ndarray,
-    lats: np.ndarray,
-    areas: np.ndarray,
-    cama_lons: np.ndarray,
-    cama_lats: np.ndarray,
-    alloc_errs: np.ndarray,
-    flow: np.ndarray,
-    times: np.ndarray,
-    info,
-    scratch_dir: Path,
-    min_uparea: float,
-    max_uparea: float,
-    output_station_ids: list[str],
-    original_indices: Optional[np.ndarray] = None,
-    duplicate_station_ids: set[str] | None = None,
-    missing_sentinels: tuple[float, ...] = (),
-    output_var: str = "discharge",
+def _match_station_rows(
+    field,
+    station_dim,
+    time_key,
+    indices,
+    time_indices,
+    ids,
+    lons,
+    lats,
+    dates,
+    min_year,
+    sentinels,
+    output_var,
+    scratch_dir,
+    workers,
 ):
-    """Process one station for CaMA allocation matching.  Returns metadata row or None."""
-    original_idx = int(original_indices[idx]) if original_indices is not None else idx
-    station_id = _station_id_to_string(station_ids[idx])
-    output_station_id = output_station_ids[idx]
-    lon = float(lons[idx])
-    lat = float(lats[idx])
-    area = float(areas[idx]) if not np.isnan(areas[idx]) else -9999.0
-
-    cama_lon = float(cama_lons[idx])
-    cama_lat = float(cama_lats[idx])
-    alloc_err = alloc_errs[idx]
-    lon_for_bounds = _normalize_lon_to_range(lon, info.min_lon, info.max_lon)
-    cama_lon = _normalize_lon_to_range(cama_lon, -180.0, 180.0)
-
-    if np.isnan(cama_lon) or np.isnan(cama_lat) or cama_lon < -180 or cama_lon > 180 or cama_lat < -90 or cama_lat > 90:
-        return None
-
-    # Area error filter
-    if not _alloc_err_within_limit(alloc_err):
-        return None
-
-    # Streamflow time series
-    valid_mask = _valid_flow_mask(flow, missing_sentinels)
-    if not valid_mask.any():
-        return None
-
-    valid_indices = np.where(valid_mask)[0]
-    start_year = pd.to_datetime(times[valid_indices[0]]).year
-    end_year = pd.to_datetime(times[valid_indices[-1]]).year
-
-    use_syear = max(start_year, int(info.sim_syear), int(info.syear))
-    use_eyear = min(end_year, int(info.sim_eyear), int(info.eyear))
-
-    # Time / spatial / area filters
-    if (use_eyear - use_syear + 1) < info.min_year:
-        return None
-    if not _valid_flow_in_year_window(valid_mask, times, use_syear, use_eyear):
-        return None
-    if lon_for_bounds < info.min_lon or lon_for_bounds > info.max_lon or lat < info.min_lat or lat > info.max_lat:
-        return None
-    if area > 0 and area < min_uparea:
-        return None
-    if area > 0 and area > max_uparea:
-        return None
-
-    file_path = station_file_path(scratch_dir, station_id, index=original_idx, duplicate_ids=duplicate_station_ids)
-    clean_flow = np.where(valid_mask, np.asarray(flow, dtype=float), np.nan)
-    ds_out = xr.Dataset({output_var: (["time"], clean_flow)}, coords={"time": times})
-    write_netcdf_atomic(ds_out, file_path, compression=False)
-
-    return [output_station_id, cama_lon, cama_lat, use_syear, use_eyear, str(file_path)]
-
-
-# ---------------------------------------------------------------------------
-# Direct matching (no CaMA)
-# ---------------------------------------------------------------------------
-
-
-def _process_site_direct(
-    idx: int,
-    station_ids: np.ndarray,
-    lons: np.ndarray,
-    lats: np.ndarray,
-    areas: np.ndarray,
-    flow: np.ndarray,
-    times: np.ndarray,
-    info,
-    scratch_dir: Path,
-    min_uparea: float,
-    max_uparea: float,
-    output_station_ids: list[str],
-    time_format: Optional[str] = None,
-    original_indices: Optional[np.ndarray] = None,
-    duplicate_station_ids: set[str] | None = None,
-    missing_sentinels: tuple[float, ...] = (),
-    output_var: str = "discharge",
-):
-    """Process one station with direct coordinate matching (no CaMA)."""
-    original_idx = int(original_indices[idx]) if original_indices is not None else idx
-    station_id = _station_id_to_string(station_ids[idx])
-    output_station_id = output_station_ids[idx]
-    lon = float(lons[idx])
-    lat = float(lats[idx])
-    area = float(areas[idx]) if not np.isnan(areas[idx]) else -9999.0
-    lon = _normalize_lon_to_range(lon, info.min_lon, info.max_lon)
-
-    valid_mask = _valid_flow_mask(flow, missing_sentinels)
-    if not valid_mask.any():
-        return None
-
-    valid_indices = np.where(valid_mask)[0]
-
-    # Handle YYYYMM time format
-    if time_format == "YYYYMM":
-        time_vals = times
-        start_year = int(str(int(time_vals[valid_indices[0]]))[:4])
-        end_year = int(str(int(time_vals[valid_indices[-1]]))[:4])
-    else:
-        start_year = pd.to_datetime(times[valid_indices[0]]).year
-        end_year = pd.to_datetime(times[valid_indices[-1]]).year
-
-    use_syear = max(start_year, int(info.sim_syear), int(info.syear))
-    use_eyear = min(end_year, int(info.sim_eyear), int(info.eyear))
-
-    if (use_eyear - use_syear + 1) < info.min_year:
-        return None
-    if time_format == "YYYYMM":
-        has_valid_window_flow = _valid_flow_in_yyyymm_window(valid_mask, times, use_syear, use_eyear)
-    else:
-        has_valid_window_flow = _valid_flow_in_year_window(valid_mask, times, use_syear, use_eyear)
-    if not has_valid_window_flow:
-        return None
-    if lon < info.min_lon or lon > info.max_lon or lat < info.min_lat or lat > info.max_lat:
-        return None
-    if area > 0 and area < min_uparea:
-        return None
-    if area > 0 and area > max_uparea:
-        return None
-
-    file_path = station_file_path(scratch_dir, station_id, index=original_idx, duplicate_ids=duplicate_station_ids)
-
-    if time_format == "YYYYMM":
-        time_dates = pd.to_datetime([str(int(t)) for t in times], format="%Y%m")
-        clean_flow = np.where(valid_mask, np.asarray(flow, dtype=float), np.nan)
-        ds_out = xr.Dataset({output_var: xr.DataArray(clean_flow, dims=["time"], coords={"time": time_dates})})
-    else:
-        clean_flow = np.where(valid_mask, np.asarray(flow, dtype=float), np.nan)
-        ds_out = xr.Dataset({output_var: (["time"], clean_flow)}, coords={"time": times})
-    write_netcdf_atomic(ds_out, file_path, compression=False)
-
-    return [output_station_id, lon, lat, use_syear, use_eyear, str(file_path)]
+    """Share a time axis per bounded group of selected observations."""
+    rows = []
+    years = pd.DatetimeIndex(dates).year.to_numpy()
+    for part, selected in enumerate(_match_blocks(indices, ids, len(dates))):
+        values = _station_time_flow_values(
+            field,
+            station_dim=station_dim,
+            time_key=time_key,
+            n_stations=len(ids),
+            station_indices=selected,
+            time_indices=time_indices,
+        )
+        # Workers only inspect in-memory slices. The parent owns both NetCDF handles.
+        if workers == 1 or len(selected) == 1:
+            valid = _valid_flow_mask(values, sentinels)
+        else:
+            valid = np.concatenate(
+                Parallel(n_jobs=workers, prefer="threads")(
+                    delayed(_valid_flow_mask)(chunk, sentinels)
+                    for chunk in np.array_split(values, min(workers, len(selected)))
+                )
+            )
+        first = years[valid.argmax(axis=1)]
+        last = years[len(years) - 1 - valid[:, ::-1].argmax(axis=1)]
+        if min_year is not None and float(min_year) > 0:
+            keep = valid.any(axis=1) & (last - first + 1 >= min_year)
+        else:
+            keep = valid.any(axis=1)
+        if not keep.any():
+            continue
+        clean = values[keep].astype(float, copy=False)
+        clean[~valid[keep]] = np.nan
+        sites = selected[keep]
+        labels = [ids[i] for i in sites]
+        path = scratch_dir / f"matched_{part:05d}.nc"
+        if len(sites) == 1:
+            output = xr.Dataset({output_var: ("time", clean[0])}, coords={"time": dates})
+        else:
+            output = xr.Dataset({output_var: (("station", "time"), clean)}, coords={"time": dates, "station": labels})
+        write_netcdf_atomic(output, path, compression=False)
+        rows.extend(
+            (label, float(lons[i]), float(lats[i]), start, end, str(path))
+            for i, label, start, end in zip(sites, labels, first[keep], last[keep])
+        )
+    return rows
 
 
 # ---------------------------------------------------------------------------
@@ -634,18 +523,19 @@ def run_station_matching(
 ):
     """Run station matching on a consolidated reference NC file.
 
-    Supports two methods:
+    Supported methods:
     - ``cama_allocation``: uses CaMA-Flood allocation data for grid matching
     - ``direct``: uses raw station coordinates
+    - ``native_id``: restricts observations to explicitly mapped IDs, with no angular area threshold
 
-    The minimum upstream area comes from ``info.sim_grid_res`` via
+    For the first two methods the minimum upstream area comes from ``info.sim_grid_res`` via
     ``MIN_UPAREA_BY_RESOLUTION``; an unsupported resolution raises ValueError.
     The allocation error limit is ``MAX_CAMA_ALLOC_ERR``.
 
     ``max_hii`` optionally requires a valid station HII at or below that limit.
 
     ``varname`` is the evaluated item's reference variable: it is read from the
-    dataset and names the variable in the per-station files, which are read
+    dataset and names the variable in the matched station files, which are read
     back under that name. A missing ``varname`` is an error unless
     ``varname_falls_back`` allows reading ``discharge_var`` instead, which only
     Streamflow does (older catalogs call its variable "discharge" while GRDC
@@ -659,12 +549,18 @@ def run_station_matching(
         raise FileNotFoundError(f"Station dataset not found: {dataset_path}")
     if max_hii is not None and (isinstance(max_hii, (bool, np.bool_)) or not 0.0 <= max_hii <= 10.0):
         raise ValueError("The maximum HII must be between 0 and 10")
-    min_uparea = resolution_min_uparea(getattr(info, "sim_grid_res", None))
+    selected_ids = None
+    if method == "native_id":
+        selected_ids = frozenset(info.native_station_ids["ids"])
+        if not selected_ids:
+            raise ValueError("Native ID matching requires observation IDs")
+    min_uparea = 0.0 if selected_ids is not None else resolution_min_uparea(getattr(info, "sim_grid_res", None))
 
     ref_name = scratch_subdir or dataset_path.stem
     scratch_dir = Path(info.casedir) / "scratch" / f"{ref_name}_{info.sim_source}"
     scratch_dir.mkdir(parents=True, exist_ok=True)
 
+    info.station_matching_method = method
     info.min_uparea = min_uparea
     info.max_uparea = max_uparea
 
@@ -686,7 +582,8 @@ def run_station_matching(
         varname,
         varname_falls_back,
         getattr(info, "ref_varunit", None),
-        info.sim_grid_res,
+        getattr(info, "sim_grid_res", None),
+        selected_ids,
         min_uparea,
         max_uparea,
         max_hii,
@@ -705,20 +602,10 @@ def run_station_matching(
         return
 
     with open_nc_dataset(xr.open_dataset, dataset_path) as ds:
-        station_id_key = _require_dataset_field(ds, station_id_var, "station_id_var", dataset_path)
+        station_id_key = station_id_field(ds, station_id_var, dataset_path, varname_falls_back)
         lon_key = _require_dataset_field(ds, lon_var, "lon_var", dataset_path)
         lat_key = _require_dataset_field(ds, lat_var, "lat_var", dataset_path)
         if varname_falls_back:
-            # Native products label the station dimension with integer indices
-            # and store the actual gauge IDs in a CF time-series coordinate.
-            cf_id = ds.get("station_id")
-            if (
-                station_id_key == "station"
-                and cf_id is not None
-                and cf_id.dims == ds[station_id_key].dims
-                and cf_id.attrs.get("cf_role") == "timeseries_id"
-            ):
-                station_id_key = "station_id"
             discharge_key = (
                 get_xarray_key_case_insensitive(ds, varname or discharge_var)
                 or get_xarray_key_case_insensitive(ds, discharge_var)
@@ -763,14 +650,15 @@ def run_station_matching(
             budget = getattr(info, "num_cores", None)
             automatic = getattr(info, "auto_num_cores", False) or budget is None or budget <= 0
             worker_count = min(worker_count, station_worker_budget(budget, item="Streamflow" if automatic else ""))
-        normalized_station_ids = [_station_id_to_string(station_id) for station_id in station_ids]
-        station_id_counts = Counter(normalized_station_ids)
-        duplicate_station_ids = {station_id for station_id, count in station_id_counts.items() if count > 1}
-        output_station_ids = _unique_station_ids(station_ids, data_source_names)
+        output_station_ids = _unique_station_ids(
+            station_ids, data_source_names, require_stable=selected_ids is not None
+        )
         time_indices = _target_time_indices(times, info, time_format)
         if time_indices.size == 0:
             raise ValueError(f"No {dataset_path.name} time steps overlap target years {_target_year_window(info)}")
         target_times = times[time_indices]
+        if time_format == "YYYYMM":
+            target_times = pd.to_datetime([str(int(t)) for t in target_times], format="%Y%m")
 
         if method == "cama_allocation":
             res_suffix = get_resolution_suffix(info.sim_grid_res)
@@ -804,112 +692,56 @@ def run_station_matching(
                 min_uparea,
                 max_uparea,
             )
-            if hii_eligible is not None:
-                station_indices = station_indices[hii_eligible[station_indices]]
-            if station_indices.size == 0:
-                raise ValueError(f"No stations passed non-flow filters for {dataset_path.name}")
+            lons, lats = cama_lons, cama_lats
+            lon_bounds = (-180.0, 180.0)
+        elif method in {"direct", "native_id"}:
             logging.info(
-                "Station matching candidate subset: %d/%d stations, %d/%d time steps",
-                station_indices.size,
-                n_stations,
-                time_indices.size,
-                len(times),
-            )
-            flow_data = _station_time_flow_values(
-                discharge_da,
-                station_dim=station_dim,
-                time_key=time_key,
-                n_stations=n_stations,
-                station_indices=station_indices,
-                time_indices=time_indices,
-            )
-            station_ids_subset = station_ids[station_indices]
-            lons_subset = lons[station_indices]
-            lats_subset = lats[station_indices]
-            areas_subset = areas[station_indices]
-            cama_lons_subset = cama_lons[station_indices]
-            cama_lats_subset = cama_lats[station_indices]
-            alloc_errs_subset = alloc_errs[station_indices]
-            output_station_ids_subset = [output_station_ids[int(idx)] for idx in station_indices]
-
-            rows = _match_station_rows(
-                _process_site_cama,
-                flow_data,
-                worker_count,
-                station_ids=station_ids_subset,
-                lons=lons_subset,
-                lats=lats_subset,
-                areas=areas_subset,
-                cama_lons=cama_lons_subset,
-                cama_lats=cama_lats_subset,
-                alloc_errs=alloc_errs_subset,
-                times=target_times,
-                info=info,
-                scratch_dir=scratch_dir,
-                min_uparea=min_uparea,
-                max_uparea=max_uparea,
-                output_station_ids=output_station_ids_subset,
-                original_indices=station_indices,
-                duplicate_station_ids=duplicate_station_ids,
-                missing_sentinels=missing_sentinels,
-                output_var=output_var,
-            )
-
-        elif method == "direct":
-            logging.info(
-                "Station matching [direct]: %s (%d stations, min upstream area %g km2)",
+                "Station matching [%s]: %s (%d stations, min upstream area %g km2)",
+                method,
                 dataset_path.name,
                 n_stations,
                 min_uparea,
             )
             station_indices = _direct_candidate_station_indices(lons, lats, areas, info, min_uparea, max_uparea)
-            if hii_eligible is not None:
-                station_indices = station_indices[hii_eligible[station_indices]]
-            if station_indices.size == 0:
-                raise ValueError(f"No stations passed non-flow filters for {dataset_path.name}")
-            logging.info(
-                "Station matching candidate subset: %d/%d stations, %d/%d time steps",
-                station_indices.size,
-                n_stations,
-                time_indices.size,
-                len(times),
-            )
-            flow_data = _station_time_flow_values(
-                discharge_da,
-                station_dim=station_dim,
-                time_key=time_key,
-                n_stations=n_stations,
-                station_indices=station_indices,
-                time_indices=time_indices,
-            )
-            station_ids_subset = station_ids[station_indices]
-            lons_subset = lons[station_indices]
-            lats_subset = lats[station_indices]
-            areas_subset = areas[station_indices]
-            output_station_ids_subset = [output_station_ids[int(idx)] for idx in station_indices]
-
-            rows = _match_station_rows(
-                _process_site_direct,
-                flow_data,
-                worker_count,
-                station_ids=station_ids_subset,
-                lons=lons_subset,
-                lats=lats_subset,
-                areas=areas_subset,
-                time_format=time_format,
-                times=target_times,
-                info=info,
-                scratch_dir=scratch_dir,
-                min_uparea=min_uparea,
-                max_uparea=max_uparea,
-                output_station_ids=output_station_ids_subset,
-                original_indices=station_indices,
-                duplicate_station_ids=duplicate_station_ids,
-                missing_sentinels=missing_sentinels,
-                output_var=output_var,
-            )
+            if selected_ids is not None:
+                mapped = np.array([sid in selected_ids for sid in output_station_ids], dtype=bool)
+                logging.info("Native ID matching excluded %d unmapped stations", n_stations - mapped.sum())
+                station_indices = station_indices[mapped[station_indices]]
+            lon_bounds = (info.min_lon, info.max_lon)
         else:
             raise ValueError(f"Unknown station matching method: {method}")
+
+        if hii_eligible is not None:
+            station_indices = station_indices[hii_eligible[station_indices]]
+        if station_indices.size == 0:
+            raise ValueError(f"No stations passed non-flow filters for {dataset_path.name}")
+        logging.info(
+            "Station matching candidate subset: %d/%d stations, %d/%d time steps",
+            station_indices.size,
+            n_stations,
+            time_indices.size,
+            len(times),
+        )
+        lons = np.asarray(lons, dtype=float).copy()
+        for idx in station_indices:
+            lons[idx] = _normalize_lon_to_range(lons[idx], *lon_bounds)
+        with batch_directory_sync():
+            rows = _match_station_rows(
+                discharge_da,
+                station_dim,
+                time_key,
+                station_indices,
+                time_indices,
+                output_station_ids,
+                lons,
+                lats,
+                target_times,
+                info.min_year,
+                missing_sentinels,
+                output_var,
+                scratch_dir,
+                worker_count,
+            )
 
     if not rows:
         raise ValueError(f"No stations passed filters for {dataset_path.name}")
