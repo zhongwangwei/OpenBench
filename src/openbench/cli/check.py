@@ -1101,7 +1101,14 @@ def _append_simulation_model_findings(findings: dict[str, dict[str, list[str]]],
             profile_key = (
                 get_mapping_key_case_insensitive(profile_variables, var_name) if model_profile is not None else None
             )
-            if model_profile is not None and profile_key is None and not inline:
+            profile_var = profile_variables.get(profile_key) if profile_key is not None else None
+            has_profile_mapping = profile_var is not None and bool(
+                getattr(profile_var, "varname", None)
+                or getattr(profile_var, "fallbacks", None)
+                or getattr(profile_var, "compute", None)
+            )
+            has_inline_mapping = bool(inline.get("varname") or inline.get("fallbacks") or inline.get("compute"))
+            if model_profile is not None and not has_profile_mapping and not has_inline_mapping:
                 findings[label]["errors"].append(
                     f"Variable '{var_name}' is not defined in model profile "
                     f"'{getattr(model_profile, 'name', entry.model)}'"

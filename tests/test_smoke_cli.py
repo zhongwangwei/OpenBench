@@ -189,6 +189,7 @@ def test_smoke_subprocess_preserves_user_site_cartopy_and_headless_backend(tmp_p
     config_path.write_text("project: {}\n", encoding="utf-8")
 
     monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setattr(Path, "home", lambda: fake_home)
     monkeypatch.delenv("XDG_DATA_HOME", raising=False)
     monkeypatch.delenv("PYTHONUSERBASE", raising=False)
     monkeypatch.delenv("CARTOPY_DATA_DIR", raising=False)

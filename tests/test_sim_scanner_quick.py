@@ -386,3 +386,25 @@ def test_quick_single_stream_never_defaults_unsupported_cf_cadence_to_model_mont
         assert case.tim_res == ("climatology-month" if kind == "climatology" else "Month")
     else:
         assert "unverified_streams" in case.unresolved
+
+
+def test_quick_te_prefers_requested_streams_and_ignores_empty_placeholders(tmp_path, request):
+    case_dir = tmp_path / "Todays_Earth_Global"
+    for field, step in (("alb", 0.5), ("evap", 0.5), ("LTNT", 0.5), ("SENS", 0.5), ("outflw", 0.25)):
+        path = case_dir / f"YEE2_JRA-55_{field}_M2004_GLB{int(step * 100):03d}.nc"
+        _write_grid_nc(path, var_name=field, freq="MS", periods=12)
+        with netCDF4.Dataset(path, "r+") as nc:
+            nc["lat"][:] = [10 + step * i for i in range(3)]
+            nc["lon"][:] = [100 + step * i for i in range(4)]
+
+    opened = request.getfixturevalue("headers_only")
+    (case,) = scan_simulation_roots(
+        [tmp_path],
+        quick=True,
+        quick_variables=["Evapotranspiration", "Latent_Heat", "Sensible_Heat", "Gross_Primary_Productivity"],
+    ).cases
+    assert len(opened) == len(set(opened)) == 3
+    assert "unverified_streams" not in case.unresolved
+    assert not case.provenance.get("unsampled_streams")
+    assert case.grid_res == 0.5
+    assert not case.unresolved

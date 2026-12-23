@@ -212,6 +212,49 @@ def test_check_rejects_unknown_model_and_missing_model_variable(tmp_path, monkey
     assert "Variable 'Total_Runoff' is not defined in model profile 'KnownModel'" in result.output
 
 
+def test_check_reports_empty_varname_placeholder_as_undefined(tmp_path, monkeypatch):
+    sim_root = tmp_path / "sim"
+    sim_root.mkdir()
+    (sim_root / "2000.nc").touch()
+    ref_root = tmp_path / "ref"
+    ref_root.mkdir()
+    (ref_root / "2000.nc").touch()
+    config = _base_config(
+        tmp_path,
+        variables=["Gross_Primary_Productivity"],
+        reference={"Gross_Primary_Productivity": "DemoRef"},
+        simulation={
+            "TE": {
+                "model": "PlaceholderModel",
+                "root_dir": str(sim_root),
+                "tim_res": "Day",
+                "data_groupby": "Year",
+                "prefix": "",
+                "suffix": "",
+                "grid_res": 0.5,
+            },
+        },
+    )
+    path = _write_config(tmp_path, config)
+    _install_registry(
+        monkeypatch,
+        _Registry(
+            {"DemoRef": _ref("DemoRef", str(ref_root))},
+            {
+                "PlaceholderModel": _model(
+                    "PlaceholderModel",
+                    variables={"Gross_Primary_Productivity": _var("")},
+                )
+            },
+        ),
+    )
+
+    result = runner.invoke(cli, ["check", str(path)])
+
+    assert result.exit_code == 1
+    assert "Variable 'Gross_Primary_Productivity' is not defined in model profile 'PlaceholderModel'" in result.output
+
+
 def test_check_variable_filters_validation_scope(tmp_path, monkeypatch):
     sim_root = tmp_path / "sim"
     sim_root.mkdir()

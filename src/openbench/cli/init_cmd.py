@@ -2507,7 +2507,17 @@ def init_cmd(
                     def source_label(ref, var):
                         return _format_reference_choice(ref, var, catalog=catalog, years=(syear, eyear), cache=preview)
 
-                    def select_reference(var, available):
+                    def select_reference(var, available, position, total):
+                        click.echo()
+                        heading = (
+                            f"  [{position}/{total}] {var} - available sources:"
+                            if total > 1
+                            else f"  {var} - available sources:"
+                        )
+                        click.secho(heading, bold=True)
+                        click.echo("    [0] skip this variable")
+                        for i, ref in enumerate(available, 1):
+                            click.echo(f"    [{i}] {source_label(ref, var)}")
                         choice = _parse_reference_selection(
                             _wizard_prompt(
                                 f"  Select for {var} (comma-separated numbers or names; 0 to skip)",
@@ -2528,6 +2538,7 @@ def init_cmd(
                             "Partial",
                         )
 
+                    interactive_vars = []
                     for var in list(candidate_vars):
                         available = mgr.references_for_variable(var)
                         if preview is not None:
@@ -2539,18 +2550,21 @@ def init_cmd(
                             label = source_label(available[0], var)
                             click.echo(f"  {var} -> {label} (only option)")
                         elif len(available) > 1:
-                            reference_step_interactive = True
-                            click.echo(f"  {var} - available sources:")
-                            click.echo("    [0] skip this variable")
-                            for i, ref in enumerate(available, 1):
-                                click.echo(f"    [{i}] {source_label(ref, var)}")
-                            reference_steps.append(
-                                (
-                                    var,
-                                    f"Select for {var}",
-                                    lambda var=var, available=available: select_reference(var, available),
-                                )
+                            interactive_vars.append(var)
+
+                    reference_step_interactive = bool(interactive_vars)
+                    total_interactive = len(interactive_vars)
+                    for position, var in enumerate(interactive_vars, 1):
+                        available = available_by_var[var]
+                        reference_steps.append(
+                            (
+                                var,
+                                f"Select for {var}",
+                                lambda var=var, available=available, position=position: select_reference(
+                                    var, available, position, total_interactive
+                                ),
                             )
+                        )
 
                     choices = prompt_steps(reference_steps)
                     for var in list(candidate_vars):

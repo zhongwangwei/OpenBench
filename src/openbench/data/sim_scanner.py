@@ -104,14 +104,21 @@ def _glob_nc(directory: Path) -> list[Path]:
     return result
 
 
-def _scan_nc_info(directory: Path, *, probe_limit: int = _QUICK_HEADER_LIMIT) -> dict:
+def _scan_nc_info(directory: Path, *, probe_limit: int = _QUICK_HEADER_LIMIT, preferred: Sequence[Path] = ()) -> dict:
     cache = _SCAN_CACHE.get()
-    key = ("scan_nc_info", Path(directory))
+    pref_key = tuple(preferred)
+    key = ("scan_nc_info", Path(directory), pref_key) if pref_key else ("scan_nc_info", Path(directory))
     if cache is not None and key in cache:
         return dict(cache[key])
     if cache and (cache.get("quick") or cache.get("sample_files")):
         result: dict[str, Any] = {}
-        for attempt, path in enumerate(_glob_nc(directory)[:probe_limit], 1):
+        candidates = _glob_nc(directory)
+        if pref_key:
+            candidate_set = set(candidates)
+            ordered_pref = [p for p in pref_key if p in candidate_set]
+            seen_pref = set(ordered_pref)
+            candidates = [*ordered_pref, *(p for p in candidates if p not in seen_pref)]
+        for attempt, path in enumerate(candidates[:probe_limit], 1):
             header = _quick_header(path, sample_spacing=True)
             result["_probes"] = attempt
             if header:
@@ -548,15 +555,21 @@ def _nested_station_files(site: Path) -> list[Path]:
 def _build_netcdf_case(
     root, case_dir, metadata_dir, label, depth, model_name, climatology, station_layout, quick_variables
 ):
-    info = _scan_nc_info(metadata_dir)
+    quick = _quick_scan()
+    representatives = [] if station_layout else _stream_representatives(metadata_dir)
+    early_preferred: list[Path] = []
+    if quick and quick_variables and len(representatives) > _QUICK_HEADER_LIMIT:
+        early_model, _, _ = _resolve_model(model_name, root, case_dir, label, [])
+        if early_model and early_model != "UNRESOLVED":
+            early_set = _requested_streams(metadata_dir, early_model, quick_variables)
+            early_preferred = sorted(early_set, key=lambda p: (is_routing_prefix(p.name), p.as_posix()))
+    info = _scan_nc_info(metadata_dir, preferred=early_preferred)
     date_subdir_files = _date_subdir_files(case_dir, metadata_dir)
     multi_undated = _has_multiple_no_date_files(metadata_dir) and not station_layout
     if multi_undated:
         common_prefix, common_suffix = _common_stem_affixes(_glob_nc(metadata_dir))
         info["prefix"] = common_prefix
         info["suffix"] = common_suffix
-    quick = _quick_scan()
-    representatives = [] if station_layout else _stream_representatives(metadata_dir)
     native_files = {path for path in representatives if is_routing_prefix(path.name)}
     preferred: set[Path] = set()
     if quick_variables and len(representatives) > _QUICK_HEADER_LIMIT:
@@ -1659,6 +1672,18 @@ def _compute_streams(files: list[Path], mapping, fields: dict[str, list[Path]]) 
     return paths
 
 
+def _mapping_has_binding(mapping) -> bool:
+    """Return True when a profile variable mapping defines a real field, fallback, or expression."""
+    return bool(
+        mapping is not None
+        and (
+            _primary_mapping_varname(mapping)
+            or getattr(mapping, "fallbacks", None)
+            or getattr(mapping, "compute", None)
+        )
+    )
+
+
 def _requested_streams(
     nc_dir: Path, model: str, variables: Sequence[str], fields: dict[str, list[Path]] | None = None
 ) -> set[Path]:
@@ -1674,7 +1699,7 @@ def _requested_streams(
     for variable in variables:
         name = canonical_variable_name(variable)
         mapping = get_mapping_value_case_insensitive(profile.variables, name)
-        if not mapping:
+        if not _mapping_has_binding(mapping):
             continue
         routing = routing_variable(model, mapping)
         if (
@@ -1733,6 +1758,8 @@ def _infer_variable_file_overrides(
     overrides = result.overrides
     stream_overrides: dict[Path, dict[str, Any]] = {}
     for variable_name, mapping in profile.variables.items():
+        if not _mapping_has_binding(mapping):
+            continue
         needed = variable_name.casefold() in requested
         routing = routing_variable(model, mapping)
         if (

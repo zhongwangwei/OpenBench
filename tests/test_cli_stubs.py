@@ -3715,6 +3715,43 @@ def test_init_back_moves_to_previous_reference_choice(tmp_path, monkeypatch, fir
     assert "Returning to: Select for Latent_Heat" in result.output
 
 
+def test_init_reference_sources_are_displayed_one_variable_at_a_time(tmp_path, monkeypatch):
+    from click.testing import CliRunner
+
+    from openbench.cli.main import cli
+
+    refs = [
+        _InitFakeReference(name="LatentA"),
+        _InitFakeReference(name="LatentB"),
+        _InitFakeReference(name="RunoffA", variable="Total_Runoff", category="Water"),
+        _InitFakeReference(name="RunoffB", variable="Total_Runoff", category="Water"),
+    ]
+    monkeypatch.setattr(
+        "openbench.cli.init_cmd.ensure_user_registry_overlays",
+        lambda: tmp_path / "user",
+    )
+    _install_single_reference_registry(monkeypatch, refs=refs)
+    output = tmp_path / "openbench.yaml"
+    answers = ["", "", "2004", "2004", "Latent_Heat, Total_Runoff", "2", "1", "", ""]
+
+    result = CliRunner().invoke(
+        cli,
+        ["init", "--no-ref-check", "-o", str(output)],
+        input="\n".join(answers) + "\n" + _init_options_input(),
+    )
+
+    assert result.exit_code == 0, result.output
+    first_header = result.output.index("[1/2] Latent_Heat - available sources:")
+    first_prompt = result.output.index("Select for Latent_Heat")
+    second_header = result.output.index("[2/2] Total_Runoff - available sources:")
+    second_prompt = result.output.index("Select for Total_Runoff")
+    assert first_header < first_prompt < second_header < second_prompt
+    assert yaml.safe_load(output.read_text())["reference"] == {
+        "Latent_Heat": "LatentB",
+        "Total_Runoff": "RunoffA",
+    }
+
+
 def test_init_uses_timestamped_default_output(tmp_path, monkeypatch):
     import openbench.cli.init_cmd as init_module
 
