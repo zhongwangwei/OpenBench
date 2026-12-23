@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import os
 import shutil
+import site
 import subprocess
 import sys
 import tarfile
@@ -241,6 +242,15 @@ def _prepare_work_dir(work_dir: Path) -> tuple[Path, Path, Path]:
 
 def _run_openbench_subcommand(config_path: Path, home: Path, run_evaluation: bool) -> int:
     env = os.environ.copy()
+    user_base = site.getuserbase()
+    if user_base and not env.get("PYTHONUSERBASE"):
+        env["PYTHONUSERBASE"] = user_base
+    if not env.get("CARTOPY_DATA_DIR"):
+        real_data_home = Path(env["XDG_DATA_HOME"]) if env.get("XDG_DATA_HOME") else (Path.home() / ".local" / "share")
+        real_cartopy = real_data_home / "cartopy"
+        if real_cartopy.is_dir():
+            env["CARTOPY_DATA_DIR"] = str(real_cartopy)
+    env.setdefault("MPLBACKEND", "Agg")
     env["HOME"] = str(home)
     env["OPENBENCH_HOME"] = str(home)
     env["OPENBENCH_REF_ROOT"] = str(config_path.parent / "Initial_test" / "Reference" / "Initial_test")

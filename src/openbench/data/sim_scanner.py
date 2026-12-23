@@ -662,16 +662,17 @@ def _build_netcdf_case(
     requested: set[Path] = set()
     if quick_variables and not station_layout and len(_stream_representatives(metadata_dir)) > 1:
         # A case's defaults must describe a selected stream, even when the
-        # alphabetically first file is an unrelated history stream.
+        # alphabetically first file is an unrelated history stream or when
+        # Windows case-insensitive directory order puts a routing stream first.
         requested = _requested_streams(metadata_dir, model, quick_variables, stream_fields)
         cache = _SCAN_CACHE.get() or {}
-        if info.get("_sample") not in requested:
-            for path in sorted(requested, key=lambda p: (is_routing_prefix(p.name), p.as_posix())):
-                header = cache.get(("header", path))
-                if header:
+        for path in sorted(requested, key=lambda p: (is_routing_prefix(p.name), p.as_posix())):
+            header = cache.get(("header", path))
+            if header:
+                if path != info.get("_sample"):
                     info = dict(header, _sample=path)
                     info["prefix"], info["suffix"] = _filename_pattern_for_file(path)
-                    break
+                break
     selected_files = date_subdir_files or _glob_nc(metadata_dir)
     if station_layout:
         data_groupby = "Single"

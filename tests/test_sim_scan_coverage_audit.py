@@ -93,9 +93,10 @@ def test_te_and_routing_discovery(tmp_path, options):
     assert mixed.grid_res == 0.5
 
 
-def test_te_stream_selection_prefers_land_over_routing_case_insensitively(tmp_path):
+def test_te_stream_selection_prefers_land_over_routing_case_insensitively(tmp_path, monkeypatch):
     from pathlib import PureWindowsPath
 
+    from openbench.data import sim_scanner
     from openbench.data.routing import is_routing_prefix
 
     routing_path = PureWindowsPath(r"C:\data\TE\YEE2_JRA-55_outflw_M2000_GLB025.nc")
@@ -103,6 +104,15 @@ def test_te_stream_selection_prefers_land_over_routing_case_insensitively(tmp_pa
     # WindowsPath sorts case-insensitively (outflw < SENS), which would pick routing first.
     assert sorted([routing_path, land_path])[0] == routing_path
     assert sorted([routing_path, land_path], key=lambda p: (is_routing_prefix(p.name), p.as_posix()))[0] == land_path
+
+    # Emulate Windows list_nc_directory (os.path.normcase sorting) on Linux/macOS too.
+    real_list = sim_scanner.list_nc_directory
+
+    def windows_order_list(directory):
+        children, names = real_list(directory)
+        return children, sorted(names, key=str.lower)
+
+    monkeypatch.setattr(sim_scanner, "list_nc_directory", windows_order_list)
 
     for field, step in (("outflw", 0.25), ("SENS", 0.5)):
         path = tmp_path / "TE" / f"YEE2_JRA-55_{field}_M2000_GLB{int(step * 100):03d}.nc"

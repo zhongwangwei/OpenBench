@@ -172,3 +172,73 @@ def test_smoke_catalog_declares_the_gleam_fixture_units(tmp_path):
 
     assert file_unit == "mm.month-1"
     assert catalog[SMOKE_REFERENCE_NAME]["variables"]["Evapotranspiration"]["varunit"] == "mm month-1"
+
+
+def test_smoke_subprocess_preserves_user_site_cartopy_and_headless_backend(tmp_path, monkeypatch):
+    import os
+    import site
+
+    from openbench.cli import smoke as smoke_module
+
+    fake_home = tmp_path / "real_home"
+    fake_cartopy = fake_home / ".local" / "share" / "cartopy"
+    fake_cartopy.mkdir(parents=True)
+    smoke_home = tmp_path / "smoke_home"
+    smoke_home.mkdir()
+    config_path = tmp_path / "smoke.yaml"
+    config_path.write_text("project: {}\n", encoding="utf-8")
+
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.delenv("XDG_DATA_HOME", raising=False)
+    monkeypatch.delenv("PYTHONUSERBASE", raising=False)
+    monkeypatch.delenv("CARTOPY_DATA_DIR", raising=False)
+    monkeypatch.delenv("MPLBACKEND", raising=False)
+    expected_user_base = str(tmp_path / "userbase")
+    monkeypatch.setattr(site, "getuserbase", lambda: expected_user_base)
+
+    captured = []
+    real_run = subprocess.run
+
+    def fake_run(cmd, **kwargs):
+        captured.append(kwargs["env"])
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(smoke_module.subprocess, "run", fake_run)
+    assert smoke_module._run_openbench_subcommand(config_path, smoke_home, run_evaluation=False) == 0
+
+    env = captured.pop()
+    assert env["HOME"] == str(smoke_home)
+    assert env["OPENBENCH_HOME"] == str(smoke_home)
+    assert env["PYTHONUSERBASE"] == expected_user_base
+    assert env["CARTOPY_DATA_DIR"] == str(fake_cartopy)
+    assert env["MPLBACKEND"] == "Agg"
+
+    # Explicit caller overrides win over defaults.
+    monkeypatch.setenv("PYTHONUSERBASE", "/custom/userbase")
+    monkeypatch.setenv("CARTOPY_DATA_DIR", "/custom/cartopy")
+    monkeypatch.setenv("MPLBACKEND", "pdf")
+    assert smoke_module._run_openbench_subcommand(config_path, smoke_home, run_evaluation=False) == 0
+
+    env = captured.pop()
+    assert env["PYTHONUSERBASE"] == "/custom/userbase"
+    assert env["CARTOPY_DATA_DIR"] == "/custom/cartopy"
+    assert env["MPLBACKEND"] == "pdf"
+
+    # Verify in a real child Python process that PYTHONUSERBASE keeps user site-packages intact under redirected HOME.
+    monkeypatch.setattr(smoke_module.subprocess, "run", real_run)
+    monkeypatch.delenv("PYTHONUSERBASE", raising=False)
+    real_user_base = subprocess.check_output(
+        [sys.executable, "-c", "import site; print(site.getuserbase())"], text=True
+    ).strip()
+    expected_site = subprocess.check_output(
+        [sys.executable, "-c", "import site; print(site.getusersitepackages())"], text=True
+    ).strip()
+    child_env = os.environ.copy()
+    child_env["HOME"] = str(smoke_home)
+    child_env["PYTHONUSERBASE"] = real_user_base
+    child_site = subprocess.check_output(
+        [sys.executable, "-c", "import site; print(site.getusersitepackages())"],
+        env=child_env,
+        text=True,
+    ).strip()
+    assert child_site == expected_site
