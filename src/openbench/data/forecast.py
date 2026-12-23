@@ -364,17 +364,24 @@ def discover_forecast_runs(root: Path, opts: dict[str, Any], project=None) -> tu
             runs = [r for r in runs if int(r.init_time.hour) in init_hours]
         if project is not None:
             win_start, win_end = _project_time_window(project)
+            # Pad pre-open Gregorian filtering by 1 day so non-Gregorian calendars
+            # (e.g. noleap crossing Feb 28 -> Mar 1) are not dropped before opening files.
+            pad = pd.Timedelta(days=1)
             if "lead_window" in opts:
                 s_off, e_off = float(opts["lead_window"][0]), float(opts["lead_window"][1])
                 runs = [
                     r
                     for r in runs
-                    if (r.init_time + pd.Timedelta(hours=e_off)) >= win_start
-                    and (r.init_time + pd.Timedelta(hours=s_off)) <= win_end
+                    if (r.init_time + pd.Timedelta(hours=e_off)) >= (win_start - pad)
+                    and (r.init_time + pd.Timedelta(hours=s_off)) <= (win_end + pad)
                 ]
             else:
                 lead_off = _target_valid_offset_hours(opts)
-                runs = [r for r in runs if win_start <= (r.init_time + pd.Timedelta(hours=lead_off)) <= win_end]
+                runs = [
+                    r
+                    for r in runs
+                    if (win_start - pad) <= (r.init_time + pd.Timedelta(hours=lead_off)) <= (win_end + pad)
+                ]
         runs.sort(key=lambda r: r.init_time)
 
     if not runs:
@@ -535,6 +542,26 @@ def _pick_step_index(steps: np.ndarray, target_h: float, tol: float = 1e-3) -> i
     return int(matches[0]) if len(matches) else None
 
 
+def _shift_timestamp(init_ts: pd.Timestamp, offset_hours: float, *, init_cf: Any = None) -> pd.Timestamp:
+    """Shift ``init_ts`` by ``offset_hours`` preserving non-Gregorian cftime calendars."""
+    if init_cf is not None and _is_cftime_value(init_cf):
+        from datetime import timedelta
+
+        return _as_naive_timestamp(init_cf + timedelta(hours=float(offset_hours)))
+    return init_ts + pd.Timedelta(hours=float(offset_hours))
+
+
+def _in_valid_window(
+    valid_ts: pd.Timestamp, opts: dict[str, Any], win_start: pd.Timestamp, win_end: pd.Timestamp
+) -> bool:
+    if "lead_window" in opts:
+        half_w = 0.5 * (float(opts["lead_window"][1]) - float(opts["lead_window"][0]))
+        return (valid_ts + pd.Timedelta(hours=half_w)) >= win_start and (
+            valid_ts - pd.Timedelta(hours=half_w)
+        ) <= win_end
+    return win_start <= valid_ts <= win_end
+
+
 def _valid_timestamp(
     da: xr.DataArray,
     step_dim: str,
@@ -542,6 +569,7 @@ def _valid_timestamp(
     offset_hours: float,
     *,
     idx: int | None = None,
+    init_cf: Any = None,
 ) -> pd.Timestamp:
     """Resolve a forecast valid timestamp while preserving non-Gregorian cftime calendars."""
     if step_dim == "time" and "time" in da.coords and da.sizes.get("time", 0) > 0:
@@ -553,17 +581,21 @@ def _valid_timestamp(
             from datetime import timedelta
 
             cf_cls = type(first)
-            init_cf = cf_cls(
-                int(init_ts.year),
-                int(init_ts.month),
-                int(init_ts.day),
-                int(init_ts.hour),
-                int(init_ts.minute),
-                int(init_ts.second),
-                int(init_ts.microsecond),
+            base_cf = (
+                init_cf
+                if init_cf is not None and _is_cftime_value(init_cf)
+                else cf_cls(
+                    int(init_ts.year),
+                    int(init_ts.month),
+                    int(init_ts.day),
+                    int(init_ts.hour),
+                    int(init_ts.minute),
+                    int(init_ts.second),
+                    int(init_ts.microsecond),
+                )
             )
-            return _as_naive_timestamp(init_cf + timedelta(hours=float(offset_hours)))
-    return init_ts + pd.Timedelta(hours=float(offset_hours))
+            return _as_naive_timestamp(base_cf + timedelta(hours=float(offset_hours)))
+    return _shift_timestamp(init_ts, offset_hours, init_cf=init_cf)
 
 
 def _accum_day_key(ts: pd.Timestamp):
@@ -579,6 +611,8 @@ def _slice_one_series(
     binding: dict[str, Any],
     unit: str,
     step_dim: str = "time",
+    *,
+    init_cf: Any = None,
 ) -> tuple[xr.DataArray, pd.Timestamp, str, bool]:
     """Slice one init's DataArray at the configured lead/window.
 
@@ -602,12 +636,12 @@ def _slice_one_series(
         if idx is None:
             raise ValueError(f"Init {init_ts}: missing lead step {lead_h:g}h (available={sorted_steps.tolist()})")
         end_val = da.isel({step_dim: idx}, drop=True)
-        valid_ts = _valid_timestamp(da, step_dim, init_ts, lead_h, idx=idx)
+        valid_ts = _valid_timestamp(da, step_dim, init_ts, lead_h, idx=idx, init_cf=init_cf)
         same_bucket = False
         prev_h = 0.0
         if idx > 0:
             prev_h = float(sorted_steps[idx - 1])
-            prev_ts = _valid_timestamp(da, step_dim, init_ts, prev_h, idx=idx - 1)
+            prev_ts = _valid_timestamp(da, step_dim, init_ts, prev_h, idx=idx - 1, init_cf=init_cf)
             same_bucket = _accum_day_key(prev_ts) == _accum_day_key(valid_ts)
         if same_bucket:
             inc = end_val - da.isel({step_dim: idx - 1}, drop=True)
@@ -644,7 +678,7 @@ def _slice_one_series(
             dur = e_h - s_h
             if is_rate_unit:
                 inc = inc / dur
-            valid_ts = _valid_timestamp(da, step_dim, init_ts, 0.5 * (s_h + e_h))
+            valid_ts = _valid_timestamp(da, step_dim, init_ts, 0.5 * (s_h + e_h), init_cf=init_cf)
             return inc, valid_ts, unit, True
 
         lead_h = float(opts["lead_hours"])
@@ -664,7 +698,7 @@ def _slice_one_series(
         inc = inc.where(inc >= 0)
         if is_rate_unit and dur > 0:
             inc = inc / dur
-        valid_ts = _valid_timestamp(da, step_dim, init_ts, lead_h, idx=idx)
+        valid_ts = _valid_timestamp(da, step_dim, init_ts, lead_h, idx=idx, init_cf=init_cf)
         return inc, valid_ts, unit, True
 
     # Non-accumulated variable
@@ -687,7 +721,7 @@ def _slice_one_series(
             val = sub.isel({step_dim: -1}, drop=True)
         else:
             raise ValueError(f"Unsupported forecast agg {agg!r}")
-        valid_ts = _valid_timestamp(da, step_dim, init_ts, 0.5 * (s_h + e_h))
+        valid_ts = _valid_timestamp(da, step_dim, init_ts, 0.5 * (s_h + e_h), init_cf=init_cf)
         return val, valid_ts, unit, False
 
     lead_h = float(opts["lead_hours"])
@@ -695,7 +729,7 @@ def _slice_one_series(
     if idx is None:
         raise ValueError(f"Init {init_ts}: missing lead step {lead_h:g}h (available={sorted_steps.tolist()})")
     val = da.isel({step_dim: idx}, drop=True)
-    valid_ts = _valid_timestamp(da, step_dim, init_ts, lead_h, idx=idx)
+    valid_ts = _valid_timestamp(da, step_dim, init_ts, lead_h, idx=idx, init_cf=init_cf)
     return val, valid_ts, unit, False
 
 
@@ -787,6 +821,7 @@ def _extract_variable_series(
     eff_unit = binding["varunit"]
     deaccumulated = False
 
+    win_bounds = _project_time_window(project) if project is not None and hasattr(project, "years") else None
     if layout == "multi_init_dataset":
         win_start, win_end = _project_time_window(project)
         init_hours = set(opts.get("init_hours") or ())
@@ -802,7 +837,8 @@ def _extract_variable_series(
                 if dims is None:
                     raise ValueError(f"Dataset {f} has no recognizable (init_time, step) dimensions")
                 init_dim, step_dim = dims
-                init_vals = pd.DatetimeIndex([_as_naive_timestamp(v) for v in ds.coords[init_dim].values])
+                raw_inits = list(ds.coords[init_dim].values)
+                init_vals = pd.DatetimeIndex([_as_naive_timestamp(v) for v in raw_inits])
                 if init_vals.tz is not None:
                     init_vals = init_vals.tz_convert("UTC").tz_localize(None)
                 step_hours = _to_step_hours(ds.coords[step_dim])
@@ -810,22 +846,24 @@ def _extract_variable_series(
                 da = da.load()
             finally:
                 ds.close()
-            for idx_i, init_ts in enumerate(init_vals):
+            for idx_i, (raw_init, init_ts) in enumerate(zip(raw_inits, init_vals)):
                 if init_hours and int(init_ts.hour) not in init_hours:
                     continue
+                init_cf = raw_init if _is_cftime_value(raw_init) else None
                 if "lead_window" in opts:
                     s_off, e_off = float(opts["lead_window"][0]), float(opts["lead_window"][1])
-                    if (init_ts + pd.Timedelta(hours=e_off)) < win_start or (
-                        init_ts + pd.Timedelta(hours=s_off)
-                    ) > win_end:
+                    if (
+                        _shift_timestamp(init_ts, e_off, init_cf=init_cf) < win_start
+                        or _shift_timestamp(init_ts, s_off, init_cf=init_cf) > win_end
+                    ):
                         continue
                 else:
                     lead_off = _target_valid_offset_hours(opts)
-                    if not (win_start <= (init_ts + pd.Timedelta(hours=lead_off)) <= win_end):
+                    if not (win_start <= _shift_timestamp(init_ts, lead_off, init_cf=init_cf) <= win_end):
                         continue
                 single = da.isel({init_dim: idx_i}, drop=True)
                 piece, valid_ts, eff_unit, deaccumulated = _slice_one_series(
-                    single, step_hours, init_ts, opts, binding, eff_unit, step_dim=step_dim
+                    single, step_hours, init_ts, opts, binding, eff_unit, step_dim=step_dim, init_cf=init_cf
                 )
                 valid_times.append(valid_ts)
                 if not sample_only:
@@ -874,9 +912,12 @@ def _extract_variable_series(
                 )
                 try:
                     da, eff_unit = _extract_variable_from_ds(ds, binding, var_name, member)
+                    step_time: Any = run.init_time + pd.Timedelta(hours=step_key)
                     if "time" in da.dims and da.sizes["time"] == 1:
+                        if "time" in da.coords and _is_cftime_value(da.coords["time"].values[0]):
+                            step_time = da.coords["time"].values[0]
                         da = da.isel(time=0, drop=True)
-                    parts.append(da.load().expand_dims(time=[run.init_time + pd.Timedelta(hours=step_key)]))
+                    parts.append(da.load().expand_dims(time=[step_time]))
                     used_steps.append(step_key)
                 finally:
                     ds.close()
@@ -884,6 +925,8 @@ def _extract_variable_series(
             piece, valid_ts, eff_unit, deaccumulated = _slice_one_series(
                 combined, np.array(used_steps, dtype=float), run.init_time, opts, binding, eff_unit, step_dim="time"
             )
+            if win_bounds is not None and not _in_valid_window(valid_ts, opts, *win_bounds):
+                continue
             valid_times.append(valid_ts)
             if sample_only:
                 break
@@ -907,6 +950,8 @@ def _extract_variable_series(
                 piece, valid_ts, eff_unit, deaccumulated = _slice_one_series(
                     da, steps, run.init_time, opts, binding, eff_unit, step_dim="time"
                 )
+                if win_bounds is not None and not _in_valid_window(valid_ts, opts, *win_bounds):
+                    continue
                 if not sample_only:
                     piece = piece.load()
             finally:
@@ -1046,6 +1091,10 @@ def _extract_mpas_forecast_series(
             deaccumulated = True
         else:
             deaccumulated = deaccumulated or deacc
+        if project is not None and hasattr(project, "years"):
+            mpas_win = _project_time_window(project)
+            if not _in_valid_window(valid_ts, opts, *mpas_win):
+                continue
         valid_times.append(valid_ts)
         if sample_only:
             break

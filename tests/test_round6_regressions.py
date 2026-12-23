@@ -279,3 +279,138 @@ def test_r6_p3_select_timerange_noleap_feb29():
     sliced = _Tr().select_timerange(ds, 2024, 2024)
     assert sliced.sizes["time"] == 1
     np.testing.assert_allclose(sliced["x"].values, [2.0])
+
+
+def test_r7_p2_1_and_2_cftime_multi_init_and_file_per_init_step_and_window(tmp_path):
+    cftime = pytest.importorskip("cftime")
+    import netCDF4
+
+    # 1. multi_init_dataset with noleap init 2024-02-28 + lead 24h -> 2024-03-01 (kept inside Mar 1..5)
+    mi_dir = tmp_path / "mi"
+    mi_dir.mkdir()
+    mi_path = mi_dir / "noleap_mi.nc"
+    with netCDF4.Dataset(mi_path, "w") as nc:
+        nc.createDimension("init_time", 2)
+        nc.createDimension("step", 2)
+        nc.createDimension("lat", 1)
+        nc.createDimension("lon", 1)
+        init_v = nc.createVariable("init_time", "f8", ("init_time",))
+        init_v.units = "hours since 2024-02-28 00:00:00"
+        init_v.calendar = "noleap"
+        init_v[:] = [0.0, 24.0]
+        step_v = nc.createVariable("step", "f8", ("step",))
+        step_v.units = "hours"
+        step_v[:] = [0.0, 24.0]
+        nc.createVariable("lat", "f4", ("lat",))[:] = [10.0]
+        nc.createVariable("lon", "f4", ("lon",))[:] = [100.0]
+        t2m = nc.createVariable("t2m", "f4", ("init_time", "step", "lat", "lon"))
+        t2m.units = "K"
+        t2m[:] = [[[[280.0]], [[281.0]]], [[[282.0]], [[283.0]]]]
+
+    proj_mi = SimpleNamespace(years=[2024, 2024], date_range=["2024-03-01", "2024-03-05"])
+    opts = {"lead_hours": 24}
+    binding = {"varname": "t2m", "varunit": "K"}
+    layout, runs = forecast.discover_forecast_runs(mi_dir, opts, proj_mi)
+    assert layout == "multi_init_dataset"
+    out_mi, _, _, vt_mi = forecast._extract_variable_series(layout, runs, opts, binding, "T2M", proj_mi)
+    assert vt_mi == [pd.Timestamp("2024-03-01 00:00:00"), pd.Timestamp("2024-03-02 00:00:00")]
+    assert out_mi.sizes["time"] == 2
+
+    # 2. file_per_init_step with noleap time coord inside step file
+    fis_dir = tmp_path / "fis"
+    fis_dir.mkdir()
+    step_file = fis_dir / "20240228000000-24h-oper-fc.nc"
+    with netCDF4.Dataset(step_file, "w") as nc:
+        nc.createDimension("time", 1)
+        nc.createDimension("lat", 1)
+        nc.createDimension("lon", 1)
+        tv = nc.createVariable("time", "f8", ("time",))
+        tv.units = "days since 2024-02-28 00:00:00"
+        tv.calendar = "noleap"
+        tv[:] = [1.0]
+        nc.createVariable("lat", "f4", ("lat",))[:] = [10.0]
+        nc.createVariable("lon", "f4", ("lon",))[:] = [100.0]
+        v = nc.createVariable("t2m", "f4", ("time", "lat", "lon"))
+        v.units = "K"
+        v[:] = [[[285.0]]]
+
+    layout_s, runs_s = forecast.discover_forecast_runs(fis_dir, opts, proj_mi)
+    assert layout_s == "file_per_init_step" and len(runs_s) == 1
+    out_s, _, _, vt_s = forecast._extract_variable_series(layout_s, runs_s, opts, binding, "T2M", proj_mi)
+    assert vt_s == [pd.Timestamp("2024-03-01 00:00:00")]
+    assert out_s.sizes["time"] == 1
+
+    # 3. file_per_init with noleap kept, while Gregorian 2024-02-29 is filtered out
+    fpi_dir = tmp_path / "fpi_noleap"
+    fpi_dir.mkdir()
+    fpi_noleap = fpi_dir / "fc_2024022800.nc"
+    with netCDF4.Dataset(fpi_noleap, "w") as nc:
+        nc.createDimension("time", 2)
+        nc.createDimension("lat", 1)
+        nc.createDimension("lon", 1)
+        tv = nc.createVariable("time", "f8", ("time",))
+        tv.units = "hours since 2024-02-28 00:00:00"
+        tv.calendar = "noleap"
+        tv[:] = [0.0, 24.0]
+        nc.createVariable("lat", "f4", ("lat",))[:] = [10.0]
+        nc.createVariable("lon", "f4", ("lon",))[:] = [100.0]
+        v = nc.createVariable("t2m", "f4", ("time", "lat", "lon"))
+        v.units = "K"
+        v[:] = [[[280.0]], [[281.0]]]
+
+    layout_n, runs_n = forecast.discover_forecast_runs(fpi_dir, opts, proj_mi)
+    assert len(runs_n) == 1
+    _, _, _, vt_n = forecast._extract_variable_series(layout_n, runs_n, opts, binding, "T2M", proj_mi)
+    assert vt_n == [pd.Timestamp("2024-03-01 00:00:00")]
+
+    fpi_greg_dir = tmp_path / "fpi_greg"
+    fpi_greg_dir.mkdir()
+    fpi_greg = fpi_greg_dir / "fc_2024022800.nc"
+    xr.Dataset(
+        {"t2m": (("time", "lat", "lon"), np.array([[[280.0]], [[281.0]]]))},
+        coords={"time": [pd.Timestamp("2024-02-28"), pd.Timestamp("2024-02-29")], "lat": [10.0], "lon": [100.0]},
+    ).to_netcdf(fpi_greg)
+    layout_g, runs_g = forecast.discover_forecast_runs(fpi_greg_dir, opts, proj_mi)
+    with pytest.raises(ValueError, match="No forecast samples matched"):
+        forecast._extract_variable_series(layout_g, runs_g, opts, binding, "T2M", proj_mi)
+    _ = cftime  # silence unused warning
+
+
+def test_r7_p2_3_mpas_river_monthly_points_midmonth_date_range(tmp_path):
+    from openbench.data.mpas_river import prepare_river
+
+    src = tmp_path / "river_2026.nc"
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    xr.Dataset(
+        {
+            "f_discharge": (
+                ("time", "lat_ucat", "lon_ucat"),
+                np.arange(1, 13, dtype=float)[:, None, None] * np.ones((12, 2, 2)),
+            )
+        },
+        coords={
+            "time": pd.date_range("2026-01-01", periods=12, freq="MS") + pd.Timedelta(days=14),
+            "lat_ucat": [30.0, 31.0],
+            "lon_ucat": [110.0, 111.0],
+        },
+    ).assign(f_discharge=lambda d: d["f_discharge"].assign_attrs(units="m3 s-1")).to_netcdf(src)
+
+    for start_day in (10, 15, 20):
+        dest = out_dir / f"d{start_day}"
+        dest.mkdir()
+        prepare_river(
+            [src],
+            2026,
+            2026,
+            dest,
+            tim_res="Month",
+            source_res="Month",
+            bounds_by_year={2026: (datetime(2026, 6, start_day), datetime(2026, 8, 20))},
+        )
+        with xr.open_dataset(dest / "riverlake_2026.nc") as ds:
+            months = list(pd.DatetimeIndex(ds.time.values).month)
+            days = list(pd.DatetimeIndex(ds.time.values).day)
+            assert months == [6, 7, 8]
+            assert days == [15, 15, 15]
+            np.testing.assert_allclose(ds["f_discharge"].values[:, 0, 0], [6.0, 7.0, 8.0])

@@ -279,12 +279,26 @@ def prepare_river(
             if year != expected:
                 raise ValueError(f"UnitCat missing or unordered year {expected}")
             first = next(records)
+            second = next(records, None)
             grid = first[3]
-            records = chain((first,), records)
+            records = chain((first,), () if second is None else (second,), records)
             sub_bounds = bounds_by_year.get(year) if bounds_by_year else None
             if sub_bounds is not None:
                 if tim_res == "Month":
-                    bounds = _month_bounds_covering(sub_bounds[0], sub_bounds[1])
+                    is_monthly_points = first[1] is None and (
+                        source_res == "Month"
+                        or (second is not None and (second[0] - first[0]) >= pd.Timedelta(days=27))
+                    )
+                    if is_monthly_points:
+                        m_start = pd.Timestamp(sub_bounds[0]).replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+                        end_inc = pd.Timestamp(sub_bounds[1]) - pd.Timedelta(microseconds=1)
+                        m_end = end_inc.replace(day=1, hour=0, minute=0, second=0, microsecond=0) + pd.DateOffset(
+                            months=1
+                        )
+                        bounds = pd.date_range(m_start, m_end, freq="MS")
+                        sub_bounds = (m_start.to_pydatetime(), m_end.to_pydatetime())
+                    else:
+                        bounds = _month_bounds_covering(sub_bounds[0], sub_bounds[1])
                 else:
                     bounds = pd.date_range(sub_bounds[0], sub_bounds[1], freq=freq)
             else:
