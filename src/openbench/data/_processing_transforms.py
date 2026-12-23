@@ -403,6 +403,28 @@ class ProcessingTransformMixin:
             start_ts, end_ts = effective_date_bounds(syear, eyear, date_range)
             if start_ts is None or end_ts is None or start_ts > end_ts:
                 return ds.isel(time=slice(0, 0)) if "time" in ds.dims else ds
+            time_index = ds.indexes.get("time") if "time" in ds.dims else None
+            if isinstance(time_index, xr.CFTimeIndex) and len(time_index) > 0:
+                cf_cls = type(time_index[0])
+                start_key = cf_cls(
+                    start_ts.year,
+                    start_ts.month,
+                    start_ts.day,
+                    start_ts.hour,
+                    start_ts.minute,
+                    start_ts.second,
+                    start_ts.microsecond,
+                )
+                end_key = cf_cls(
+                    end_ts.year,
+                    end_ts.month,
+                    end_ts.day,
+                    end_ts.hour,
+                    end_ts.minute,
+                    end_ts.second,
+                    end_ts.microsecond,
+                )
+                return ds.sel(time=slice(start_key, end_key))
             return ds.sel(time=slice(start_ts, end_ts))
         return ds.sel(time=slice(str(syear), str(eyear)))
 

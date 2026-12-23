@@ -73,13 +73,21 @@ def iter_snapshot_blocks(
         windows = [(win_start, total_steps * target_hours)]
     elif bounds is not None:
         win_start, win_end = bounds
-        windows = [
-            (start, month_hours)
-            for start, month_hours in month_windows(year)
-            if start >= win_start and start + timedelta(hours=month_hours) <= win_end
-        ]
+        windows = []
+        for m_start, month_hours in month_windows(year):
+            m_end = m_start + timedelta(hours=month_hours)
+            w_start = max(m_start, win_start)
+            w_end = min(m_end, win_end)
+            if w_end <= w_start:
+                continue
+            w_sec = (w_end - w_start).total_seconds()
+            if w_sec % (hours * 3600) != 0:
+                raise ValueError(
+                    f"Monthly snapshot bounds {w_start}..{w_end} must span whole {hours}h source intervals"
+                )
+            windows.append((w_start, int(w_sec // 3600)))
         if not windows:
-            raise ValueError(f"Monthly target requires at least one complete calendar month inside {bounds}")
+            raise ValueError(f"Monthly target requires at least one overlapping month inside {bounds}")
     else:
         windows = list(month_windows(year))
 

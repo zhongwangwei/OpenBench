@@ -109,6 +109,7 @@ def open_field_dataset(
     mesh_file=None,
     expand_vars: Iterable[str] | None = None,
     filter_by_keys: dict | None = None,
+    drop_scalar_number: bool = True,
 ):
     """Open one file or a coordinate-combined NetCDF list, preserving auxiliary coordinates. The caller owns the handle."""
     if cama_format:
@@ -143,7 +144,7 @@ def open_field_dataset(
             def preprocess(dataset):
                 from openbench.data.coordinates import normalize_ecmwf_cds_coords
 
-                dataset = normalize_ecmwf_cds_coords(dataset)
+                dataset = normalize_ecmwf_cds_coords(dataset, drop_scalar_number=drop_scalar_number)
                 # Annual files can repeat identical numeric offsets with different origins.
                 # Decode while the individual source filename and time units still exist.
                 if kwargs.get("decode_times") is False and "time" in dataset.coords:
@@ -216,7 +217,7 @@ def open_field_dataset(
     try:
         from openbench.data.coordinates import normalize_ecmwf_cds_coords
 
-        dataset = normalize_ecmwf_cds_coords(dataset)
+        dataset = normalize_ecmwf_cds_coords(dataset, drop_scalar_number=drop_scalar_number)
         if options.get("decode_times") is False:
             source = path[0] if isinstance(path, list) and path else path
             dataset = decode_nonstandard_time(dataset, source_path=str(source))

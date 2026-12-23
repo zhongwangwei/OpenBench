@@ -584,7 +584,19 @@ class ConfigManager:
         reference = config.get("reference", {}) or {}
         simulation = config.get("simulation", {}) or {}
 
-        years = project.get("years") or [2000, 2020]
+        years = project.get("years")
+        if not years and isinstance(project.get("date_range"), list) and len(project["date_range"]) == 2:
+            import pandas as pd
+
+            try:
+                years = [
+                    int(pd.Timestamp(project["date_range"][0]).year),
+                    int(pd.Timestamp(project["date_range"][1]).year),
+                ]
+            except Exception:
+                years = [2000, 2020]
+        elif not years:
+            years = [2000, 2020]
         lat_range = project.get("lat_range") or [-90.0, 90.0]
         lon_range = project.get("lon_range") or [-180.0, 180.0]
 
@@ -758,6 +770,11 @@ class ConfigManager:
             },
             **({_LEGACY_WSE_SOURCES: config[_LEGACY_WSE_SOURCES]} if _LEGACY_WSE_SOURCES in config else {}),
             **({"_reference_zenodo": reference["zenodo"]} if "zenodo" in reference else {}),
+            **(
+                {"evaluation_climatology": dict(evaluation["climatology"])}
+                if isinstance(evaluation.get("climatology"), dict) and evaluation["climatology"]
+                else {}
+            ),
             **({"uncertainty": config["uncertainty"]} if isinstance(config.get("uncertainty"), dict) else {}),
         }
 
@@ -1178,10 +1195,23 @@ class ConfigManager:
         output_dir = _case_parent(case_output_dir) if case_output_dir else general.get("basedir", "./output")
         project_output_dir = _maybe_transform_path(output_dir)
 
+        years_out = [int(general.get("syear", 2000)), int(general.get("eyear", 2020))]
+        dr = general.get("date_range")
+        if isinstance(dr, list) and len(dr) == 2:
+            import pandas as pd
+
+            try:
+                dr_s, dr_e = int(pd.Timestamp(dr[0]).year), int(pd.Timestamp(dr[1]).year)
+                if "syear" not in general or "eyear" not in general:
+                    years_out = [dr_s, dr_e]
+                else:
+                    years_out = [min(years_out[0], dr_s), max(years_out[1], dr_e)]
+            except Exception:
+                pass
         project: Dict[str, Any] = {
             "name": general.get("basename", "config"),
             "output_dir": project_output_dir,
-            "years": [int(general.get("syear", 2000)), int(general.get("eyear", 2020))],
+            "years": years_out,
         }
 
         # Target resolution
@@ -1370,9 +1400,13 @@ class ConfigManager:
             if stat_items:
                 stats_section = {"enabled": True, "items": stat_items}
 
+        eval_section: Dict[str, Any] = {"variables": variables}
+        eval_clim = config.get("evaluation_climatology")
+        if isinstance(eval_clim, dict) and eval_clim:
+            eval_section["climatology"] = {str(k): _maybe_transform_path(str(v)) for k, v in eval_clim.items() if v}
         output: Dict[str, Any] = {
             "project": project,
-            "evaluation": {"variables": variables},
+            "evaluation": eval_section,
             "reference": reference,
             "simulation": simulation,
         }

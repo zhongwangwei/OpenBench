@@ -1363,6 +1363,8 @@ def _merge_variable_mapping(
         "time_position": merged.get("time_position"),
         "prefix_fallback": merged.get("prefix_fallback"),
         "vertical_datum": merged.get("vertical_datum"),
+        "pressure_level": merged.get("pressure_level"),
+        "filter_by_keys": merged.get("filter_by_keys"),
     }
     if include_reference_fields:
         kwargs.update(

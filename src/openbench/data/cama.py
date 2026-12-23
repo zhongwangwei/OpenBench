@@ -277,7 +277,7 @@ def inspect_file(path, *, sample=False, allow_partial: bool = False):
                 start_dt = origin
             elif np.isclose(first_offset, 0.0, atol=1e-6):
                 expected_offsets = positions * hours
-                start_dt = origin - timedelta(hours=hours)
+                start_dt = origin
             else:
                 expected_offsets = first_offset + positions * hours
                 start_dt = origin + timedelta(hours=first_offset - hours)

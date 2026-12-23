@@ -477,7 +477,7 @@ def _audit_catalog(label: str, bundled_path: Path, overlay_path: Path) -> Catalo
     overlay, error = _read_overlay(overlay_path)
     if label == "references" and error is None:
         try:
-            overlay = canonical_station_overlays(overlay)
+            overlay = canonical_station_overlays(overlay, strict=False)
         except ValueError as exc:
             error = f"Invalid legacy station alias overlay: {exc}"
             overlay = {}
@@ -594,7 +594,7 @@ def _prune_catalog(audit: CatalogAudit, *, dry_run: bool) -> PruneResult:
     overlay_raw = _load_yaml(audit.overlay_path)
     if audit.label == "references":
         try:
-            overlay_raw = canonical_station_overlays(overlay_raw)
+            overlay_raw = canonical_station_overlays(overlay_raw, strict=False)
         except ValueError:
             return result
     new_overlay: dict = copy.deepcopy(overlay_raw)

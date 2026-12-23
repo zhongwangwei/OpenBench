@@ -737,7 +737,14 @@ class ComparisonProcessing_only_drawing(metrics, scores, statistics_calculate):
 
         try:
             dir_path = os.path.join(casedir, "comparisons", "Lead_Time_Skill")
+            from openbench.core._comparison_lead_time import parse_lead_label
+
             for evaluation_item in evaluation_items:
+                sim_sources = sim_nml.get("general", {}).get(f"{evaluation_item}_sim_source", [])
+                if isinstance(sim_sources, str):
+                    sim_sources = [sim_sources]
+                if sim_sources and not any(parse_lead_label(s) is not None for s in sim_sources):
+                    continue
                 ref_sources = ref_nml["general"][f"{evaluation_item}_ref_source"]
                 if isinstance(ref_sources, str):
                     ref_sources = [ref_sources]

@@ -44,7 +44,22 @@ class TimeIntegrityWorkflowMixin:
             else:
                 range_start = pd.Timestamp(f"{syear}-01-01T00:00:00")
                 range_end = pd.Timestamp(f"{eyear}-12-31T23:59:59")
-            time_index = pd.date_range(start=range_start, end=range_end, freq=tim_res)
+            unit_lower = time_unit.lower()
+            if unit_lower in ["d", "day", "1d", "1day"]:
+                time_index = pd.date_range(
+                    start=range_start.normalize(),
+                    end=range_end.normalize(),
+                    freq=tim_res,
+                )
+            elif unit_lower in ["h", "hr", "hour", "hourly"]:
+                step_freq = f"{num_value}h"
+                time_index = pd.date_range(
+                    start=range_start.floor(step_freq),
+                    end=range_end.floor(step_freq),
+                    freq=step_freq,
+                )
+            else:
+                time_index = pd.date_range(start=range_start, end=range_end, freq=tim_res)
             if time_unit.lower() in ["m", "month", "mon", "me"]:
                 # Normalize to monthly resolution without enforcing a specific day match.
                 # Set times to 15th for plotting/consistency, but do NOT reindex/fill missing months.

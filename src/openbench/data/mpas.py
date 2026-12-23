@@ -297,6 +297,13 @@ def prepare_entry(
             raise ValueError(f"{var}: CaMA allocation requires a routing grid, not atmospheric cells")
         grouped[stream, layout].append(var)
     first, last = project.years
+    date_range = getattr(project, "date_range", None)
+    if date_range and len(date_range) == 2:
+        from openbench.data._processing_transforms import effective_date_bounds
+
+        eff_start, eff_end = effective_date_bounds(first, last, date_range)
+        if eff_start is not None and eff_end is not None:
+            first, last = max(first, int(eff_start.year)), min(last, int(eff_end.year))
     target = None
     grid_key = project.grid_res
     mesh_path = root / opts["mesh_file"]

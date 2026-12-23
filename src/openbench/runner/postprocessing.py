@@ -88,7 +88,9 @@ def run_comparison(
         from openbench.core._comparison_stations import common_station_comparisons
 
         common_errors = []
-        with common_station_comparisons(ch, context, basedir, evaluation_items, redraw=redraw, errors=common_errors):
+        with common_station_comparisons(
+            ch, context, basedir, evaluation_items, redraw=redraw, errors=common_errors, comparison_vars=comparison_vars
+        ):
             for item, ref, exc in common_errors:
                 phase_errors.append(
                     make_phase_error_fn(

@@ -28,7 +28,7 @@ def _as_list(value):
 
 
 def _parse_hour_token(token: str) -> float:
-    return float(str(token).replace("p", "."))
+    return float(str(token).lower().replace("p", "."))
 
 
 def parse_lead_label(label: str) -> tuple[str, float, str] | None:
@@ -92,13 +92,23 @@ class LeadTimeSkillComparisonMixin:
                         for kind, name in targets:
                             try:
                                 if is_stn:
-                                    frame = _station_evaluation_frame(
-                                        casedir,
-                                        evaluation_item,
-                                        ref_source,
-                                        sim_source,
-                                        kind="scores" if kind == "score" else "metrics",
-                                    )
+                                    try:
+                                        frame = _station_evaluation_frame(
+                                            casedir,
+                                            evaluation_item,
+                                            ref_source,
+                                            sim_source,
+                                            kind="scores" if kind == "score" else "metrics",
+                                        )
+                                    except ValueError:
+                                        frame = _station_evaluation_frame(
+                                            casedir,
+                                            evaluation_item,
+                                            ref_source,
+                                            sim_source,
+                                            kind="scores" if kind == "score" else "metrics",
+                                            use_common=False,
+                                        )
                                     val = float(frame[name].mean(skipna=True)) if name in frame.columns else np.nan
                                 elif kind == "score":
                                     val = float(

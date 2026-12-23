@@ -185,6 +185,19 @@ def test_healpix_ring_and_nested_bijection_and_bounds(nside: int):
     pts_r = np.sort(np.round(lat_r * 1e6) * 1e9 + np.round(lon_r * 1e6))
     pts_n = np.sort(np.round(lat_n * 1e6) * 1e9 + np.round(lon_n * 1e6))
     np.testing.assert_array_equal(pts_n, pts_r)
+    # Per-pixel Górski/healpy reference checks (catches kshift off-by-one bugs).
+    if nside == 2:
+        np.testing.assert_allclose(lat_n[0], np.rad2deg(np.arcsin(1.0 / 3.0)), atol=1e-9)
+        np.testing.assert_allclose(lon_n[0], 45.0, atol=1e-9)
+        # Pixel 1 lies in equatorial ring jr=2 (odd row offset) for face 0.
+        np.testing.assert_allclose(lat_n[1], np.rad2deg(np.arcsin(2.0 / 3.0)), atol=1e-9)
+        np.testing.assert_allclose(lon_n[1], 67.5, atol=1e-9)
+    elif nside == 1:
+        np.testing.assert_allclose(lat_n[0], np.rad2deg(np.arcsin(2.0 / 3.0)), atol=1e-9)
+        np.testing.assert_allclose(lon_n[0], 45.0, atol=1e-9)
+        # Face 4 is the first equatorial face: center is at (lat=0, lon=0).
+        np.testing.assert_allclose(lat_n[4], 0.0, atol=1e-9)
+        np.testing.assert_allclose(lon_n[4], 0.0, atol=1e-9)
 
 
 def test_healpix_validation_and_dataset_attachment():

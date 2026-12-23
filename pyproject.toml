@@ -159,7 +159,7 @@ dev = [
     "flox>=0.5.0",
     "tomli>=2.0; python_version < '3.11'",
 ]
-all = ["colm-openbench[gui,remote]"]
+all = ["colm-openbench[gui,remote,grib]"]
 
 [project.scripts]
 openbench = "openbench.cli.main:cli"

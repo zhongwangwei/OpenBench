@@ -120,9 +120,11 @@ def _threshold_tag(thr: float) -> str:
 
 def _load_climatology_for_acc(path: str, target: xr.DataArray, item: str | None = None) -> xr.DataArray:
     """Load and align a climatology field onto ``target``'s time and grid for WMO ACC."""
+    from openbench.data.coordinates import COORDINATE_MAP, normalize_ecmwf_cds_coords
     from openbench.util.names import select_data_array
 
     with open_nc_dataset(xr.open_dataset, path) as ds:
+        ds = normalize_ecmwf_cds_coords(ds)
         var_name = next(iter(ds.data_vars)) if len(ds.data_vars) == 1 else None
         clim = (
             select_data_array(ds, var_name, item)
@@ -130,6 +132,17 @@ def _load_climatology_for_acc(path: str, target: xr.DataArray, item: str | None 
             else (ds[var_name] if var_name else ds[next(iter(ds.data_vars))])
         )
         clim = Convert_Type.convert_nc(clim).load()
+
+    rename_map = {}
+    for alias, canonical in COORDINATE_MAP.items():
+        if canonical not in ("lat", "lon"):
+            continue
+        if canonical in clim.coords or canonical in clim.dims or canonical in rename_map.values():
+            continue
+        if alias in clim.coords or alias in clim.dims:
+            rename_map[alias] = canonical
+    if rename_map:
+        clim = clim.rename(rename_map)
 
     if "lat" in target.coords and "lon" in target.coords and "lat" in clim.coords and "lon" in clim.coords:
         if (
@@ -450,11 +463,7 @@ class Evaluation_grid(_TaskMetrics):
             _write_file_atomic(path, lambda tmp, table=data: table.to_csv(tmp, index=False), suffix=".tmp.csv")
             logging.info("Saved spatial inundation CSI to %s", path)
 
-    def process_metric(self, metric, s, o, vkey=""):
-        pb = getattr(self, metric)(s, o)
-        self._save_metric_array(metric, _grid_output_array(pb, o, metric, sim=s), vkey)
-        if metric == "Inundation_CSI":
-            self._save_inundation_spatial_csi(s, o, vkey)
+    def _save_extra_threshold_window_metrics(self, metric, s, o, vkey=""):
         raw_thr = getattr(self, "forecast_threshold", None)
         thresholds = (
             [float(v) for v in raw_thr]
@@ -488,6 +497,13 @@ class Evaluation_grid(_TaskMetrics):
                             _grid_output_array(pb_extra, o, metric, sim=s),
                             f"{vkey}{_threshold_tag(thr)}_w{win}",
                         )
+
+    def process_metric(self, metric, s, o, vkey=""):
+        pb = getattr(self, metric)(s, o)
+        self._save_metric_array(metric, _grid_output_array(pb, o, metric, sim=s), vkey)
+        if metric == "Inundation_CSI":
+            self._save_inundation_spatial_csi(s, o, vkey)
+        self._save_extra_threshold_window_metrics(metric, s, o, vkey)
 
     def _prepare_shared_metrics(self, s, o):
         shared = self._shared_metrics(s, o)
@@ -523,6 +539,8 @@ class Evaluation_grid(_TaskMetrics):
                 self._calculate_metric(s, o, name, ready)
                 if name == "Inundation_CSI" and name in ready:
                     self._save_inundation_spatial_csi(s, o)
+                if name in ready and (name in _THRESHOLD_METRICS or name == "FSS"):
+                    self._save_extra_threshold_window_metrics(name, s, o)
 
     def _process_scores(self, s, o):
         shared = {}

@@ -650,6 +650,22 @@ def _validated_variables_mapping(raw: Any, path: str, *, reference: bool = False
         accumulated = override.get("accumulated")
         if accumulated is not None and str(accumulated).strip().lower() not in ("year", "day", "run"):
             raise ConfigError(f"{path}.{var_name}.accumulated must be 'year', 'day', or 'run', got {accumulated!r}")
+        if "pressure_level" in override and override["pressure_level"] is not None:
+            import math
+
+            pl = override["pressure_level"]
+            if (
+                isinstance(pl, bool)
+                or not isinstance(pl, (int, float))
+                or not math.isfinite(float(pl))
+                or float(pl) <= 0
+            ):
+                raise ConfigError(
+                    f"{path}.{var_name}.pressure_level must be a positive finite number in hPa, got {pl!r}"
+                )
+        if "filter_by_keys" in override and override["filter_by_keys"] is not None:
+            if not isinstance(override["filter_by_keys"], dict):
+                raise ConfigError(f"{path}.{var_name}.filter_by_keys must be a mapping")
         fallbacks = override.get("fallbacks")
         if fallbacks is not None:
             if not isinstance(fallbacks, list):
@@ -970,6 +986,12 @@ def _validated_date_range(raw: Any, path: str) -> tuple[list[str], Any, Any]:
         end_ts = pd.Timestamp(end_str)
     except Exception as exc:
         raise ConfigError(f"{path}[1] is not a valid ISO date/datetime: {end_str!r}") from exc
+    if pd.isna(start_ts) or pd.isna(end_ts):
+        raise ConfigError(f"{path} must contain valid ISO dates, not NaT: {raw!r}")
+    if start_ts.tzinfo is not None:
+        start_ts = start_ts.tz_convert("UTC").tz_localize(None)
+    if end_ts.tzinfo is not None:
+        end_ts = end_ts.tz_convert("UTC").tz_localize(None)
     if re.fullmatch(r"\d{4}-\d{2}-\d{2}", end_str):
         end_check = end_ts + pd.Timedelta(days=1) - pd.Timedelta(microseconds=1)
     else:
@@ -1161,7 +1183,8 @@ def _build_evaluation(raw: dict[str, Any]) -> EvaluationConfig:
         climatology = {}
         for var_name, clim_path in raw_clim.items():
             key = canonical_variable_name(str(var_name))
-            climatology[key] = _validated_required_string(clim_path, f"evaluation.climatology.{var_name}")
+            raw_path = _validated_required_string(clim_path, f"evaluation.climatology.{var_name}")
+            climatology[key] = os.path.expanduser(os.path.expandvars(raw_path))
     return EvaluationConfig(
         variables=list(dict.fromkeys(canonical_variable_name(var) for var in variables)),
         climatology=climatology or None,

@@ -77,10 +77,19 @@ file changes. OpenBench turns that into one declarative config:
 - **Model profiles** — **37** built-in profiles (CoLM, CLM5, CAM6, ECLand, LM4, NoahMP5,
   JULES7, VIC5, ERA5, ERA5-Land, IFS, AIFS, GloFAS, EC-Earth3, GLDAS2, MATSIRO, CaMa-Flood, ICON, WRF, WRF-Hydro, CWRF, …) supplying
   variable name mappings and unit conversions automatically.
-- **Rich science suite** — 25+ point-wise metrics, 8 normalized skill scores, and
-  17 statistical analysis modules.
+- **Rolling forecast & ECMWF support** — model-agnostic `simulation.<name>.forecast`
+  preprocessing (`dir_per_init`, `file_per_init`, `file_per_init_step`,
+  `multi_init_dataset`), `project.date_range` for sub-annual/short forecasts,
+  `project.forecast_threshold` / `project.fss_window` (scalar or list),
+  `evaluation.climatology` for WMO `ACC`, `pressure_level` selection (`hPa`/`Pa`),
+  pure NumPy CF HEALPix cell-center coordinates (`RING`/`NESTED`), and optional
+  `[grib]` (`cfgrib` + `eccodes` with `filter_by_keys`).
+- **Rich science suite** — 25+ point-wise metrics plus deterministic & ensemble
+  forecast verification (`POD`, `FAR`, `CSI`, `ETS`, `HSS`, `FBI`, `Persistence_SS`,
+  `FSS`, `ACC`, `Forecast_Score`, `CRPS`, `Spread_Skill_Ratio`, `Brier_Score`,
+  `BSS`), 8 normalized skill scores, and 17 statistical analysis modules.
 - **Comparison & visualization** — Taylor, Target, Portrait, heat-map, parallel
-  coordinates, KDE, ridgeline, and more — generated automatically.
+  coordinates, KDE, ridgeline, `Lead_Time_Skill` decay curves, and more — generated automatically.
 - **Classification group-by** — per-class aggregation by IGBP land cover, PFT, or
   Köppen climate zone; the masks ship with the package, so it works out of the box.
 - **CLI-first** — `run`, `check`, `init`, `ref`, `sim`, `model`, `migrate`,
@@ -114,6 +123,9 @@ pip install "colm-openbench[gui]"
 
 # Optional: remote SSH execution (paramiko)
 pip install "colm-openbench[remote]"
+
+# Optional: direct GRIB/GRIB2 reading (cfgrib + eccodes)
+pip install "colm-openbench[grib]"
 
 # Optional: all of the above
 pip install "colm-openbench[all]"
@@ -699,7 +711,9 @@ give missing increments. Use overlapping dates for comparisons.
 **ICON** expects NetCDF with a time axis and fixed positions, for example
 **clat(ncells)** and **clon(ncells)** with explicit degree or radian units.
 Include the coordinates in the data file in the same order as the fields.
-Convert GRIB2 first. The profile maps T_2M, RELHUM_2M, PS, H_SNOW, TOT_PREC
+GRIB/GRIB2 files can be read directly with the optional `pip install "colm-openbench[grib]"`
+extra (using `cfgrib` + `eccodes`, with optional `filter_by_keys` per variable) or converted to NetCDF first.
+The profile maps T_2M, RELHUM_2M, PS, H_SNOW, TOT_PREC
 and wind speed derived from U_10M and V_10M. Station sampling and remapping
 from centres use spherical nearest neighbours. This does not conserve area
 integrals. Routing stations require separate outlet assignments.
@@ -1312,6 +1326,16 @@ For Inundation_Fraction, Inundation_CSI measures wet area overlap. Gridded
 runs also save a spatial time series and summary. See the
 [hydrology metric guide](docs/hydrology_extreme_metrics.md) for definitions,
 thresholds and examples.
+
+For rolling forecasts and short-range verification (e.g. `IFS`, `AIFS`, `WRF`,
+`MPAS`), OpenBench supports deterministic contingency/spatial metrics (`POD`,
+`FAR`, `CSI`, `ETS`, `HSS`, `FBI`, `Persistence_SS`, `FSS`, `ACC`) and the
+combined `Forecast_Score`, as well as ensemble probabilistic metrics (`CRPS`,
+`Spread_Skill_Ratio`, `Brier_Score`, `BSS` when `forecast.member: "all"`).
+Configure thresholds/neighborhood windows with `project.forecast_threshold`
+and `project.fss_window` (scalar or list, emitting `_thr*`/`_w*` extra outputs),
+supply WMO climatologies via `evaluation.climatology`, and plot skill decay
+versus lead time with the `Lead_Time_Skill` comparison.
 
 **8 normalized skill scores** rescale metrics onto a comparable 0–1 axis
 (1 = best): `nBiasScore`, `nRMSEScore`, `nPhaseScore`, `nIavScore`,

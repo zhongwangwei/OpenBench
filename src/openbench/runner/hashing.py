@@ -656,6 +656,14 @@ def task_hash_payload(
         "only_drawing",
         "station_plots",
     )
+    optional_general_keys = ("date_range", "forecast_threshold", "fss_window")
+    general_payload = {key: general.get(key) for key in general_keys}
+    for key in optional_general_keys:
+        val = general.get(key)
+        if val is None and hasattr(cfg.project, key):
+            val = getattr(cfg.project, key)
+        if val is not None:
+            general_payload[key] = stable_hash_data(val)
 
     sim_entry = cfg.simulation.get(sim_source)
     selected_regrid_backend = configured_regrid_backend(cfg, general)
@@ -690,7 +698,7 @@ def task_hash_payload(
             "netcdf_compression": bool(cfg.project.io.netcdf_compression),
             "netcdf_compression_level": int(cfg.project.io.netcdf_compression_level),
         },
-        "general": {key: general.get(key) for key in general_keys},
+        "general": general_payload,
         "project": {
             "years": list(cfg.project.years),
             "lat_range": list(cfg.project.lat_range),
@@ -706,6 +714,21 @@ def task_hash_payload(
             "only_drawing": cfg.project.only_drawing,
             "basin_mask": cfg.project.basin_mask,
             "basin_mask_signature": single_file_signature(cfg.project.basin_mask),
+            **(
+                {"date_range": stable_hash_data(cfg.project.date_range)}
+                if getattr(cfg.project, "date_range", None) is not None
+                else {}
+            ),
+            **(
+                {"forecast_threshold": stable_hash_data(cfg.project.forecast_threshold)}
+                if getattr(cfg.project, "forecast_threshold", None) is not None
+                else {}
+            ),
+            **(
+                {"fss_window": stable_hash_data(cfg.project.fss_window)}
+                if getattr(cfg.project, "fss_window", None) is not None
+                else {}
+            ),
             **(
                 {"streamflow_max_hii": cfg.project.streamflow_max_hii}
                 if var_name.casefold() == "streamflow" and cfg.project.streamflow_max_hii is not None

@@ -122,6 +122,45 @@ def _as_naive_timestamp(value) -> pd.Timestamp:
     return ts.tz_convert("UTC").tz_localize(None) if ts.tzinfo is not None else ts
 
 
+def _is_cftime_value(value) -> bool:
+    return all(hasattr(value, attr) for attr in ("year", "month", "day", "calendar")) and not isinstance(
+        value, (pd.Timestamp, datetime, np.datetime64)
+    )
+
+
+def _time_deltas_hours(raw_times, init_time: pd.Timestamp) -> np.ndarray:
+    """Compute elapsed hours from ``init_time`` preserving non-Gregorian cftime calendars."""
+    values = list(raw_times)
+    if not values:
+        return np.array([], dtype=float)
+    first = values[0]
+    if _is_cftime_value(first):
+        cf_cls = type(first)
+        init_cf = cf_cls(
+            int(init_time.year),
+            int(init_time.month),
+            int(init_time.day),
+            int(init_time.hour),
+            int(init_time.minute),
+            int(init_time.second),
+            int(init_time.microsecond),
+        )
+        return np.array([(v - init_cf).total_seconds() / 3600.0 for v in values], dtype=float)
+    times = pd.DatetimeIndex([_as_naive_timestamp(v) for v in values])
+    return np.asarray((times - init_time) / pd.Timedelta(hours=1), dtype=float)
+
+
+def _root_candidate_files(root: Path, opts: dict[str, Any]) -> tuple[Path, ...]:
+    sub_dir = opts.get("sub_dir")
+    target = root / sub_dir if sub_dir else root
+    if not target.is_dir():
+        return ()
+    file_glob = opts.get("file_glob")
+    return tuple(
+        sorted(p for p in target.iterdir() if _is_nc_file(p) and (not file_glob or fnmatch(p.name, file_glob)))
+    )
+
+
 def _dir_init_files(init_dir: Path, opts: dict[str, Any]) -> tuple[Path, ...]:
     sub_dir = opts.get("sub_dir")
     target = init_dir / sub_dir if sub_dir else init_dir
@@ -220,19 +259,16 @@ def _header_init_time(path: Path) -> pd.Timestamp | None:
         for key in ("forecast_reference_time", "init_time", "reference_time"):
             if key in ds.attrs:
                 try:
-                    ts = pd.Timestamp(ds.attrs[key])
-                    return ts.tz_convert("UTC").tz_localize(None) if ts.tzinfo is not None else ts
+                    return _as_naive_timestamp(ds.attrs[key])
                 except Exception:
                     pass
             if key in ds.coords and ds.coords[key].size == 1:
                 try:
-                    ts = pd.Timestamp(np.asarray(ds.coords[key].values).item())
-                    return ts.tz_convert("UTC").tz_localize(None) if ts.tzinfo is not None else ts
+                    return _as_naive_timestamp(np.asarray(ds.coords[key].values).item())
                 except Exception:
                     pass
         if "time" in ds.coords and ds.sizes.get("time", 0) > 0:
-            ts = pd.Timestamp(np.asarray(ds.coords["time"].values[0]))
-            return ts.tz_convert("UTC").tz_localize(None) if ts.tzinfo is not None else ts
+            return _as_naive_timestamp(np.asarray(ds.coords["time"].values)[0])
     finally:
         ds.close()
     return None
@@ -249,7 +285,7 @@ def _detect_layout(root: Path, opts: dict[str, Any]) -> str:
         for d in subdirs
     ):
         return "dir_per_init"
-    files = sorted(p for p in root.iterdir() if _is_nc_file(p))
+    files = _root_candidate_files(root, opts)
     if not files:
         raise FileNotFoundError(f"No forecast NetCDF files found in {root}")
     if any(_parse_init_step(f.name) is not None for f in files):
@@ -298,9 +334,7 @@ def discover_forecast_runs(root: Path, opts: dict[str, Any], project=None) -> tu
                 runs.append(ForecastRun(init_time=init_ts, files=nc_files))
     elif layout == "file_per_init_step":
         grouped: dict[pd.Timestamp, dict[float, Path]] = {}
-        for f in sorted(root.iterdir()):
-            if not _is_nc_file(f):
-                continue
+        for f in _root_candidate_files(root, opts):
             parsed = _parse_init_step(f.name)
             if parsed is None:
                 continue
@@ -310,16 +344,14 @@ def discover_forecast_runs(root: Path, opts: dict[str, Any], project=None) -> tu
             ordered = tuple(step_map[k] for k in sorted(step_map))
             runs.append(ForecastRun(init_time=init_ts, files=ordered, step_files=step_map))
     elif layout == "file_per_init":
-        for f in sorted(root.iterdir()):
-            if not _is_nc_file(f):
-                continue
+        for f in _root_candidate_files(root, opts):
             init_ts = _parse_init_string(f.stem, pattern=pattern, file_mode=True)
             if init_ts is None:
                 init_ts = _header_init_time(f)
             if init_ts is not None:
                 runs.append(ForecastRun(init_time=init_ts, files=(f,)))
     elif layout == "multi_init_dataset":
-        files = tuple(sorted(p for p in root.iterdir() if _is_nc_file(p)))
+        files = _root_candidate_files(root, opts)
         if not files:
             raise FileNotFoundError(f"No forecast NetCDF files found in {root}")
         runs.append(ForecastRun(init_time=pd.Timestamp("1970-01-01"), files=files))
@@ -523,6 +555,44 @@ def _slice_one_series(
     sorted_steps = steps[order]
     da = da.isel({step_dim: order})
 
+    if accum == "day":
+        if "lead_window" in opts:
+            raise ValueError(
+                "forecast.lead_window does not yet support accumulated='day' variables; "
+                "use forecast.lead_hours on a single step within the day"
+            )
+        lead_h = float(opts["lead_hours"])
+        idx = _pick_step_index(sorted_steps, lead_h)
+        if idx is None:
+            raise ValueError(f"Init {init_ts}: missing lead step {lead_h:g}h (available={sorted_steps.tolist()})")
+        end_val = da.isel({step_dim: idx}, drop=True)
+        valid_ts = init_ts + pd.Timedelta(hours=lead_h)
+        prev_same_day = False
+        if idx > 0:
+            prev_h = float(sorted_steps[idx - 1])
+            prev_ts = init_ts + pd.Timedelta(hours=prev_h)
+            prev_same_day = prev_ts.date() == valid_ts.date() and not (
+                valid_ts.hour == 0 and valid_ts.minute == 0 and valid_ts.second == 0
+            )
+        if valid_ts.hour == 0 and valid_ts.minute == 0 and valid_ts.second == 0 and idx > 0:
+            prev_h = float(sorted_steps[idx - 1])
+            inc = end_val - da.isel({step_dim: idx - 1}, drop=True)
+            dur = lead_h - prev_h
+        elif prev_same_day:
+            prev_h = float(sorted_steps[idx - 1])
+            inc = end_val - da.isel({step_dim: idx - 1}, drop=True)
+            dur = lead_h - prev_h
+        elif idx > 0 and (lead_h - float(sorted_steps[idx - 1])) > 0:
+            inc = end_val
+            dur = lead_h - float(sorted_steps[idx - 1])
+        else:
+            inc = end_val
+            dur = lead_h
+        inc = inc.where(inc >= 0)
+        if is_rate_unit and dur > 0:
+            inc = inc / dur
+        return inc, valid_ts, unit, True
+
     if accum == "run":
         if "lead_window" in opts:
             s_h, e_h = float(opts["lead_window"][0]), float(opts["lead_window"][1])
@@ -633,6 +703,7 @@ def _open_run_dataset(
     mesh_file: str | None = None,
     expand_vars: set[str] | None = None,
     filter_by_keys: dict | None = None,
+    drop_scalar_number: bool = True,
 ) -> xr.Dataset:
     if layout == "file_per_init":
         return open_field_dataset(
@@ -641,6 +712,7 @@ def _open_run_dataset(
             mesh_file=mesh_file,
             expand_vars=expand_vars,
             filter_by_keys=filter_by_keys,
+            drop_scalar_number=drop_scalar_number,
         )
     if layout == "dir_per_init":
         if len(run.files) == 1:
@@ -650,6 +722,7 @@ def _open_run_dataset(
                 mesh_file=mesh_file,
                 expand_vars=expand_vars,
                 filter_by_keys=filter_by_keys,
+                drop_scalar_number=drop_scalar_number,
             )
         return open_field_dataset(
             [str(p) for p in run.files],
@@ -657,6 +730,7 @@ def _open_run_dataset(
             mesh_file=mesh_file,
             expand_vars=expand_vars,
             filter_by_keys=filter_by_keys,
+            drop_scalar_number=drop_scalar_number,
         )
     raise ValueError(f"Unexpected layout {layout!r} in _open_run_dataset")
 
@@ -674,6 +748,7 @@ def _extract_variable_series(
 ) -> tuple[xr.DataArray | None, str, bool, list[pd.Timestamp]]:
     """Build a valid_time-indexed DataArray across all discovered runs for one variable."""
     member = opts.get("member")
+    drop_scalar_number = str(member).strip().lower() != "all" if member is not None else True
     accum = binding.get("accumulated")
     expand_vars = _binding_expand_vars(binding, var_name) if mesh_file else None
     filter_by_keys = binding.get("filter_by_keys")
@@ -686,13 +761,18 @@ def _extract_variable_series(
         win_start, win_end = _project_time_window(project)
         init_hours = set(opts.get("init_hours") or ())
         for f in runs[0].files:
-            ds = open_field_dataset(str(f), chunked=False)
+            ds = open_field_dataset(
+                str(f),
+                chunked=False,
+                filter_by_keys=filter_by_keys,
+                drop_scalar_number=drop_scalar_number,
+            )
             try:
                 dims = _find_multi_init_dims(ds)
                 if dims is None:
                     raise ValueError(f"Dataset {f} has no recognizable (init_time, step) dimensions")
                 init_dim, step_dim = dims
-                init_vals = pd.DatetimeIndex(ds.coords[init_dim].values)
+                init_vals = pd.DatetimeIndex([_as_naive_timestamp(v) for v in ds.coords[init_dim].values])
                 if init_vals.tz is not None:
                     init_vals = init_vals.tz_convert("UTC").tz_localize(None)
                 step_hours = _to_step_hours(ds.coords[step_dim])
@@ -738,7 +818,7 @@ def _extract_variable_series(
                     needed = pick
             else:
                 lead_h = float(opts["lead_hours"])
-                if accum == "run":
+                if accum in ("run", "day"):
                     idx = _pick_step_index(avail, lead_h)
                     if idx is None:
                         raise ValueError(
@@ -760,6 +840,7 @@ def _extract_variable_series(
                     mesh_file=mesh_file,
                     expand_vars=expand_vars,
                     filter_by_keys=filter_by_keys,
+                    drop_scalar_number=drop_scalar_number,
                 )
                 try:
                     da, eff_unit = _extract_variable_from_ds(ds, binding, var_name, member)
@@ -780,17 +861,21 @@ def _extract_variable_series(
     else:
         for run in runs:
             ds = _open_run_dataset(
-                run, layout, mesh_file=mesh_file, expand_vars=expand_vars, filter_by_keys=filter_by_keys
+                run,
+                layout,
+                mesh_file=mesh_file,
+                expand_vars=expand_vars,
+                filter_by_keys=filter_by_keys,
+                drop_scalar_number=drop_scalar_number,
             )
             try:
                 da, eff_unit = _extract_variable_from_ds(ds, binding, var_name, member)
                 if "time" not in da.dims:
                     raise ValueError(f"Forecast file(s) for init {run.init_time} have no 'time' dimension")
                 raw_times = da.coords["time"].values
-                times = pd.DatetimeIndex([_as_naive_timestamp(v) for v in raw_times])
-                steps = (times - run.init_time) / pd.Timedelta(hours=1)
+                steps = _time_deltas_hours(raw_times, run.init_time)
                 piece, valid_ts, eff_unit, deaccumulated = _slice_one_series(
-                    da, np.asarray(steps, dtype=float), run.init_time, opts, binding, eff_unit, step_dim="time"
+                    da, steps, run.init_time, opts, binding, eff_unit, step_dim="time"
                 )
                 if not sample_only:
                     piece = piece.load()
@@ -879,7 +964,11 @@ def _extract_mpas_forecast_series(
             level = mpas_opts.get("wind_level")
             if level is None:
                 raise ValueError(f"MPAS forecast variable {var_name!r} requires mpas.wind_level")
-            wind = WindStencil.from_file(mesh_path, mesh, int(level))
+            from netCDF4 import Dataset
+            from openbench.util._nc_paths import open_nc_header
+
+            with open_nc_header(Dataset, mesh_path) as nc:
+                wind = WindStencil(nc, int(level))
 
         stamps: list[pd.Timestamp] = []
         rows: list[np.ndarray] = []
@@ -914,11 +1003,13 @@ def _extract_mpas_forecast_series(
             da, steps, run.init_time, opts, run_binding, "mm" if is_cum else out_unit, step_dim="time"
         )
         if is_cum:
-            dur = (
-                float(opts["lead_window"][1]) - float(opts["lead_window"][0])
-                if "lead_window" in opts
-                else float(opts["lead_hours"])
-            )
+            if "lead_window" in opts:
+                dur = float(opts["lead_window"][1]) - float(opts["lead_window"][0])
+            else:
+                sorted_steps = np.sort(steps)
+                lead_h = float(opts["lead_hours"])
+                idx = _pick_step_index(sorted_steps, lead_h)
+                dur = lead_h - float(sorted_steps[idx - 1]) if (idx is not None and idx > 0) else lead_h
             if dur <= 0:
                 raise ValueError(f"Invalid cumulative MPAS forecast duration: {dur}")
             piece = piece * (24.0 / dur)
@@ -973,6 +1064,15 @@ def _extract_mpas_forecast_series(
     return out, out_unit, deaccumulated, sorted(valid_times)
 
 
+def _file_stat_sig(path: str | Path) -> list[Any]:
+    p = Path(path)
+    try:
+        st = p.stat()
+        return [str(p.resolve()), st.st_size, st.st_mtime_ns]
+    except OSError:
+        return [str(p), None, None]
+
+
 def _cache_digest(
     layout: str,
     runs: list[ForecastRun],
@@ -981,6 +1081,10 @@ def _cache_digest(
     *,
     mpas_opts: dict[str, Any] | None = None,
     grid_res: float | None = None,
+    years: list[int] | tuple[int, int] | None = None,
+    date_range: list[str] | tuple[str, str] | None = None,
+    mesh_file: str | None = None,
+    mpas_mesh_paths: list[Path] | None = None,
 ) -> str:
     payload: dict[str, Any] = {
         "version": FORECAST_VERSION,
@@ -989,38 +1093,52 @@ def _cache_digest(
         "bindings": bindings,
         "files": [],
     }
+    if years is not None:
+        payload["years"] = list(years)
+    if date_range is not None:
+        payload["date_range"] = list(date_range)
+    if mesh_file:
+        payload["mesh_file"] = _file_stat_sig(mesh_file)
     if mpas_opts:
         payload["mpas"] = mpas_opts
         payload["grid_res"] = grid_res
+        if mpas_mesh_paths:
+            payload["mpas_mesh_files"] = [_file_stat_sig(p) for p in mpas_mesh_paths]
     for run in runs:
         for path in run.files:
-            try:
-                st = path.stat()
-                payload["files"].append([str(path.resolve()), st.st_size, st.st_mtime_ns])
-            except OSError:
-                payload["files"].append([str(path), None, None])
+            payload["files"].append(_file_stat_sig(path))
     raw = json.dumps(payload, sort_keys=True, default=str).encode("utf-8")
     return sha256(raw).hexdigest()
 
 
-def _infer_cadence_from_times(times: list[pd.Timestamp]) -> str:
+def _infer_cadence_from_times(times: list[pd.Timestamp], opts: dict[str, Any] | None = None) -> str:
     if len(times) < 2:
+        if opts and "lead_window" in opts:
+            width = float(opts["lead_window"][1]) - float(opts["lead_window"][0])
+            if width > 0 and abs(width - round(width)) < 1e-3:
+                h = int(round(width))
+                if h == 1:
+                    return "Hour"
+                if h == 24:
+                    return "Day"
+                return f"{h}Hour"
         return "Day"
     diffs = pd.Series(sorted(times)).diff().dropna()
     hours = float(diffs.median() / pd.Timedelta(hours=1))
-    if hours <= 1.5:
-        return "Hour"
-    if hours <= 4.5:
-        return "3Hour"
-    if hours <= 9.0:
-        return "6Hour"
-    if hours <= 36.0:
+    if hours <= 0:
         return "Day"
-    if hours <= 14 * 24:
-        return "Week"
-    if hours <= 45 * 24:
+    if 27 * 24 <= hours <= 32 * 24:
         return "Month"
-    return "Year"
+    if 360 * 24 <= hours <= 367 * 24:
+        return "Year"
+    if abs(hours - round(hours)) < 1e-3:
+        h = int(round(hours))
+        if h == 1:
+            return "Hour"
+        if h == 24:
+            return "Day"
+        return f"{h}Hour"
+    return f"{max(1, int(round(hours)))}Hour"
 
 
 def prepare_entry(
@@ -1065,6 +1183,18 @@ def prepare_entry(
                 )
         return entry
 
+    mpas_mesh_paths: list[Path] | None = None
+    if mpas_opts and runs:
+        seen_meshes: set[Path] = set()
+        for run in runs:
+            try:
+                mp = _resolve_mpas_mesh_path(run.files, root, mpas_opts)
+            except FileNotFoundError:
+                continue
+            if mp not in seen_meshes:
+                seen_meshes.add(mp)
+        mpas_mesh_paths = sorted(seen_meshes) if seen_meshes else None
+
     digest = _cache_digest(
         layout,
         runs,
@@ -1072,6 +1202,10 @@ def prepare_entry(
         bindings,
         mpas_opts=mpas_opts,
         grid_res=getattr(project, "grid_res", None),
+        years=getattr(project, "years", None),
+        date_range=getattr(project, "date_range", None),
+        mesh_file=abs_mesh,
+        mpas_mesh_paths=mpas_mesh_paths,
     )
     safe_label = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(label))
     cache_dir = Path(project.output_dir).resolve() / ".openbench-forecast" / f"{safe_label}_{digest[:16]}"
@@ -1125,7 +1259,7 @@ def prepare_entry(
         }
         materialized_vars[var] = var_cfg
 
-    cadence = _infer_cadence_from_times(all_times)
+    cadence = _infer_cadence_from_times(all_times, opts)
     meta = {
         "digest": digest,
         "version": FORECAST_VERSION,

@@ -196,7 +196,8 @@ def select_pressure_level(data, level_hpa: float):
     target = level_hpa * 100.0 if in_pa else level_hpa
     idx = int(np.nanargmin(np.abs(vals - target)))
     found = float(vals[idx])
-    if not np.isclose(found, target, rtol=0.01, atol=0.0):
+    tol_atol = 5.0 if in_pa else 0.05
+    if not np.isclose(found, target, rtol=1e-4, atol=tol_atol):
         display_vals = vals / 100.0 if in_pa else vals
         raise ValueError(
             f"Requested pressure_level={level_hpa:g} hPa not found in {pdim!r} "
@@ -382,7 +383,7 @@ def _healpix_nest2ring(nside: int, ipix):
     if np.any(eq):
         nr[eq] = nside
         n_before[eq] = ncap + (jr[eq] - nside) * 4 * nside
-        kshift[eq] = (jr[eq] - nside + 1) & 1
+        kshift[eq] = (jr[eq] - nside) & 1
 
     jp = (jpll[face] * nr + ix - iy + 1 + kshift) >> 1
     jp = np.where(jp > 4 * nr, jp - 4 * nr, jp)

@@ -830,11 +830,25 @@ class ForecastConfigDialog(QDialog):
 
     _LAYOUTS = ("auto", "dir_per_init", "file_per_init", "file_per_init_step", "multi_init_dataset")
 
+    _MANAGED_KEYS = (
+        "layout",
+        "lead_hours",
+        "lead_window",
+        "lead_windows",
+        "member",
+        "sub_dir",
+        "file_glob",
+        "init_hours",
+    )
+
     def __init__(self, label: str, initial: Dict[str, Any] | None = None, parent=None):
+        import copy
+
         super().__init__(parent)
         self.setWindowTitle(f"Rolling Forecast — {label}")
         self.setMinimumWidth(420)
-        cfg = dict(initial or {})
+        self._initial_cfg: Dict[str, Any] = copy.deepcopy(dict(initial or {}))
+        cfg = self._initial_cfg
         layout = QVBoxLayout(self)
 
         self.cb_enable = QCheckBox("Enable rolling forecast preprocessing")
@@ -920,6 +934,8 @@ class ForecastConfigDialog(QDialog):
         if isinstance(val, dict):
             return json.dumps(val)
         if isinstance(val, (list, tuple)):
+            if any(isinstance(v, (list, tuple, dict)) for v in val):
+                return json.dumps(list(val))
             return ", ".join(str(v) for v in val)
         return str(val)
 
@@ -937,18 +953,38 @@ class ForecastConfigDialog(QDialog):
             return [int(p) if p.lstrip("-").isdigit() else float(p) for p in parts]
         return int(raw) if raw.lstrip("-").isdigit() else float(raw)
 
+    def accept(self) -> None:
+        try:
+            self.forecast_config()
+        except Exception as exc:
+            QMessageBox.warning(self, "Invalid forecast configuration", str(exc))
+            return
+        super().accept()
+
     def forecast_config(self) -> Dict[str, Any] | None:
+        import copy
+
         if not self.cb_enable.isChecked():
             return None
-        cfg: Dict[str, Any] = {}
+        cfg: Dict[str, Any] = {k: copy.deepcopy(v) for k, v in self._initial_cfg.items() if k not in self._MANAGED_KEYS}
         layout_val = self.layout_combo.currentData()
         if layout_val and layout_val != "auto":
             cfg["layout"] = str(layout_val)
-        if (lh := self._parse_number_or_struct(self.lead_hours_input.text())) is not None:
+        lh = self._parse_number_or_struct(self.lead_hours_input.text())
+        lw = self._parse_number_or_struct(self.lead_window_input.text())
+        lws = self._parse_number_or_struct(self.lead_windows_input.text())
+        set_leads = [
+            name for name, val in (("lead_hours", lh), ("lead_window", lw), ("lead_windows", lws)) if val is not None
+        ]
+        if len(set_leads) > 1:
+            raise ValueError(
+                f"Specify only one of lead_hours, lead_window, or lead_windows (got {', '.join(set_leads)})"
+            )
+        if lh is not None:
             cfg["lead_hours"] = lh
-        if (lw := self._parse_number_or_struct(self.lead_window_input.text())) is not None:
+        if lw is not None:
             cfg["lead_window"] = lw
-        if (lws := self._parse_number_or_struct(self.lead_windows_input.text())) is not None:
+        if lws is not None:
             cfg["lead_windows"] = lws
         member_text = self.member_input.text().strip()
         if member_text:
@@ -1627,6 +1663,8 @@ class PageSimData(BasePage):
         else:
             metadata["forecast"] = updated
         case["scan_metadata"] = metadata
+        if hasattr(self, "save_to_config"):
+            self.save_to_config()
         if hasattr(self, "config_changed"):
             self.config_changed.emit()
 

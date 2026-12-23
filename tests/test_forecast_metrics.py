@@ -265,16 +265,15 @@ simulation:
     mgr = ConfigManager()
     raw_yaml = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
     raw_yaml["simulation"]["IFS"]["forecast"] = {"init_hours": [0], "lead_hours": 24}
-    gui_cfg = mgr._convert_unified_to_gui_format(raw_yaml) if hasattr(mgr, "_convert_unified_to_gui_format") else None
-    if gui_cfg is not None:
-        assert gui_cfg["general"]["date_range"] == ["2026-12-20", "2026-12-24"]
-        assert gui_cfg["general"]["forecast_threshold"] == 10.0
-        assert gui_cfg["general"]["fss_window"] == 5
-        assert gui_cfg["sim_data"]["source_configs"]["IFS"]["forecast"]["lead_hours"] == 24
-        exported = yaml.safe_load(mgr.generate_config_yaml(gui_cfg))
-        assert exported["project"]["forecast_threshold"] == 10.0
-        assert exported["project"]["fss_window"] == 5
-        assert exported["project"]["date_range"] == ["2026-12-20", "2026-12-24"]
+    gui_cfg = mgr.unified_to_gui_config(raw_yaml)
+    assert gui_cfg["general"]["date_range"] == ["2026-12-20", "2026-12-24"]
+    assert gui_cfg["general"]["forecast_threshold"] == 10.0
+    assert gui_cfg["general"]["fss_window"] == 5
+    assert gui_cfg["sim_data"]["source_configs"]["IFS"]["forecast"]["lead_hours"] == 24
+    exported = yaml.safe_load(mgr.generate_config_yaml(gui_cfg))
+    assert exported["project"]["forecast_threshold"] == 10.0
+    assert exported["project"]["fss_window"] == 5
+    assert exported["project"]["date_range"] == ["2026-12-20", "2026-12-24"]
 
 
 def test_forecast_metric_colorbars_and_cli_guidance_and_render():

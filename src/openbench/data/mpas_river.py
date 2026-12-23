@@ -191,13 +191,36 @@ def _aggregate(records, year, bounds, output=None, *, subyear_bounds=None):
     flush()
 
 
+def _month_bounds_covering(start, end) -> pd.DatetimeIndex:
+    """Build month boundaries covering [start, end], preserving partial head/tail months."""
+    start_ts = pd.Timestamp(start)
+    end_ts = pd.Timestamp(end)
+    if end_ts <= start_ts:
+        return pd.DatetimeIndex([start_ts])
+    edges = [start_ts]
+    cursor = start_ts.replace(day=1, hour=0, minute=0, second=0, microsecond=0) + pd.DateOffset(months=1)
+    while cursor < end_ts:
+        edges.append(pd.Timestamp(cursor))
+        cursor = cursor + pd.DateOffset(months=1)
+    edges.append(end_ts)
+    return pd.DatetimeIndex(edges)
+
+
 def _write_year(path, records, year, bounds, grid, *, subyear_bounds=None):
     # Stream one target interval at a time rather than holding 8,784 grids in memory.
     with netcdf_write_path(path) as safe, Dataset(safe, "w") as ds:
         lat, lon = grid
-        labels = bounds[:-1] + pd.Timedelta(days=14) if len(bounds) == 13 else bounds[:-1] + (bounds[1] - bounds[0]) / 2
+        origin = pd.Timestamp(year, 1, 1)
+        widths = bounds[1:] - bounds[:-1]
+        is_monthly = (
+            len(bounds) >= 2
+            and bool(np.all(widths >= pd.Timedelta(days=28)))
+            and bool(np.all(widths <= pd.Timedelta(days=31)))
+            and bool(np.all(bounds[:-1].day == 1))
+        )
+        labels = bounds[:-1] + pd.Timedelta(days=14) if is_monthly else bounds[:-1] + widths / 2
         for name, values, units in (
-            ("time", (labels - bounds[0]).total_seconds(), f"seconds since {year}-01-01 00:00:00"),
+            ("time", (labels - origin).total_seconds(), f"seconds since {year}-01-01 00:00:00"),
             ("lat", lat, "degrees_north"),
             ("lon", lon, "degrees_east"),
         ):
@@ -205,7 +228,7 @@ def _write_year(path, records, year, bounds, grid, *, subyear_bounds=None):
             coord = ds.createVariable(name, "f8", (name,))
             coord.units = units
             coord[:] = values
-        seconds = (bounds - bounds[0]).total_seconds()
+        seconds = (bounds - origin).total_seconds()
         write_time_bounds(ds, slice(None), np.column_stack((seconds[:-1], seconds[1:])))
         discharge = ds.createVariable("f_discharge", "f8", ("time", "lat", "lon"), fill_value=np.nan)
         discharge.units = "m3 s-1"
@@ -243,7 +266,10 @@ def prepare_river(
             records = chain((first,), records)
             sub_bounds = bounds_by_year.get(year) if bounds_by_year else None
             if sub_bounds is not None:
-                bounds = pd.date_range(sub_bounds[0], sub_bounds[1], freq=freq)
+                if tim_res == "Month":
+                    bounds = _month_bounds_covering(sub_bounds[0], sub_bounds[1])
+                else:
+                    bounds = pd.date_range(sub_bounds[0], sub_bounds[1], freq=freq)
             else:
                 bounds = pd.date_range(f"{year}-01-01", f"{year + 1}-01-01", freq=freq)
             if destination is None:

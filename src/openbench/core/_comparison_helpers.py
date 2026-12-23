@@ -127,13 +127,14 @@ def _station_diagram_frame(stations, results, fields, label, *, dtype="float64")
     return pd.concat([stations.filter(items=metadata), frame[[*fields, "status", "reason"]]], axis=1)
 
 
-def _station_evaluation_frame(basedir, item, ref_source, sim_source, kind="metrics"):
+def _station_evaluation_frame(basedir, item, ref_source, sim_source, kind="metrics", *, use_common: bool = True):
     """Reload full station membership, including recorded evaluation data gaps."""
-    from openbench.core._comparison_stations import comparison_frame
+    if use_common:
+        from openbench.core._comparison_stations import comparison_frame
 
-    common = comparison_frame(basedir, item, ref_source, sim_source)
-    if common is not None:
-        return common.copy()
+        common = comparison_frame(basedir, item, ref_source, sim_source)
+        if common is not None:
+            return common.copy()
     root = Path(basedir)
     filename = f"{item}_stn_{ref_source}_{sim_source}_evaluations.csv"
     path = root / kind / filename

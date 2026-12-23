@@ -207,12 +207,12 @@ class PageGeneral(BasePage):
         self.forecast_threshold_spin = NoScrollDoubleSpinBox()
         self.forecast_threshold_spin.setRange(-1e6, 1e6)
         self.forecast_threshold_spin.setSingleStep(0.1)
-        self.forecast_threshold_spin.setDecimals(3)
+        self.forecast_threshold_spin.setDecimals(6)
         self.forecast_threshold_spin.setValue(0.1)
         self.forecast_threshold_spin.setEnabled(False)
         self.forecast_threshold_spin.setToolTip("Exceedance threshold for POD/FAR/CSI/ETS/HSS/FBI/FSS")
         self.fss_window_spin = NoScrollSpinBox()
-        self.fss_window_spin.setRange(1, 21)
+        self.fss_window_spin.setRange(1, 999)
         self.fss_window_spin.setSingleStep(2)
         self.fss_window_spin.setValue(3)
         self.fss_window_spin.setEnabled(False)
@@ -1110,6 +1110,23 @@ class PageGeneral(BasePage):
         )
         if error:
             errors.append(error)
+
+        if getattr(self, "cb_date_range", None) is not None and self.cb_date_range.isChecked():
+            start_str = self.date_start_input.text().strip()
+            end_str = self.date_end_input.text().strip()
+            from openbench.config.loader import ConfigError, _validated_date_range
+
+            try:
+                _validated_date_range([start_str, end_str], "project.date_range")
+            except ConfigError as exc:
+                errors.append(
+                    ValidationError(
+                        "date_range",
+                        str(exc),
+                        self.PAGE_ID,
+                        self.date_start_input,
+                    )
+                )
 
         if errors:
             if not manager.show_error_and_focus(errors[0]):

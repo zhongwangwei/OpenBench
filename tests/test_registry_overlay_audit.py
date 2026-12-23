@@ -204,6 +204,7 @@ def test_overlay_audit_handles_invalid_legacy_station_alias(tmp_path):
     )
     audit = oa.audit_overlays(tmp_path)
     ref_audit = next(c for c in audit.catalogs if c.label == "references")
-    assert ref_audit.error is not None
+    assert ref_audit.error is None
+    assert ref_audit.entries == []
     result = [r for r in oa.prune_overlays(tmp_path) if r.label == "references"][0]
     assert not result.wrote
