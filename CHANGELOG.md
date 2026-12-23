@@ -2,9 +2,13 @@
 
 ## [Unreleased]
 
+## [3.3.1] - 2026-12-23
+
 ### Fixed
 - Skip incomplete or out-of-window `padded` non-Gregorian `cftime` forecast runs in `dir_per_init` / `file_per_init` before variable extraction and slicing (avoiding spurious `missing lead step` or `KeyError`).
 - Treat half-open first-of-month midnight upper bounds (e.g. `["2001-06-01", "2001-09-01 00:00:00"]`) as ending in the prior month during monthly `select_timerange` expansion.
+- Make `sim_scanner` stream ordering OS-independent by sorting paths with `(is_routing_prefix(p.name), p.as_posix())` so Windows case-insensitive `WindowsPath` ordering does not select lowercase routing streams (e.g. `outflw`) over uppercase land streams (e.g. `SENS`) as the default resolution.
+- Improve Windows test portability (dot-separated WRF timestamps, newline-joined reference finding assertions, and `netcdf_write_path` staging for non-ASCII test fixtures).
 
 ## [3.3.0] - 2026-12-23
 
