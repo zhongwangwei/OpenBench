@@ -1,0 +1,261 @@
+"""Aggregate CoLM and CaMa-Flood discharge on the native routing grid."""
+
+from contextlib import closing
+from functools import partial
+from itertools import chain, groupby
+from pathlib import Path
+
+from netCDF4 import Dataset
+import numpy as np
+import pandas as pd
+import xarray as xr
+
+from openbench.data.mpas_monthly import _HOURS
+from openbench.data.native_intervals import write_time_bounds
+from openbench.data.time_position import position_labels, read_time_bounds, variable_position
+from openbench.util._nc_paths import open_nc_dataset, netcdf_write_path
+from openbench.util.netcdf import write_file_atomic
+
+
+def _routing_dataset(ds, path):
+    """Normalize the two dedicated CoLM routing grids without loading the fields."""
+    if "outflw" in ds and ("hist_cama_" in path.name.lower() or "f_discharge" not in ds):
+        ds = ds.drop_vars("f_discharge", errors="ignore").rename({"outflw": "f_discharge"})
+        ds.attrs = {**ds.attrs, "_openbench_cama_outflw": True}
+    if "lat_cama" in ds.dims and "lon_cama" in ds.dims:
+        ds = ds.rename({"lat_cama": "lat_ucat", "lon_cama": "lon_ucat"})
+    return ds
+
+
+def check_cama_grid(path):
+    """CaMA station allocations refer to centers on a specific global lattice."""
+    from openbench.data.routing import validate_allocation_grid
+
+    with open_nc_dataset(xr.open_dataset, path, cache=False, decode_times=False) as ds:
+        ds = _routing_dataset(ds, path)
+        validate_allocation_grid(ds.coords, ds.f_discharge.dims, path, None)
+
+
+def _check_year(times, year, *, bounds=None):
+    dates = pd.DatetimeIndex(times)
+    if bounds is not None:
+        win_start, win_end = pd.Timestamp(bounds[0]), pd.Timestamp(bounds[1])
+        if len(dates) == 1:
+            if win_start <= dates[0] < win_end:
+                return
+        elif len(dates) > 1:
+            step = dates[1] - dates[0]
+            if (
+                pd.Timedelta(0) < step <= pd.Timedelta(days=1)
+                and pd.Timedelta(days=1) % step == pd.Timedelta(0)
+                and dates[0] < win_start + step
+                and dates[-1] + step >= win_end
+                and (dates[1:] - dates[:-1] == step).all()
+            ):
+                return
+        raise ValueError(f"UnitCat {year}: incomplete, overlapping or unsupported discharge timestamps for {bounds}")
+    if len(dates) == 12 and np.array_equal(dates.month, np.arange(1, 13)):
+        return
+    if len(dates) > 12:
+        step = dates[1] - dates[0]
+        if pd.Timedelta(0) < step <= pd.Timedelta(days=1) and pd.Timedelta(days=1) % step == pd.Timedelta(0):
+            start = pd.Timestamp(year, 1, 1)
+            end = pd.Timestamp(year + 1, 1, 1)
+            if dates[0] < start + step and len(dates) * step == end - start and (dates[1:] - dates[:-1] == step).all():
+                return
+    raise ValueError(f"UnitCat {year}: incomplete, overlapping or unsupported discharge timestamps")
+
+
+def _river_clock(ds, path, source_res, position):
+    time = ds.indexes["time"]
+    if time.hasnans or time.empty:
+        raise ValueError(f"UnitCat invalid time in {path}")
+    position = variable_position(position, cell_methods=ds.f_discharge.attrs.get("cell_methods"))
+    if position == "auto":
+        if ("history_window_seconds" in ds) != ("history_window_end_minutes" in ds):
+            raise ValueError(f"Inconsistent UnitCat history window metadata in {path}")
+        if (name := ds.time.attrs.get("bounds")) and name not in ds:
+            raise ValueError(f"UnitCat missing time bounds {name} in {path}")
+        bounds = read_time_bounds(ds)
+        if bounds is not None:
+            starts, ends = map(pd.DatetimeIndex, bounds)
+            if not ((starts <= time) & (time <= ends)).all():
+                raise ValueError(f"UnitCat timestamp outside its history window in {path}")
+            return starts, ends
+
+    if source_res is None and len(time) > 1:
+        from openbench.data.mpas_discovery import _resolution
+
+        source_res = _resolution((time[1] - time[0]).total_seconds())
+    if position == "auto" and ("hist_cama_" in path.name.lower() or ds.attrs.get("_openbench_cama_outflw")):
+        position = "end"
+    return position_labels(time, source_res, position=position, source_files=path), None
+
+
+def _samples(files, start_year, end_year, read_values, source_res, position):
+    has_windows = None
+    grid = None
+    for path in files:
+        with open_nc_dataset(xr.open_dataset, path, cache=False, decode_timedelta=False) as ds:
+            ds = _routing_dataset(ds, path)
+            if "f_discharge" not in ds or ds.f_discharge.dims != ("time", "lat_ucat", "lon_ucat"):
+                raise ValueError(f"UnitCat requires f_discharge(time, lat_ucat, lon_ucat) in {path}")
+            if not all(name in ds.coords for name in ds.f_discharge.dims) or not isinstance(
+                ds.indexes["time"], pd.DatetimeIndex
+            ):
+                raise ValueError(f"UnitCat requires spatial coordinates and decoded Gregorian time in {path}")
+            time, ends = _river_clock(ds, path, source_res, position)
+            selected = np.flatnonzero((time.year >= start_year) & (time.year <= end_year))
+            if not selected.size:
+                continue
+            windows = ends is not None
+            if has_windows is not None and windows != has_windows:
+                raise ValueError(f"Inconsistent UnitCat history window metadata in {path}")
+            has_windows = windows
+            unit = ds.f_discharge.attrs.get("units", "").replace("^", "").replace(" ", "")
+            if unit not in {"m3/s", "m3s-1"}:
+                raise ValueError(f"Unsupported UnitCat discharge units in {path}: {unit!r}")
+            lat, lon = ds.lat_ucat.values, ds.lon_ucat.values
+            if grid is None:
+                grid = (lat, lon)
+                if len(lat) < 2 or len(lon) < 2:
+                    raise ValueError(f"UnitCat requires a two-dimensional grid in {path}")
+                resolution = abs(float(lat[1] - lat[0]))
+                if not resolution or any(
+                    not np.isfinite(axis).all()
+                    or not np.allclose(np.diff(axis), np.sign(axis[1] - axis[0]) * resolution, atol=1e-6)
+                    or axis[1] == axis[0]
+                    for axis in grid
+                ):
+                    raise ValueError(f"UnitCat requires a regular grid in {path}")
+            elif not np.array_equal(grid[0], lat) or not np.array_equal(grid[1], lon):
+                raise ValueError(f"UnitCat grid changed in {path}")
+            block = None
+            offset = 0
+            for i in selected:
+                values = None
+                if read_values:
+                    # Read adjacent records together, capped at about 16 MiB per request.
+                    if block is None or i >= offset + len(block):
+                        offset = i
+                        length = max(1, 2**24 // (len(lat) * len(lon) * ds.f_discharge.dtype.itemsize))
+                        block = ds.f_discharge.isel(time=slice(i, min(i + length, selected[-1] + 1))).values
+                    values = block[i - offset]
+                yield time[i], ends[i] if windows else None, values, grid
+
+
+def _aggregate(records, year, bounds, output=None, *, subyear_bounds=None):
+    dates = []
+    previous_end = bounds[0]
+    index = -1
+    if output is not None:
+        sums = np.zeros(output.shape[1:])
+        weights = np.zeros_like(sums)
+
+    def flush():
+        if output is not None and index >= 0:
+            sums[weights == 0] = np.nan
+            np.divide(sums, weights, out=sums, where=weights > 0)
+            output[index] = sums
+            sums.fill(0)
+            weights.fill(0)
+
+    for stamp, end, values, _ in records:
+        if subyear_bounds is not None and (stamp < bounds[0] or stamp >= bounds[-1]):
+            continue
+        if stamp >= bounds[index + 1]:
+            flush()
+            index += 1
+            if stamp >= bounds[index + 1]:
+                raise ValueError(f"UnitCat missing data or target finer than source at {bounds[index]}")
+        weight = 1.0
+        if end is None:
+            dates.append(stamp)
+        else:
+            if not stamp < end or previous_end != stamp:
+                raise ValueError(f"UnitCat incomplete or overlapping history window at {stamp}")
+            if stamp < bounds[index] or end > bounds[index + 1]:
+                raise ValueError(f"UnitCat window crosses a target interval at {stamp}, cannot upsample")
+            previous_end = end
+            weight = (end - stamp).total_seconds()
+        if output is not None:
+            valid = np.isfinite(values)
+            np.add(sums, values.astype(float) * weight, out=sums, where=valid)
+            weights += valid * weight
+    if dates:
+        _check_year(dates, year, bounds=subyear_bounds)
+    if index != len(bounds) - 2 or (not dates and previous_end != bounds[-1]):
+        raise ValueError(f"UnitCat incomplete discharge coverage for {year}")
+    if len(bounds) > 13 and len(dates) % (len(bounds) - 1):
+        raise ValueError(f"UnitCat source intervals do not divide the target cadence for {year}")
+    flush()
+
+
+def _write_year(path, records, year, bounds, grid, *, subyear_bounds=None):
+    # Stream one target interval at a time rather than holding 8,784 grids in memory.
+    with netcdf_write_path(path) as safe, Dataset(safe, "w") as ds:
+        lat, lon = grid
+        labels = bounds[:-1] + pd.Timedelta(days=14) if len(bounds) == 13 else bounds[:-1] + (bounds[1] - bounds[0]) / 2
+        for name, values, units in (
+            ("time", (labels - bounds[0]).total_seconds(), f"seconds since {year}-01-01 00:00:00"),
+            ("lat", lat, "degrees_north"),
+            ("lon", lon, "degrees_east"),
+        ):
+            ds.createDimension(name, len(values))
+            coord = ds.createVariable(name, "f8", (name,))
+            coord.units = units
+            coord[:] = values
+        seconds = (bounds - bounds[0]).total_seconds()
+        write_time_bounds(ds, slice(None), np.column_stack((seconds[:-1], seconds[1:])))
+        discharge = ds.createVariable("f_discharge", "f8", ("time", "lat", "lon"), fill_value=np.nan)
+        discharge.units = "m3 s-1"
+        _aggregate(records, year, bounds, discharge, subyear_bounds=subyear_bounds)
+
+
+def prepare_river(
+    files: list[Path],
+    start_year: int,
+    end_year: int,
+    destination: Path | None,
+    tim_res: str = "Month",
+    *,
+    source_res: str | None = None,
+    time_position: str = "auto",
+    bounds_by_year: dict | None = None,
+) -> float:
+    """Average whole UnitCat windows, preserving the native discharge mask.
+
+    mask_complete_upstream describes basin coverage, not discharge validity.
+    With no destination only timestamps, windows and grid metadata are read.
+    """
+    if not files or start_year > end_year:
+        raise ValueError("UnitCat needs input files and an ordered year range")
+    if tim_res != "Month" and tim_res not in _HOURS:
+        raise ValueError(f"Unsupported UnitCat target cadence: {tim_res}")
+    freq = "MS" if tim_res == "Month" else pd.Timedelta(hours=_HOURS[tim_res])
+    expected = start_year
+    with closing(_samples(files, start_year, end_year, destination is not None, source_res, time_position)) as samples:
+        for year, records in groupby(samples, key=lambda row: row[0].year):
+            if year != expected:
+                raise ValueError(f"UnitCat missing or unordered year {expected}")
+            first = next(records)
+            grid = first[3]
+            records = chain((first,), records)
+            sub_bounds = bounds_by_year.get(year) if bounds_by_year else None
+            if sub_bounds is not None:
+                bounds = pd.date_range(sub_bounds[0], sub_bounds[1], freq=freq)
+            else:
+                bounds = pd.date_range(f"{year}-01-01", f"{year + 1}-01-01", freq=freq)
+            if destination is None:
+                _aggregate(records, year, bounds, subyear_bounds=sub_bounds)
+            else:
+                write_file_atomic(
+                    destination / f"riverlake_{year}.nc",
+                    partial(
+                        _write_year, records=records, year=year, bounds=bounds, grid=grid, subyear_bounds=sub_bounds
+                    ),
+                )
+            expected += 1
+    if expected != end_year + 1:
+        raise ValueError(f"UnitCat incomplete discharge coverage for {expected}")
+    return abs(float(grid[0][1] - grid[0][0]))

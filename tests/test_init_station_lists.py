@@ -47,6 +47,7 @@ def test_init_builds_selected_station_csv_and_reuses_only_current_inputs(project
     _write_station_nc(other / "US-BBB.nc", site_id="US-BBB", var_name="f_lfevpa")
     result = _init(root.parent, output, selection=root.name)
     assert result.exit_code == 0, (result.output, result.exception)
+    assert yaml.safe_load(output.read_bytes())["simulation"][root.name]["model"] == "CoLM"
     assert "Existing station CSV for" not in result.output
     csv = _table(output, root.name)
     assert csv == output.parent / "openbench_station_sim_station_lists" / root.name / f"{root.name}_stations.csv"

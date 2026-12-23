@@ -629,30 +629,27 @@ def test_convert_to_wgs84_xesmf_accepts_explicit_cache_dir(tmp_path, monkeypatch
 
 
 def test_core_curvilinear_preprocess_passes_case_local_xesmf_cache(tmp_path, monkeypatch):
+    import sys
+
     import xarray as xr
 
-    from openbench.data._processing_grid_core import GridProcessingCoreMixin
+    from openbench.data._processing_grid_regrid import GridRegridMixin
 
     seen = []
 
-    def fake_convert(data, resolution, *, cache_dir=None):
-        seen.append((resolution, cache_dir))
-        return xr.Dataset(
-            {"flux": (("lat", "lon"), np.ones((2, 2)))},
-            coords={"lat": [0.0, 1.0], "lon": [10.0, 11.0]},
-        )
+    def fake_regridder(xe, data, target, method, *, cache_dir, periodic):
+        seen.append((method, cache_dir))
+        return lambda field: target
 
-    class Processor(GridProcessingCoreMixin):
+    class Processor(GridRegridMixin):
         casedir = str(tmp_path)
         compare_grid_res = 1.0
+        min_lat, max_lat = 0, 2
+        min_lon, max_lon = 10, 12
+        regrid_backend = "xesmf_conservative"
 
-        def check_coordinate(self, data):
-            return data
-
-        def _normalize_longitude_axis(self, data):
-            return data
-
-    monkeypatch.setattr("openbench.data.regrid.regrid_wgs84.convert_to_wgs84_xesmf", fake_convert)
+    monkeypatch.setitem(sys.modules, "xesmf", object())
+    monkeypatch.setattr("openbench.data.regrid.xesmf_cache.cached_regridder", fake_regridder)
     data = xr.Dataset(
         {"flux": (("y", "x"), np.ones((2, 2)))},
         coords={
@@ -661,9 +658,9 @@ def test_core_curvilinear_preprocess_passes_case_local_xesmf_cache(tmp_path, mon
         },
     )
 
-    Processor().preprocess_grid_data(data)
-
-    assert seen == [(1.0, str(tmp_path / "scratch" / "xesmf_weights"))]
+    remapped = Processor().remap_data(data)
+    np.testing.assert_array_equal(remapped.lat, [0.5, 1.5])
+    assert seen == [("conservative", str(tmp_path / "scratch" / "xesmf_weights"))]
 
 
 def test_statistics_xesmf_uses_output_dir_weight_cache(tmp_path, monkeypatch):

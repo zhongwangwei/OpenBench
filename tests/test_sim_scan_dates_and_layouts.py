@@ -14,14 +14,16 @@ from tests.test_sim_scanner import _write_grid_nc, _write_static_grid_nc, _write
 
 @pytest.mark.parametrize("sample", [True, False])
 @pytest.mark.parametrize(
-    ("model", "prefix", "valid"),
-    [("CLM5", "clm.h0.", True), ("CoLM2024", "run_hist_cama_", True), ("CoLM2024", "run_hist_", False)],
+    ("model", "prefix"),
+    [("CLM5", "clm.h0."), ("CoLM2024", "run_hist_cama_"), ("CoLM2024", "run_hist_")],
 )
-def test_end_of_interval_grid_dates(tmp_path, sample, model, prefix, valid):
+def test_end_of_interval_grid_dates(tmp_path, sample, model, prefix):
     for month in (1, 2, 3):
         _write_grid_nc(tmp_path / f"{prefix}2000-{month:02}.nc", start=f"2000-{month + 1:02}-01", periods=1)
     (case,) = scan_simulation_roots([tmp_path], model_name=model, sample_files=sample).cases
-    assert ("time_coordinate_mismatch" not in case.unresolved) == valid
+    assert "time_coordinate_mismatch" not in case.unresolved
+    assert case.time_start == "2000-01-01T00:00:00"
+    assert case.sampled_timestamp == "2000-02-01T00:00:00"
 
 
 @pytest.mark.parametrize("sample", [True, False])

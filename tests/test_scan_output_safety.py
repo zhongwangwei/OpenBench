@@ -84,7 +84,7 @@ def test_repeat_scan_preserves_user_files(tmp_path, action):
 
 
 def test_output_must_not_replace_report_or_netcdf(tmp_path):
-    source = tmp_path / "case" / "f_2001.nc"
+    source = tmp_path / "case" / "f_2000.nc"
     _write_grid_nc(source)
     before = source.read_bytes()
     for report in (tmp_path / "alias" / ".." / "sim.yaml", source):
@@ -203,3 +203,24 @@ def test_cancelled_scan_does_not_compact_catalog(tmp_path, monkeypatch, kind):
     assert result.exit_code == 0, result.output
     assert model.read_text(encoding="utf-8") == original
     assert [p for p in home.rglob("*") if p.is_file()] == [model]
+
+
+@pytest.mark.parametrize("option", ["--output", "--report"])
+@pytest.mark.parametrize(
+    "name",
+    [
+        "201202290000.CHRTOUT_DOMAIN1",
+        "201202290000.chrtout_domain1",
+        "WRFOUT_D01_2012-02-29_00.00.00",
+        "outflw2012.bin",
+        "a.Nc4",
+    ],
+)
+def test_scan_protects_native_inputs(tmp_path, option, name):
+    root = tmp_path / "source"
+    _write_grid_nc(root / "f_2000.nc")
+    target = tmp_path / name
+    target.write_bytes(b"original")
+    result = _scan(tmp_path, root, tmp_path / "station_lists", option, str(target))
+    assert result.exit_code != 0 and "Refusing to overwrite" in result.output
+    assert target.read_bytes() == b"original"

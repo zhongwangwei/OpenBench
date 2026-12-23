@@ -38,6 +38,17 @@ def test_quick_years_use_names_and_date_folders_without_opens(tmp_path, monkeypa
     assert _years(tmp_path, prefix="other_") == [2099, 2099]
 
 
+def test_channel_coverage_keeps_the_domain_and_reads_times_only_in_deep_mode(tmp_path, monkeypatch):
+    for year in (2011, 2012):
+        _write_times(tmp_path / f"{year}01010000.CHRTOUT_DOMAIN1", [360 * (year - 2000)])
+    _write_times(tmp_path / "202001010000.CHRTOUT_DOMAIN10", [360 * 20])
+    options = dict(prefix="", suffix=".CHRTOUT_DOMAIN1", data_groupby="Day", time_position="instant")
+    with monkeypatch.context() as patch:
+        patch.setattr(netCDF4, "Dataset", lambda *a, **kw: pytest.fail("opened dated file in quick mode"))
+        assert _years(tmp_path, **options) == [2011, 2012]
+    assert _years(tmp_path, mode="deep", **options) == [2011, 2012]
+
+
 def test_quick_filters_version_and_experiment_dates(tmp_path, monkeypatch):
     from openbench.cli import _check_headers
 
@@ -284,3 +295,98 @@ def test_tagged_compute_files_must_supply_inputs_unless_explicit_suffix(tmp_path
     _write_fields(tmp_path / "run_2002_fields.nc", "rain", "snow")
     assert _years(tmp_path, mode=mode, suffix="_mask") == [2001, 2001]
     assert _years(tmp_path, mode=mode, compute="ds['rain'] + ds['snow']", required_years=(2001, 2002)) == [2002, 2002]
+
+
+@pytest.mark.parametrize("mode", ["quick", "deep"])
+@pytest.mark.parametrize(("position", "year"), [("start", 2001), ("center", 2001), ("instant", 2001), ("end", 2000)])
+def test_single_position_corrects_year_before_check(tmp_path, mode, position, year):
+    _write_times(tmp_path / "run_.nc", [360])
+    assert _years(tmp_path, mode=mode, data_groupby="Single", tim_res="Day", time_position=position) == [year, year]
+
+
+@pytest.mark.parametrize("mode", ["quick", "deep"])
+def test_single_bounds_correct_year_without_extra_opens(tmp_path, monkeypatch, mode):
+    path = tmp_path / "run_.nc"
+    _write_times(path, [360])
+    with netCDF4.Dataset(path, "a") as nc:
+        nc.createDimension("nv", 2)
+        nc.variables["time"].bounds = "interval"
+        nc.createVariable("interval", "f8", ("time", "nv"))[:] = [[359, 360]]
+    original = netCDF4.Dataset
+    opens = []
+
+    def count(*args, **kwargs):
+        opens.append(args[0])
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(netCDF4, "Dataset", count)
+    assert _years(tmp_path, mode=mode, data_groupby="Single", tim_res="Day", time_position="auto") == [2000, 2000]
+    assert len(opens) == 1
+
+
+@pytest.mark.parametrize("kind", ["Simulation", "Reference"])
+@pytest.mark.parametrize("mode", ["quick", "deep"])
+def test_single_time_diagnostic_respects_explicit_position(tmp_path, mode, kind):
+    from openbench.cli.check import data_file_findings
+
+    _write_times(tmp_path / "run_.nc", [360, 361])
+    options = dict(prefix="run_", suffix="", data_groupby="Single", years=[2001], mode=mode, tim_res="Day")
+    errors, warnings = data_file_findings(kind, str(tmp_path), **options)
+    assert not errors
+    assert any("time_position=end" in message for message in warnings)
+    assert data_file_findings(kind, str(tmp_path), time_position="instant", **options) == ([], [])
+    _write_times(tmp_path / "run_.nc", [360])
+    options["years"] = [2000]
+    assert data_file_findings(kind, str(tmp_path), time_position="end", **options) == ([], [])
+
+
+@pytest.mark.parametrize("mode", ["quick", "deep"])
+def test_colm_window_assigns_new_year_midnight_to_previous_year(tmp_path, mode):
+    path = tmp_path / "run_.nc"
+    _write_times(path, [360])
+    with netCDF4.Dataset(path, "a") as nc:
+        end = nc.createVariable("history_window_end_minutes", "i4", ("time",))
+        end.units = "minutes since 2000-01-01"
+        end[:] = [360 * 1440]
+        nc.createVariable("history_window_seconds", "i4", ("time",))[:] = [86400]
+    assert _years(tmp_path, mode=mode, data_groupby="Single", tim_res="Day", time_position="auto") == [2000, 2000]
+    assert _years(tmp_path, mode=mode, data_groupby="Single", tim_res="Day", time_position="instant") == [2001, 2001]
+
+
+@pytest.mark.parametrize("mode", ["quick", "deep"])
+def test_point_and_interval_in_same_file_use_different_years(tmp_path, mode):
+    path = tmp_path / "run_.nc"
+    _write_times(path, [360])
+    with netCDF4.Dataset(path, "a") as nc:
+        nc.createDimension("nv", 2)
+        nc.createVariable("time_bounds", "f8", ("time", "nv"))[:] = [[359, 360]]
+        nc.createVariable("temp", "f4", ("time",)).cell_methods = "time: point"
+        nc.createVariable("rain", "f4", ("time",)).cell_methods = "time: mean"
+    opts = dict(mode=mode, data_groupby="Single", tim_res="Day")
+    assert _years(tmp_path, **opts, candidate_varnames=["temp"]) == [2001, 2001]
+    assert _years(tmp_path, **opts, candidate_varnames=["rain"]) == [2000, 2000]
+    assert _years(tmp_path, **opts, candidate_varnames=["temp"], time_position="end") == [2000, 2000]
+
+
+def test_gldas_only_three_hour_accumulations_and_averages_end_at_boundary(tmp_path):
+    from openbench.cli._check_headers import read_header
+    from openbench.cli._check_time import positioned_years
+
+    path = tmp_path / "run_.nc"
+    _write_times(path, [360])
+    header = read_header(str(path), "quick")
+
+    def span(name, resolution):
+        return positioned_years(
+            header,
+            str(path),
+            position="auto",
+            model="GLDAS",
+            item="",
+            native_name=name,
+            tim_res=resolution,
+            years=[2000, 2001],
+        )
+
+    assert span("Qs_acc", "3Hour") == span("Rainf_tavg", "3Hour") == (2000, 2000)
+    assert span("Tair_inst", "3Hour") == span("Rainf_tavg", "Month") == (2001, 2001)

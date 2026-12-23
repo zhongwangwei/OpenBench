@@ -180,3 +180,95 @@ for key in core.__all__:
         env={**os.environ, "PYTHONPATH": pythonpath},
         check=True,
     )
+
+
+def test_merged_preview_checks_header_and_station_years(tmp_path):
+    import click
+    import netCDF4
+
+    mapping = VariableMapping("H", "", prefix="OpenBench_Test_full")
+    ref = SimpleNamespace(
+        name="Tower",
+        data_type="stn",
+        tim_res="Day",
+        root_dir=str(tmp_path),
+        variables={"Sensible_Heat": mapping},
+    )
+    path = tmp_path / (mapping.prefix + ".nc")
+    selected = {"Sensible_Heat": ref}
+
+    def status(years=(2001, 2002)):
+        return path_guidance.reference_availability(ref, mapping, years, None, {})
+
+    assert status() == "Unavailable"
+    path.write_bytes(b"broken")
+    assert status() == "Invalid file"
+    with pytest.raises(click.ClickException, match="Invalid file"):
+        _validate_selected_reference_data(selected, (2001, 2002))
+    with netCDF4.Dataset(path, "w") as nc:
+        nc.createDimension("station", 1)
+        nc.createDimension("time", 2)
+        time = nc.createVariable("time", "i4", ("time",))
+        time.units = "days since 2001-01-01"
+        time[:] = [0, 365]
+        nc.createVariable("heat", "f4", ("time", "station"))
+        nc.createVariable("metadata", "f4", ("station",))
+    assert status() == "Missing variable"
+    with pytest.raises(click.ClickException, match="Missing variable.*H"):
+        _validate_selected_reference_data(selected, (2001, 2002))
+    mapping.fallbacks = [SimpleNamespace(varname="HEAT")]
+    assert status() == "Local"
+    assert status((2000, 2001)) == "Partial"
+    assert status((2003, 2004)) == "No overlapping years"
+    assert _validate_selected_reference_data(selected, (2000, 2001)) == []
+    with pytest.raises(click.ClickException, match="No overlapping years"):
+        _validate_selected_reference_data(selected, (2003, 2004))
+    mapping.time_position = "end"
+    assert status((2000, 2001)) == "Local"
+    mapping.fallbacks = [{"varname": "metadata"}]
+    assert status() == "Invalid file"
+
+
+def test_merged_interval_bounds_and_instant_field_share_one_header(tmp_path, monkeypatch):
+    import netCDF4
+
+    prefix = "OpenBench_Flux_full"
+    with netCDF4.Dataset(tmp_path / (prefix + ".nc"), "w") as nc:
+        nc.createDimension("station", 1)
+        nc.createDimension("time", 1)
+        nc.createDimension("nv", 2)
+        time = nc.createVariable("time", "i4", ("time",))
+        time.units = "days since 2001-01-01"
+        time[:] = [0]
+        time.bounds = "interval"
+        nc.createVariable("interval", "i4", ("time", "nv"))[:] = [[-1, 0]]
+        nc.createVariable("LE", "f4", ("station", "time"))
+        nc.createVariable("H", "f4", ("station", "time")).cell_methods = "time: point"
+    ref = SimpleNamespace(name="Tower", data_type="stn", tim_res="Day", root_dir=str(tmp_path))
+    fields = [VariableMapping(name, "", prefix=prefix) for name in ("LE", "H")]
+    assert path_guidance.reference_availability(ref, fields[0], (2000, 2000), None, {}) == "Local"
+    monkeypatch.setattr(netCDF4, "Dataset", lambda *_a, **_kw: pytest.fail("header reopened"))
+    assert path_guidance.reference_availability(ref, fields[1], (2000, 2000), None, {}) == "No overlapping years"
+
+
+def test_station_preview_honors_explicit_dataset_time_position(tmp_path):
+    import netCDF4
+
+    from openbench.config.adapter import _apply_reference_override
+    from openbench.data.registry.schema import ReferenceDataset
+
+    prefix = "OpenBench_Heat_full"
+    with netCDF4.Dataset(tmp_path / (prefix + ".nc"), "w") as ds:
+        ds.createDimension("time", 1)
+        ds.createDimension("station", 1)
+        time = ds.createVariable("time", "i4", ("time",))
+        time.units = "days since 2001-01-01"
+        time[:] = [0]
+        ds.createVariable("H", "f4", ("station", "time"))
+    mapping = VariableMapping("H", "", prefix=prefix, time_position="end")
+    ref = ReferenceDataset(
+        "Tower", "", "Heat", "stn", "Day", "Single", 0, [], {"Sensible_Heat": mapping}, root_dir=str(tmp_path)
+    )
+    source, field = _apply_reference_override(ref, mapping, "Sensible_Heat", {"time_position": "instant"})
+    assert path_guidance.reference_availability(source, field, (2001, 2001), None, {}) == "Local"
+    assert mapping.time_position == "end"

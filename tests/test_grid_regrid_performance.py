@@ -362,8 +362,8 @@ def test_compare_resolution_resample_bypasses_flox_with_same_values(monkeypatch,
         coords={"time": pd.date_range("2001-01-01", periods=59, freq="D")},
         attrs={"units": units},
     )
-    reducer = "sum" if units == "mm" else "mean"
-    expected = getattr(data.resample(time="ME"), reducer)()
+    groups = data.resample(time="ME")
+    expected = groups.sum(min_count=1) if units == "mm" else groups.mean()
     if chunked:
         data = data.chunk({"time": 10})
     use_flox = xr.get_options()["use_flox"]
@@ -652,7 +652,8 @@ def test_single_value_period_relabel_matches_resample(case, how):
 
     _label, data, freq = _single_value_cases()[case]
     with without_flox():
-        expected = getattr(data.resample(time=freq), how)().compute()
+        groups = data.resample(time=freq)
+        expected = (groups.sum(min_count=1) if how == "sum" else groups.mean()).compute()
 
     assert _relabel_single_value_periods(data, freq, how) is not None
     result = _resample(data, freq, how).compute()

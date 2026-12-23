@@ -43,3 +43,50 @@ def simulation_availability(variables, available, profile, overrides=None, *, sa
         return absent if names else "Unknown"
 
     return {variable: status(variable) for variable in variables}
+
+
+def scan_diagnostics(case):
+    """Metadata for scan reports and previews only, never runtime overrides."""
+    return {
+        key: value
+        for key in (
+            "native_id_fields",
+            "time_count_kind",
+            "lon_res",
+            "coverage_periods",
+            "coverage_gaps",
+            "excluded_files",
+            "damaged_files",
+        )
+        if (value := _field(case, key)) not in (None, [], {})
+    }
+
+
+def scan_details(case):
+    """Bound long lists in previews while retaining all entries in the report."""
+    if fields := _field(case, "native_id_fields"):
+        yield (
+            "Native ID fields (verify station mapping)",
+            ", ".join(sorted({key for keys in fields.values() for key in keys})),
+        )
+    lon, lat = _field(case, "lon_res"), _field(case, "grid_res")
+    if lon is not None and lat is not None:
+        yield "Grid (lon × lat)", f"{lon}° × {lat}°"
+    count = _field(case, "time_count")
+    if count is not None:
+        label = {
+            "estimated": "Time steps (estimated)",
+            "sample": "Time steps (sample)",
+            "measured": "Time steps (measured)",
+        }
+        yield label.get(_field(case, "time_count_kind"), "Time steps"), str(count)
+    for key, title in (
+        ("coverage_periods", "File periods"),
+        ("coverage_gaps", "Missing file periods"),
+        ("excluded_files", "Excluded from simulation outputs"),
+        ("damaged_files", "Damaged files"),
+    ):
+        entries = _field(case, key)
+        if entries:
+            tail = f" … (+{len(entries) - 3})" if len(entries) > 3 else ""
+            yield title, ", ".join(entries[:3]) + tail

@@ -37,7 +37,7 @@ assert not (unneeded & sys.modules.keys()), unneeded & sys.modules.keys()
         stdout=subprocess.PIPE,
         env=env,
     )
-    assert "model=CoLM2024" in preview.stdout
+    assert "model=CoLM " in preview.stdout
 
 
 def test_scan_does_not_compact_unrelated_catalogs_before_confirmation():

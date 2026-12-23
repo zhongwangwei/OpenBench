@@ -43,7 +43,7 @@ def _check(path, *args):
 
 
 @pytest.mark.parametrize("compute,prefix", [(None, "q_"), (RUNOFF, "q_"), (RUNOFF, "")])
-def test_check_header_budget_deep_cache_and_no_cross_command_cache(tmp_path, monkeypatch, compute, prefix):
+def test_check_header_budget_deep_reopens_and_quick_reuses_only_unchanged_files(tmp_path, monkeypatch, compute, prefix):
     path = _config(tmp_path, monkeypatch, compute=compute, prefix=prefix)
     opens = []
     original = netCDF4.Dataset
@@ -58,6 +58,7 @@ def test_check_header_budget_deep_cache_and_no_cross_command_cache(tmp_path, mon
     assert result.exit_code == 0, result.output
     assert "Quick check" in result.output and "--deep" in result.output
     assert 0 < len(opens) == len(set(opens)) <= 9
+    sampled = set(opens)
     opens.clear()
     result = _check(path, "--deep")
     assert result.exit_code == 0, result.output
@@ -65,7 +66,15 @@ def test_check_header_budget_deep_cache_and_no_cross_command_cache(tmp_path, mon
     assert len(opens) == len(set(opens)) == 40
     opens.clear()
     result = _check(path)
-    assert result.exit_code == 0 and opens
+    assert result.exit_code == 0 and set(opens) < sampled
+    changed = min(f for f in sampled if f.parent.name == "ref")
+    replacement = tmp_path / "replacement.nc"
+    replacement.write_bytes(b"invalid")
+    replacement.replace(changed)
+    opens.clear()
+    result = _check(path)
+    assert changed in opens and result.exit_code == 0
+    assert "could not read NetCDF headers" in result.output and changed.name in result.output
 
 
 @pytest.mark.parametrize("compute", [None, RUNOFF])
@@ -401,3 +410,38 @@ def test_quick_limits_ambiguous_fallback_probes(tmp_path, monkeypatch):
         )
     assert not errors and any("--deep" in warning for warning in warnings)
     assert len(opens) <= 5
+
+
+@pytest.mark.parametrize("mode", ["quick", "deep"])
+def test_month_filename_gaps_warn_by_default_and_fail_in_strict_alignment(tmp_path, mode):
+    for month in range(1, 12):
+        if month != 4:
+            _write(tmp_path / f"q_2001{month:02}.nc", "ro")
+    options = dict(prefix="q_", suffix="", data_groupby="Month", years=[2001], mode=mode)
+    errors, warnings = data_file_findings("Simulation", str(tmp_path), **options)
+    assert not errors and "2001-04" in warnings[0] and "2001-12" in warnings[0]
+    assert data_file_findings("Simulation", str(tmp_path), **options, strict=True) == (warnings, [])
+
+
+def test_station_check_detects_damaged_listed_files_without_opening_every_header(tmp_path, monkeypatch):
+    from openbench.cli.check import _fulllist_path_findings
+
+    paths = [tmp_path / f"s{i}.nc" for i in range(10)]
+    for path in paths:
+        _write(path, "temp")
+    paths[3].write_bytes(b"")
+    table = tmp_path / "stations.csv"
+    table.write_text("ID,DIR\n" + "".join(f"{path.stem},{path.name}\n" for path in paths))
+    original = netCDF4.Dataset
+    opened = []
+
+    def observe(path, *args, **kwargs):
+        opened.append(path)
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(netCDF4, "Dataset", observe)
+    errors, warnings = _fulllist_path_findings(str(table), "station list", mode="quick")
+    assert not errors and "s3.nc" in warnings[0] and "empty file" in warnings[0]
+    assert len(opened) == 3
+    errors, warnings = _fulllist_path_findings(str(table), "station list", mode="deep")
+    assert not warnings and "s3.nc" in errors[0]

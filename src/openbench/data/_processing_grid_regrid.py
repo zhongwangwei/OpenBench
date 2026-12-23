@@ -5,12 +5,15 @@ from __future__ import annotations
 import glob
 import logging
 import os
+from pathlib import Path
 import sys
+from typing import Callable
 
 import numpy as np
 import xarray as xr
 from joblib import Parallel, delayed
 
+from openbench.data.field_metadata import FieldMetadata
 from openbench.util.converttype import Convert_Type
 from openbench.util.netcdf import write_netcdf_atomic as _write_netcdf_atomic
 
@@ -28,7 +31,7 @@ except ImportError:  # pragma: no cover - mirrors processing.py fallback
             _write_netcdf_atomic(ds, output_path, compression=compression)
 
 
-REGRID_ALGORITHM_VERSION = "2026-12-17.regrid-v7-shared-target"
+REGRID_ALGORITHM_VERSION = "2026-12-21.regrid-v8-curvilinear"
 REGRID_BACKENDS = {
     "openbench_conservative",
     "cdo_remapcon",
@@ -156,6 +159,14 @@ def _delayed():
 class GridRegridMixin:
     """Split grid processing helpers."""
 
+    item: str
+    min_lat: float
+    max_lat: float
+    min_lon: float
+    max_lon: float
+    compare_grid_res: float
+    _remap_scratch_file: Callable
+
     _SAME_GRID_RTOL = 1e-7
     _SAME_GRID_ATOL = 1e-8
 
@@ -167,14 +178,11 @@ class GridRegridMixin:
     @classmethod
     def _grids_match(cls, data: xr.Dataset, target: xr.Dataset) -> bool:
         """Return whether two ordered rectilinear grids have the same cell centres."""
-        if "lat" not in data.coords or "lon" not in data.coords:
-            return False
-        if "lat" not in target.coords or "lon" not in target.coords:
-            return False
-        if data["lat"].ndim != 1 or data["lon"].ndim != 1:
-            return False
-        if target["lat"].ndim != 1 or target["lon"].ndim != 1:
-            return False
+        for grid in (data, target):
+            if "lat" not in grid.coords or "lon" not in grid.coords:
+                return False
+            if grid.lat.ndim != 1 or grid.lon.ndim != 1 or grid.lat.dims == grid.lon.dims:
+                return False
 
         source_lat = np.asarray(data["lat"].values)
         target_lat = np.asarray(target["lat"].values)
@@ -219,7 +227,7 @@ class GridRegridMixin:
             result[name].attrs = attrs
         return result
 
-    def remap_data(self, data: xr.Dataset) -> xr.Dataset:
+    def remap_data(self, data: xr.Dataset, *, mesh_file=None) -> xr.Dataset:
         new_grid = self.create_target_grid()
         backend = str(getattr(self, "regrid_backend", "openbench_conservative") or "openbench_conservative").lower()
         backend_methods = {
@@ -232,11 +240,81 @@ class GridRegridMixin:
             valid = ", ".join(sorted(backend_methods))
             raise ValueError(f"Unknown regrid_backend {backend!r}; expected one of: {valid}")
 
+        metadata = FieldMetadata(data)
+        geometry = metadata.geometry
+        if geometry == "station":
+            raise ValueError("Cannot remap station coordinates as grid cells")
+        # Header classification ignores time. Moving grids must be resolved before remapping.
+        if geometry == "unknown" or any(
+            axis not in data.coords or any(dim.lower() == "time" for dim in data[axis].dims) for axis in ("lat", "lon")
+        ):
+            raise ValueError("Expected fixed latitude and longitude coordinates with matching grid geometry")
+
         if backend == "openbench_conservative" and self._grids_match(data, new_grid):
             logging.info("[REGRID] Skip regridding: source grid already matches target grid")
             return self._mark_regrid_backend(self._assign_target_grid(data, new_grid), backend)
 
         extensive_grid_cells = self._uses_extensive_grid_cell_regridding()
+        if geometry == "unstructured":
+            from openbench.data.coordinates import MESH_IDS
+            from openbench.data.routing import is_station_matched_item
+            from openbench.data.unstructured import CellLocator
+
+            location = metadata.mesh_location
+            if location is None:
+                raise ValueError("Expected a fixed cell, node or edge axis")
+            if location == "edge" and is_station_matched_item(getattr(self, "item", None)):
+                raise ValueError("Routing edge values require native outlet assignments, not nearest-edge sampling")
+            if location in {"node", "edge"} and extensive_grid_cells:
+                raise ValueError(f"Cannot distribute cell totals from {location} values without cell areas")
+            if location == "cell" and mesh_file and backend == "openbench_conservative":
+                from openbench.data.cell_mesh import remap_cells
+
+                mapped = remap_cells(
+                    data,
+                    new_grid,
+                    self.compare_grid_res,
+                    mesh_file,
+                    getattr(self, "casedir", None),
+                    totals=extensive_grid_cells,
+                )
+                return self._mark_regrid_backend(mapped, "conservative_cell")
+            if extensive_grid_cells or backend not in {"basic_interpolation", "openbench_conservative"}:
+                raise ValueError("Conservative remapping and cell totals require polygon geometry and cell areas")
+            if backend == "openbench_conservative":
+                logging.warning("Using non-conservative nearest-%s sampling for unstructured data.", location)
+            locator = CellLocator.from_field(data, target_count=new_grid.lat.size * new_grid.lon.size)
+            indices = locator.target_indices(new_grid.lat.values, new_grid.lon.values)
+            dim = data.lat.dims[0]
+            indexer = xr.DataArray(np.maximum(indices, 0), dims=("lat", "lon"), coords=new_grid.coords)
+            mask = indexer.copy(data=indices >= 0)
+            auxiliary = [key for key in ("valid", *MESH_IDS[location]) if key in data and data[key].dims == (dim,)]
+            fields = data.drop_vars(["lat", "lon", dim, *auxiliary], errors="ignore")
+            drop_coords = [key for key, coord in fields.coords.items() if dim in coord.dims]
+            if drop_coords:
+                fields = fields.drop_vars(drop_coords, errors="ignore")
+            if isinstance(fields, xr.Dataset):
+                result = fields.copy()
+                for key in list(fields.data_vars):
+                    if dim in fields[key].dims:
+                        result[key] = fields[key].isel({dim: indexer}).where(mask)
+            else:
+                result = fields.isel({dim: indexer}).where(mask)
+            return self._mark_regrid_backend(result, f"nearest_{location}")
+        if geometry == "curvilinear":
+            if extensive_grid_cells:
+                raise ValueError("Curvilinear grid-cell totals require source cell areas and conservative weights")
+            if backend in {"basic_interpolation", "openbench_conservative"}:
+                from openbench.data.regrid.regrid_wgs84 import convert_to_wgs84_scipy
+
+                if backend == "openbench_conservative":
+                    logging.warning(
+                        "Curvilinear cell centres lack polygon bounds. Using non-conservative linear interpolation."
+                    )
+                casedir = getattr(self, "casedir", None)
+                cache_dir = Path(casedir) / "scratch" / "curvilinear_weights" if casedir else None
+                result = convert_to_wgs84_scipy(data, target=new_grid, cache_dir=cache_dir)
+                return self._mark_regrid_backend(result, "basic_interpolation")
         source_grid = data
         if extensive_grid_cells:
             data = self._scale_grid_cell_totals(data, _rectilinear_cell_area(data), to_density=True)

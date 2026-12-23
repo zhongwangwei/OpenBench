@@ -215,3 +215,29 @@ def test_monthly_history_reuses_open_stream_headers_for_clock_and_mapping(tmp_pa
     assert len(opened) == len(set(opened)) == 12
     assert set(opened) == {tmp_path / f"case.clm2.h{i}.2001-{month:02}.nc" for i in range(4) for month in (1, 4, 6)}
     assert widths == {4}
+
+
+@pytest.mark.parametrize("short_middle", [False, True])
+def test_daily_monthly_files_reuse_confirmed_samples(tmp_path, monkeypatch, short_middle):
+    from calendar import monthrange
+
+    for i in range(24):
+        year, month = 2000 + i // 12, i % 12 + 1
+        date = f"{year}-{month:02d}"
+        days = monthrange(year, month)[1] - int(short_middle and i == 12)
+        _write_grid_nc(tmp_path / f"Q_{date}.nc", periods=days, start=f"{date}-01", freq="D")
+    opened = []
+    original = sim_scanner.open_nc_header
+
+    def trace(opener, path, *args, **kwargs):
+        opened.append(Path(path))
+        return original(opener, path, *args, **kwargs)
+
+    monkeypatch.setattr(sim_scanner, "open_nc_header", trace)
+    (case,) = sim_scanner.scan_simulation_roots([tmp_path], model_name="CoLM", sample_files=True).cases
+    assert len(opened) == (12 if short_middle else 3)
+    assert case.time_count_kind == "estimated"
+    if not short_middle:
+        (deep,) = sim_scanner.scan_simulation_roots([tmp_path], model_name="CoLM").cases
+        assert case.time_count == deep.time_count == 731
+        assert (case.tim_res, case.time_start, case.time_end) == (deep.tim_res, deep.time_start, deep.time_end)
