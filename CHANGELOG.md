@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [3.3.0] - 2026-12-23
+
 ### Performance
 - Cache curvilinear Delaunay interpolation weights in memory and on disk (`scratch/curvilinear_weights/`) and batch 2-D CSR matrix multiplication across all non-spatial dimensions in `convert_to_wgs84_scipy`.
 - Expand only requested variables and their compute/fallback dependencies when reading unstructured CWRF-coupled `CoLM` (`elmindex`) history files via `expand_elmindex_to_wrf_grid`.
