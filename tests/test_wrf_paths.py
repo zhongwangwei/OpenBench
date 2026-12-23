@@ -124,3 +124,24 @@ def test_data_file_findings_deep_prunes_headers_with_date_range(tmp_path, monkey
         "201202050000.CHRTOUT_DOMAIN1",
         "201202060000.CHRTOUT_DOMAIN1",
     ]
+
+
+def test_select_timerange_accepts_lazy_single_step_dataarray():
+    import dask.array as da
+    import pandas as pd
+    import xarray as xr
+
+    from openbench.data._processing_transforms import ProcessingTransformMixin
+
+    class _Proc(ProcessingTransformMixin):
+        date_range = ["2000-07-01", "2000-07-02"]
+        compare_tim_res = "Day"
+
+    arr = xr.DataArray(
+        da.ones((1, 2, 2), dtype="float32"),
+        dims=("time", "lat", "lon"),
+        coords={"time": pd.DatetimeIndex(["2000-07-01 00:00"]), "lat": [20.0, 21.0], "lon": [100.0, 101.0]},
+        name="T2M",
+    )
+    out = _Proc().select_timerange(arr, 2000, 2000)
+    assert out.shape == (1, 2, 2)

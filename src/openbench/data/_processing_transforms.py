@@ -408,7 +408,12 @@ class ProcessingTransformMixin:
                 val = str(getattr(self, attr, "") or "").strip().lower()
                 if val in {"m", "mon", "month", "monthly", "1m", "1me", "me"}:
                     return True
-            if "time_bnds" in ds and ds["time_bnds"].ndim == 2 and ds["time_bnds"].shape[1] == 2:
+            if (
+                isinstance(ds, xr.Dataset)
+                and "time_bnds" in ds
+                and ds["time_bnds"].ndim == 2
+                and ds["time_bnds"].shape[1] == 2
+            ):
                 try:
                     b0, b1 = ds["time_bnds"].values[0]
                     span_days = (pd.Timestamp(b1) - pd.Timestamp(b0)) / pd.Timedelta(days=1)
