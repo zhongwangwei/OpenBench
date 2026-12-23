@@ -1217,6 +1217,8 @@ def _build_reference(data: dict, *, ref_root: str | None = None, expand_paths: b
                 time_position=var_data.get("time_position"),
                 prefix_fallback=var_data.get("prefix_fallback"),
                 vertical_datum=var_data.get("vertical_datum"),
+                pressure_level=var_data.get("pressure_level"),
+                filter_by_keys=var_data.get("filter_by_keys"),
                 years=var_data.get("years"),
                 grid_res=var_data.get("grid_res"),
             ),

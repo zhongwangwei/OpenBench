@@ -540,7 +540,11 @@ class Evaluation_grid(_TaskMetrics):
                 if name == "Inundation_CSI" and name in ready:
                     self._save_inundation_spatial_csi(s, o)
                 if name in ready and (name in _THRESHOLD_METRICS or name == "FSS"):
-                    self._save_extra_threshold_window_metrics(name, s, o)
+                    if name in _ENSEMBLE_METRICS and getattr(self, "_ensemble_sim", None) is not None:
+                        s_extra, o_extra = self._ensemble_sim, self._ensemble_obs
+                    else:
+                        s_extra, o_extra = s, o
+                    self._save_extra_threshold_window_metrics(name, s_extra, o_extra)
 
     def _process_scores(self, s, o):
         shared = {}

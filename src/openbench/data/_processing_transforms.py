@@ -406,24 +406,25 @@ class ProcessingTransformMixin:
             time_index = ds.indexes.get("time") if "time" in ds.dims else None
             if isinstance(time_index, xr.CFTimeIndex) and len(time_index) > 0:
                 cf_cls = type(time_index[0])
-                start_key = cf_cls(
-                    start_ts.year,
-                    start_ts.month,
-                    start_ts.day,
-                    start_ts.hour,
-                    start_ts.minute,
-                    start_ts.second,
-                    start_ts.microsecond,
-                )
-                end_key = cf_cls(
-                    end_ts.year,
-                    end_ts.month,
-                    end_ts.day,
-                    end_ts.hour,
-                    end_ts.minute,
-                    end_ts.second,
-                    end_ts.microsecond,
-                )
+
+                def _to_cftime_bound(ts: pd.Timestamp, *, is_end: bool):
+                    try:
+                        return cf_cls(ts.year, ts.month, ts.day, ts.hour, ts.minute, ts.second, ts.microsecond)
+                    except ValueError:
+                        if is_end:
+                            day = ts.day - 1
+                            while day >= 1:
+                                try:
+                                    return cf_cls(ts.year, ts.month, day, 23, 59, 59, 999999)
+                                except ValueError:
+                                    day -= 1
+                        else:
+                            nxt = ts.replace(day=1) + pd.DateOffset(months=1)
+                            return cf_cls(nxt.year, nxt.month, 1, 0, 0, 0, 0)
+                        raise
+
+                start_key = _to_cftime_bound(start_ts, is_end=False)
+                end_key = _to_cftime_bound(end_ts, is_end=True)
                 return ds.sel(time=slice(start_key, end_key))
             return ds.sel(time=slice(start_ts, end_ts))
         return ds.sel(time=slice(str(syear), str(eyear)))

@@ -366,6 +366,24 @@ def common_station_comparisons(handler, context, root, items, *, redraw=False, e
             if len(sources) > 1:
                 try:
                     state.prepare(handler, context, item, ref, sources, redraw=redraw)
+                except ValueError as exc:
+                    from openbench.core._comparison_lead_time import parse_lead_label
+
+                    parsed_leads = [parse_lead_label(s) for s in sources]
+                    if all(info is not None for info in parsed_leads) and len({info[1] for info in parsed_leads}) > 1:
+                        logging.warning(
+                            "Disjoint forecast lead windows for %s/%s (%s); skipping common-station intersection "
+                            "and using per-lead station frames",
+                            item,
+                            ref,
+                            ", ".join(sources),
+                        )
+                        continue
+                    state.errors[(item, ref)] = exc
+                    if errors is None:
+                        raise
+                    errors.append((item, ref, exc))
+                    logging.exception("Common station comparison preparation failed for %s/%s", item, ref)
                 except Exception as exc:
                     state.errors[(item, ref)] = exc
                     if errors is None:

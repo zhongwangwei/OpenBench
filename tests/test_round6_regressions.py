@@ -1,0 +1,281 @@
+"""Regression tests covering all Round 6 P2 findings and noleap Feb 29 slicing."""
+
+from __future__ import annotations
+
+from datetime import datetime
+from types import SimpleNamespace
+
+import numpy as np
+import pandas as pd
+import pytest
+import xarray as xr
+import yaml
+
+from openbench.config.loader import load_config
+from openbench.core._comparison_stations import common_station_comparisons
+from openbench.core.evaluation import Evaluation_grid
+from openbench.data import forecast
+from openbench.data._processing_time_integrity import TimeIntegrityWorkflowMixin
+from openbench.data._processing_transforms import ProcessingTransformMixin
+from openbench.data.mpas_river import _aggregate, _check_year
+from openbench.data.registry.manager import _build_reference
+from openbench.gui.config_manager import ConfigManager
+
+
+def test_r6_p2_1_noleap_valid_time_cross_leap_day():
+    cftime = pytest.importorskip("cftime")
+    init_ts = pd.Timestamp("2024-02-28 00:00:00")
+    raw = [
+        cftime.DatetimeNoLeap(2024, 2, 28, 0),
+        cftime.DatetimeNoLeap(2024, 3, 1, 0),
+        cftime.DatetimeNoLeap(2024, 3, 2, 0),
+    ]
+    da = xr.DataArray(np.array([1.0, 2.0, 3.0]), dims=("time",), coords={"time": raw})
+    steps = forecast._time_deltas_hours(raw, init_ts)
+    val, valid_ts, _, _ = forecast._slice_one_series(da, steps, init_ts, {"lead_hours": 24}, {}, "K")
+    assert float(val.values) == 2.0
+    assert valid_ts == pd.Timestamp("2024-03-01 00:00:00")
+
+
+def test_r6_p2_2_accumulated_day_midnight_reset():
+    init_ts = pd.Timestamp("2026-12-20 00:00:00")
+    # Hourly ERA5-Land style: 00Z belongs to prior day; 01Z resets to 1.0 (not 1 - 24).
+    t_hourly = pd.date_range(init_ts, periods=26, freq="h")
+    vals_hourly = np.array([float(h if h <= 24 else h - 24) for h in range(26)])
+    da_h = xr.DataArray(vals_hourly, dims=("time",), coords={"time": t_hourly})
+    steps_h = np.arange(26, dtype=float)
+    inc25, vt25, _, deacc25 = forecast._slice_one_series(
+        da_h, steps_h, init_ts, {"lead_hours": 25}, {"accumulated": "day"}, "mm"
+    )
+    assert deacc25 is True
+    assert vt25 == pd.Timestamp("2026-12-21 01:00:00")
+    np.testing.assert_allclose(float(inc25.values), 1.0)
+
+    # 6-hourly: 24h=24.0 (prior day), 30h=6.0 (new day) -> inc at 30h is 6.0 (not NaN)
+    t_6h = pd.date_range(init_ts, periods=7, freq="6h")
+    vals_6h = np.array([0.0, 6.0, 12.0, 18.0, 24.0, 6.0, 12.0])
+    da_6 = xr.DataArray(vals_6h, dims=("time",), coords={"time": t_6h})
+    steps_6 = np.arange(0, 37, 6, dtype=float)
+    inc30, vt30, _, _ = forecast._slice_one_series(
+        da_6, steps_6, init_ts, {"lead_hours": 30}, {"accumulated": "day"}, "mm"
+    )
+    assert vt30 == pd.Timestamp("2026-12-21 06:00:00")
+    np.testing.assert_allclose(float(inc30.values), 6.0)
+
+    # Intra-day 12h and midnight 24h still subtract prior step within the same bucket.
+    inc12, _, _, _ = forecast._slice_one_series(
+        da_6, steps_6, init_ts, {"lead_hours": 12}, {"accumulated": "day"}, "mm"
+    )
+    inc24, _, _, _ = forecast._slice_one_series(
+        da_6, steps_6, init_ts, {"lead_hours": 24}, {"accumulated": "day"}, "mm"
+    )
+    np.testing.assert_allclose(float(inc12.values), 6.0)
+    np.testing.assert_allclose(float(inc24.values), 6.0)
+
+
+def test_r6_p2_3_48h_cadence_no_epoch_shift():
+    class _Proc(TimeIntegrityWorkflowMixin):
+        date_range = ["2026-12-21", "2026-12-27"]
+        time_alignment = "intersection"
+
+        @staticmethod
+        def validate_year(y, default=1990):
+            return int(y)
+
+        @staticmethod
+        def _is_climatology_frequency_value(v):
+            return False
+
+    times = pd.DatetimeIndex(["2026-12-21", "2026-12-23", "2026-12-25", "2026-12-27"])
+    ds = xr.Dataset({"t2m": (("time",), np.array([1.0, 2.0, 3.0, 4.0]))}, coords={"time": times})
+    out = _Proc().make_time_integrity(ds, 2026, 2026, "48Hour", "sim")
+    assert list(pd.DatetimeIndex(out.time.values)) == list(times)
+    np.testing.assert_allclose(out["t2m"].values, [1.0, 2.0, 3.0, 4.0])
+
+
+def test_r6_p2_4_mixed_lead_time_skill_and_taylor_disjoint_station(tmp_path, monkeypatch):
+    from openbench.core import _comparison_stations as cs
+
+    def _raise_disjoint(self, handler, context, item, ref, sources, redraw=False):
+        raise ValueError(f"{item}/{ref}: no common stations with shared finite time steps across {', '.join(sources)}")
+
+    monkeypatch.setattr(cs._CommonStations, "prepare", _raise_disjoint)
+    handler = SimpleNamespace()
+    context = SimpleNamespace(
+        namelists=SimpleNamespace(
+            simulation={
+                "general": {"Precipitation_sim_source": ["IFS_0h_24h", "IFS_24h_48h"]},
+                "Precipitation": {
+                    "IFS_0h_24h_data_type": "grid",
+                    "IFS_24h_48h_data_type": "grid",
+                },
+            },
+            reference={
+                "general": {"Precipitation_ref_source": ["Ref"]},
+                "Precipitation": {"Ref_data_type": "stn"},
+            },
+        )
+    )
+    errors: list = []
+    with common_station_comparisons(
+        handler,
+        context,
+        tmp_path,
+        ["Precipitation"],
+        errors=errors,
+        comparison_vars=["Lead_Time_Skill", "Taylor_Diagram"],
+    ):
+        pass
+    assert errors == []
+
+    # Non-lead multi-model comparisons must still fail loudly.
+    context_non_lead = SimpleNamespace(
+        namelists=SimpleNamespace(
+            simulation={
+                "general": {"Precipitation_sim_source": ["ModelA", "ModelB"]},
+                "Precipitation": {"ModelA_data_type": "grid", "ModelB_data_type": "grid"},
+            },
+            reference={
+                "general": {"Precipitation_ref_source": ["Ref"]},
+                "Precipitation": {"Ref_data_type": "stn"},
+            },
+        )
+    )
+    non_lead_errors: list = []
+    with common_station_comparisons(
+        handler,
+        context_non_lead,
+        tmp_path,
+        ["Precipitation"],
+        errors=non_lead_errors,
+        comparison_vars=["Lead_Time_Skill", "Taylor_Diagram"],
+    ):
+        pass
+    assert len(non_lead_errors) == 1
+
+
+def test_r6_p2_5_chunked_ensemble_brier_bss_extras_match_serial(tmp_path):
+    rng = np.random.default_rng(42)
+    t = pd.date_range("2026-01-01", periods=8, freq="D")
+    lat = np.array([10.0, 20.0])
+    lon = np.array([100.0, 110.0])
+    ens_np = rng.uniform(0.0, 3.0, size=(8, 5, 2, 2))
+    obs_np = rng.uniform(0.0, 3.0, size=(8, 2, 2))
+
+    ens = xr.DataArray(
+        ens_np,
+        dims=("time", "number", "lat", "lon"),
+        coords={"time": t, "number": np.arange(5), "lat": lat, "lon": lon},
+    )
+    obs = xr.DataArray(obs_np, dims=("time", "lat", "lon"), coords={"time": t, "lat": lat, "lon": lon})
+    sim_mean = ens.mean(dim="number")
+
+    def _run(mode_dir, chunked):
+        ev = Evaluation_grid(
+            {
+                "item": "Precipitation",
+                "casedir": str(mode_dir),
+                "ref_source": "Ref",
+                "sim_source": "EnsSim",
+                "metrics": ["Brier_Score", "BSS"],
+                "scores": [],
+                "forecast_threshold": [0.5, 1.5],
+                "num_cores": 2 if chunked else 1,
+            },
+            {},
+        )
+        ev._ensemble_sim = ens.chunk({"time": 4}) if chunked else ens
+        ev._ensemble_obs = obs.chunk({"time": 4}) if chunked else obs
+        if chunked:
+            ev._process_chunked_metrics(sim_mean.chunk({"time": 4}), obs.chunk({"time": 4}), {}, workers=2)
+        else:
+            ev._process_metrics_in_order(sim_mean, obs, {})
+        return mode_dir / "metrics"
+
+    serial_dir = _run(tmp_path / "serial", chunked=False)
+    chunked_dir = _run(tmp_path / "chunked", chunked=True)
+
+    for suffix in ("Brier_Score.nc", "Brier_Score_thr1p5.nc", "BSS.nc", "BSS_thr1p5.nc"):
+        p_s = next(serial_dir.glob(f"*{suffix}"))
+        p_c = next(chunked_dir.glob(f"*{suffix}"))
+        with xr.open_dataset(p_s) as ds_s, xr.open_dataset(p_c) as ds_c:
+            var = next(iter(ds_s.data_vars))
+            np.testing.assert_allclose(ds_c[var].values, ds_s[var].values, rtol=1e-12, atol=1e-12, equal_nan=True)
+
+
+def test_r6_p2_6_build_reference_preserves_pressure_level_and_filter_by_keys():
+    ref = _build_reference(
+        {
+            "name": "CustomPressureRef",
+            "data_type": "grid",
+            "tim_res": "Day",
+            "variables": {
+                "Geopotential": {
+                    "varname": "z",
+                    "varunit": "m2 s-2",
+                    "pressure_level": 500.0,
+                    "filter_by_keys": {"typeOfLevel": "isobaricInhPa"},
+                }
+            },
+        },
+        expand_paths=False,
+    )
+    vm = ref.variables["Geopotential"]
+    assert vm.pressure_level == 500.0
+    assert vm.filter_by_keys == {"typeOfLevel": "isobaricInhPa"}
+
+
+def test_r6_p2_7_mpas_river_monthly_points_and_midmonth_windows():
+    # Monthly point labels inside explicit bounds
+    _check_year(
+        [pd.Timestamp("2026-06-15"), pd.Timestamp("2026-07-15"), pd.Timestamp("2026-08-15")],
+        2026,
+        bounds=(datetime(2026, 6, 1), datetime(2026, 9, 1)),
+    )
+    # Monthly history windows clipped by mid-month subyear_bounds
+    bounds = pd.DatetimeIndex(["2026-06-15", "2026-07-01", "2026-07-16"])
+    out = np.zeros((2, 1, 1), dtype=float)
+    records = [
+        (pd.Timestamp("2026-06-01"), pd.Timestamp("2026-07-01"), np.array([[6.0]]), None),
+        (pd.Timestamp("2026-07-01"), pd.Timestamp("2026-08-01"), np.array([[7.0]]), None),
+    ]
+    _aggregate(records, 2026, bounds, out, subyear_bounds=(datetime(2026, 6, 15), datetime(2026, 7, 16)))
+    np.testing.assert_allclose(out[:, 0, 0], [6.0, 7.0])
+
+
+def test_r6_p2_8_gui_roundtrip_tz_aware_date_range_only(tmp_path):
+    mgr = ConfigManager()
+    raw = {
+        "project": {
+            "name": "tz_fc",
+            "output_dir": str(tmp_path / "out"),
+            "date_range": ["2025-12-31T20:00:00-05:00", "2026-01-03T00:00:00Z"],
+            "tim_res": "Day",
+            "grid_res": 1.0,
+        },
+        "evaluation": {"variables": ["Surface_Air_Temperature"]},
+        "reference": {"Surface_Air_Temperature": "CustomRef"},
+        "simulation": {"IFS": {"model": "IFS", "root_dir": str(tmp_path)}},
+    }
+    gui = mgr.unified_to_gui_config(raw)
+    assert gui["general"]["syear"] == 2026 and gui["general"]["eyear"] == 2026
+    exported_text = mgr.generate_config_yaml(gui)
+    exported = yaml.safe_load(exported_text)
+    assert exported["project"]["years"] == [2026, 2026]
+    cfg_path = tmp_path / "tz.yaml"
+    cfg_path.write_text(exported_text, encoding="utf-8")
+    loaded = load_config(cfg_path)
+    assert loaded.project.years == [2026, 2026]
+
+
+def test_r6_p3_select_timerange_noleap_feb29():
+    cftime = pytest.importorskip("cftime")
+
+    class _Tr(ProcessingTransformMixin):
+        date_range = ["2024-02-28", "2024-02-29"]
+
+    raw = [cftime.DatetimeNoLeap(2024, 2, 27), cftime.DatetimeNoLeap(2024, 2, 28), cftime.DatetimeNoLeap(2024, 3, 1)]
+    ds = xr.Dataset({"x": (("time",), np.array([1.0, 2.0, 3.0]))}, coords={"time": raw})
+    sliced = _Tr().select_timerange(ds, 2024, 2024)
+    assert sliced.sizes["time"] == 1
+    np.testing.assert_allclose(sliced["x"].values, [2.0])

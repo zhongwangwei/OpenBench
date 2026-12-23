@@ -570,6 +570,15 @@ class ConfigManager:
         """Return True when *config* looks like a v3 unified openbench.yaml."""
         return any(key in config for key in ("project", "evaluation", "reference", "simulation"))
 
+    @staticmethod
+    def _utc_timestamp_year(raw: Any) -> int:
+        import pandas as pd
+
+        ts = pd.Timestamp(raw)
+        if ts.tzinfo is not None:
+            ts = ts.tz_convert("UTC").tz_localize(None)
+        return int(ts.year)
+
     def unified_to_gui_config(self, config: Dict[str, Any]) -> Dict[str, Any]:
         """Convert a v3 unified openbench.yaml dict to the GUI's internal shape.
 
@@ -586,12 +595,10 @@ class ConfigManager:
 
         years = project.get("years")
         if not years and isinstance(project.get("date_range"), list) and len(project["date_range"]) == 2:
-            import pandas as pd
-
             try:
                 years = [
-                    int(pd.Timestamp(project["date_range"][0]).year),
-                    int(pd.Timestamp(project["date_range"][1]).year),
+                    self._utc_timestamp_year(project["date_range"][0]),
+                    self._utc_timestamp_year(project["date_range"][1]),
                 ]
             except Exception:
                 years = [2000, 2020]
@@ -1198,10 +1205,8 @@ class ConfigManager:
         years_out = [int(general.get("syear", 2000)), int(general.get("eyear", 2020))]
         dr = general.get("date_range")
         if isinstance(dr, list) and len(dr) == 2:
-            import pandas as pd
-
             try:
-                dr_s, dr_e = int(pd.Timestamp(dr[0]).year), int(pd.Timestamp(dr[1]).year)
+                dr_s, dr_e = self._utc_timestamp_year(dr[0]), self._utc_timestamp_year(dr[1])
                 if "syear" not in general or "eyear" not in general:
                     years_out = [dr_s, dr_e]
                 else:

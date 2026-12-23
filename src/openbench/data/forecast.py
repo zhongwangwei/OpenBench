@@ -535,6 +535,42 @@ def _pick_step_index(steps: np.ndarray, target_h: float, tol: float = 1e-3) -> i
     return int(matches[0]) if len(matches) else None
 
 
+def _valid_timestamp(
+    da: xr.DataArray,
+    step_dim: str,
+    init_ts: pd.Timestamp,
+    offset_hours: float,
+    *,
+    idx: int | None = None,
+) -> pd.Timestamp:
+    """Resolve a forecast valid timestamp while preserving non-Gregorian cftime calendars."""
+    if step_dim == "time" and "time" in da.coords and da.sizes.get("time", 0) > 0:
+        raw_times = da.coords["time"].values
+        first = raw_times[0]
+        if _is_cftime_value(first):
+            if idx is not None:
+                return _as_naive_timestamp(raw_times[idx])
+            from datetime import timedelta
+
+            cf_cls = type(first)
+            init_cf = cf_cls(
+                int(init_ts.year),
+                int(init_ts.month),
+                int(init_ts.day),
+                int(init_ts.hour),
+                int(init_ts.minute),
+                int(init_ts.second),
+                int(init_ts.microsecond),
+            )
+            return _as_naive_timestamp(init_cf + timedelta(hours=float(offset_hours)))
+    return init_ts + pd.Timedelta(hours=float(offset_hours))
+
+
+def _accum_day_key(ts: pd.Timestamp):
+    """Map an end-labelled timestamp to its ERA5-Land daily accumulation bucket (00:00 belongs to prior day)."""
+    return (ts - pd.Timedelta(microseconds=1)).date()
+
+
 def _slice_one_series(
     da: xr.DataArray,
     steps: np.ndarray,
@@ -566,25 +602,19 @@ def _slice_one_series(
         if idx is None:
             raise ValueError(f"Init {init_ts}: missing lead step {lead_h:g}h (available={sorted_steps.tolist()})")
         end_val = da.isel({step_dim: idx}, drop=True)
-        valid_ts = init_ts + pd.Timedelta(hours=lead_h)
-        prev_same_day = False
+        valid_ts = _valid_timestamp(da, step_dim, init_ts, lead_h, idx=idx)
+        same_bucket = False
+        prev_h = 0.0
         if idx > 0:
             prev_h = float(sorted_steps[idx - 1])
-            prev_ts = init_ts + pd.Timedelta(hours=prev_h)
-            prev_same_day = prev_ts.date() == valid_ts.date() and not (
-                valid_ts.hour == 0 and valid_ts.minute == 0 and valid_ts.second == 0
-            )
-        if valid_ts.hour == 0 and valid_ts.minute == 0 and valid_ts.second == 0 and idx > 0:
-            prev_h = float(sorted_steps[idx - 1])
+            prev_ts = _valid_timestamp(da, step_dim, init_ts, prev_h, idx=idx - 1)
+            same_bucket = _accum_day_key(prev_ts) == _accum_day_key(valid_ts)
+        if same_bucket:
             inc = end_val - da.isel({step_dim: idx - 1}, drop=True)
             dur = lead_h - prev_h
-        elif prev_same_day:
-            prev_h = float(sorted_steps[idx - 1])
-            inc = end_val - da.isel({step_dim: idx - 1}, drop=True)
-            dur = lead_h - prev_h
-        elif idx > 0 and (lead_h - float(sorted_steps[idx - 1])) > 0:
+        elif idx > 0 and (lead_h - prev_h) > 0:
             inc = end_val
-            dur = lead_h - float(sorted_steps[idx - 1])
+            dur = lead_h - prev_h
         else:
             inc = end_val
             dur = lead_h
@@ -614,7 +644,7 @@ def _slice_one_series(
             dur = e_h - s_h
             if is_rate_unit:
                 inc = inc / dur
-            valid_ts = init_ts + pd.Timedelta(hours=0.5 * (s_h + e_h))
+            valid_ts = _valid_timestamp(da, step_dim, init_ts, 0.5 * (s_h + e_h))
             return inc, valid_ts, unit, True
 
         lead_h = float(opts["lead_hours"])
@@ -634,7 +664,7 @@ def _slice_one_series(
         inc = inc.where(inc >= 0)
         if is_rate_unit and dur > 0:
             inc = inc / dur
-        valid_ts = init_ts + pd.Timedelta(hours=lead_h)
+        valid_ts = _valid_timestamp(da, step_dim, init_ts, lead_h, idx=idx)
         return inc, valid_ts, unit, True
 
     # Non-accumulated variable
@@ -657,7 +687,7 @@ def _slice_one_series(
             val = sub.isel({step_dim: -1}, drop=True)
         else:
             raise ValueError(f"Unsupported forecast agg {agg!r}")
-        valid_ts = init_ts + pd.Timedelta(hours=0.5 * (s_h + e_h))
+        valid_ts = _valid_timestamp(da, step_dim, init_ts, 0.5 * (s_h + e_h))
         return val, valid_ts, unit, False
 
     lead_h = float(opts["lead_hours"])
@@ -665,7 +695,7 @@ def _slice_one_series(
     if idx is None:
         raise ValueError(f"Init {init_ts}: missing lead step {lead_h:g}h (available={sorted_steps.tolist()})")
     val = da.isel({step_dim: idx}, drop=True)
-    valid_ts = init_ts + pd.Timedelta(hours=lead_h)
+    valid_ts = _valid_timestamp(da, step_dim, init_ts, lead_h, idx=idx)
     return val, valid_ts, unit, False
 
 

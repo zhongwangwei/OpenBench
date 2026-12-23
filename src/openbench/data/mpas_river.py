@@ -44,6 +44,13 @@ def _check_year(times, year, *, bounds=None):
             if win_start <= dates[0] < win_end:
                 return
         elif len(dates) > 1:
+            expected_months = pd.period_range(
+                win_start.strftime("%Y-%m"),
+                (win_end - pd.Timedelta(microseconds=1)).strftime("%Y-%m"),
+                freq="M",
+            )
+            if np.array_equal(dates.to_period("M"), expected_months):
+                return
             step = dates[1] - dates[0]
             if (
                 pd.Timedelta(0) < step <= pd.Timedelta(days=1)
@@ -161,23 +168,33 @@ def _aggregate(records, year, bounds, output=None, *, subyear_bounds=None):
             weights.fill(0)
 
     for stamp, end, values, _ in records:
-        if subyear_bounds is not None and (stamp < bounds[0] or stamp >= bounds[-1]):
-            continue
-        if stamp >= bounds[index + 1]:
+        if subyear_bounds is not None:
+            if end is None:
+                if stamp < bounds[0] or stamp >= bounds[-1]:
+                    continue
+                eff_start, eff_end = stamp, None
+            else:
+                if end <= bounds[0] or stamp >= bounds[-1]:
+                    continue
+                eff_start = max(stamp, bounds[0])
+                eff_end = min(end, bounds[-1])
+        else:
+            eff_start, eff_end = stamp, end
+        if eff_start >= bounds[index + 1]:
             flush()
             index += 1
-            if stamp >= bounds[index + 1]:
+            if eff_start >= bounds[index + 1]:
                 raise ValueError(f"UnitCat missing data or target finer than source at {bounds[index]}")
         weight = 1.0
-        if end is None:
-            dates.append(stamp)
+        if eff_end is None:
+            dates.append(eff_start)
         else:
-            if not stamp < end or previous_end != stamp:
+            if not eff_start < eff_end or previous_end != eff_start:
                 raise ValueError(f"UnitCat incomplete or overlapping history window at {stamp}")
-            if stamp < bounds[index] or end > bounds[index + 1]:
+            if eff_start < bounds[index] or eff_end > bounds[index + 1]:
                 raise ValueError(f"UnitCat window crosses a target interval at {stamp}, cannot upsample")
-            previous_end = end
-            weight = (end - stamp).total_seconds()
+            previous_end = eff_end
+            weight = (eff_end - eff_start).total_seconds()
         if output is not None:
             valid = np.isfinite(values)
             np.add(sums, values.astype(float) * weight, out=sums, where=valid)

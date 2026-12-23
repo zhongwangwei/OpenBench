@@ -53,11 +53,14 @@ class TimeIntegrityWorkflowMixin:
                 )
             elif unit_lower in ["h", "hr", "hour", "hourly"]:
                 step_freq = f"{num_value}h"
-                time_index = pd.date_range(
-                    start=range_start.floor(step_freq),
-                    end=range_end.floor(step_freq),
-                    freq=step_freq,
-                )
+                if num_value > 24:
+                    time_index = pd.date_range(start=range_start, end=range_end, freq=step_freq)
+                else:
+                    time_index = pd.date_range(
+                        start=range_start.floor(step_freq),
+                        end=range_end.floor(step_freq),
+                        freq=step_freq,
+                    )
             else:
                 time_index = pd.date_range(start=range_start, end=range_end, freq=tim_res)
             if time_unit.lower() in ["m", "month", "mon", "me"]:
@@ -173,13 +176,28 @@ class TimeIntegrityWorkflowMixin:
                     ds = ds.reindex(time=time_index)
                 return ds
             elif time_unit.lower() in ["h", "hr", "hour", "hourly"]:
-                # Inputs may label the start or midpoint of each interval.
-                midpoint = pd.Timedelta(hours=num_value / 2)
-                labels = pd.DatetimeIndex(ds["time"].values).floor(f"{num_value}h") + midpoint
-                ds = ds.assign_coords(time=labels)
-                if labels.has_duplicates:
-                    ds = ds.isel(time=~labels.duplicated())
-                expected = time_index + midpoint
+                if num_value > 24:
+                    step_td = pd.Timedelta(hours=num_value)
+                    ds_times = pd.DatetimeIndex(ds["time"].values)
+                    if len(ds_times):
+                        phase = (ds_times.min() - range_start) % step_td
+                        anchor = range_start + phase
+                        labels = anchor + ((ds_times - anchor) // step_td) * step_td
+                    else:
+                        anchor = range_start
+                        labels = ds_times
+                    ds = ds.assign_coords(time=labels)
+                    if labels.has_duplicates:
+                        ds = ds.isel(time=~labels.duplicated())
+                    expected = pd.date_range(start=anchor, end=range_end, freq=step_td)
+                else:
+                    # Inputs may label the start or midpoint of each interval.
+                    midpoint = pd.Timedelta(hours=num_value / 2)
+                    labels = pd.DatetimeIndex(ds["time"].values).floor(f"{num_value}h") + midpoint
+                    ds = ds.assign_coords(time=labels)
+                    if labels.has_duplicates:
+                        ds = ds.isel(time=~labels.duplicated())
+                    expected = time_index + midpoint
                 # A one-day mesh forecast can cost tens of GB if padded to a
                 # full year before sampling. Retain gaps within its observed span.
                 if (
