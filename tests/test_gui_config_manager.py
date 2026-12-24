@@ -714,8 +714,8 @@ def test_unified_to_gui_deep_merges_simulation_variable_defaults():
     }
 
 
-def test_generate_config_yaml_preserves_explicit_simulation_source_labels():
-    config = _runnable_config(Path("/tmp"))
+def test_generate_config_yaml_preserves_explicit_simulation_source_labels(tmp_path: Path):
+    config = _runnable_config(tmp_path)
     config["evaluation_items"] = {"Runoff": True}
     config["sim_data"] = {
         "general": {"Runoff_sim_source": ["RunA", "RunB"]},
