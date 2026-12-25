@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+## [3.4.1] - 2026-12-25
+
+### Fixed
+- Coalesce finite values across duplicate timestamps in `make_time_integrity` and `check_time` (`coalesce_duplicate_times`), fixing CDS v2 ERA5 monthly split-timestamp (`00:00` instant + `06:00` accumulation) files where accumulated variables became all-NaN.
+- Support multi-variable and `0..360` longitude-wrapping climatology files in `_load_climatology_for_acc` for WMO `ACC`.
+- Register `False_Discovery_Rate` in `TWO_SOURCE_METHODS`, guard colorbar tick binning and degenerate ranges (`vmax <= vmin`) across four statistics plot modules (`Fig_Three_Cornered_Hat`, `Fig_Partial_Least_Squares_Regression`, `Fig_Hellinger_Distance`, `Fig_ANOVA`), and use mutually finite timestamp masks in `ANOVA` and `PLSR`.
+- Support real ECMWF GRIB2 (`cfgrib`) forecast extraction with `step`/`lead_time`/`forecast_period`/`lead` dimensions, 0-D scalar `time`/`step` coordinates, auxiliary forecast coordinate cleanup prior to `valid_time` concatenation, and layout-detection fallback.
+- Harden CLI guided wizards: resolve `..` simulation roots to their real directory names, validate `project.years` against `--date-range` in `openbench init` (with TTY re-prompts for invalid project name, output directory, year order, variable names, and reference choices), hide `(blank to skip/finish)` when a standard variable name is required in `ref register`, loop cleanly on `back` at `"Create this directory?"` in bare `ref scan`, and compute monotonic inverse-minute `_tim_res_rank` values across `Nhour`/`Nmonth` cadences.
+- Fix Round 10 P2/P3 issues: allow layout-only inline overrides and skip variable-mapping validation in `--comparison-only`/`only_drawing` modes; transpose forecast comparison arrays to aligned dimension order; use available-member probabilities in `_prob_and_obs` (and warn when `Rank_Histogram` excludes partial-missing samples); fix exact decimal Reliability bin edges; skip degenerate `ROC_Curve` observations and all-NaN forecast verification plots; disambiguate colliding `Threshold_Tag`/`%g` labels; retain explicit `fss_window` values larger than the grid with a warning; warn and avoid empty directories for deterministic-only probabilistic plots; fix per-year monthly half-open midnight upper bounds in `select_timerange`; include `Lead_Time_Skill` and the six forecast verification plots in HTML reports and add `weight: mass` support to `_grid_metric_mean`; require missing forecast comparison CSVs in `only_drawing` unless provably station-only or deterministic-only; guard padded `cftime` `lead_window` + `accumulated: run` runs; and restore `date_range`-clipped monthly gap diagnostics in `check` while passing `date_range` to reference file checks.
+- Eliminate `Pandas4Warning` deprecations under pandas 3.1+ (`evaluation.py`, `time_utils.py`, `_comparison_helpers.py`).
+
 ## [3.4.0] - 2026-12-24
 
 ### Added
