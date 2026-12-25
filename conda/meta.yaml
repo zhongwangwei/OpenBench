@@ -8,7 +8,7 @@ package:
 
 source:
   url: https://files.pythonhosted.org/packages/source/{{ name[0] }}/{{ name }}/{{ dist_name }}-{{ version }}.tar.gz
-  sha256: ffaa4997f5fd4e1bded06ef5928870d837138c48eda0c15dcf48210a54feefb6
+  sha256: 8fbed6add87dc68cc929cc686fe96b1f3734e025996d8a77ed2837041470e779
 
 build:
   noarch: python

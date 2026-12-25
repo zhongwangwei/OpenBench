@@ -71,7 +71,7 @@ def test_run_uses_selected_mode_and_cores(project, monkeypatch, mode, cores):
     monkeypatch.setattr(run, "simulation_root_errors", lambda cfg: [])
     monkeypatch.setattr(run, "_simulation_fulllist_errors", lambda cfg: [])
     monkeypatch.setattr(run, "_resolve_references_for_run", lambda cfg: [])
-    monkeypatch.setattr(run, "_run_model_preflight", lambda cfg: None)
+    monkeypatch.setattr(run, "_run_model_preflight", lambda cfg, **kw: None)
     monkeypatch.setattr(run, "_release_worker_pools", lambda: None)
     monkeypatch.setattr(run, "_arm_exit_watchdog", lambda status: None)
     seen = []
