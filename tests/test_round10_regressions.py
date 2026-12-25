@@ -750,3 +750,284 @@ def test_p3_12_deterministic_only_prob_plots_warn_and_skip_empty_dirs(tmp_path: 
             )
             assert not (casedir / "comparisons" / name).exists()
     assert sum("deterministic sim" in r.message for r in caplog.records) == 3
+
+
+def test_perf_fss_scale_integral_matches_rolling():
+    from openbench.core._comparison_forecast import _fss_scale_integral
+
+    rng = np.random.default_rng(123)
+    s_np = rng.standard_normal((5, 7, 9))
+    o_np = rng.standard_normal((5, 7, 9))
+    s_np[rng.random(s_np.shape) < 0.25] = np.nan
+    o_np[rng.random(o_np.shape) < 0.25] = np.nan
+    s_np[0] = np.nan  # all-NaN slice
+    coords = {"time": pd.date_range("2026-01-01", periods=5, freq="D"), "lat": np.arange(7), "lon": np.arange(9)}
+    # Non-canonical dim order (lat, time, lon)
+    s_da = xr.DataArray(s_np, dims=("time", "lat", "lon"), coords=coords).transpose("lat", "time", "lon")
+    o_da = xr.DataArray(o_np, dims=("time", "lat", "lon"), coords=coords).transpose("lat", "time", "lon")
+    windows = [1, 3, 5, 7, 11]  # includes oversized window > 7
+    thr = 0.0
+
+    valid = np.isfinite(s_da) & np.isfinite(o_da)
+    bs = (s_da >= thr).astype("float64").where(valid)
+    bo = (o_da >= thr).astype("float64").where(valid)
+    ref_base = float(bo.mean(skipna=True).values)
+    got_base, got_fss = _fss_scale_integral(s_da, o_da, thr, windows)
+    np.testing.assert_allclose(got_base, ref_base, rtol=0, atol=1e-14)
+    for w in windows:
+        if w > 1:
+            fs = bs.rolling(lat=w, lon=w, center=True, min_periods=1).mean()
+            fo = bo.rolling(lat=w, lon=w, center=True, min_periods=1).mean()
+        else:
+            fs, fo = bs, bo
+        num = float(((fs - fo) ** 2).where(valid).sum().values)
+        den = float((fs**2 + fo**2).where(valid).sum().values)
+        ref = (den - num) / den if den > 0 else float("nan")
+        np.testing.assert_allclose(got_fss[w], ref, rtol=0, atol=1e-14, equal_nan=True)
+
+
+def test_perf_metrics_fss_integral_and_dask_fallback():
+    from openbench.core.metrics import metrics
+
+    m = metrics()
+    rng = np.random.default_rng(7)
+    s_np = rng.standard_normal((4, 6, 8))
+    o_np = rng.standard_normal((4, 6, 8))
+    s_np[rng.random(s_np.shape) < 0.2] = np.nan
+    o_np[rng.random(o_np.shape) < 0.2] = np.nan
+    s_np[0, 0, :] = np.nan
+    s_da = xr.DataArray(s_np, dims=("time", "lat", "lon"))
+    o_da = xr.DataArray(o_np, dims=("time", "lat", "lon"))
+    valid = np.isfinite(s_da) & np.isfinite(o_da)
+    bs = (s_da >= 0.1).astype("float64").where(valid)
+    bo = (o_da >= 0.1).astype("float64").where(valid)
+
+    for win in (2, 3, 4, 5, 9):
+        fs = bs.rolling(lat=win, lon=win, center=True, min_periods=1).mean()
+        fo = bo.rolling(lat=win, lon=win, center=True, min_periods=1).mean()
+        num = ((fs - fo) ** 2).sum(dim="time")
+        den = (fs**2 + fo**2).sum(dim="time")
+        ref = xr.where(den > 0, 1.0 - num / den, np.nan)
+
+        np.testing.assert_allclose(
+            m.FSS(s_da, o_da, threshold=0.1, window=win).values, ref.values, atol=1e-13, equal_nan=True
+        )
+        # Time-chunked dask uses integral-image path
+        s_tc = s_da.chunk({"time": 2})
+        o_tc = o_da.chunk({"time": 2})
+        got_tc = m.FSS(s_tc, o_tc, threshold=0.1, window=win)
+        assert hasattr(got_tc.data, "dask")
+        np.testing.assert_allclose(got_tc.compute().values, ref.values, atol=1e-13, equal_nan=True)
+        # Spatially-chunked dask falls back to rolling
+        s_sc = s_da.chunk({"lat": 3, "lon": 4})
+        o_sc = o_da.chunk({"lat": 3, "lon": 4})
+        got_sc = m.FSS(s_sc, o_sc, threshold=0.1, window=win)
+        assert hasattr(got_sc.data, "dask")
+        np.testing.assert_allclose(got_sc.compute().values, ref.values, atol=1e-13, equal_nan=True)
+
+
+def test_perf_metrics_crps_vectorized_equivalence():
+    from openbench.core.metrics import metrics
+
+    m = metrics()
+    rng = np.random.default_rng(99)
+
+    def _ref_crps(s_da, o_da, ens_dim="member"):
+        s_a, o_a = xr.align(s_da, o_da, join="inner")
+        s_t = s_a.transpose(*o_a.dims, ens_dim).values.astype(np.float64)
+        o_v = o_a.values.astype(np.float64)
+        out = np.full(o_v.shape, np.nan, dtype=np.float64)
+        for idx in np.ndindex(o_v.shape):
+            ov = o_v[idx]
+            if not np.isfinite(ov):
+                continue
+            ev = s_t[idx]
+            x = np.sort(ev[np.isfinite(ev)])
+            k = x.size
+            if k == 0:
+                continue
+            term1 = np.mean(np.abs(x - ov))
+            ii = np.arange(1, k + 1, dtype=np.float64)
+            term2 = np.sum((2.0 * ii - k - 1.0) * x) / (k * k)
+            out[idx] = term1 - term2
+        return xr.DataArray(out, dims=o_a.dims, coords=o_a.coords).mean(dim="time", skipna=True)
+
+    # All-finite, partial-NaN + inf, permuted dims, m=1, m=0
+    cases = [
+        ("all_finite", rng.normal(size=(4, 3, 5, 6)), rng.normal(size=(4, 3, 5)), ("time", "lat", "lon", "member")),
+        (
+            "partial_nan_inf",
+            rng.normal(size=(4, 3, 5, 6)),
+            rng.normal(size=(4, 3, 5)),
+            ("time", "lat", "lon", "member"),
+        ),
+        ("permuted", rng.normal(size=(6, 4, 5, 3)), rng.normal(size=(4, 3, 5)), ("member", "time", "lon", "lat")),
+        ("m1", rng.normal(size=(4, 3, 5, 1)), rng.normal(size=(4, 3, 5)), ("time", "lat", "lon", "member")),
+        ("m0", np.empty((4, 3, 5, 0)), rng.normal(size=(4, 3, 5)), ("time", "lat", "lon", "member")),
+    ]
+    for name, s_np, o_np, dims_s in cases:
+        if name == "partial_nan_inf":
+            s_np = s_np.copy()
+            o_np = o_np.copy()
+            s_np[rng.random(s_np.shape) < 0.3] = np.nan
+            s_np[0, 0, 0, 0] = np.inf
+            s_np[0, 0, 0, 1] = -np.inf
+            s_np[1, 1, 1, :] = np.nan
+            o_np[2, 2, 2] = np.nan
+        s_da = xr.DataArray(s_np, dims=dims_s)
+        o_da = xr.DataArray(o_np, dims=("time", "lat", "lon"))
+        ref = _ref_crps(s_da, o_da)
+        got = m.CRPS(s_da, o_da)
+        np.testing.assert_allclose(got.transpose(*ref.dims).values, ref.values, rtol=1e-13, atol=1e-13, equal_nan=True)
+        if name == "partial_nan_inf":
+            s_d = s_da.chunk({"time": 2, "member": 2})
+            o_d = o_da.chunk({"time": 2})
+            got_d = m.CRPS(s_d, o_d)
+            assert hasattr(got_d.data, "dask")
+            np.testing.assert_allclose(
+                got_d.compute().transpose(*ref.dims).values, ref.values, rtol=1e-13, atol=1e-13, equal_nan=True
+            )
+
+
+def test_perf_coalesce_duplicate_times_localized_variants():
+    import cftime
+
+    from openbench.data._processing_time_integrity import coalesce_duplicate_times
+
+    # 1. Sparse eager (1 dup / 50 steps) + inf replaced by finite
+    times = pd.date_range("2026-01-01", periods=50, freq="D")
+    times_dup = times.insert(20, times[20])
+    vals = np.arange(51, dtype=np.float64)[:, None] * np.ones((1, 2))
+    vals[20, 0] = np.nan
+    vals[20, 1] = np.inf
+    vals[21, 0] = 999.0
+    vals[21, 1] = 888.0
+    da_sparse = xr.DataArray(
+        vals, dims=("time", "lat"), coords={"time": times_dup, "lat": [0.0, 1.0]}, attrs={"unit": "m"}
+    )
+    out_sparse = coalesce_duplicate_times(da_sparse)
+    assert out_sparse.sizes["time"] == 50
+    np.testing.assert_allclose(out_sparse.values[20], [999.0, 888.0])
+    assert out_sparse.attrs["unit"] == "m"
+
+    # 2. Sparse dask preserves laziness and matches eager
+    da_sparse_d = da_sparse.chunk({"time": 10})
+    out_sparse_d = coalesce_duplicate_times(da_sparse_d)
+    assert hasattr(out_sparse_d.data, "dask")
+    np.testing.assert_allclose(out_sparse_d.compute().values, out_sparse.values, equal_nan=True)
+
+    # 3. Dense all-duplicate (2x and 3x) eager & dask
+    t_dense = pd.to_datetime(["2026-01-01", "2026-01-02", "2026-01-01", "2026-01-02", "2026-01-01", "2026-01-02"])
+    v_dense = np.array([[np.nan], [np.nan], [np.inf], [2.0], [1.0], [9.0]], dtype=np.float32)
+    da_dense = xr.DataArray(v_dense, dims=("time", "lat"), coords={"time": t_dense, "lat": [0.0]})
+    out_dense = coalesce_duplicate_times(da_dense)
+    np.testing.assert_allclose(out_dense.values[:, 0], [1.0, 2.0])
+    out_dense_d = coalesce_duplicate_times(da_dense.chunk({"time": 2}))
+    assert hasattr(out_dense_d.data, "dask")
+    np.testing.assert_allclose(out_dense_d.compute().values[:, 0], [1.0, 2.0])
+
+    # 4. Non-axis-0 time dimension ("lat", "time")
+    da_t1 = da_sparse.transpose("lat", "time")
+    out_t1 = coalesce_duplicate_times(da_t1)
+    assert out_t1.dims == ("lat", "time")
+    np.testing.assert_allclose(out_t1.values[:, 20], [999.0, 888.0])
+
+    # 5. cftime & unsorted timestamps
+    cf_times = [
+        cftime.DatetimeNoLeap(2026, 2, 28),
+        cftime.DatetimeNoLeap(2026, 3, 1),
+        cftime.DatetimeNoLeap(2026, 2, 28),
+    ]
+    da_cf = xr.DataArray(
+        np.array([[np.nan], [5.0], [3.0]]), dims=("time", "lat"), coords={"time": cf_times, "lat": [0.0]}
+    )
+    out_cf = coalesce_duplicate_times(da_cf)
+    assert out_cf.sizes["time"] == 2
+    np.testing.assert_allclose(out_cf.values[:, 0], [3.0, 5.0])
+
+
+def test_perf_rank_histogram_single_pass_mask(tmp_path: Path, caplog):
+    casedir = tmp_path / "case"
+    data_dir = casedir / "data"
+    data_dir.mkdir(parents=True)
+    times = pd.date_range("2026-12-20", periods=2, freq="D")
+    o = xr.DataArray(
+        np.ones((2, 2, 2)), dims=("time", "lat", "lon"), coords={"time": times, "lat": [0, 1], "lon": [0, 1]}
+    ).rename("tp")
+    s_vals = np.broadcast_to(np.arange(3, dtype=float)[None, None, None, :], (2, 2, 2, 3)).copy()
+    s_vals[0, 0, 0, 1] = np.nan  # partial missing
+    s_vals[0, 0, 1, :] = np.nan  # all missing
+    s = xr.DataArray(
+        s_vals,
+        dims=("time", "lat", "lon", "member"),
+        coords={"time": times, "lat": [0, 1], "lon": [0, 1], "member": [0, 1, 2]},
+    ).rename("tp")
+    o.to_netcdf(data_dir / "Precipitation_ref_ERA5_tp.nc")
+    s.to_netcdf(data_dir / "Precipitation_sim_ENS_tp.nc")
+    sim_nml, ref_nml = _make_nml(["ENS"])
+    h = _ForecastHarness()
+    opt = {"saving_format": "png", "dpi": 50}
+    with caplog.at_level(logging.WARNING):
+        h.scenarios_Rank_Histogram_comparison(str(casedir), sim_nml, ref_nml, ["Precipitation"], [], ["RMSE"], opt)
+    csv_path = casedir / "comparisons" / "Rank_Histogram" / "Rank_Histogram_Precipitation_ERA5.csv"
+    df = pd.read_csv(csv_path)
+    assert int(df["Count"].sum()) == 6  # 8 total - 1 partial - 1 all-missing
+    assert any("excluded 1 sample(s)" in r.message for r in caplog.records)
+
+
+def test_perf_lead_time_skill_mass_weight_cache(tmp_path: Path, monkeypatch):
+    import openbench.core._comparison_lead_time as lt_mod
+
+    casedir = tmp_path / "case"
+    (casedir / "data").mkdir(parents=True)
+    (casedir / "metrics").mkdir(parents=True)
+    (casedir / "scores").mkdir(parents=True)
+    lat = np.array([0.0, 60.0])
+    lon = np.array([0.0])
+    times = pd.date_range("2026-01-01", periods=1, freq="D")
+    ref_path = casedir / "data" / "Precipitation_ref_ERA5_tp.nc"
+    xr.DataArray(
+        np.array([[[10.0], [1.0]]]),
+        dims=("time", "lat", "lon"),
+        coords={"time": times, "lat": lat, "lon": lon},
+        name="tp",
+    ).to_netcdf(ref_path)
+    vals = xr.DataArray(np.array([[2.0], [8.0]]), dims=("lat", "lon"), coords={"lat": lat, "lon": lon})
+    for lead in ("24h", "48h"):
+        vals.rename("RMSE").to_netcdf(casedir / "metrics" / f"Precipitation_ref_ERA5_sim_IFS_{lead}_RMSE.nc")
+        vals.rename("bias").to_netcdf(casedir / "metrics" / f"Precipitation_ref_ERA5_sim_IFS_{lead}_bias.nc")
+        vals.rename("KGE").to_netcdf(casedir / "scores" / f"Precipitation_ref_ERA5_sim_IFS_{lead}_KGE.nc")
+
+    open_counts: dict[str, int] = {}
+    real_open = lt_mod.open_nc_dataset
+
+    def _spy_open(opener, path, *args, **kwargs):
+        key = str(Path(path).resolve())
+        open_counts[key] = open_counts.get(key, 0) + 1
+        return real_open(opener, path, *args, **kwargs)
+
+    import openbench.core._comparison_helpers as helpers_mod
+
+    monkeypatch.setattr(lt_mod, "open_nc_dataset", _spy_open)
+    monkeypatch.setattr(helpers_mod, "open_nc_dataset", _spy_open)
+    import openbench.core.comparison as comp_mod
+
+    monkeypatch.setattr(comp_mod, "make_scenarios_comparison_Lead_Time_Skill", lambda *a, **kw: None, raising=False)
+
+    class _LeadHarness(lt_mod.LeadTimeSkillComparisonMixin):
+        weight = "mass"
+
+        def _ref_data_path(self, cdir, item, ref_source, ref_varname, sim_source):
+            return str(Path(cdir) / "data" / f"{item}_ref_{ref_source}_{ref_varname}.nc")
+
+    sim_nml, ref_nml = _make_nml(["IFS_24h", "IFS_48h"])
+    _LeadHarness().scenarios_Lead_Time_Skill_comparison(
+        str(casedir), sim_nml, ref_nml, ["Precipitation"], ["KGE"], ["RMSE", "bias"], {}
+    )
+    assert open_counts[str(ref_path.resolve())] == 1
+    csv_path = casedir / "comparisons" / "Lead_Time_Skill" / "Lead_Time_Skill_Precipitation_ERA5.csv"
+    df = pd.read_csv(csv_path)
+    assert len(df) == 6
+    expected = _grid_metric_mean(_LeadHarness(), str(casedir), "Precipitation", "ERA5", "IFS_24h", "tp", "RMSE")
+    got = float(df.loc[(df["Sim_Source"] == "IFS_24h") & (df["Metric"] == "RMSE"), "Value"].iloc[0])
+    np.testing.assert_allclose(got, expected, rtol=1e-12)

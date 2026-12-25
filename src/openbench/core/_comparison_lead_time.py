@@ -58,7 +58,15 @@ def parse_lead_label(label: str) -> tuple[str, float, str] | None:
 
 
 def _grid_metric_mean(
-    handler, casedir: str, item: str, ref_source: str, sim_source: str, ref_varname: str, metric: str
+    handler,
+    casedir: str,
+    item: str,
+    ref_source: str,
+    sim_source: str,
+    ref_varname: str,
+    metric: str,
+    *,
+    mass_weight_cache: dict[str, xr.DataArray] | None = None,
 ) -> float:
     path = os.path.join(casedir, "metrics", f"{item}_ref_{ref_source}_sim_{sim_source}_{metric}.nc")
     with open_nc_dataset(xr.open_dataset, path) as ds_file:
@@ -70,10 +78,14 @@ def _grid_metric_mean(
         return float(da.weighted(weights).mean(skipna=True).values)
     if weight == "mass":
         ref_path = handler._ref_data_path(casedir, item, ref_source, ref_varname, sim_source)
-        with open_nc_dataset(xr.open_dataset, ref_path) as o_file:
-            o = Convert_Type.convert_nc(select_data_array(o_file, ref_varname, item).load())
+        flux_weights = mass_weight_cache.get(ref_path) if mass_weight_cache is not None else None
+        if flux_weights is None:
+            with open_nc_dataset(xr.open_dataset, ref_path) as o_file:
+                o = Convert_Type.convert_nc(select_data_array(o_file, ref_varname, item).load())
+            flux_weights = np.abs(o.mean("time"))
+            if mass_weight_cache is not None:
+                mass_weight_cache[ref_path] = flux_weights
         area_weights = np.cos(np.deg2rad(ds.lat))
-        flux_weights = np.abs(o.mean("time"))
         combined_weights = area_weights * flux_weights
         normalized_weights = combined_weights / combined_weights.sum()
         return float(da.weighted(normalized_weights.fillna(0)).mean(skipna=True).values)
@@ -109,6 +121,7 @@ class LeadTimeSkillComparisonMixin:
                 for ref_source in ref_sources:
                     ref_data_type = ref_nml[evaluation_item][f"{ref_source}_data_type"]
                     ref_varname = ref_nml[evaluation_item][f"{ref_source}_varname"]
+                    mass_weight_cache: dict[str, xr.DataArray] = {}
                     rows = []
                     for sim_source, (base_model, lead_h, lead_label) in lead_sources:
                         sim_data_type = sim_nml[evaluation_item][f"{sim_source}_data_type"]
@@ -137,12 +150,26 @@ class LeadTimeSkillComparisonMixin:
                                 elif kind == "score":
                                     val = float(
                                         _grid_score_mean(
-                                            self, casedir, evaluation_item, ref_source, sim_source, ref_varname, name
+                                            self,
+                                            casedir,
+                                            evaluation_item,
+                                            ref_source,
+                                            sim_source,
+                                            ref_varname,
+                                            name,
+                                            mass_weight_cache=mass_weight_cache,
                                         )
                                     )
                                 else:
                                     val = _grid_metric_mean(
-                                        self, casedir, evaluation_item, ref_source, sim_source, ref_varname, name
+                                        self,
+                                        casedir,
+                                        evaluation_item,
+                                        ref_source,
+                                        sim_source,
+                                        ref_varname,
+                                        name,
+                                        mass_weight_cache=mass_weight_cache,
                                     )
                             except (FileNotFoundError, KeyError, OSError):
                                 val = np.nan

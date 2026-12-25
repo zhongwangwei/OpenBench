@@ -4,6 +4,13 @@
 
 ## [3.4.1] - 2026-12-25
 
+### Performance
+- Replace `xarray.rolling` loops in `FSS_Scale` (`_fss_scale_integral`) and unchunked-space `metrics.FSS` (`_fss_box_mean_2d`) with batched 2D prefix sums (integral images), preserving exact numerical equivalence (`max_abs_diff = 0`) while speeding up 11-window `FSS_Scale` on `30×180×360` by ~66–89× (with spatial-chunked Dask fallback to `rolling`).
+- Vectorize `metrics.CRPS` (`_crps_block`) along the ensemble axis instead of pixel-wise `apply_ufunc(..., vectorize=True)`, preserving Dask parallelism and exact partial-NaN handling (~53× faster on `30×60×120×10`).
+- Localize `coalesce_duplicate_times` updates to duplicated timestamps only (fast NumPy in-place masking for eager floats and aligned/sparse Dask paths that preserve laziness instead of full-axis `combine_first` + `reindex`).
+- Deduplicate `np.isfinite` passes in `Rank_Histogram` partial-missing member diagnostics.
+- Cache per-reference `flux_weights` in `Lead_Time_Skill` when `weight: mass` so each reference file is opened once per `ref_source` across all lead windows, metrics, and scores.
+
 ### Fixed
 - Coalesce finite values across duplicate timestamps in `make_time_integrity` and `check_time` (`coalesce_duplicate_times`), fixing CDS v2 ERA5 monthly split-timestamp (`00:00` instant + `06:00` accumulation) files where accumulated variables became all-NaN.
 - Support multi-variable and `0..360` longitude-wrapping climatology files in `_load_climatology_for_acc` for WMO `ACC`.

@@ -99,6 +99,104 @@ def validated_pair(s, o):
     return result
 
 
+def _fss_box_mean_2d(
+    bs_bool: np.ndarray, bo_bool: np.ndarray, valid_bool: np.ndarray, *, win: int
+) -> tuple[np.ndarray, np.ndarray]:
+    """Compute exact centered ``win x win`` neighborhood fractions via 2D prefix sums."""
+    valid_arr = np.asarray(valid_bool, dtype=bool)
+    ny, nx = valid_arr.shape[-2], valid_arr.shape[-1]
+    out_shape = valid_arr.shape
+    if valid_arr.size == 0:
+        empty = np.empty(out_shape, dtype=np.float64)
+        return empty, empty.copy()
+
+    bs_2d = (np.asarray(bs_bool, dtype=bool) & valid_arr).reshape(-1, ny, nx)
+    bo_2d = (np.asarray(bo_bool, dtype=bool) & valid_arr).reshape(-1, ny, nx)
+    v_2d = valid_arr.reshape(-1, ny, nx)
+    n_frames = v_2d.shape[0]
+    p_dtype = np.int32 if ny * nx < 2_000_000_000 else np.int64
+    batch = max(1, min(n_frames, 2_000_000 // max(1, ny * nx)))
+
+    left = win // 2
+    right = win - 1 - left
+    ys = np.arange(ny)
+    xs = np.arange(nx)
+    y0 = np.clip(ys - left, 0, ny)
+    y1 = np.clip(ys + right + 1, 0, ny)
+    x0 = np.clip(xs - left, 0, nx)
+    x1 = np.clip(xs + right + 1, 0, nx)
+
+    fs_out = np.empty((n_frames, ny, nx), dtype=np.float64)
+    fo_out = np.empty((n_frames, ny, nx), dtype=np.float64)
+    for start in range(0, n_frames, batch):
+        stop = min(start + batch, n_frames)
+        b = stop - start
+        ps = np.zeros((b, ny + 1, nx + 1), dtype=p_dtype)
+        po = np.zeros((b, ny + 1, nx + 1), dtype=p_dtype)
+        pc = np.zeros((b, ny + 1, nx + 1), dtype=p_dtype)
+        np.cumsum(bs_2d[start:stop], axis=1, dtype=p_dtype, out=ps[:, 1:, 1:])
+        np.cumsum(ps[:, 1:, 1:], axis=2, out=ps[:, 1:, 1:])
+        np.cumsum(bo_2d[start:stop], axis=1, dtype=p_dtype, out=po[:, 1:, 1:])
+        np.cumsum(po[:, 1:, 1:], axis=2, out=po[:, 1:, 1:])
+        np.cumsum(v_2d[start:stop], axis=1, dtype=p_dtype, out=pc[:, 1:, 1:])
+        np.cumsum(pc[:, 1:, 1:], axis=2, out=pc[:, 1:, 1:])
+
+        cnt = (
+            pc[:, y1[:, None], x1[None, :]]
+            - pc[:, y0[:, None], x1[None, :]]
+            - pc[:, y1[:, None], x0[None, :]]
+            + pc[:, y0[:, None], x0[None, :]]
+        )
+        ss = (
+            ps[:, y1[:, None], x1[None, :]]
+            - ps[:, y0[:, None], x1[None, :]]
+            - ps[:, y1[:, None], x0[None, :]]
+            + ps[:, y0[:, None], x0[None, :]]
+        )
+        so = (
+            po[:, y1[:, None], x1[None, :]]
+            - po[:, y0[:, None], x1[None, :]]
+            - po[:, y1[:, None], x0[None, :]]
+            + po[:, y0[:, None], x0[None, :]]
+        )
+        has_valid = cnt > 0
+        safe_cnt = np.where(has_valid, cnt, 1)
+        fs_out[start:stop] = np.where(has_valid, ss / safe_cnt, np.nan)
+        fo_out[start:stop] = np.where(has_valid, so / safe_cnt, np.nan)
+
+    return fs_out.reshape(out_shape), fo_out.reshape(out_shape)
+
+
+def _crps_block(ens_vals: np.ndarray, obs_vals: np.ndarray) -> np.ndarray:
+    """Vectorized empirical CRPS along the trailing ensemble axis."""
+    obs_vals = np.asarray(obs_vals, dtype=np.float64)
+    ens_vals = np.asarray(ens_vals, dtype=np.float64)
+    m_max = ens_vals.shape[-1]
+    if m_max == 0:
+        return np.full(obs_vals.shape, np.nan, dtype=np.float64)
+    valid_o = np.isfinite(obs_vals)
+    fin_m = np.isfinite(ens_vals)
+    if fin_m.all():
+        s_sorted = np.sort(ens_vals, axis=-1)
+        obs_clean = np.where(valid_o, obs_vals, 0.0)
+        term1 = np.mean(np.abs(s_sorted - obs_clean[..., None]), axis=-1)
+        coeff = (2.0 * np.arange(1, m_max + 1, dtype=np.float64) - m_max - 1.0) / (m_max * m_max)
+        term2 = np.tensordot(s_sorted, coeff, axes=([-1], [0]))
+        return np.where(valid_o, term1 - term2, np.nan)
+    m_cnt = fin_m.sum(axis=-1)
+    valid = valid_o & (m_cnt > 0)
+    s_sorted = np.sort(np.where(fin_m, ens_vals, np.inf), axis=-1)
+    k = np.arange(1, m_max + 1, dtype=np.float64)
+    mask_k = k <= m_cnt[..., None]
+    s_clean = np.where(mask_k, s_sorted, 0.0)
+    obs_clean = np.where(valid_o, obs_vals, 0.0)
+    safe_m = np.where(m_cnt > 0, m_cnt, 1).astype(np.float64)
+    term1 = np.sum(np.where(mask_k, np.abs(s_clean - obs_clean[..., None]), 0.0), axis=-1) / safe_m
+    coeff = 2.0 * k - m_cnt[..., None] - 1.0
+    term2 = np.sum(np.where(mask_k, coeff * s_clean, 0.0), axis=-1) / (safe_m * safe_m)
+    return np.where(valid, term1 - term2, np.nan)
+
+
 class metrics:
     """
     A class for calculating various statistical metrics for model evaluation.
@@ -1262,12 +1360,34 @@ class metrics:
         )
         win = int(window if window is not None else self._primary_scalar(getattr(self, "fss_window", None), 3))
         valid = np.isfinite(s) & np.isfinite(o)
-        bs = (s >= thr).astype("float64").where(valid)
-        bo = (o >= thr).astype("float64").where(valid)
         if win > 1 and "lat" in s.dims and "lon" in s.dims:
-            fs = bs.rolling(lat=win, lon=win, center=True, min_periods=1).mean()
-            fo = bo.rolling(lat=win, lon=win, center=True, min_periods=1).mean()
+            if s.chunks is not None or o.chunks is not None:
+                s, o = xr.unify_chunks(s, o)
+                valid = np.isfinite(s) & np.isfinite(o)
+            spatially_chunked = s.chunks is not None and (
+                len(s.chunks[s.get_axis_num("lat")]) > 1 or len(s.chunks[s.get_axis_num("lon")]) > 1
+            )
+            if not spatially_chunked:
+                fs, fo = xr.apply_ufunc(
+                    _fss_box_mean_2d,
+                    s >= thr,
+                    o >= thr,
+                    valid,
+                    kwargs={"win": win},
+                    input_core_dims=[["lat", "lon"], ["lat", "lon"], ["lat", "lon"]],
+                    output_core_dims=[["lat", "lon"], ["lat", "lon"]],
+                    vectorize=False,
+                    dask="parallelized",
+                    output_dtypes=[np.float64, np.float64],
+                )
+            else:
+                bs = (s >= thr).astype("float64").where(valid)
+                bo = (o >= thr).astype("float64").where(valid)
+                fs = bs.rolling(lat=win, lon=win, center=True, min_periods=1).mean()
+                fo = bo.rolling(lat=win, lon=win, center=True, min_periods=1).mean()
         else:
+            bs = (s >= thr).astype("float64").where(valid)
+            bo = (o >= thr).astype("float64").where(valid)
             fs, fo = bs, bo
         num = ((fs - fo) ** 2).sum(dim="time")
         denom = (fs**2 + fo**2).sum(dim="time")
@@ -1301,33 +1421,21 @@ class metrics:
             return self.mean_absolute_error(s, o)
         # Align without collapsing the member dimension.
         s_a, o_a = xr.align(s, o, join="inner")
-        valid_o = np.isfinite(o_a)
-        valid_m = np.isfinite(s_a)
-        count = valid_m.sum(dim=ens_dim)
-        valid = valid_o & (count > 0)
-
-        def _crps_1d(ens_vals: np.ndarray, obs_val: float) -> float:
-            if not np.isfinite(obs_val):
-                return np.nan
-            x = np.sort(ens_vals[np.isfinite(ens_vals)])
-            m = x.size
-            if m == 0:
-                return np.nan
-            term1 = np.mean(np.abs(x - obs_val))
-            idx = np.arange(1, m + 1, dtype=np.float64)
-            term2 = np.sum((2.0 * idx - m - 1.0) * x) / (m * m)
-            return float(term1 - term2)
+        if s_a.chunks is not None and len(s_a.chunks[s_a.get_axis_num(ens_dim)]) > 1:
+            s_a = s_a.chunk({ens_dim: -1})
+        if s_a.chunks is not None or o_a.chunks is not None:
+            s_a, o_a = xr.unify_chunks(s_a, o_a)
 
         crps_t = xr.apply_ufunc(
-            _crps_1d,
+            _crps_block,
             s_a.astype("float64"),
             o_a.astype("float64"),
             input_core_dims=[[ens_dim], []],
             output_core_dims=[[]],
-            vectorize=True,
+            vectorize=False,
             dask="parallelized",
             output_dtypes=[np.float64],
-        ).where(valid)
+        )
         return crps_t.mean(dim="time", skipna=True)
 
     def Spread_Skill_Ratio(self, s, o):

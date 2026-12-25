@@ -21,6 +21,7 @@ def coalesce_duplicate_times(ds: xr.Dataset | xr.DataArray) -> xr.Dataset | xr.D
     time_index = pd.Index(ds["time"].values)
     if not time_index.has_duplicates:
         return ds
+    codes, _ = pd.factorize(time_index, sort=False, use_na_sentinel=False)
     occ = pd.Series(np.arange(len(time_index))).groupby(time_index, sort=False, dropna=False).cumcount().to_numpy()
     first_pos = np.flatnonzero(occ == 0)
     merged = ds.isel(time=first_pos)
@@ -28,18 +29,83 @@ def coalesce_duplicate_times(ds: xr.Dataset | xr.DataArray) -> xr.Dataset | xr.D
     if max_occ < 1:
         return merged
 
+    dup_steps = [
+        (src_idx, codes[src_idx]) for k in range(1, max_occ + 1) if (src_idx := np.flatnonzero(occ == k)).size > 0
+    ]
+    n_unique = len(first_pos)
+    all_aligned = all(len(s) == n_unique and np.array_equal(d, np.arange(n_unique)) for s, d in dup_steps)
+    dup_dst = np.unique(np.concatenate([d for _, d in dup_steps])) if not all_aligned else np.array([], dtype=int)
+
     def _coalesce_da(da: xr.DataArray) -> xr.DataArray:
         if "time" not in da.dims:
             return da
         if np.issubdtype(da.dtype, np.integer) or np.issubdtype(da.dtype, np.bool_):
             return da.isel(time=first_pos)
-        extra_time_coords = [c for c in da.coords if c != "time" and "time" in da.coords[c].dims]
         base = da.isel(time=first_pos)
-        work = base.drop_vars(extra_time_coords) if extra_time_coords else base
-        for k in range(1, max_occ + 1):
-            cand = da.isel(time=np.flatnonzero(occ == k))
-            if extra_time_coords:
-                cand = cand.drop_vars(extra_time_coords)
+        is_dask = hasattr(da.data, "dask")
+        is_float = np.issubdtype(da.dtype, np.floating)
+
+        if not is_dask and is_float:
+            arr = np.array(base.values, copy=True)
+            raw = da.values
+            t_axis = da.dims.index("time")
+            src_sl = [slice(None)] * arr.ndim
+            dst_sl = [slice(None)] * arr.ndim
+            for src_idx, dst_idx in dup_steps:
+                dst_sl[t_axis] = dst_idx
+                src_sl[t_axis] = src_idx
+                cur = arr[tuple(dst_sl)]
+                cand = raw[tuple(src_sl)]
+                fill = (~np.isfinite(cur)) & np.isfinite(cand)
+                if fill.any():
+                    arr[tuple(dst_sl)] = np.where(fill, cand, cur)
+            out = base.copy(data=arr)
+            out.attrs = dict(da.attrs)
+            out.encoding = dict(da.encoding)
+            return out
+
+        extra_time_coords = [c for c in da.coords if c != "time" and "time" in da.coords[c].dims]
+        work_base = base.drop_vars(extra_time_coords) if extra_time_coords else base
+        raw_work = da.drop_vars(extra_time_coords) if extra_time_coords else da
+
+        if is_dask and is_float and all_aligned:
+            work = work_base
+            for src_idx, _ in dup_steps:
+                cand = raw_work.isel(time=src_idx).assign_coords(time=work_base["time"])
+                work = xr.where(np.isfinite(work), work, cand)
+            out = base.copy(data=work.data)
+            out.attrs = dict(da.attrs)
+            out.encoding = dict(da.encoding)
+            return out
+
+        if is_dask and is_float and dup_dst.size > 0:
+            sources_by_dst: dict[int, list[int]] = {}
+            for src_idx, dst_idx in dup_steps:
+                for s_i, d_i in zip(src_idx.tolist(), dst_idx.tolist()):
+                    sources_by_dst.setdefault(d_i, []).append(s_i)
+            segments: list[xr.DataArray] = []
+            prev = 0
+            for dp in dup_dst.tolist():
+                if dp > prev:
+                    segments.append(work_base.isel(time=slice(prev, dp)))
+                seg = work_base.isel(time=slice(dp, dp + 1))
+                for s_i in sources_by_dst[dp]:
+                    cand = raw_work.isel(time=slice(s_i, s_i + 1)).assign_coords(time=seg["time"])
+                    seg = xr.where(np.isfinite(seg), seg, cand)
+                segments.append(seg)
+                prev = dp + 1
+            if prev < n_unique:
+                segments.append(work_base.isel(time=slice(prev, n_unique)))
+            if len(segments) <= 16:
+                work = xr.concat(segments, dim="time")
+                out = base.copy(data=work.data)
+                out.attrs = dict(da.attrs)
+                out.encoding = dict(da.encoding)
+                return out
+
+        work = work_base
+        for src_idx, _ in dup_steps:
+            cand = raw_work.isel(time=src_idx)
             work = work.combine_first(cand)
         work = work.reindex(time=base["time"])
         out = base.copy(data=work.data)

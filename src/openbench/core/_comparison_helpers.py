@@ -262,6 +262,8 @@ def _grid_score_mean(
     sim_source: str,
     ref_varname: str,
     score: str,
+    *,
+    mass_weight_cache: dict[str, xr.DataArray] | None = None,
 ):
     """Return a gridded score mean, failing loudly when required NC output is absent or malformed."""
     score_path = f"{casedir}/scores/{evaluation_item}_ref_{ref_source}_sim_{sim_source}_{score}.nc"
@@ -274,11 +276,15 @@ def _grid_score_mean(
         return ds[score].weighted(weights).mean(skipna=True).values
     if weight == "mass":
         ref_path = handler._ref_data_path(casedir, evaluation_item, ref_source, ref_varname, sim_source)
-        with open_nc_dataset(xr.open_dataset, ref_path) as o_file:
-            o = Convert_Type.convert_nc(select_data_array(o_file, ref_varname, evaluation_item).load())
+        flux_weights = mass_weight_cache.get(ref_path) if mass_weight_cache is not None else None
+        if flux_weights is None:
+            with open_nc_dataset(xr.open_dataset, ref_path) as o_file:
+                o = Convert_Type.convert_nc(select_data_array(o_file, ref_varname, evaluation_item).load())
+            flux_weights = np.abs(o.mean("time"))
+            if mass_weight_cache is not None:
+                mass_weight_cache[ref_path] = flux_weights
 
         area_weights = np.cos(np.deg2rad(ds.lat))
-        flux_weights = np.abs(o.mean("time"))
         combined_weights = area_weights * flux_weights
         normalized_weights = combined_weights / combined_weights.sum()
         return ds[score].weighted(normalized_weights.fillna(0)).mean(skipna=True).values

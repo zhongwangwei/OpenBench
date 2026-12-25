@@ -152,6 +152,101 @@ def _contingency(s_det: xr.DataArray, o: xr.DataArray, thr: float) -> dict[str, 
     }
 
 
+def _fss_scale_integral(
+    s_det: xr.DataArray, o: xr.DataArray, thr: float, windows: list[int]
+) -> tuple[float, dict[int, float]]:
+    """Compute base rate and pooled FSS across ``windows`` in O(N) per window via 2D prefix sums."""
+    other_dims = [d for d in s_det.dims if d not in ("lat", "lon")]
+    target_order = (*other_dims, "lat", "lon")
+    ny = int(s_det.sizes["lat"])
+    nx = int(s_det.sizes["lon"])
+    s_2d = np.asarray(s_det.transpose(*target_order).values).reshape(-1, ny, nx)
+    o_2d = np.asarray(o.transpose(*target_order).values).reshape(-1, ny, nx)
+    n_frames = s_2d.shape[0]
+    if n_frames == 0 or ny == 0 or nx == 0:
+        return float("nan"), {w: float("nan") for w in windows}
+
+    p_dtype = np.int32 if ny * nx < 2_000_000_000 else np.int64
+    batch = max(1, min(n_frames, 2_000_000 // max(1, ny * nx)))
+    need_prefix = any(w > 1 for w in windows)
+    ys = np.arange(ny)
+    xs = np.arange(nx)
+    win_bounds: list[tuple[int, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None]] = []
+    for w in windows:
+        if w <= 1:
+            win_bounds.append((w, None))
+        else:
+            left = w // 2
+            right = w - 1 - left
+            y0 = np.clip(ys - left, 0, ny)
+            y1 = np.clip(ys + right + 1, 0, ny)
+            x0 = np.clip(xs - left, 0, nx)
+            x1 = np.clip(xs + right + 1, 0, nx)
+            win_bounds.append((w, (y0, y1, x0, x1)))
+
+    nums = {w: 0.0 for w in windows}
+    dens = {w: 0.0 for w in windows}
+    valid_count = 0
+    bo_sum = 0
+
+    for start in range(0, n_frames, batch):
+        stop = min(start + batch, n_frames)
+        sb = s_2d[start:stop]
+        ob = o_2d[start:stop]
+        vb = np.isfinite(sb) & np.isfinite(ob)
+        bs_b = (sb >= thr) & vb
+        bo_b = (ob >= thr) & vb
+        valid_count += int(np.count_nonzero(vb))
+        bo_sum += int(np.count_nonzero(bo_b))
+
+        if need_prefix:
+            b = stop - start
+            ps = np.zeros((b, ny + 1, nx + 1), dtype=p_dtype)
+            po = np.zeros((b, ny + 1, nx + 1), dtype=p_dtype)
+            pc = np.zeros((b, ny + 1, nx + 1), dtype=p_dtype)
+            np.cumsum(bs_b, axis=1, dtype=p_dtype, out=ps[:, 1:, 1:])
+            np.cumsum(ps[:, 1:, 1:], axis=2, out=ps[:, 1:, 1:])
+            np.cumsum(bo_b, axis=1, dtype=p_dtype, out=po[:, 1:, 1:])
+            np.cumsum(po[:, 1:, 1:], axis=2, out=po[:, 1:, 1:])
+            np.cumsum(vb, axis=1, dtype=p_dtype, out=pc[:, 1:, 1:])
+            np.cumsum(pc[:, 1:, 1:], axis=2, out=pc[:, 1:, 1:])
+
+        for w, bnd in win_bounds:
+            if bnd is None:
+                nums[w] += float(np.count_nonzero(bs_b ^ bo_b))
+                dens[w] += float(np.count_nonzero(bs_b) + np.count_nonzero(bo_b))
+            else:
+                y0, y1, x0, x1 = bnd
+                cnt = (
+                    pc[:, y1[:, None], x1[None, :]]
+                    - pc[:, y0[:, None], x1[None, :]]
+                    - pc[:, y1[:, None], x0[None, :]]
+                    + pc[:, y0[:, None], x0[None, :]]
+                )
+                ss = (
+                    ps[:, y1[:, None], x1[None, :]]
+                    - ps[:, y0[:, None], x1[None, :]]
+                    - ps[:, y1[:, None], x0[None, :]]
+                    + ps[:, y0[:, None], x0[None, :]]
+                )
+                so = (
+                    po[:, y1[:, None], x1[None, :]]
+                    - po[:, y0[:, None], x1[None, :]]
+                    - po[:, y1[:, None], x0[None, :]]
+                    + po[:, y0[:, None], x0[None, :]]
+                )
+                inv_c = 1.0 / np.where(vb, cnt, 1)
+                fs = ss * inv_c
+                fo = so * inv_c
+                diff = fs - fo
+                nums[w] += float(np.sum(diff * diff, where=vb))
+                dens[w] += float(np.sum(fs * fs + fo * fo, where=vb))
+
+    base_rate = float(bo_sum / valid_count) if valid_count > 0 else float("nan")
+    fss_by_win = {w: _ratio(dens[w] - nums[w], dens[w]) if dens[w] > 0 else float("nan") for w in windows}
+    return base_rate, fss_by_win
+
+
 def _prob_and_obs(s: xr.DataArray, o: xr.DataArray, ens: str, thr: float) -> tuple[np.ndarray, np.ndarray, int]:
     m = int(s.sizes[ens])
     s_fin = np.isfinite(s)
@@ -301,29 +396,18 @@ class ForecastVerificationComparisonMixin:
                             windows = sorted(set(default_wins) | set(configured))
                             if 1 not in windows:
                                 windows = [1, *windows]
-                            valid = np.isfinite(s_det) & np.isfinite(o)
                             for thr in thrs:
                                 tag = _threshold_tag_bare(thr)
-                                bs = (s_det >= thr).astype("float64").where(valid)
-                                bo = (o >= thr).astype("float64").where(valid)
-                                base_rate = float(bo.mean(skipna=True).values)
+                                base_rate, fss_by_win = _fss_scale_integral(s_det, o, thr, windows)
                                 fss_useful = 0.5 + 0.5 * base_rate if np.isfinite(base_rate) else float("nan")
                                 for w in windows:
-                                    if w > 1:
-                                        fs = bs.rolling(lat=w, lon=w, center=True, min_periods=1).mean()
-                                        fo = bo.rolling(lat=w, lon=w, center=True, min_periods=1).mean()
-                                    else:
-                                        fs, fo = bs, bo
-                                    num = float(((fs - fo) ** 2).where(valid).sum().values)
-                                    den = float((fs**2 + fo**2).where(valid).sum().values)
-                                    fss = _ratio(den - num, den) if den > 0 else float("nan")
                                     rows.append(
                                         {
                                             "Model": sim,
                                             "Threshold": thr,
                                             "Threshold_Tag": tag,
                                             "Window": w,
-                                            "FSS": fss,
+                                            "FSS": fss_by_win[w],
                                             "Base_Rate": base_rate,
                                             "FSS_Useful": fss_useful,
                                         }
@@ -413,12 +497,12 @@ class ForecastVerificationComparisonMixin:
                             m = int(s.sizes[ens])
                             ens_vals = s.transpose(*o.dims, ens).values.reshape(-1, m)
                             obs_vals = o.values.ravel()
-                            valid = np.isfinite(obs_vals) & np.isfinite(ens_vals).all(axis=1)
                             finite_obs = np.isfinite(obs_vals)
-                            any_ens_fin = np.isfinite(ens_vals).any(axis=1)
-                            dropped_partial = int(
-                                (finite_obs & any_ens_fin & (~np.isfinite(ens_vals).all(axis=1))).sum()
-                            )
+                            ens_fin = np.isfinite(ens_vals)
+                            all_ens_fin = ens_fin.all(axis=1)
+                            valid = finite_obs & all_ens_fin
+                            cand_partial = finite_obs & (~all_ens_fin)
+                            dropped_partial = int(ens_fin[cand_partial].any(axis=1).sum()) if cand_partial.any() else 0
                             if dropped_partial > 0:
                                 logging.warning(
                                     "%s excluded %d sample(s) with partial missing ensemble members for %s/%s/%s "
