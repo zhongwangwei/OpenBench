@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 
 import matplotlib
@@ -31,6 +32,28 @@ def _model_colors(models: list[str]) -> dict[str, tuple]:
     return {m: cmap(i % 10) for i, m in enumerate(models)}
 
 
+def _threshold_groups(df: pd.DataFrame) -> list[tuple[float, str, str, pd.DataFrame]]:
+    """Group by numeric Threshold and disambiguate colliding Threshold_Tag or %g labels."""
+    raw_groups = [(float(thr), tdf) for thr, tdf in df.groupby("Threshold", sort=True)]
+    tag_counts: dict[str, int] = {}
+    label_counts: dict[str, int] = {}
+    for thr, tdf in raw_groups:
+        tag = str(tdf["Threshold_Tag"].iloc[0])
+        lbl = f"{thr:g}"
+        tag_counts[tag] = tag_counts.get(tag, 0) + 1
+        label_counts[lbl] = label_counts.get(lbl, 0) + 1
+    result: list[tuple[float, str, str, pd.DataFrame]] = []
+    for thr, tdf in raw_groups:
+        tag = str(tdf["Threshold_Tag"].iloc[0])
+        lbl = f"{thr:g}"
+        if tag_counts[tag] > 1:
+            tag = f"thr{thr:.12g}".replace("-", "neg").replace(".", "p")
+        if label_counts[lbl] > 1:
+            lbl = f"{thr:.12g}"
+        result.append((thr, tag, lbl, tdf))
+    return result
+
+
 @with_isolated_rc
 def make_scenarios_comparison_Performance_Diagram(
     csv_path: str, item: str, ref_source: str, option: dict | None = None
@@ -38,6 +61,9 @@ def make_scenarios_comparison_Performance_Diagram(
     """Roebber Performance Diagram (SR vs POD with CSI contours and FBI bias lines)."""
     df = pd.read_csv(csv_path)
     if df.empty:
+        return []
+    if not (np.isfinite(df["SR"].to_numpy(dtype=float)) & np.isfinite(df["POD"].to_numpy(dtype=float))).any():
+        logging.warning("Skipping Performance_Diagram for %s/%s: no finite SR/POD values", item, ref_source)
         return []
     fmt, dpi = _parse_opts(option)
     out_dir = os.path.dirname(csv_path)
@@ -134,6 +160,9 @@ def make_scenarios_comparison_Threshold_Skill(
     df = pd.read_csv(csv_path)
     if df.empty:
         return []
+    if not any(np.isfinite(df[m].to_numpy(dtype=float)).any() for m in _THRESHOLD_METRICS if m in df.columns):
+        logging.warning("Skipping Threshold_Skill for %s/%s: no finite metric values", item, ref_source)
+        return []
     fmt, dpi = _parse_opts(option)
     out_dir = os.path.dirname(csv_path)
     models = sorted(df["Model"].astype(str).unique())
@@ -194,10 +223,12 @@ def make_scenarios_comparison_FSS_Scale(
     out_dir = os.path.dirname(csv_path)
     written: list[str] = []
 
-    for tag, tdf in df.groupby("Threshold_Tag", sort=True):
+    for _thr_val, tag, thr_label, tdf in _threshold_groups(df):
+        if not np.isfinite(tdf["FSS"].to_numpy(dtype=float)).any():
+            logging.warning("Skipping FSS_Scale for %s/%s (%s): no finite FSS values", item, ref_source, tag)
+            continue
         models = sorted(tdf["Model"].astype(str).unique())
         colors = _model_colors(models)
-        thr_val = tdf["Threshold"].iloc[0]
         useful = tdf["FSS_Useful"].dropna()
         fig, ax = plt.subplots(figsize=(7.5, 4.8))
         for model in models:
@@ -222,7 +253,7 @@ def make_scenarios_comparison_FSS_Scale(
         ax.set_ylim(0.0, 1.02)
         ax.set_xlabel("Neighborhood Window (grid cells)")
         ax.set_ylabel("Fractions Skill Score (FSS)")
-        ax.set_title(f"{item} vs. {ref_source} — FSS vs. Scale (≥ {thr_val:g})")
+        ax.set_title(f"{item} vs. {ref_source} — FSS vs. Scale (≥ {thr_label})")
         ax.grid(True, linestyle=":", alpha=0.5)
         ax.legend(frameon=False)
         fig.tight_layout()
@@ -245,10 +276,20 @@ def make_scenarios_comparison_Reliability_Diagram(
     out_dir = os.path.dirname(csv_path)
     written: list[str] = []
 
-    for tag, tdf in df.groupby("Threshold_Tag", sort=True):
+    for _thr_val, tag, thr_label, tdf in _threshold_groups(df):
+        if not (
+            np.isfinite(tdf["Forecast_Probability"].to_numpy(dtype=float))
+            & np.isfinite(tdf["Observed_Frequency"].to_numpy(dtype=float))
+        ).any():
+            logging.warning(
+                "Skipping Reliability_Diagram for %s/%s (%s): no finite probability/frequency values",
+                item,
+                ref_source,
+                tag,
+            )
+            continue
         models = sorted(tdf["Model"].astype(str).unique())
         colors = _model_colors(models)
-        thr_val = tdf["Threshold"].iloc[0]
         clim_series = tdf["Climatology"].dropna()
         clim = float(clim_series.iloc[0]) if not clim_series.empty else float("nan")
 
@@ -280,7 +321,7 @@ def make_scenarios_comparison_Reliability_Diagram(
         ax_top.set_xlim(0.0, 1.0)
         ax_top.set_ylim(0.0, 1.0)
         ax_top.set_ylabel("Observed Frequency")
-        ax_top.set_title(f"{item} vs. {ref_source} — Reliability Diagram (≥ {thr_val:g})")
+        ax_top.set_title(f"{item} vs. {ref_source} — Reliability Diagram (≥ {thr_label})")
         ax_top.grid(True, linestyle=":", alpha=0.5)
         ax_top.legend(frameon=False, fontsize=8.5, loc="upper left")
         ax_top.tick_params(labelbottom=False)
@@ -316,6 +357,9 @@ def make_scenarios_comparison_Rank_Histogram(
     """Talagrand rank histogram, one subplot per ensemble model."""
     df = pd.read_csv(csv_path)
     if df.empty:
+        return []
+    if not np.isfinite(df["Frequency"].to_numpy(dtype=float)).any():
+        logging.warning("Skipping Rank_Histogram for %s/%s: no finite Frequency values", item, ref_source)
         return []
     fmt, dpi = _parse_opts(option)
     out_dir = os.path.dirname(csv_path)
@@ -360,10 +404,16 @@ def make_scenarios_comparison_ROC_Curve(
     out_dir = os.path.dirname(csv_path)
     written: list[str] = []
 
-    for tag, tdf in df.groupby("Threshold_Tag", sort=True):
+    for _thr_val, tag, thr_label, tdf in _threshold_groups(df):
+        has_finite_curve = (
+            np.isfinite(tdf["AUC"].to_numpy(dtype=float)).any()
+            and (np.isfinite(tdf["POFD"].to_numpy(dtype=float)) & np.isfinite(tdf["POD"].to_numpy(dtype=float))).any()
+        )
+        if not has_finite_curve:
+            logging.warning("Skipping ROC_Curve for %s/%s (%s): no finite AUC/curve values", item, ref_source, tag)
+            continue
         models = sorted(tdf["Model"].astype(str).unique())
         colors = _model_colors(models)
-        thr_val = tdf["Threshold"].iloc[0]
 
         fig, ax = plt.subplots(figsize=(6.4, 6.0))
         ax.plot([0.0, 1.0], [0.0, 1.0], color="#666666", linestyle="--", linewidth=1.0, label="No skill")
@@ -383,7 +433,7 @@ def make_scenarios_comparison_ROC_Curve(
         ax.set_ylim(0.0, 1.0)
         ax.set_xlabel("POFD (False Alarm Rate)")
         ax.set_ylabel("POD (Hit Rate)")
-        ax.set_title(f"{item} vs. {ref_source} — ROC Curve (≥ {thr_val:g})")
+        ax.set_title(f"{item} vs. {ref_source} — ROC Curve (≥ {thr_label})")
         ax.grid(True, linestyle=":", alpha=0.5)
         ax.legend(frameon=False, loc="lower right")
         fig.tight_layout()

@@ -18,6 +18,7 @@ from openbench.core._comparison_helpers import (
 )
 from openbench.util._nc_paths import open_nc_dataset
 from openbench.util.converttype import Convert_Type
+from openbench.util.names import select_data_array
 
 _LEAD_WINDOW_RE = re.compile(r"^(?P<base>.+?)_(?P<start>\d+(?:p\d+)?)h_(?P<end>\d+(?:p\d+)?)h$", re.IGNORECASE)
 _LEAD_HOUR_RE = re.compile(r"^(?P<base>.+?)_(?P<lead>\d+(?:p\d+)?)h$", re.IGNORECASE)
@@ -56,7 +57,9 @@ def parse_lead_label(label: str) -> tuple[str, float, str] | None:
     return None
 
 
-def _grid_metric_mean(handler, casedir: str, item: str, ref_source: str, sim_source: str, metric: str) -> float:
+def _grid_metric_mean(
+    handler, casedir: str, item: str, ref_source: str, sim_source: str, ref_varname: str, metric: str
+) -> float:
     path = os.path.join(casedir, "metrics", f"{item}_ref_{ref_source}_sim_{sim_source}_{metric}.nc")
     with open_nc_dataset(xr.open_dataset, path) as ds_file:
         ds = Convert_Type.convert_nc(ds_file.load())
@@ -65,6 +68,15 @@ def _grid_metric_mean(handler, casedir: str, item: str, ref_source: str, sim_sou
     if weight == "area" and "lat" in da.coords:
         weights = np.cos(np.deg2rad(da.lat))
         return float(da.weighted(weights).mean(skipna=True).values)
+    if weight == "mass":
+        ref_path = handler._ref_data_path(casedir, item, ref_source, ref_varname, sim_source)
+        with open_nc_dataset(xr.open_dataset, ref_path) as o_file:
+            o = Convert_Type.convert_nc(select_data_array(o_file, ref_varname, item).load())
+        area_weights = np.cos(np.deg2rad(ds.lat))
+        flux_weights = np.abs(o.mean("time"))
+        combined_weights = area_weights * flux_weights
+        normalized_weights = combined_weights / combined_weights.sum()
+        return float(da.weighted(normalized_weights.fillna(0)).mean(skipna=True).values)
     return float(da.mean(skipna=True).values)
 
 
@@ -130,7 +142,7 @@ class LeadTimeSkillComparisonMixin:
                                     )
                                 else:
                                     val = _grid_metric_mean(
-                                        self, casedir, evaluation_item, ref_source, sim_source, name
+                                        self, casedir, evaluation_item, ref_source, sim_source, ref_varname, name
                                     )
                             except (FileNotFoundError, KeyError, OSError):
                                 val = np.nan

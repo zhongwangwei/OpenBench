@@ -118,7 +118,7 @@ def run(config, dry_run, cores, variables, remote, dump_config, comparison_only,
             raise click.ClickException(f"Config error:\n  {details}")
 
     resolved = _resolve_references_for_run(cfg)
-    _run_model_preflight(cfg)
+    _run_model_preflight(cfg, output_only=output_only)
 
     if dry_run or dump_config:
         from openbench.config.zenodo import prepare_zenodo
@@ -370,12 +370,12 @@ def _run_static_preflight(cfg, *, check_metric_applicability=True):
         raise click.ClickException(f"Config error:\n  {details}")
 
 
-def _run_model_preflight(cfg):
+def _run_model_preflight(cfg, *, output_only: bool = False):
     """Run registry-backed simulation model checks shared with openbench check."""
     from openbench.cli.check import _simulation_model_error_messages
     from openbench.data.registry.manager import get_registry
 
-    errors = _simulation_model_error_messages(cfg, get_registry())
+    errors = _simulation_model_error_messages(cfg, get_registry(), output_only=output_only)
     if errors:
         details = "\n  ".join(errors)
         raise click.ClickException(f"Config error:\n  {details}")

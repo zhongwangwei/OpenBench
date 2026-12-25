@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import sys
 from pathlib import Path
 from typing import Callable
 
@@ -60,12 +61,28 @@ def run_scan(
     if ref_root is None:
         if auto or dry_run:
             raise click.UsageError("REF_ROOT is required with --auto or --dry-run.")
-        try:
-            ref_root = pasted_path(wizard_prompt("Reference root containing Grid or Station"))
-        except BackRequested:
-            click.echo("Reference scan cancelled.")
-            return
-    if auto or dry_run:
+        while True:
+            try:
+                raw_root = pasted_path(wizard_prompt("Reference root containing Grid or Station"))
+            except BackRequested:
+                click.echo("Reference scan cancelled.")
+                return
+            try:
+                ref_root_path = reference_directory(raw_root)
+            except click.ClickException as exc:
+                if not sys.stdin.isatty():
+                    raise
+                click.secho(f"  {exc.format_message()}", fg="yellow")
+                continue
+            try:
+                if not ensure_reference_directory(ref_root_path):
+                    click.echo("Reference scan cancelled.")
+                    return
+                break
+            except BackRequested:
+                click.secho("  Returning to reference root.", fg="yellow")
+                continue
+    elif auto or dry_run:
         ref_root_path = expand_existing_directory(ref_root, "Reference root")
     else:
         ref_root_path = reference_directory(ref_root)

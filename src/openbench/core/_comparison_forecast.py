@@ -91,6 +91,12 @@ def _load_pair(
         s = Convert_Type.convert_nc(select_data_array(ds_sim.load(), sim_varname, item))
 
     s, o = xr.align(s, o, join="inner")
+    ens = _ens_dim(s)
+    if ens is not None and set(o.dims).issubset(s.dims):
+        extra = [d for d in s.dims if d not in o.dims and d != ens]
+        s = s.transpose(*o.dims, *extra, ens)
+    elif tuple(s.dims) != tuple(o.dims) and set(s.dims) == set(o.dims):
+        s = s.transpose(*o.dims)
     return s.astype("float64"), o.astype("float64")
 
 
@@ -148,8 +154,10 @@ def _contingency(s_det: xr.DataArray, o: xr.DataArray, thr: float) -> dict[str, 
 
 def _prob_and_obs(s: xr.DataArray, o: xr.DataArray, ens: str, thr: float) -> tuple[np.ndarray, np.ndarray, int]:
     m = int(s.sizes[ens])
-    valid = np.isfinite(o) & np.isfinite(s).all(dim=ens)
-    prob = (s >= thr).sum(dim=ens).astype("float64") / float(m)
+    s_fin = np.isfinite(s)
+    m_cnt = s_fin.sum(dim=ens)
+    valid = np.isfinite(o) & (m_cnt > 0)
+    prob = ((s >= thr) & s_fin).sum(dim=ens).astype("float64") / m_cnt.where(m_cnt > 0)
     obs = (o >= thr).astype("float64")
     v = valid.values
     return prob.values[v], obs.values[v], m
@@ -165,6 +173,7 @@ def _comparison_callable(name: str):
 def _emit(name: str, dir_path: str, item: str, ref_source: str, rows: list[dict], option) -> None:
     if not rows:
         return
+    os.makedirs(dir_path, exist_ok=True)
     df = pd.DataFrame(rows)
     csv_path = os.path.join(dir_path, f"{name}_{item}_{ref_source}.csv")
     _write_csv_atomic(df, csv_path, index=False)
@@ -178,7 +187,6 @@ class ForecastVerificationComparisonMixin:
         try:
             name = "Performance_Diagram"
             dir_path = os.path.join(casedir, "comparisons", name)
-            os.makedirs(dir_path, exist_ok=True)
             thrs = _thresholds(self)
 
             for item in evaluation_items:
@@ -212,7 +220,6 @@ class ForecastVerificationComparisonMixin:
         try:
             name = "Threshold_Skill"
             dir_path = os.path.join(casedir, "comparisons", name)
-            os.makedirs(dir_path, exist_ok=True)
             base_thrs = _thresholds(self)
 
             for item in evaluation_items:
@@ -258,9 +265,8 @@ class ForecastVerificationComparisonMixin:
         try:
             name = "FSS_Scale"
             dir_path = os.path.join(casedir, "comparisons", name)
-            os.makedirs(dir_path, exist_ok=True)
             thrs = _thresholds(self)
-            win_pool = sorted(set(_FSS_WINDOWS) | set(_configured_windows(self)))
+            configured = [w for w in _configured_windows(self) if w >= 1 and (w == 1 or w % 2 == 1)]
 
             for item in evaluation_items:
                 sims = _sim_sources(sim_nml, item)
@@ -277,7 +283,22 @@ class ForecastVerificationComparisonMixin:
                                 continue
                             s_det = _deterministic(s)
                             max_win = min(int(s_det.sizes["lat"]), int(s_det.sizes["lon"]))
-                            windows = [w for w in win_pool if w == 1 or (w > 1 and w % 2 == 1 and w <= max_win)]
+                            default_wins = [
+                                w for w in _FSS_WINDOWS if w == 1 or (w > 1 and w % 2 == 1 and w <= max_win)
+                            ]
+                            oversized = [w for w in configured if w > max_win]
+                            if oversized:
+                                logging.warning(
+                                    "%s retaining explicit fss_window %s larger than grid %dx%d for %s/%s/%s",
+                                    name,
+                                    oversized,
+                                    int(s_det.sizes["lat"]),
+                                    int(s_det.sizes["lon"]),
+                                    item,
+                                    ref,
+                                    sim,
+                                )
+                            windows = sorted(set(default_wins) | set(configured))
                             if 1 not in windows:
                                 windows = [1, *windows]
                             valid = np.isfinite(s_det) & np.isfinite(o)
@@ -319,9 +340,8 @@ class ForecastVerificationComparisonMixin:
         try:
             name = "Reliability_Diagram"
             dir_path = os.path.join(casedir, "comparisons", name)
-            os.makedirs(dir_path, exist_ok=True)
             thrs = _thresholds(self)
-            edges = np.linspace(0.0, 1.0, 11)
+            edges = np.arange(11, dtype=float) / 10.0
 
             for item in evaluation_items:
                 sims = _sim_sources(sim_nml, item)
@@ -335,14 +355,14 @@ class ForecastVerificationComparisonMixin:
                             s, o = _load_pair(self, casedir, item, ref, sim, ref_nml, sim_nml)
                             ens = _ens_dim(s)
                             if ens is None:
-                                logging.info("Skipping %s for deterministic sim %s/%s/%s", name, item, ref, sim)
+                                logging.warning("Skipping %s for deterministic sim %s/%s/%s", name, item, ref, sim)
                                 continue
                             for thr in thrs:
                                 tag = _threshold_tag_bare(thr)
                                 probs, obs, m = _prob_and_obs(s, o, ens, thr)
                                 clim = float(obs.mean()) if obs.size > 0 else float("nan")
                                 idx = (
-                                    np.clip(np.digitize(probs, edges[1:-1], right=False), 0, 9)
+                                    np.clip(np.floor(probs * 10.0 + 1e-12).astype(int), 0, 9)
                                     if probs.size
                                     else np.array([], dtype=int)
                                 )
@@ -375,7 +395,6 @@ class ForecastVerificationComparisonMixin:
         try:
             name = "Rank_Histogram"
             dir_path = os.path.join(casedir, "comparisons", name)
-            os.makedirs(dir_path, exist_ok=True)
 
             for item in evaluation_items:
                 sims = _sim_sources(sim_nml, item)
@@ -389,12 +408,28 @@ class ForecastVerificationComparisonMixin:
                             s, o = _load_pair(self, casedir, item, ref, sim, ref_nml, sim_nml)
                             ens = _ens_dim(s)
                             if ens is None:
-                                logging.info("Skipping %s for deterministic sim %s/%s/%s", name, item, ref, sim)
+                                logging.warning("Skipping %s for deterministic sim %s/%s/%s", name, item, ref, sim)
                                 continue
                             m = int(s.sizes[ens])
                             ens_vals = s.transpose(*o.dims, ens).values.reshape(-1, m)
                             obs_vals = o.values.ravel()
                             valid = np.isfinite(obs_vals) & np.isfinite(ens_vals).all(axis=1)
+                            finite_obs = np.isfinite(obs_vals)
+                            any_ens_fin = np.isfinite(ens_vals).any(axis=1)
+                            dropped_partial = int(
+                                (finite_obs & any_ens_fin & (~np.isfinite(ens_vals).all(axis=1))).sum()
+                            )
+                            if dropped_partial > 0:
+                                logging.warning(
+                                    "%s excluded %d sample(s) with partial missing ensemble members for %s/%s/%s "
+                                    "(rank histogram requires all %d members finite)",
+                                    name,
+                                    dropped_partial,
+                                    item,
+                                    ref,
+                                    sim,
+                                    m,
+                                )
                             ens_v = ens_vals[valid]
                             obs_v = obs_vals[valid]
                             if obs_v.size == 0:
@@ -428,7 +463,6 @@ class ForecastVerificationComparisonMixin:
         try:
             name = "ROC_Curve"
             dir_path = os.path.join(casedir, "comparisons", name)
-            os.makedirs(dir_path, exist_ok=True)
             thrs = _thresholds(self)
             trapz = getattr(np, "trapezoid", None) or np.trapz
 
@@ -444,12 +478,26 @@ class ForecastVerificationComparisonMixin:
                             s, o = _load_pair(self, casedir, item, ref, sim, ref_nml, sim_nml)
                             ens = _ens_dim(s)
                             if ens is None:
-                                logging.info("Skipping %s for deterministic sim %s/%s/%s", name, item, ref, sim)
+                                logging.warning("Skipping %s for deterministic sim %s/%s/%s", name, item, ref, sim)
                                 continue
                             for thr in thrs:
                                 tag = _threshold_tag_bare(thr)
                                 probs, obs, m = _prob_and_obs(s, o, ens, thr)
                                 oy = obs >= 0.5
+                                n_pos = int(oy.sum())
+                                n_neg = int((~oy).sum())
+                                if obs.size == 0 or n_pos == 0 or n_neg == 0:
+                                    logging.warning(
+                                        "ROC_Curve skipped %s/%s/%s at thr=%g: degenerate observations "
+                                        "(pos=%d, neg=%d)",
+                                        item,
+                                        ref,
+                                        sim,
+                                        thr,
+                                        n_pos,
+                                        n_neg,
+                                    )
+                                    continue
                                 pts: list[tuple[float, float, float]] = [(1.01, 0.0, 0.0)]
                                 for k in range(1, m + 1):
                                     p_k = k / float(m)

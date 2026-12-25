@@ -755,22 +755,64 @@ class ComparisonProcessing_only_drawing(metrics, scores, statistics_calculate):
         finally:
             gc.collect()
 
-    def _redraw_forecast_verification(self, name, func_name, ref_nml, casedir, evaluation_items, option):
+    def _redraw_forecast_verification(self, name, func_name, sim_nml, ref_nml, casedir, evaluation_items, option):
         _require_uncorrected_comparison_cache(ref_nml, evaluation_items)
+        from openbench.core._comparison_forecast import _ens_dim, _is_station_pair
+        from openbench.util._nc_paths import open_nc_dataset
         from openbench.visualization import Fig_Forecast_Verification
 
         renderer = getattr(Fig_Forecast_Verification, func_name)
+        ens_only = name in {"Reliability_Diagram", "Rank_Histogram", "ROC_Curve"}
         try:
             dir_path = os.path.join(casedir, "comparisons", name)
             for evaluation_item in evaluation_items:
+                sim_sources = sim_nml.get("general", {}).get(f"{evaluation_item}_sim_source", [])
+                if isinstance(sim_sources, str):
+                    sim_sources = [sim_sources]
                 ref_sources = ref_nml["general"][f"{evaluation_item}_ref_source"]
                 if isinstance(ref_sources, str):
                     ref_sources = [ref_sources]
                 for ref_source in ref_sources:
+                    gridded_sims = [
+                        sim
+                        for sim in sim_sources
+                        if not _is_station_pair(evaluation_item, ref_source, sim, ref_nml, sim_nml)
+                    ]
+                    if sim_sources and not gridded_sims:
+                        logging.warning(
+                            "Skipping %s only_drawing for station-only %s/%s (no grid forecast CSV produced)",
+                            name,
+                            evaluation_item,
+                            ref_source,
+                        )
+                        continue
                     csv_path = os.path.join(dir_path, f"{name}_{evaluation_item}_{ref_source}.csv")
                     if not os.path.exists(csv_path):
-                        _skip_unrequested_only_drawing(figure=name, reason=f"missing {csv_path}")
-                        continue
+                        if ens_only and gridded_sims:
+                            all_det = True
+                            for sim in gridded_sims:
+                                sim_var = sim_nml.get(evaluation_item, {}).get(f"{sim}_varname")
+                                sim_nc = (
+                                    os.path.join(casedir, "data", f"{evaluation_item}_sim_{sim}_{sim_var}.nc")
+                                    if sim_var
+                                    else ""
+                                )
+                                if not sim_nc or not os.path.exists(sim_nc):
+                                    all_det = False
+                                    break
+                                with open_nc_dataset(xr.open_dataset, sim_nc) as ds_sim:
+                                    if _ens_dim(ds_sim) is not None:
+                                        all_det = False
+                                        break
+                            if all_det:
+                                logging.warning(
+                                    "Skipping %s only_drawing for deterministic-only %s/%s (no ensemble CSV produced)",
+                                    name,
+                                    evaluation_item,
+                                    ref_source,
+                                )
+                                continue
+                        csv_path = _require_only_drawing_file(csv_path, producer="comparison")
                     renderer(csv_path, evaluation_item, ref_source, option)
         finally:
             gc.collect()
@@ -781,6 +823,7 @@ class ComparisonProcessing_only_drawing(metrics, scores, statistics_calculate):
         self._redraw_forecast_verification(
             "Performance_Diagram",
             "make_scenarios_comparison_Performance_Diagram",
+            sim_nml,
             ref_nml,
             casedir,
             evaluation_items,
@@ -793,6 +836,7 @@ class ComparisonProcessing_only_drawing(metrics, scores, statistics_calculate):
         self._redraw_forecast_verification(
             "Threshold_Skill",
             "make_scenarios_comparison_Threshold_Skill",
+            sim_nml,
             ref_nml,
             casedir,
             evaluation_items,
@@ -803,6 +847,7 @@ class ComparisonProcessing_only_drawing(metrics, scores, statistics_calculate):
         self._redraw_forecast_verification(
             "FSS_Scale",
             "make_scenarios_comparison_FSS_Scale",
+            sim_nml,
             ref_nml,
             casedir,
             evaluation_items,
@@ -815,6 +860,7 @@ class ComparisonProcessing_only_drawing(metrics, scores, statistics_calculate):
         self._redraw_forecast_verification(
             "Reliability_Diagram",
             "make_scenarios_comparison_Reliability_Diagram",
+            sim_nml,
             ref_nml,
             casedir,
             evaluation_items,
@@ -825,6 +871,7 @@ class ComparisonProcessing_only_drawing(metrics, scores, statistics_calculate):
         self._redraw_forecast_verification(
             "Rank_Histogram",
             "make_scenarios_comparison_Rank_Histogram",
+            sim_nml,
             ref_nml,
             casedir,
             evaluation_items,
@@ -835,6 +882,7 @@ class ComparisonProcessing_only_drawing(metrics, scores, statistics_calculate):
         self._redraw_forecast_verification(
             "ROC_Curve",
             "make_scenarios_comparison_ROC_Curve",
+            sim_nml,
             ref_nml,
             casedir,
             evaluation_items,

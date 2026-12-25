@@ -276,8 +276,11 @@ def _header_init_time(path: Path) -> pd.Timestamp | None:
                     return _as_naive_timestamp(np.asarray(ds.coords[key].values).item())
                 except Exception:
                     pass
-        if "time" in ds.coords and ds.sizes.get("time", 0) > 0:
-            return _as_naive_timestamp(np.asarray(ds.coords["time"].values)[0])
+        if "time" in ds.coords:
+            if ds.sizes.get("time", 0) > 0:
+                return _as_naive_timestamp(np.asarray(ds.coords["time"].values)[0])
+            if ds.coords["time"].size == 1:
+                return _as_naive_timestamp(np.asarray(ds.coords["time"].values).item())
     finally:
         ds.close()
     return None
@@ -299,7 +302,12 @@ def _detect_layout(root: Path, opts: dict[str, Any]) -> str:
         raise FileNotFoundError(f"No forecast NetCDF files found in {root}")
     if any(_parse_init_step(f.name) is not None for f in files):
         return "file_per_init_step"
-    ds = open_field_dataset(str(files[0]), chunked=False)
+    try:
+        ds = open_field_dataset(str(files[0]), chunked=False)
+    except (ValueError, OSError):
+        if is_grib_name(files[0].name):
+            return "file_per_init"
+        raise
     try:
         if _find_multi_init_dims(ds) is not None:
             return "multi_init_dataset"
@@ -831,6 +839,15 @@ def _open_run_dataset(
     raise ValueError(f"Unexpected layout {layout!r} in _open_run_dataset")
 
 
+_FORECAST_META_COORDS = ("time", "step", "valid_time", "forecast_period", "lead_time", "lead")
+
+
+def _drop_non_dim_forecast_coords(piece: xr.DataArray) -> xr.DataArray:
+    """Drop scalar/auxiliary forecast time coordinates before re-indexing onto valid_time."""
+    to_drop = [name for name in _FORECAST_META_COORDS if name in piece.coords and name not in piece.dims]
+    return piece.drop_vars(to_drop, errors="ignore") if to_drop else piece
+
+
 def _extract_variable_series(
     layout: str,
     runs: list[ForecastRun],
@@ -899,7 +916,7 @@ def _extract_variable_series(
                 )
                 valid_times.append(valid_ts)
                 if not sample_only:
-                    slices.append(piece.expand_dims(time=[valid_ts]))
+                    slices.append(_drop_non_dim_forecast_coords(piece).expand_dims(time=[valid_ts]))
                 else:
                     break
             if sample_only and valid_times:
@@ -962,7 +979,7 @@ def _extract_variable_series(
                         if "time" in da.coords and _is_cftime_value(da.coords["time"].values[0]):
                             step_time = da.coords["time"].values[0]
                         da = da.isel(time=0, drop=True)
-                    parts.append(da.load().expand_dims(time=[step_time]))
+                    parts.append(_drop_non_dim_forecast_coords(da.load()).expand_dims(time=[step_time]))
                     used_steps.append(step_key)
                 finally:
                     ds.close()
@@ -979,7 +996,7 @@ def _extract_variable_series(
             valid_times.append(valid_ts)
             if sample_only:
                 break
-            slices.append(piece.expand_dims(time=[valid_ts]))
+            slices.append(_drop_non_dim_forecast_coords(piece).expand_dims(time=[valid_ts]))
     else:
         for run in runs:
             ds = _open_run_dataset(
@@ -1002,9 +1019,14 @@ def _extract_variable_series(
                     pad_steps = _time_deltas_hours(pad_times, run.init_time)
                     if "lead_window" in opts:
                         s_h, e_h = float(opts["lead_window"][0]), float(opts["lead_window"][1])
-                        has_step = bool(((pad_steps > s_h) & (pad_steps <= e_h)).any()) or bool(
-                            ((pad_steps >= s_h) & (pad_steps <= e_h)).any()
-                        )
+                        if accum == "run":
+                            has_end = _pick_step_index(pad_steps, e_h) is not None
+                            has_start = s_h == 0.0 or _pick_step_index(pad_steps, s_h) is not None
+                            has_step = has_end and has_start
+                        else:
+                            has_step = bool(((pad_steps > s_h) & (pad_steps <= e_h)).any()) or bool(
+                                ((pad_steps >= s_h) & (pad_steps <= e_h)).any()
+                            )
                         if not has_step:
                             continue
                         if win_bounds is not None and not _run_window_matches(
@@ -1022,15 +1044,38 @@ def _extract_variable_series(
                         ):
                             continue
                 da, eff_unit = _extract_variable_from_ds(ds, binding, var_name, member)
-                if "time" not in da.dims:
-                    raise ValueError(f"Forecast file(s) for init {run.init_time} have no 'time' dimension")
-                raw_times = da.coords["time"].values
-                steps = _time_deltas_hours(raw_times, run.init_time)
+                if "time" in da.dims:
+                    step_dim = "time"
+                    steps = _time_deltas_hours(da.coords["time"].values, run.init_time)
+                else:
+                    step_dim = next(
+                        (cand for cand in _STEP_DIM_CANDIDATES if cand in da.dims and cand in da.coords),
+                        None,
+                    )
+                    if step_dim is not None:
+                        steps = _to_step_hours(da.coords[step_dim])
+                    else:
+                        scalar_step = next(
+                            (cand for cand in _STEP_DIM_CANDIDATES if cand in da.coords and da.coords[cand].size == 1),
+                            None,
+                        )
+                        if scalar_step is None:
+                            raise ValueError(
+                                f"Forecast file(s) for init {run.init_time} have no 'time' or 'step' dimension"
+                            )
+                        coord_attrs = dict(da.coords[scalar_step].attrs)
+                        coord_encoding = dict(da.coords[scalar_step].encoding)
+                        coord_vals = np.atleast_1d(da.coords[scalar_step].values)
+                        da = da.drop_vars(scalar_step).expand_dims({scalar_step: coord_vals})
+                        da.coords[scalar_step].attrs = coord_attrs
+                        da.coords[scalar_step].encoding = coord_encoding
+                        step_dim = scalar_step
+                        steps = _to_step_hours(da.coords[step_dim])
                 piece, valid_ts, eff_unit, deaccumulated = _slice_one_series(
-                    da, steps, run.init_time, opts, binding, eff_unit, step_dim="time"
+                    da, steps, run.init_time, opts, binding, eff_unit, step_dim=step_dim
                 )
                 if win_bounds is not None and not _run_window_matches(
-                    da, "time", run.init_time, opts, valid_ts, win_bounds
+                    da, step_dim, run.init_time, opts, valid_ts, win_bounds
                 ):
                     continue
                 if not sample_only:
@@ -1040,7 +1085,7 @@ def _extract_variable_series(
             valid_times.append(valid_ts)
             if sample_only:
                 break
-            slices.append(piece.expand_dims(time=[valid_ts]))
+            slices.append(_drop_non_dim_forecast_coords(piece).expand_dims(time=[valid_ts]))
 
     if not valid_times:
         raise ValueError(f"No forecast samples matched {var_name} with forecast options {opts}")

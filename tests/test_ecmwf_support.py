@@ -407,3 +407,131 @@ def test_coalesce_duplicate_times_preserves_dask_laziness():
     out = coalesce_duplicate_times(da)
     assert hasattr(out.data, "dask")
     np.testing.assert_allclose(out.values[:, 0], [5.0])
+
+
+def test_grib2_cfgrib_step_dim_and_scalar_time(tmp_path, monkeypatch):
+    """Forecast extraction handles cfgrib-style step dims, scalar time, and auxiliary coords."""
+    from types import SimpleNamespace
+
+    from openbench.data import forecast as fc
+
+    f1 = tmp_path / "aifs_20261224_18z.grib2"
+    f2 = tmp_path / "aifs_20261225_18z.grib2"
+    f1.write_bytes(b"grib1")
+    f2.write_bytes(b"grib2")
+
+    def _make_ds(init_iso, fill_vals, *, single_step=False):
+        t0 = np.datetime64(init_iso)
+        if single_step:
+            return xr.Dataset(
+                {"t2m": (("latitude", "longitude"), np.full((2, 2), fill_vals[0], dtype=np.float32), {"units": "K"})},
+                coords={
+                    "time": t0,
+                    "step": np.array(24.0, dtype=np.float64),
+                    "heightAboveGround": 2.0,
+                    "latitude": [10.0, 11.0],
+                    "longitude": [100.0, 101.0],
+                    "valid_time": t0 + np.timedelta64(24, "h"),
+                },
+            )
+        ds = xr.Dataset(
+            {
+                "t2m": (
+                    ("step", "latitude", "longitude"),
+                    np.stack([np.full((2, 2), v, dtype=np.float32) for v in fill_vals]),
+                    {"units": "K"},
+                )
+            },
+            coords={
+                "time": t0,
+                "step": ("step", np.array([0.0, 24.0], dtype=np.float64), {"units": "hours"}),
+                "heightAboveGround": 2.0,
+                "latitude": [10.0, 11.0],
+                "longitude": [100.0, 101.0],
+                "valid_time": (
+                    "step",
+                    np.array([t0, t0 + np.timedelta64(24, "h")], dtype="datetime64[ns]"),
+                ),
+            },
+        )
+        return ds
+
+    datasets = {
+        str(f1): lambda: _make_ds("2026-12-24T18:00:00", [280.0, 285.0]),
+        str(f2): lambda: _make_ds("2026-12-25T18:00:00", [281.0, 288.0]),
+    }
+
+    def fake_open(path, **kwargs):
+        return datasets[str(path)]()
+
+    monkeypatch.setattr(fc, "open_field_dataset", fake_open)
+
+    # 1. _header_init_time handles scalar 0-D time coordinate
+    assert fc._header_init_time(f1) == pd.Timestamp("2026-12-24 18:00:00")
+
+    # 2. _detect_layout falls back to file_per_init if unfiltered cfgrib open fails
+    def fail_open(path, **kwargs):
+        raise ValueError("multiple values for unique key")
+
+    monkeypatch.setattr(fc, "open_field_dataset", fail_open)
+    assert fc._detect_layout(tmp_path, {"layout": "auto"}) == "file_per_init"
+
+    # 3. Multi-run file_per_init extraction with step dim + scalar time + valid_time
+    monkeypatch.setattr(fc, "open_field_dataset", fake_open)
+    opts = {"layout": "file_per_init", "lead_hours": 24}
+    runs = [
+        fc.ForecastRun(init_time=pd.Timestamp("2026-12-24 18:00:00"), files=(f1,)),
+        fc.ForecastRun(init_time=pd.Timestamp("2026-12-25 18:00:00"), files=(f2,)),
+    ]
+    binding = {"varname": "t2m", "varunit": "K", "compute": None, "accumulated": None, "fallbacks": []}
+    project = SimpleNamespace(years=[2026, 2026], date_range=None)
+    merged, unit, deaccum, vtimes = fc._extract_variable_series(
+        "file_per_init", runs, opts, binding, "Surface_Air_Temperature", project
+    )
+    assert unit == "K"
+    assert deaccum is False
+    assert vtimes == [pd.Timestamp("2026-12-25 18:00:00"), pd.Timestamp("2026-12-26 18:00:00")]
+    assert merged.dims == ("time", "lat", "lon")
+    np.testing.assert_allclose(merged.isel(lat=0, lon=0).values, [285.0, 288.0])
+    for aux in ("step", "valid_time"):
+        assert aux not in merged.coords
+
+    # 4. Single-step file with scalar step coordinate also extracts cleanly
+    f_single = tmp_path / "aifs_20261226_18z.grib2"
+    f_single.write_bytes(b"grib3")
+    datasets[str(f_single)] = lambda: _make_ds("2026-12-26T18:00:00", [291.0], single_step=True)
+    runs_single = [fc.ForecastRun(init_time=pd.Timestamp("2026-12-26 18:00:00"), files=(f_single,))]
+    merged_s, _, _, vtimes_s = fc._extract_variable_series(
+        "file_per_init", runs_single, opts, binding, "Surface_Air_Temperature", project
+    )
+    assert vtimes_s == [pd.Timestamp("2026-12-27 18:00:00")]
+    np.testing.assert_allclose(merged_s.isel(lat=0, lon=0).values, [291.0])
+    for aux in ("step", "valid_time"):
+        assert aux not in merged_s.coords
+
+    # 5. file_per_init_step drops scalar cfgrib metadata before concatenating step files
+    fs0 = tmp_path / "20261224180000-0h-oper-fc.grib2"
+    fs24 = tmp_path / "20261224180000-24h-oper-fc.grib2"
+    fs0.write_bytes(b"s0")
+    fs24.write_bytes(b"s24")
+    datasets[str(fs0)] = lambda: _make_ds("2026-12-24T18:00:00", [280.0], single_step=True)
+    datasets[str(fs24)] = lambda: _make_ds("2026-12-24T18:00:00", [287.0], single_step=True)
+    runs_step = [
+        fc.ForecastRun(
+            init_time=pd.Timestamp("2026-12-24 18:00:00"),
+            files=(fs0, fs24),
+            step_files={0.0: fs0, 24.0: fs24},
+        )
+    ]
+    merged_step, _, _, vtimes_step = fc._extract_variable_series(
+        "file_per_init_step",
+        runs_step,
+        {"layout": "file_per_init_step", "lead_hours": 24},
+        binding,
+        "Surface_Air_Temperature",
+        project,
+    )
+    assert vtimes_step == [pd.Timestamp("2026-12-25 18:00:00")]
+    np.testing.assert_allclose(merged_step.isel(lat=0, lon=0).values, [287.0])
+    for aux in ("step", "valid_time"):
+        assert aux not in merged_step.coords

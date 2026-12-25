@@ -512,6 +512,22 @@ def _year_ranges(years: Iterable[int | None]) -> str:
     return ", ".join(ranges)
 
 
+def _clip_monthly_gaps(raw_gaps: list[str], lo: int, hi: int) -> list[str]:
+    clipped: list[str] = []
+    for token in raw_gaps:
+        parts = token.split("..")
+        y0, m0 = (int(v) for v in parts[0].split("-"))
+        y1, m1 = (int(v) for v in parts[-1].split("-"))
+        start = max(y0 * 12 + m0 - 1, lo)
+        end = min(y1 * 12 + m1 - 1, hi)
+        if start > end:
+            continue
+        first = f"{start // 12:04d}-{start % 12 + 1:02d}"
+        last = f"{end // 12:04d}-{end % 12 + 1:02d}"
+        clipped.append(first if start == end else f"{first}..{last}")
+    return clipped
+
+
 def data_file_findings(
     kind: str,
     data_dir: str,
@@ -737,11 +753,17 @@ def data_file_findings(
                     f"{what}{span} are split across folders of {data_dir} ({folders}) and are read together; "
                     "check they belong to one dataset, or set sub_dir to choose one folder"
                 )
-    if mode and not date_range and str(data_groupby).strip().lower() == "month":
+    if mode and str(data_groupby).strip().lower() == "month":
+        from openbench.data._processing_transforms import effective_date_bounds
         from openbench.data.sim_scanner import filename_coverage
 
         gaps = []
         for year in years:
+            eff_start = eff_end = None
+            if date_range:
+                eff_start, eff_end = effective_date_bounds(year, year, date_range)
+                if eff_start is None or eff_end is None:
+                    continue
             paths = selected.get(year, [])
             if mode == "quick" and dependencies:
                 # Never infer a gap from a sample or an unverified compute fallback.
@@ -749,7 +771,12 @@ def data_file_findings(
                     continue
                 paths = next((matches[year] for matches in indexed.values() if matches[year]), [])
             if paths:
-                gaps.extend(filename_coverage([Path(p) for p in paths], "Month", years=(year, year))[1])
+                year_gaps = filename_coverage([Path(p) for p in paths], "Month", years=(year, year))[1]
+                if date_range and eff_start is not None and eff_end is not None:
+                    lo = eff_start.year * 12 + eff_start.month - 1
+                    hi = eff_end.year * 12 + eff_end.month - 1
+                    year_gaps = _clip_monthly_gaps(year_gaps, lo, hi)
+                gaps.extend(year_gaps)
         if gaps:
             summary = ", ".join(gaps[:8])
             if len(gaps) > 8:
@@ -865,6 +892,7 @@ def _reference_file_findings(
         mode=mode,
         units=declared_units(var_map) if mode else None,
         planned_files=planned_files,
+        date_range=getattr(cfg.project, "date_range", None),
     )
     if errors or warnings:
         try:
@@ -1070,7 +1098,9 @@ def _simulation_data_years(entry, values: dict[str, Any], *, mode: str | None = 
     )
 
 
-def _append_simulation_model_findings(findings: dict[str, dict[str, list[str]]], cfg, registry) -> None:
+def _append_simulation_model_findings(
+    findings: dict[str, dict[str, list[str]]], cfg, registry, *, output_only: bool = False
+) -> None:
     for label, entry in cfg.simulation.items():
         can_validate_model = hasattr(registry, "get_model")
         model_profile = registry.get_model(entry.model) if can_validate_model else None
@@ -1097,6 +1127,8 @@ def _append_simulation_model_findings(findings: dict[str, dict[str, list[str]]],
             if str(profile_name).lower() != str(entry.model).lower():
                 findings[label]["info"].append(f"model alias '{entry.model}' resolved to '{profile_name}'")
 
+        if output_only:
+            continue
         for var_name in cfg.evaluation.variables:
             inline_variables = entry.variables or {}
             inline_key = get_mapping_key_case_insensitive(inline_variables, var_name)
@@ -1106,24 +1138,31 @@ def _append_simulation_model_findings(findings: dict[str, dict[str, list[str]]],
                 get_mapping_key_case_insensitive(profile_variables, var_name) if model_profile is not None else None
             )
             profile_var = profile_variables.get(profile_key) if profile_key is not None else None
-            has_profile_mapping = profile_var is not None and bool(
-                getattr(profile_var, "varname", None)
-                or getattr(profile_var, "fallbacks", None)
-                or getattr(profile_var, "compute", None)
-            )
             has_inline_mapping = bool(inline.get("varname") or inline.get("fallbacks") or inline.get("compute"))
-            if model_profile is not None and not has_profile_mapping and not has_inline_mapping:
-                findings[label]["errors"].append(
-                    f"Variable '{var_name}' is not defined in model profile "
-                    f"'{getattr(model_profile, 'name', entry.model)}'"
+            if profile_key is None:
+                if model_profile is not None and not inline:
+                    findings[label]["errors"].append(
+                        f"Variable '{var_name}' is not defined in model profile "
+                        f"'{getattr(model_profile, 'name', entry.model)}'"
+                    )
+            else:
+                has_profile_mapping = profile_var is not None and bool(
+                    getattr(profile_var, "varname", None)
+                    or getattr(profile_var, "fallbacks", None)
+                    or getattr(profile_var, "compute", None)
                 )
+                if model_profile is not None and not has_profile_mapping and not has_inline_mapping:
+                    findings[label]["errors"].append(
+                        f"Variable '{var_name}' is not defined in model profile "
+                        f"'{getattr(model_profile, 'name', entry.model)}'"
+                    )
 
 
-def _simulation_model_error_messages(cfg, registry) -> list[str]:
+def _simulation_model_error_messages(cfg, registry, *, output_only: bool = False) -> list[str]:
     findings: dict[str, dict[str, list[str]]] = {
         label: {"errors": [], "warnings": [], "info": []} for label in cfg.simulation
     }
-    _append_simulation_model_findings(findings, cfg, registry)
+    _append_simulation_model_findings(findings, cfg, registry, output_only=output_only)
     return [message for label in cfg.simulation for message in findings[label]["errors"]]
 
 
@@ -1147,7 +1186,7 @@ def _simulation_findings(
             root_errors.add(label)
             findings[label]["errors"].append(message)
 
-    _append_simulation_model_findings(findings, cfg, registry)
+    _append_simulation_model_findings(findings, cfg, registry, output_only=output_only)
 
     if output_only:
         return findings

@@ -158,8 +158,11 @@ def test_all_six_forecast_verification_plots_and_values(tmp_path: Path):
 
     import shutil
 
+    import pytest
+
     shutil.rmtree(casedir / "comparisons" / "Rank_Histogram")
-    only.scenarios_Rank_Histogram_comparison(str(casedir), sim_nml, ref_nml, ["Precipitation"], [], ["RMSE"], opt)
+    with pytest.raises(FileNotFoundError, match="Rank_Histogram"):
+        only.scenarios_Rank_Histogram_comparison(str(casedir), sim_nml, ref_nml, ["Precipitation"], [], ["RMSE"], opt)
 
 
 def test_threshold_skill_auto_extends_ladder(tmp_path: Path):

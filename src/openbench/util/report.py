@@ -606,6 +606,13 @@ class ReportGenerator:
             "Standard_Deviation",
             "Mann_Kendall_Trend_Test",
             "Portrait_Plot_seasonal",
+            "Lead_Time_Skill",
+            "Performance_Diagram",
+            "Threshold_Skill",
+            "FSS_Scale",
+            "Reliability_Diagram",
+            "Rank_Histogram",
+            "ROC_Curve",
         ]
 
         for comp_dir in comparison_dirs:

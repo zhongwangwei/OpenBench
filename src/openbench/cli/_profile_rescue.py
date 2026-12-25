@@ -581,8 +581,11 @@ def _prompt_standard_variable_name(
 ) -> str:
     while True:
         if default is None:
+            prompt_text = (
+                "    Standard variable name (blank to skip/finish)" if allow_empty else "    Standard variable name"
+            )
             value = wizard_prompt(
-                "    Standard variable name (blank to skip/finish)",
+                prompt_text,
                 default="",
                 show_default=False,
             ).strip()

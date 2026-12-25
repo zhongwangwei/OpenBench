@@ -733,8 +733,8 @@ def _parse_simulation_roots(value: str) -> list[str]:
         path = Path(os.path.expandvars(os.path.expanduser(text)))
         if not path.exists() or not path.is_dir():
             raise click.ClickException(f"Simulation data root does not exist: {path}")
-        # Give "." the same case label as the corresponding absolute root.
-        roots.append(str(path.resolve() if path == Path(".") else path))
+        # Give "."/".." the same case label as the corresponding absolute root.
+        roots.append(str(path.resolve() if path.name in {"", ".", ".."} else path))
     return roots
 
 
@@ -2388,17 +2388,29 @@ def init_cmd(
                 from openbench.config.schema import is_simple_project_name
 
                 def project_name():
-                    value = _wizard_prompt("  Project name", default=project_defaults["name"])
-                    if not is_simple_project_name(value):
-                        raise click.ClickException("project.name must be a simple directory name, not a path.")
-                    project_defaults["name"] = value
-                    return value
+                    while True:
+                        value = _wizard_prompt("  Project name", default=project_defaults["name"])
+                        if not is_simple_project_name(value):
+                            message = "project.name must be a simple directory name, not a path."
+                            if not sys.stdin.isatty():
+                                raise click.ClickException(message)
+                            click.secho(f"  {message}", fg="yellow")
+                            continue
+                        project_defaults["name"] = value
+                        return value
 
                 def project_output_dir():
-                    value = _wizard_prompt("  Output directory", default=project_defaults["output_dir"])
-                    expanded = _expand_project_output_dir(value)
-                    project_defaults["output_dir"] = value
-                    return expanded
+                    while True:
+                        value = _wizard_prompt("  Output directory", default=project_defaults["output_dir"])
+                        try:
+                            expanded = _expand_project_output_dir(value)
+                        except click.ClickException as exc:
+                            if not sys.stdin.isatty():
+                                raise
+                            click.secho(f"  {exc.format_message()}", fg="yellow")
+                            continue
+                        project_defaults["output_dir"] = value
+                        return expanded
 
                 def project_year(key, text):
                     value = _wizard_prompt(text, type=int, default=project_defaults[key])
@@ -2418,7 +2430,20 @@ def init_cmd(
                 syear = fields["syear"]
                 eyear = fields["eyear"]
                 if eyear < syear:
-                    raise click.ClickException(f"Start year must be <= end year (got {syear} > {eyear}).")
+                    message = f"Start year must be <= end year (got {syear} > {eyear})."
+                    if not sys.stdin.isatty():
+                        raise click.ClickException(message)
+                    click.secho(f"  {message}", fg="yellow")
+                    continue
+                if parsed_date_range is not None and (dr_start.year < syear or dr_end.year > eyear):
+                    message = (
+                        f"Project years [{syear}, {eyear}] must cover --date-range "
+                        f"({parsed_date_range[0]}..{parsed_date_range[1]})."
+                    )
+                    if not sys.stdin.isatty():
+                        raise click.ClickException(message)
+                    click.secho(f"  {message}", fg="yellow")
+                    continue
                 step = 2
                 continue
 
@@ -2460,22 +2485,36 @@ def init_cmd(
                         "Continuing in template mode because --no-ref-check was set.",
                         fg="yellow",
                     )
-                    selection = _wizard_prompt(
-                        "  Enter evaluation variables (comma-separated names)",
-                        default="",
-                        show_default=False,
-                    )
-                    selected_vars = _parse_freeform_variable_selection(selection)
+                    while True:
+                        selection = _wizard_prompt(
+                            "  Enter evaluation variables (comma-separated names)",
+                            default="",
+                            show_default=False,
+                        )
+                        try:
+                            selected_vars = _parse_freeform_variable_selection(selection)
+                            break
+                        except click.ClickException as exc:
+                            if not sys.stdin.isatty():
+                                raise
+                            click.secho(f"  {exc.format_message()}", fg="yellow")
                     var_list = list(selected_vars)
                 else:
                     click.echo()
                     allow_numbers = sys.stdin.isatty()
                     choices = "session-local numbers, names" if allow_numbers else "variable names"
-                    selection = _wizard_prompt(
-                        f"  Select variables (comma-separated {choices}, or 'all')",
-                        default="all",
-                    )
-                    selected_vars = _parse_variable_selection(selection, var_list, allow_numbers=allow_numbers)
+                    while True:
+                        selection = _wizard_prompt(
+                            f"  Select variables (comma-separated {choices}, or 'all')",
+                            default="all",
+                        )
+                        try:
+                            selected_vars = _parse_variable_selection(selection, var_list, allow_numbers=allow_numbers)
+                            break
+                        except click.ClickException as exc:
+                            if not sys.stdin.isatty():
+                                raise
+                            click.secho(f"  {exc.format_message()}", fg="yellow")
                 step = 3
                 continue
 
@@ -2525,14 +2564,18 @@ def init_cmd(
                         click.echo("    [0] skip this variable")
                         for i, ref in enumerate(available, 1):
                             click.echo(f"    [{i}] {source_label(ref, var)}")
-                        choice = _parse_reference_selection(
-                            _wizard_prompt(
+                        while True:
+                            raw_choice = _wizard_prompt(
                                 f"  Select for {var} (comma-separated numbers or names; 0 to skip)",
                                 default=reference_defaults.get(var, "1"),
-                            ),
-                            available,
-                            var,
-                        )
+                            )
+                            try:
+                                choice = _parse_reference_selection(raw_choice, available, var)
+                                break
+                            except click.ClickException as exc:
+                                if not sys.stdin.isatty():
+                                    raise
+                                click.secho(f"  {exc.format_message()}", fg="yellow")
                         reference_defaults[var] = (
                             "0" if choice is None else ",".join(str(available.index(ref) + 1) for ref in choice)
                         )

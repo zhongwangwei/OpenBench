@@ -434,27 +434,36 @@ class ProcessingTransformMixin:
                 return ds.isel(time=slice(0, 0)) if "time" in ds.dims else ds
             time_index = ds.indexes.get("time") if "time" in ds.dims else None
             if self._is_monthly_dataset(ds, time_index):
+                raw_start, raw_end = str(date_range[0]).strip(), str(date_range[1]).strip()
+                orig_start = pd.Timestamp(raw_start)
+                orig_end = pd.Timestamp(raw_end)
+                if orig_start.tzinfo is not None:
+                    orig_start = orig_start.tz_convert("UTC").tz_localize(None)
+                if orig_end.tzinfo is not None:
+                    orig_end = orig_end.tz_convert("UTC").tz_localize(None)
+                if _is_date_only_str(raw_end):
+                    orig_end = orig_end + pd.Timedelta(days=1) - pd.Timedelta(microseconds=1)
+                elif (
+                    orig_end > orig_start
+                    and orig_end.day == 1
+                    and orig_end.hour == 0
+                    and orig_end.minute == 0
+                    and orig_end.second == 0
+                    and orig_end.microsecond == 0
+                ):
+                    orig_end = orig_end - pd.Timedelta(microseconds=1)
                 yr_start = pd.Timestamp(f"{syear:04d}-01-01 00:00:00")
                 yr_end = pd.Timestamp(f"{eyear:04d}-12-31 23:59:59.999999")
-                start_ts = max(yr_start, start_ts.replace(day=1, hour=0, minute=0, second=0, microsecond=0))
-                end_anchor = (
-                    end_ts - pd.Timedelta(microseconds=1)
-                    if (
-                        end_ts > start_ts
-                        and end_ts.day == 1
-                        and end_ts.hour == 0
-                        and end_ts.minute == 0
-                        and end_ts.second == 0
-                        and end_ts.microsecond == 0
-                    )
-                    else end_ts
-                )
-                end_ts = min(
-                    yr_end,
-                    end_anchor.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+                month_start = orig_start.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+                month_end = (
+                    orig_end.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
                     + pd.DateOffset(months=1)
-                    - pd.Timedelta(microseconds=1),
+                    - pd.Timedelta(microseconds=1)
                 )
+                start_ts = max(yr_start, month_start)
+                end_ts = min(yr_end, month_end)
+                if start_ts > end_ts:
+                    return ds.isel(time=slice(0, 0))
             if isinstance(time_index, xr.CFTimeIndex) and len(time_index) > 0:
                 cf_cls = type(time_index[0])
 
