@@ -261,3 +261,149 @@ simulation:
     )
     cfg = load_config(cfg_path)
     assert cfg.simulation["ERA5L"].variables["Precipitation"]["accumulated"] == "day"
+
+
+def test_make_time_integrity_coalesces_cds_v2_monthly_split_timestamps():
+    from openbench.data._processing_time_integrity import coalesce_duplicate_times
+
+    times = pd.to_datetime(
+        [
+            "2025-05-01T00:00:00",
+            "2025-05-01T06:00:00",
+            "2025-06-01T00:00:00",
+            "2025-06-01T06:00:00",
+            "2025-07-01T00:00:00",
+            "2025-07-01T06:00:00",
+        ]
+    )
+    t2m = np.array([290.0, np.nan, 294.0, np.nan, 296.0, np.nan], dtype=np.float32).reshape(6, 1, 1)
+    tp = np.array([np.nan, 0.0024, np.nan, 0.0025, np.nan, 0.0026], dtype=np.float32).reshape(6, 1, 1)
+    ds = xr.Dataset(
+        {
+            "t2m": (("time", "lat", "lon"), t2m, {"units": "K"}),
+            "tp": (("time", "lat", "lon"), tp, {"units": "m"}),
+        },
+        coords={"time": times, "lat": [30.0], "lon": [110.0]},
+        attrs={"source": "cds-v2"},
+    )
+    proc = _make_minimal_processor(date_range=("2025-05-01", "2025-07-31"))
+
+    out_ds = proc.make_time_integrity(ds.copy(), 2025, 2025, "ME", "sim")
+    assert out_ds.sizes["time"] == 3
+    assert out_ds["t2m"].dtype == np.float32
+    assert out_ds["tp"].dtype == np.float32
+    assert out_ds["tp"].attrs["units"] == "m"
+    assert out_ds.attrs["source"] == "cds-v2"
+    np.testing.assert_allclose(out_ds["t2m"].values[:, 0, 0], [290.0, 294.0, 296.0])
+    np.testing.assert_allclose(out_ds["tp"].values[:, 0, 0], [0.0024, 0.0025, 0.0026])
+
+    # Also verify single DataArray path used by the preprocessing pipeline.
+    out_tp = proc.make_time_integrity(ds["tp"].copy(), 2025, 2025, "ME", "sim")
+    assert out_tp.sizes["time"] == 3
+    assert out_tp.dtype == np.float32
+    assert out_tp.attrs["units"] == "m"
+    np.testing.assert_allclose(out_tp.values[:, 0, 0], [0.0024, 0.0025, 0.0026])
+
+    # Sanity check direct helper preserves partial spatial NaNs.
+    partial_times = pd.to_datetime(["2025-05-15", "2025-05-15"])
+    partial = xr.DataArray(
+        np.array([[10.0, np.nan], [99.0, 20.0]], dtype=np.float32),
+        dims=("time", "lat"),
+        coords={"time": partial_times, "lat": [0.0, 1.0]},
+    )
+    merged = coalesce_duplicate_times(partial)
+    np.testing.assert_allclose(merged.values, [[10.0, 20.0]])
+
+
+def test_make_time_integrity_coalesces_daily_hourly_yearly_and_check_time():
+    proc = _make_minimal_processor()
+
+    # Daily duplicate (first NaN, second finite)
+    d_times = pd.to_datetime(["2025-05-01T00:00", "2025-05-01T06:00", "2025-05-02T00:00"])
+    d_ds = xr.Dataset(
+        {"tp": (("time", "lat", "lon"), np.array([np.nan, 1.5, 2.5]).reshape(3, 1, 1))},
+        coords={"time": d_times, "lat": [0.0], "lon": [0.0]},
+    )
+    proc_d = _make_minimal_processor(date_range=("2025-05-01", "2025-05-02"))
+    out_d = proc_d.make_time_integrity(d_ds, 2025, 2025, "1D", "sim")
+    np.testing.assert_allclose(out_d["tp"].values[:, 0, 0], [1.5, 2.5])
+
+    # Hourly <=24h duplicate
+    h_times = pd.to_datetime(["2025-05-01T00:00", "2025-05-01T01:00", "2025-05-01T03:00"])
+    h_ds = xr.Dataset(
+        {"tp": (("time", "lat", "lon"), np.array([np.nan, 3.0, 4.0]).reshape(3, 1, 1))},
+        coords={"time": h_times, "lat": [0.0], "lon": [0.0]},
+    )
+    proc_h = _make_minimal_processor(date_range=("2025-05-01 00:00", "2025-05-01 03:00"))
+    out_h = proc_h.make_time_integrity(h_ds, 2025, 2025, "3Hour", "sim")
+    np.testing.assert_allclose(out_h["tp"].values[:, 0, 0], [3.0, 4.0])
+
+    # Hourly >24h duplicate
+    h48_times = pd.to_datetime(["2025-05-01T00:00", "2025-05-01T12:00", "2025-05-03T00:00"])
+    h48_ds = xr.Dataset(
+        {"tp": (("time", "lat", "lon"), np.array([np.nan, 5.0, 6.0]).reshape(3, 1, 1))},
+        coords={"time": h48_times, "lat": [0.0], "lon": [0.0]},
+    )
+    proc_h48 = _make_minimal_processor(date_range=("2025-05-01", "2025-05-03"))
+    out_h48 = proc_h48.make_time_integrity(h48_ds, 2025, 2025, "48Hour", "sim")
+    np.testing.assert_allclose(out_h48["tp"].values[:, 0, 0], [5.0, 6.0])
+
+    # Yearly duplicate
+    y_times = pd.to_datetime(["2025-01-01", "2025-06-01"])
+    y_ds = xr.Dataset(
+        {"tp": (("time", "lat", "lon"), np.array([np.nan, 7.0]).reshape(2, 1, 1))},
+        coords={"time": y_times, "lat": [0.0], "lon": [0.0]},
+    )
+    out_y = proc.make_time_integrity(y_ds, 2025, 2025, "YE", "sim")
+    np.testing.assert_allclose(out_y["tp"].values[:, 0, 0], [7.0])
+
+    # check_time coalesces duplicates in intersection mode, still raises in strict mode
+    dup_times = pd.to_datetime(["2025-05-01", "2025-05-01", "2025-05-02"])
+    dup_ds = xr.Dataset(
+        {"tp": (("time", "lat", "lon"), np.array([np.nan, 8.0, 9.0]).reshape(3, 1, 1))},
+        coords={"time": dup_times, "lat": [0.0], "lon": [0.0]},
+    )
+    out_ct = proc.check_time(dup_ds.copy(), 2025, 2025, "1D")
+    np.testing.assert_allclose(out_ct.values[:, 0, 0], [8.0, 9.0])
+
+    strict_proc = _make_minimal_processor(time_alignment="strict")
+    with pytest.raises(ValueError, match="strict time alignment requires unique time values"):
+        strict_proc.check_time(dup_ds.copy(), 2025, 2025, "1D")
+
+
+def test_coalesce_duplicate_times_edge_cases():
+    from openbench.data._processing_time_integrity import coalesce_duplicate_times
+
+    times = pd.to_datetime(["2025-05-15", "2025-05-15"])
+    ds = xr.Dataset(
+        {
+            "tp": (("time", "lat"), np.array([[np.nan], [2.5]], dtype=np.float32), {"units": "m"}),
+            "flag": (("time", "lat"), np.array([[1], [2]], dtype=np.int64)),
+            "area": (("lat",), np.array([100.0], dtype=np.float64)),
+        },
+        coords={"time": times, "lat": [10.0], "extra": ("time", ["a", "b"])},
+        attrs={"kind": "edge"},
+    )
+    out = coalesce_duplicate_times(ds)
+    assert out["tp"].dtype == np.float32
+    assert out["flag"].dtype == np.int64
+    np.testing.assert_allclose(out["tp"].values[:, 0], [2.5])
+    np.testing.assert_array_equal(out["flag"].values[:, 0], [1])
+    np.testing.assert_allclose(out["area"].values, [100.0])
+    assert out.coords["extra"].values.tolist() == ["a"]
+    assert out.attrs["kind"] == "edge"
+
+
+def test_coalesce_duplicate_times_preserves_dask_laziness():
+    pytest.importorskip("dask")
+    from openbench.data._processing_time_integrity import coalesce_duplicate_times
+
+    times = pd.to_datetime(["2025-05-15", "2025-05-15"])
+    da = xr.DataArray(
+        np.array([[np.nan], [5.0]], dtype=np.float32),
+        dims=("time", "lat"),
+        coords={"time": times, "lat": [10.0]},
+    ).chunk({"time": 1})
+    out = coalesce_duplicate_times(da)
+    assert hasattr(out.data, "dask")
+    np.testing.assert_allclose(out.values[:, 0], [5.0])

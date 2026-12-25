@@ -5,7 +5,6 @@ from __future__ import annotations
 import logging
 import re
 
-import numpy as np
 import pandas as pd
 import xarray as xr
 
@@ -284,8 +283,9 @@ class TimeCoreMixin:
             if getattr(self, "time_alignment", "intersection") == "strict":
                 raise ValueError("strict time alignment requires unique time values; duplicate timestamps found")
             logging.warning("Warning: Duplicate time values found. Removing duplicates...")
-            _, index = np.unique(ds["time"], return_index=True)
-            ds = ds.isel(time=index)
+            from openbench.data._processing_time_integrity import coalesce_duplicate_times
+
+            ds = coalesce_duplicate_times(ds)
 
         ds = ds.sortby("time")
         var_name = ds.name if isinstance(ds, xr.DataArray) else next(iter(ds.data_vars), None)

@@ -14,6 +14,52 @@ from openbench.data.time_utils import normalize_cftime_axis
 logger = logging.getLogger(__name__)
 
 
+def coalesce_duplicate_times(ds: xr.Dataset | xr.DataArray) -> xr.Dataset | xr.DataArray:
+    """Collapse duplicate ``time`` entries by preferring the first finite value."""
+    if "time" not in ds.dims or ds.sizes["time"] <= 1:
+        return ds
+    time_index = pd.Index(ds["time"].values)
+    if not time_index.has_duplicates:
+        return ds
+    occ = pd.Series(np.arange(len(time_index))).groupby(time_index, sort=False, dropna=False).cumcount().to_numpy()
+    first_pos = np.flatnonzero(occ == 0)
+    merged = ds.isel(time=first_pos)
+    max_occ = int(occ.max())
+    if max_occ < 1:
+        return merged
+
+    def _coalesce_da(da: xr.DataArray) -> xr.DataArray:
+        if "time" not in da.dims:
+            return da
+        if np.issubdtype(da.dtype, np.integer) or np.issubdtype(da.dtype, np.bool_):
+            return da.isel(time=first_pos)
+        extra_time_coords = [c for c in da.coords if c != "time" and "time" in da.coords[c].dims]
+        base = da.isel(time=first_pos)
+        work = base.drop_vars(extra_time_coords) if extra_time_coords else base
+        for k in range(1, max_occ + 1):
+            cand = da.isel(time=np.flatnonzero(occ == k))
+            if extra_time_coords:
+                cand = cand.drop_vars(extra_time_coords)
+            work = work.combine_first(cand)
+        work = work.reindex(time=base["time"])
+        out = base.copy(data=work.data)
+        out.attrs = dict(da.attrs)
+        out.encoding = dict(da.encoding)
+        return out
+
+    if isinstance(ds, xr.DataArray):
+        out = _coalesce_da(ds)
+        out["time"].encoding = dict(ds["time"].encoding)
+        return out
+
+    data_vars = {name: _coalesce_da(ds[name]) for name in ds.data_vars}
+    out = merged.assign(data_vars)
+    out.attrs = dict(ds.attrs)
+    out.encoding = dict(ds.encoding)
+    out["time"].encoding = dict(ds["time"].encoding)
+    return out
+
+
 class TimeIntegrityWorkflowMixin:
     """Split temporal processing helpers."""
 
@@ -82,8 +128,7 @@ class TimeIntegrityWorkflowMixin:
                 time_var = ds.time
                 # Remove potential duplicate timestamps created by monthly normalization
                 try:
-                    _, index_unique = np.unique(ds["time"], return_index=True)
-                    ds = ds.isel(time=np.sort(index_unique))
+                    ds = coalesce_duplicate_times(ds)
                     time_var = ds.time
                 except Exception as e:
                     logger.warning("Failed to remove duplicate monthly timestamps: %s", e)
@@ -141,8 +186,7 @@ class TimeIntegrityWorkflowMixin:
                 time_var = ds.time
                 # Remove duplicates potentially created by normalization
                 try:
-                    _, index_unique = np.unique(ds["time"], return_index=True)
-                    ds = ds.isel(time=np.sort(index_unique))
+                    ds = coalesce_duplicate_times(ds)
                     time_var = ds.time
                 except Exception as e:
                     logger.warning("Failed to remove duplicate daily timestamps: %s", e)
@@ -188,7 +232,7 @@ class TimeIntegrityWorkflowMixin:
                         labels = ds_times
                     ds = ds.assign_coords(time=labels)
                     if labels.has_duplicates:
-                        ds = ds.isel(time=~labels.duplicated())
+                        ds = coalesce_duplicate_times(ds)
                     expected = pd.date_range(start=anchor, end=range_end, freq=step_td)
                 else:
                     # Inputs may label the start or midpoint of each interval.
@@ -196,7 +240,7 @@ class TimeIntegrityWorkflowMixin:
                     labels = pd.DatetimeIndex(ds["time"].values).floor(f"{num_value}h") + midpoint
                     ds = ds.assign_coords(time=labels)
                     if labels.has_duplicates:
-                        ds = ds.isel(time=~labels.duplicated())
+                        ds = coalesce_duplicate_times(ds)
                     expected = time_index + midpoint
                 # A one-day mesh forecast can cost tens of GB if padded to a
                 # full year before sampling. Retain gaps within its observed span.
@@ -219,6 +263,10 @@ class TimeIntegrityWorkflowMixin:
                     ds["time"] = pd.to_datetime(ds["time"].dt.strftime("%Y-01-01T00:00:00"))
                 except (ValueError, AttributeError, TypeError):
                     ds["time"] = time_index
+                try:
+                    ds = coalesce_duplicate_times(ds)
+                except Exception as e:
+                    logger.warning("Failed to remove duplicate yearly timestamps: %s", e)
             time_var = ds.time
             try:
                 time_var.encoding["calendar"] = "proleptic_gregorian"
