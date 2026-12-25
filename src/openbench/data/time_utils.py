@@ -521,7 +521,8 @@ def station_gap_index(clock, compare_tim_res):
         months = n * (12 if unit == "YE" else 1)
         if (end.year - start.year) * 12 + end.month - start.month < months * len(clock):
             return None
-        if unit == "YE" and (clock.dayofyear == 183).all():
+        doy = clock.day_of_year if hasattr(clock, "day_of_year") else clock.dayofyear
+        if unit == "YE" and (doy == 183).all():
             # Annual centres fall a day earlier in July during leap years.
             offset = pd.Timedelta(days=182)
             freq = f"{months}MS"

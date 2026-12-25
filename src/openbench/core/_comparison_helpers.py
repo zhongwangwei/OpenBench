@@ -115,7 +115,11 @@ def _station_diagram_frame(stations, results, fields, label, *, dtype="float64")
     finite = np.isfinite(frame[fields])
     complete = finite.all(axis=1)
     frame["status"] = np.where(complete, "ok", np.where(finite.any(axis=1), "partial", "unavailable"))
-    frame["reason"] = frame["reason"].fillna("")
+    frame["reason"] = pd.Series(
+        ["" if pd.isna(value) else str(value) for value in frame["reason"]],
+        index=frame.index,
+        dtype=object,
+    )
     for idx in frame.index[~complete & frame["reason"].eq("")]:
         missing = finite.columns[~finite.loc[idx]].tolist()
         frame.at[idx, "reason"] = (

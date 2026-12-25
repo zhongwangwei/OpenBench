@@ -1296,7 +1296,9 @@ class Evaluation_stn(_TaskMetrics):
                             xr.DataArray(paired, dims="station"),
                         )
 
-        station_list.drop(columns=internal_columns, errors="ignore", inplace=True)
+        for col in internal_columns:
+            if col in station_list.columns:
+                del station_list[col]
         requested_columns = self._station_output_columns()
         missing_columns = [col for col in requested_columns if col not in station_list.columns]
         if missing_columns:
