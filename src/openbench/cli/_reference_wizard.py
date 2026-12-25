@@ -78,7 +78,7 @@ def new_reference(lookup, *, profile=False):
                         if profile:
                             station_dir = next((p for p in path.parents if p.name == "Station"), None)
                             if station_dir is not None:
-                                return path.relative_to(station_dir).as_posix()
+                                return "${OPENBENCH_REF_ROOT}/Station/" + path.relative_to(station_dir).as_posix()
                             return str(path.resolve())
                         return str(path)
                 click.echo("Station CSV needs an ID column.")

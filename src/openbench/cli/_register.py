@@ -30,6 +30,17 @@ def _check_canonical_variable_conflicts(variables: dict[str, dict]) -> None:
         seen[canon_key] = var_name
 
 
+def _find_canonical_key(mapping: dict, var_name: str) -> str | None:
+    existing_key = get_mapping_key_case_insensitive(mapping, var_name)
+    if existing_key is not None:
+        return existing_key
+    target_canon = normalize_name(canonical_variable_name(var_name))
+    for key in mapping:
+        if normalize_name(canonical_variable_name(key)) == target_canon:
+            return key
+    return None
+
+
 def _bundled_reference_descriptor(name: str) -> tuple[str, dict] | None:
     """Return the normalized bundled descriptor used as the sparse-overlay base."""
     from openbench.data.registry.manager import REGISTRY_DIR, _build_reference
@@ -255,6 +266,7 @@ def register_reference(
             raise click.ClickException("--grid-res is not valid for station reference datasets")
         vars_to_merge = deepcopy(new_vars)
         parse_fallbacks(fallback, vars_to_merge, existing.get("variables") or {})
+        _check_canonical_variable_conflicts(vars_to_merge)
         if latest_is_new and not root_dir:
             cancellation_reason = "no_root_dir"
         elif not vars_to_merge and latest_is_new:
@@ -295,13 +307,14 @@ def register_reference(
 
             merged_vars = deepcopy(descriptor.get("variables") or {})
             for var_name, var_descriptor in vars_to_merge.items():
-                existing_key = get_mapping_key_case_insensitive(merged_vars, var_name)
+                existing_key = _find_canonical_key(merged_vars, var_name)
                 target_key = existing_key or var_name
                 if existing_key is None:
                     added.append(var_name)
                 else:
                     updated.append(target_key)
                 merged_vars[target_key] = var_descriptor
+            _check_canonical_variable_conflicts(merged_vars)
             descriptor["variables"] = merged_vars
             if (
                 descriptor.get("data_type") == "stn"
@@ -427,6 +440,7 @@ def register_reference_profile(
         latest_is_new = not bool(existing)
         vars_to_merge = deepcopy(new_vars)
         parse_fallbacks(fallback, vars_to_merge, existing.get("variables") or {})
+        _check_canonical_variable_conflicts(vars_to_merge)
 
         profile = existing.copy()
         if description:
@@ -444,8 +458,9 @@ def register_reference_profile(
 
         merged = deepcopy(profile.get("variables") or {})
         for var_name, var_descriptor in vars_to_merge.items():
-            existing_key = get_mapping_key_case_insensitive(merged, var_name)
+            existing_key = _find_canonical_key(merged, var_name)
             merged[existing_key or var_name] = var_descriptor
+        _check_canonical_variable_conflicts(merged)
         profile["variables"] = merged
 
         latest_profiles[profile_name] = profile

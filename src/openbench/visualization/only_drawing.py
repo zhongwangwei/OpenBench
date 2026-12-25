@@ -704,6 +704,23 @@ class ComparisonProcessing_only_drawing(metrics, scores, statistics_calculate):
         # self.ref_source              =  ref_source
         # self.sim_source              =  sim_source
 
+    def _ref_data_path(self, basedir, evaluation_item, ref_source, ref_varname, sim_source=None):
+        """Build path to the preprocessed ref data file (shared or per-pair)."""
+        if (
+            getattr(self, "time_alignment", "intersection") == "per_pair"
+            and sim_source
+            and getattr(self, "unified_mask", True)
+        ):
+            pair_path = os.path.join(
+                basedir,
+                "data",
+                f"{evaluation_item}_ref_{ref_source}_{sim_source}_{ref_varname}.nc",
+            )
+            if os.path.exists(pair_path):
+                return pair_path
+            raise FileNotFoundError(f"Pair reference is missing: {pair_path}. Rerun evaluation to regenerate it.")
+        return os.path.join(basedir, "data", f"{evaluation_item}_ref_{ref_source}_{ref_varname}.nc")
+
     def scenarios_IGBP_groupby_comparison(self, casedir, sim_nml, ref_nml, evaluation_items, scores, metrics, option):
         _require_uncorrected_comparison_cache(ref_nml, evaluation_items)
         LC_groupby_only_drawing(self.main_nml, self.scores, self.metrics).scenarios_IGBP_groupby_comparison(
@@ -805,9 +822,14 @@ class ComparisonProcessing_only_drawing(metrics, scores, statistics_calculate):
                                     all_det = False
                                     all_empty_legal = False
                                     break
-                                with open_nc_dataset(xr.open_dataset, sim_nc) as ds_sim:
-                                    sim_da = select_data_array(ds_sim, sim_var, evaluation_item)
-                                    ens = _ens_dim(sim_da)
+                                try:
+                                    with open_nc_dataset(xr.open_dataset, sim_nc) as ds_sim:
+                                        sim_da = select_data_array(ds_sim, sim_var, evaluation_item)
+                                        ens = _ens_dim(sim_da)
+                                except (FileNotFoundError, KeyError, OSError, ValueError):
+                                    all_det = False
+                                    all_empty_legal = False
+                                    break
                                 if ens is None:
                                     continue
                                 all_det = False

@@ -456,6 +456,15 @@ def test_cli_p2_4_derive_case_label_relative_paths(tmp_path, monkeypatch):
     assert _derive_case_label(Path("../history"), Path("../history")) == "MyModel"
     assert _derive_case_label(PurePosixPath("/remote"), PurePosixPath("/remote/B/history")) == "B"
 
+    # Inner symlink preserves the logical parent case label (does not resolve through symlink).
+    external = tmp_path / "external_out"
+    external.mkdir()
+    link_case = tmp_path / "CaseA"
+    link_case.mkdir()
+    link_hist = link_case / "history"
+    link_hist.symlink_to(external)
+    assert _derive_case_label(link_case, link_hist) == "CaseA"
+
 
 # ---------------------------------------------------------------------------
 # CLI-P2-5 & CLI-P2-6: file_per_init_step length-1 step squeeze & cftime step-dim
@@ -544,7 +553,9 @@ def test_cli_p2_8_canonical_dedup_prompt_and_register():
         cli.commands.pop("_test_std_dedup", None)
 
 
-def test_cli_p2_9_new_reference_profile_saves_station_relative_fulllist(tmp_path):
+def test_cli_p2_9_new_reference_profile_saves_station_relative_fulllist(tmp_path, monkeypatch):
+    from openbench.config.adapter import _resolve_root_relative_path
+
     stn_dir = tmp_path / "Reference" / "Station" / "Water" / "Runoff" / "MyStn"
     stn_dir.mkdir(parents=True)
     xr.Dataset({"q": ("time", [1.0, 2.0])}, coords={"time": pd.date_range("2020-01-01", periods=2)}).to_netcdf(
@@ -552,21 +563,46 @@ def test_cli_p2_9_new_reference_profile_saves_station_relative_fulllist(tmp_path
     )
     (stn_dir / "list.csv").write_text("ID,lat,lon\nS1,0,0\n", encoding="utf-8")
 
+    comp_dir = tmp_path / "Reference" / "Station" / "Composite" / "CompStn"
+    comp_dir.mkdir(parents=True)
+    xr.Dataset({"q": ("time", [1.0, 2.0])}, coords={"time": pd.date_range("2020-01-01", periods=2)}).to_netcdf(
+        comp_dir / "s1.nc"
+    )
+    (comp_dir / "list.csv").write_text("ID,lat,lon\nS1,0,0\n", encoding="utf-8")
+
     runner = CliRunner()
-    captured = {}
+    monkeypatch.setenv("OPENBENCH_REF_ROOT", str(tmp_path / "Reference"))
 
-    @cli.command("_test_new_ref_prof")
-    def _cmd():
-        captured["res"] = new_reference(lambda _n: None, profile=True)
+    for label, target_dir, expected_rel, root_dir in (
+        (
+            "MyStnProf",
+            stn_dir,
+            "${OPENBENCH_REF_ROOT}/Station/Water/Runoff/MyStn/list.csv",
+            str(tmp_path / "Reference" / "Station"),
+        ),
+        (
+            "CompStnProf",
+            comp_dir,
+            "${OPENBENCH_REF_ROOT}/Station/Composite/CompStn/list.csv",
+            str(comp_dir),
+        ),
+    ):
+        captured = {}
 
-    try:
-        inputs = f"MyStnProf\n{stn_dir}\nstn\nDay\nlist.csv\nTotal_Runoff\nq\nmm day-1\nyes\n"
-        out = runner.invoke(cli, ["_test_new_ref_prof"], input=inputs)
-        assert out.exit_code == 0, out.output
-    finally:
-        cli.commands.pop("_test_new_ref_prof", None)
-    assert captured["res"] is not None
-    assert captured["res"]["fulllist"] == "Water/Runoff/MyStn/list.csv"
+        @cli.command(f"_test_new_ref_prof_{label}")
+        def _cmd():
+            captured["res"] = new_reference(lambda _n: None, profile=True)
+
+        try:
+            inputs = f"{label}\n{target_dir}\nstn\nDay\nlist.csv\nTotal_Runoff\nq\nmm day-1\nyes\n"
+            out = runner.invoke(cli, [f"_test_new_ref_prof_{label}"], input=inputs)
+            assert out.exit_code == 0, out.output
+        finally:
+            cli.commands.pop(f"_test_new_ref_prof_{label}", None)
+        assert captured["res"] is not None
+        assert captured["res"]["fulllist"] == expected_rel
+        resolved = _resolve_root_relative_path(captured["res"]["fulllist"], root_dir)
+        assert Path(resolved) == (target_dir / "list.csv").resolve()
 
 
 def test_cli_p2_10_grid_dataset_choice_rejects_blank_first_multivar(tmp_path, monkeypatch):
@@ -646,3 +682,192 @@ def test_cli_p2_3_init_year_defaults_not_mutated_before_validation(tmp_path):
     idx = init_src.index(marker)
     snippet = init_src[idx : idx + 200]
     assert "project_defaults[key] = value" not in snippet
+
+
+# ---------------------------------------------------------------------------
+# Round 12 P2 & P3 regressions
+# ---------------------------------------------------------------------------
+
+
+def test_r12_p2_1_file_per_init_step_cftime_cfgrib_init_time_and_accum_day(tmp_path):
+    cftime = pytest.importorskip("cftime")
+    init_cf = cftime.DatetimeNoLeap(2024, 2, 28, 0, 0, 0)
+    for step_h, val in ((0, 0.0), (18, 10.0), (24, 15.0)):
+        ds = xr.Dataset(
+            {"tp": (("lat", "lon"), np.full((2, 2), val))},
+            coords={
+                "time": init_cf,
+                "step": np.float64(step_h),
+                "lat": [0.0, 1.0],
+                "lon": [0.0, 1.0],
+            },
+        )
+        ds["step"].attrs["units"] = "hours"
+        ds.to_netcdf(tmp_path / f"20240228000000-{step_h}h-fc.nc")
+
+    layout, runs = fc.discover_forecast_runs(tmp_path, {"layout": "file_per_init_step"})
+    assert layout == "file_per_init_step"
+    binding = {"varname": "tp", "varunit": "mm", "accumulated": "day"}
+    project = SimpleNamespace(years=[2024, 2024], date_range=["2024-03-01", "2024-03-05"])
+    da, _unit, deacc, vt = fc._extract_variable_series(
+        "file_per_init_step",
+        runs,
+        {"lead_hours": 24},
+        binding,
+        "Precipitation",
+        project,
+    )
+    assert da is not None
+    assert deacc is True
+    assert vt == [pd.Timestamp("2024-03-01 00:00:00")]
+    # 18h -> 24h stays inside the noleap Feb 28 accumulation bucket: 15 - 10 = 5.
+    np.testing.assert_allclose(da.values, 5.0)
+
+    # Padded run keeps non-Gregorian cftime step files inside the March window.
+    padded_runs = [
+        fc.ForecastRun(init_time=r.init_time, files=r.files, step_files=r.step_files, padded=True) for r in runs
+    ]
+    da_p, _, _, vt_p = fc._extract_variable_series(
+        "file_per_init_step",
+        padded_runs,
+        {"lead_hours": 24},
+        binding,
+        "Precipitation",
+        project,
+    )
+    assert da_p is not None and vt_p == [pd.Timestamp("2024-03-01 00:00:00")]
+    np.testing.assert_allclose(da_p.values, 5.0)
+
+    # Padded scalar-step preserves non-hour units (days -> 24h).
+    sc_dir = tmp_path / "scalar_days"
+    sc_dir.mkdir()
+    ds_day = xr.Dataset(
+        {"t2m": (("lat", "lon"), np.full((1, 1), 290.0))},
+        coords={"time": init_cf, "step": np.float64(1.0), "lat": [0.0], "lon": [0.0]},
+    )
+    ds_day["step"].attrs["units"] = "days"
+    ds_day.to_netcdf(sc_dir / "fc_2024022800.nc")
+    run_day = [fc.ForecastRun(init_time=pd.Timestamp("2024-02-28"), files=(sc_dir / "fc_2024022800.nc",), padded=True)]
+    da_d, _, _, vt_d = fc._extract_variable_series(
+        "file_per_init",
+        run_day,
+        {"lead_hours": 24},
+        {"varname": "t2m", "varunit": "K"},
+        "Temperature",
+        project,
+    )
+    assert da_d is not None and vt_d == [pd.Timestamp("2024-03-01 00:00:00")]
+
+
+def test_r12_p2_3_register_update_and_fallback_canonical_dedup(tmp_path, monkeypatch):
+    import yaml
+
+    from openbench.cli._register import register_reference_profile
+
+    prof_path = tmp_path / "reference_profiles.yaml"
+    prof_path.write_text(
+        yaml.safe_dump(
+            {"DemoProf": {"description": "d", "variables": {"Total_Runoff": {"varname": "ro", "varunit": "mm"}}}}
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        "openbench.data.registry.manager.get_writable_reference_profiles_path",
+        lambda: prof_path,
+    )
+    monkeypatch.setattr("openbench.data.registry.scanner._invalidate_registry_caches", lambda: None)
+
+    def _load(p: Path) -> dict:
+        return yaml.safe_load(p.read_text(encoding="utf-8")) or {}
+
+    # Updating with alias "Runoff" merges onto existing "Total_Runoff" instead of duplicating.
+    register_reference_profile(
+        "DemoProf",
+        ("Runoff:q:mm day-1",),
+        load_catalog_for_cli_fn=_load,
+    )
+    updated = _load(prof_path)["DemoProf"]["variables"]
+    assert list(updated.keys()) == ["Total_Runoff"]
+    assert updated["Total_Runoff"]["varname"] == "q"
+
+    # Fallback touching canonical alias alongside new primary raises ClickException.
+    with pytest.raises(Exception, match="Conflicting variable names"):
+        register_reference_profile(
+            "DemoProf",
+            ("Runoff:q2:mm day-1",),
+            fallback=("Total_Runoff:q_fb:mm day-1",),
+            load_catalog_for_cli_fn=_load,
+        )
+
+
+def test_r12_p2_4_only_drawing_per_pair_degenerate_roc_and_missing_var_guard(tmp_path, caplog):
+    times = pd.date_range("2026-01-01", periods=2, freq="D")
+    ref = xr.DataArray(
+        np.full((2, 2, 2), 10.0),
+        dims=("time", "lat", "lon"),
+        coords={"time": times, "lat": [0.0, 1.0], "lon": [0.0, 1.0]},
+    )
+    sim_vals = np.full((2, 3, 2, 2), 5.0)
+    sim_vals[:, 2, :, :] = np.nan
+    sim = xr.DataArray(
+        sim_vals,
+        dims=("time", "member", "lat", "lon"),
+        coords={"time": times, "member": [0, 1, 2], "lat": [0.0, 1.0], "lon": [0.0, 1.0]},
+    )
+    data_dir = tmp_path / "data"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    # Write ONLY the per-pair reference file (no shared flat ref file).
+    xr.Dataset({"obs": ref}).to_netcdf(data_dir / "Precipitation_ref_Ref_Ens_obs.nc")
+    xr.Dataset({"sim": sim}).to_netcdf(data_dir / "Precipitation_sim_Ens_sim.nc")
+    ref_nml = {
+        "general": {"Precipitation_ref_source": ["Ref"]},
+        "Precipitation": {"Ref_varname": "obs", "Ref_data_type": "grid"},
+    }
+    sim_nml = {
+        "general": {"Precipitation_sim_source": ["Ens"]},
+        "Precipitation": {"Ens_varname": "sim", "Ens_data_type": "grid"},
+    }
+    drawer = ComparisonProcessing_only_drawing(
+        {
+            "general": {
+                "time_alignment": "per_pair",
+                "unified_mask": True,
+                "compare_grid_res": 1.0,
+                "compare_tim_res": "Day",
+                "basedir": str(tmp_path.parent),
+                "basename": tmp_path.name,
+                "forecast_threshold": 0.5,
+            }
+        },
+        [],
+        [],
+    )
+    with caplog.at_level(logging.WARNING):
+        drawer.scenarios_ROC_Curve_comparison(str(tmp_path), sim_nml, ref_nml, ["Precipitation"], {}, {}, {})
+        drawer.scenarios_Rank_Histogram_comparison(str(tmp_path), sim_nml, ref_nml, ["Precipitation"], {}, {}, {})
+    assert "Skipping ROC_Curve only_drawing" in caplog.text
+    assert "Skipping Rank_Histogram only_drawing" in caplog.text
+
+    # Missing selected variable inside sim_nc must surface FileNotFoundError (not raw KeyError).
+    bad_sim_nml = {
+        "general": {"Precipitation_sim_source": ["Ens"]},
+        "Precipitation": {"Ens_varname": "missing_var", "Ens_data_type": "grid"},
+    }
+    xr.Dataset({"other1": sim, "other2": sim}).to_netcdf(data_dir / "Precipitation_sim_Ens_missing_var.nc")
+    with pytest.raises(FileNotFoundError, match="only_drawing missing required file"):
+        drawer.scenarios_ROC_Curve_comparison(str(tmp_path), bad_sim_nml, ref_nml, ["Precipitation"], {}, {}, {})
+
+
+def test_r12_p2_5_coalesce_duplicate_nat_first_order():
+    times = pd.to_datetime([pd.NaT, "2025-01-01", pd.NaT, "2025-01-01"])
+    da = xr.DataArray(
+        [[np.nan], [1.0], [5.0], [2.0]],
+        dims=("time", "x"),
+        coords={"time": times, "x": [0]},
+    )
+    eager = coalesce_duplicate_times(da).values.ravel()
+    np.testing.assert_allclose(eager, [5.0, 1.0])
+    dask = pytest.importorskip("dask")
+    _ = dask
+    lazy = coalesce_duplicate_times(da.chunk({"time": 2})).compute().values.ravel()
+    np.testing.assert_allclose(lazy, [5.0, 1.0])

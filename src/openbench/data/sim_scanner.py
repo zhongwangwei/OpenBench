@@ -14,6 +14,7 @@ from functools import lru_cache
 from hashlib import blake2s
 from multiprocessing import get_context
 import logging
+import os
 from pathlib import Path
 import re
 import unicodedata
@@ -3536,13 +3537,10 @@ def _is_excluded(path: Path, exclude_patterns: tuple[str, ...]) -> bool:
 
 
 def _derive_case_label(root: Path, nc_dir: Path) -> str:
-    try:
-        if hasattr(root, "resolve"):
-            root = root.resolve()
-        if hasattr(nc_dir, "resolve"):
-            nc_dir = nc_dir.resolve()
-    except OSError:
-        pass
+    if isinstance(root, Path):
+        root = Path(os.path.abspath(str(root)))
+    if isinstance(nc_dir, Path):
+        nc_dir = Path(os.path.abspath(str(nc_dir)))
     try:
         parts = nc_dir.relative_to(root).parts
     except ValueError:

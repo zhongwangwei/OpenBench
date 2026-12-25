@@ -26,12 +26,11 @@ def coalesce_duplicate_times(ds: xr.Dataset | xr.DataArray) -> xr.Dataset | xr.D
     time_index = pd.Index(ds["time"].values)
     if not time_index.has_duplicates:
         return ds
-    try:
-        codes, _ = pd.factorize(time_index, sort=False, use_na_sentinel=False)
-    except TypeError:
-        codes, _ = pd.factorize(time_index, sort=False, na_sentinel=None)
-    occ = pd.Series(np.arange(len(time_index))).groupby(time_index, sort=False, dropna=False).cumcount().to_numpy()
+    grp = pd.Series(np.arange(len(time_index))).groupby(time_index, sort=False, dropna=False)
+    occ = grp.cumcount().to_numpy()
     first_pos = np.flatnonzero(occ == 0)
+    first_idx = grp.transform("first").to_numpy()
+    codes = np.searchsorted(first_pos, first_idx)
     merged = ds.isel(time=first_pos)
     max_occ = int(occ.max())
     if max_occ < 1:

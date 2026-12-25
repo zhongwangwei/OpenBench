@@ -7,12 +7,12 @@
 ### Fixed
 - **Forecast verification & metrics**:
   - Scan exact sorted unique positive finite ensemble probabilities in `ROC_Curve` (fixing wrong AUC when ensemble members are partially missing) and remove the synthetic `1.01` pseudo-threshold row from CSV exports (while `Fig_Forecast_Verification` ensures curves visually span `(0, 0)` to `(1, 1)`).
-  - Skip provably degenerate `ROC_Curve` and all-partial-missing `Rank_Histogram` cases in `only_drawing` with a warning instead of raising `FileNotFoundError`, and inspect the selected `DataArray` (not the full `Dataset`) when checking whether a simulation carries an ensemble dimension.
+  - Skip provably degenerate `ROC_Curve` and all-partial-missing `Rank_Histogram` cases in `only_drawing` with a warning instead of raising `FileNotFoundError` (including `per_pair` mode via `_ref_data_path`), inspect the selected `DataArray` (not the full `Dataset`) when checking whether a simulation carries an ensemble dimension, and catch missing-variable read errors cleanly.
   - Broadcast `s_det` and `o` before computing `_fss_scale_integral` (restoring static/extra-dimension support) and move the zero-size grid guard before `reshape`.
   - Disambiguate colliding threshold tags/labels with `.17g` formatting and collision suffixes in `Fig_Forecast_Verification`.
   - Bound memory in vectorized `_crps_block` via batching and lazy dtype conversion, fix `m_max == 0` broadcast shape, and restore original input dimension order in `metrics.FSS`.
 - **Duplicate timestamp coalescing & compatibility**:
-  - Require finite candidate values (`np.isfinite(cand) & ~np.isfinite(work)`) across aligned and sparse Dask float paths in `coalesce_duplicate_times`, eliminate the >16-segment `combine_first` fallback for floats so results stay identical to eager execution regardless of duplicate count, and add a `TypeError` fallback for `pd.factorize` on pandas `<1.5`.
+  - Require finite candidate values (`np.isfinite(cand) & ~np.isfinite(work)`) across aligned and sparse Dask float paths in `coalesce_duplicate_times`, eliminate the >16-segment `combine_first` fallback for floats so results stay identical to eager execution regardless of duplicate count, and replace `pd.factorize` with a single-pass `groupby` index map so `NaT` duplicate groups preserve first-occurrence order on pandas `<1.5` through `3.x`.
 - **Monthly date bounds & time resolution**:
   - Share `monthly_date_bounds` between `select_timerange` and `check.data_file_findings` so half-open midnight upper bounds clip monthly gap checks identically to runtime preprocessing.
   - Accept and normalize arbitrary `Nhour` cadences (e.g., `12Hour`, `48Hour`) in `config/loader.py` and `cli/_options.py`.
@@ -20,9 +20,9 @@
   - Preserve `variables`, `mode`, and `cores` in `choose_project` when stepping `back` (clearing stale selections only if a different YAML is chosen).
   - Enable `preview_cache.read_only` and `suspend_sync()` for guided `openbench run` dry-runs.
   - Avoid mutating `project_defaults` in `openbench init` before year validation succeeds.
-  - Resolve `root` and `nc_dir` inside `_derive_case_label` so relative `history`, `./history`, and `../history` roots derive their real parent case label.
-  - Squeeze length-1 `step` dimensions in `file_per_init_step`, add init metadata coords to `_FORECAST_META_COORDS`, and preserve non-Gregorian `cftime` calendars across 0-D scalar `time` and `step`-dim forecast layouts (including padded runs).
-  - Preserve existing variable mappings when stepping `back` in `new_reference`, enforce canonical variable deduplication in `_prompt_standard_variable_name` and `ref register`, save `Station`-relative (or absolute) `fulllist` paths in guided `ref register-profile`, and forbid blank first variable entries (with an empty-profile guard) in `grid_dataset_choice`.
+  - Normalize `root` and `nc_dir` lexically with `os.path.abspath` inside `_derive_case_label` (without following inner symlinks or touching remote `PurePosixPath` instances) so relative `history`, `./history`, `../history`, and symlinked inner folders derive their real parent case label.
+  - Squeeze length-1 `step` dimensions in `file_per_init_step`, add init metadata coords to `_FORECAST_META_COORDS`, preserve `step` units on padded scalar-step coordinates, and preserve non-Gregorian `cftime` calendars and accumulation-day buckets across `file_per_init`, `file_per_init_step`, 0-D scalar `time`, and `step`-dim forecast layouts (including cfgrib init-time-labelled files and padded runs).
+  - Preserve existing variable mappings when stepping `back` in `new_reference` (clearing stale mappings if a different root is chosen), enforce canonical variable deduplication across new registrations, fallbacks, and updates/merges in `ref register`, save portable `${OPENBENCH_REF_ROOT}/Station/...` (or absolute) `fulllist` paths in guided `ref register-profile` (fixing both standard and composite station layouts), and forbid blank first variable entries (with an empty-profile guard) in `grid_dataset_choice`.
 - **Tests**: Guard the three GUI helper tests in `test_registry_reference_regressions.py` with `pytest.importorskip("PySide6")` so headless non-GUI environments skip cleanly.
 
 ## [3.4.1] - 2026-12-25

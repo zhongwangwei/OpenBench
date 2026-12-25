@@ -224,9 +224,9 @@ def _to_step_hours(coord) -> np.ndarray:
     units = ""
     if hasattr(coord, "attrs"):
         units = str(coord.attrs.get("units") or getattr(coord, "encoding", {}).get("units") or "").strip().lower()
-        arr = np.asarray(coord.values)
+        arr = np.atleast_1d(np.asarray(coord.values))
     else:
-        arr = np.asarray(coord)
+        arr = np.atleast_1d(np.asarray(coord))
     if np.issubdtype(arr.dtype, np.timedelta64):
         return arr / np.timedelta64(1, "h")
     if arr.dtype == object and len(arr) and hasattr(arr[0], "total_seconds"):
@@ -638,9 +638,15 @@ def _valid_timestamp(
     return _shift_timestamp(init_ts, offset_hours, init_cf=init_cf)
 
 
-def _accum_day_key(ts: pd.Timestamp):
+def _accum_day_key(ts) -> tuple[int, int, int]:
     """Map an end-labelled timestamp to its ERA5-Land daily accumulation bucket (00:00 belongs to prior day)."""
-    return (ts - pd.Timedelta(microseconds=1)).date()
+    if _is_cftime_value(ts):
+        from datetime import timedelta
+
+        shifted = ts - timedelta(microseconds=1)
+    else:
+        shifted = ts - pd.Timedelta(microseconds=1)
+    return (int(shifted.year), int(shifted.month), int(shifted.day))
 
 
 def _slice_one_series(
@@ -677,12 +683,30 @@ def _slice_one_series(
             raise ValueError(f"Init {init_ts}: missing lead step {lead_h:g}h (available={sorted_steps.tolist()})")
         end_val = da.isel({step_dim: idx}, drop=True)
         valid_ts = _valid_timestamp(da, step_dim, init_ts, lead_h, idx=idx, init_cf=init_cf)
+        raw_valid: Any = valid_ts
+        if step_dim == "time" and "time" in da.coords and da.sizes.get("time", 0) > idx:
+            cand_v = da.coords["time"].values[idx]
+            if _is_cftime_value(cand_v):
+                raw_valid = cand_v
+        elif init_cf is not None and _is_cftime_value(init_cf):
+            from datetime import timedelta
+
+            raw_valid = init_cf + timedelta(hours=float(lead_h))
         same_bucket = False
         prev_h = 0.0
         if idx > 0:
             prev_h = float(sorted_steps[idx - 1])
             prev_ts = _valid_timestamp(da, step_dim, init_ts, prev_h, idx=idx - 1, init_cf=init_cf)
-            same_bucket = _accum_day_key(prev_ts) == _accum_day_key(valid_ts)
+            raw_prev: Any = prev_ts
+            if step_dim == "time" and "time" in da.coords and da.sizes.get("time", 0) > idx - 1:
+                cand_p = da.coords["time"].values[idx - 1]
+                if _is_cftime_value(cand_p):
+                    raw_prev = cand_p
+            elif init_cf is not None and _is_cftime_value(init_cf):
+                from datetime import timedelta
+
+                raw_prev = init_cf + timedelta(hours=float(prev_h))
+            same_bucket = _accum_day_key(raw_prev) == _accum_day_key(raw_valid)
         if same_bucket:
             inc = end_val - da.isel({step_dim: idx - 1}, drop=True)
             dur = lead_h - prev_h
@@ -985,6 +1009,7 @@ def _extract_variable_series(
             parts = []
             used_steps = []
             skip_padded = False
+            run_init_cf: Any = None
             for h in needed:
                 idx = _pick_step_index(avail, h)
                 if idx is None:
@@ -999,27 +1024,48 @@ def _extract_variable_series(
                     drop_scalar_number=drop_scalar_number,
                 )
                 try:
+                    ds_init_cf = _extract_cftime_init(ds, run.init_time)
+                    if run_init_cf is None and ds_init_cf is not None:
+                        run_init_cf = ds_init_cf
                     if run.padded:
+                        has_non_greg_vt = (
+                            "valid_time" in ds.coords
+                            and ds.coords["valid_time"].size > 0
+                            and _is_non_gregorian_cftime(np.atleast_1d(ds.coords["valid_time"].values)[0])
+                        )
                         if (
-                            "time" not in ds.coords
-                            or ds.coords["time"].size == 0
-                            or not _is_non_gregorian_cftime(np.atleast_1d(ds.coords["time"].values)[0])
+                            not (ds_init_cf is not None and _is_non_gregorian_cftime(ds_init_cf))
+                            and not has_non_greg_vt
                         ):
                             skip_padded = True
                             break
                     da, eff_unit = _extract_variable_from_ds(ds, binding, var_name, member)
                     step_time: Any = run.init_time + pd.Timedelta(hours=step_key)
+                    raw_t: Any = None
                     if "time" in da.dims and da.sizes["time"] == 1:
                         if "time" in da.coords and _is_cftime_value(da.coords["time"].values[0]):
-                            step_time = da.coords["time"].values[0]
+                            raw_t = da.coords["time"].values[0]
                         da = da.isel(time=0, drop=True)
                     elif "time" in da.coords and da.coords["time"].ndim == 0:
-                        raw_t = da.coords["time"].values.item()
-                        if _is_cftime_value(raw_t):
-                            step_time = raw_t
+                        cand_t = da.coords["time"].values.item()
+                        if _is_cftime_value(cand_t):
+                            raw_t = cand_t
                     for cand in _STEP_DIM_CANDIDATES:
                         if cand in da.dims and da.sizes[cand] == 1:
                             da = da.isel({cand: 0}, drop=True)
+                    if (
+                        "valid_time" in ds.coords
+                        and ds.coords["valid_time"].size == 1
+                        and _is_cftime_value(vt_val := np.atleast_1d(ds.coords["valid_time"].values)[0])
+                    ):
+                        step_time = vt_val
+                    elif ds_init_cf is not None:
+                        from datetime import timedelta
+
+                        if raw_t is not None and abs((raw_t - ds_init_cf).total_seconds() / 3600.0 - step_key) < 1e-3:
+                            step_time = raw_t
+                        else:
+                            step_time = ds_init_cf + timedelta(hours=step_key)
                     parts.append(_drop_non_dim_forecast_coords(da.load()).expand_dims(time=[step_time]))
                     used_steps.append(step_key)
                 finally:
@@ -1028,10 +1074,17 @@ def _extract_variable_series(
                 continue
             combined = xr.concat(parts, dim="time")
             piece, valid_ts, eff_unit, deaccumulated = _slice_one_series(
-                combined, np.array(used_steps, dtype=float), run.init_time, opts, binding, eff_unit, step_dim="time"
+                combined,
+                np.array(used_steps, dtype=float),
+                run.init_time,
+                opts,
+                binding,
+                eff_unit,
+                step_dim="time",
+                init_cf=run_init_cf,
             )
             if win_bounds is not None and not _run_window_matches(
-                combined, "time", run.init_time, opts, valid_ts, win_bounds
+                combined, "time", run.init_time, opts, valid_ts, win_bounds, init_cf=run_init_cf
             ):
                 continue
             valid_times.append(valid_ts)
@@ -1077,7 +1130,7 @@ def _extract_variable_series(
                         )
                         if scalar_step is None:
                             continue
-                        pad_steps = _to_step_hours(np.atleast_1d(ds.coords[scalar_step].values))
+                        pad_steps = _to_step_hours(ds.coords[scalar_step])
                         pad_coord = ds[scalar_step]
                         pad_dim = scalar_step
                     if "lead_window" in opts:
