@@ -259,6 +259,7 @@ class RunnerBindings:
             "Hellinger_Distance",
             "Correlation",
             "Functional_Response",
+            "False_Discovery_Rate",
             "ANOVA",
             "Partial_Least_Squares_Regression",
         }

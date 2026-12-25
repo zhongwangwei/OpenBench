@@ -87,14 +87,13 @@ def stat_anova(self, *variables):
 
             def OLS(data_slice, Y_data_slice):
                 """Perform OLS analysis on a single lat-lon point."""
+                valid = np.isfinite(Y_data_slice) & np.all(np.isfinite(data_slice), axis=1)
+                data_slice = data_slice[valid]
+                Y_data_slice = Y_data_slice[valid]
                 if (
-                    np.any(np.isnan(data_slice))
-                    or np.any(np.isnan(Y_data_slice))
-                    or np.any(np.isinf(data_slice))
-                    or np.any(np.isinf(Y_data_slice))
+                    len(Y_data_slice) < data_slice.shape[1] + 2
                     or np.any(np.all(np.abs(data_slice) < 1e-10, axis=0))
                     or np.all(np.abs(Y_data_slice) < 1e-10)
-                    or len(Y_data_slice) < data_slice.shape[1] + 2
                 ):  # Ensure enough samples for model
                     return np.full(data_slice.shape[1] * 2, np.nan), np.full(data_slice.shape[1] * 2, np.nan)
 
@@ -174,11 +173,11 @@ def stat_anova(self, *variables):
 
             def oneway_anova(data_slice, Y_data_slice):
                 """Perform one-way ANOVA on a single lat-lon point."""
+                valid = np.isfinite(Y_data_slice) & np.all(np.isfinite(data_slice), axis=1)
+                data_slice = data_slice[valid]
+                Y_data_slice = Y_data_slice[valid]
                 if (
-                    np.any(np.isnan(data_slice))
-                    or np.any(np.isnan(Y_data_slice))
-                    or np.any(np.isinf(data_slice))
-                    or np.any(np.isinf(Y_data_slice))
+                    len(Y_data_slice) < 4
                     or np.any(np.all(np.abs(data_slice) < 1e-10, axis=0))
                     or np.all(np.abs(Y_data_slice) < 1e-10)
                 ):

@@ -101,13 +101,20 @@ def stat_partial_least_squares_regression(self, *variables):
     def compute_best_components(lat, lon):
         x = X_stand[:, :, lat, lon]
         y = Y_stand[:, lat, lon]
-        if np.isnan(x).any() or np.isnan(y).any():
+        valid = np.isfinite(y) & np.all(np.isfinite(x), axis=1)
+        x = x[valid]
+        y = y[valid]
+        if len(y) < n_splits + 2:
             return lat, lon, np.nan
 
         tscv = TimeSeriesSplit(n_splits=n_splits)
+        min_local_train = min(len(tr) for tr, _ in tscv.split(x))
+        local_max = min(max_components, x.shape[1], min_local_train)
+        if local_max < 1:
+            return lat, lon, np.nan
         best_score = -np.inf
         best_n_components = np.nan
-        for n in range(1, max_components + 1):
+        for n in range(1, local_max + 1):
             pls = PLSRegression(n_components=n, scale=False, max_iter=500)
             score = cross_val_score(pls, x, y, cv=tscv, error_score="raise")
             finite_score = score[np.isfinite(score)]
@@ -123,7 +130,10 @@ def stat_partial_least_squares_regression(self, *variables):
     def compute_plsr(lat, lon, n_components):
         x = X_stand[:, :, lat, lon]
         y = Y_stand[:, lat, lon]
-        if n_components < 1 or np.isnan(x).any() or np.isnan(y).any():
+        valid = np.isfinite(y) & np.all(np.isfinite(x), axis=1)
+        x = x[valid]
+        y = y[valid]
+        if n_components < 1 or len(y) <= n_components + 1:
             return lat, lon, np.full(X_data.shape[1], np.nan), np.nan, np.full(X_data.shape[1], np.nan), np.nan
 
         pls = PLSRegression(n_components=n_components, scale=False)
