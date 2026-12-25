@@ -180,13 +180,23 @@ def _anova_cube(values):
 
 def test_oneway_anova_nan_cell_returns_nan_dataset_instead_of_index_error():
     y = _anova_cube([1, 2, 3, 4, 5, 6, 7, 8])
-    x = _anova_cube([1, 2, np.nan, 4, 5, 6, 7, 8])
+    x_partial = _anova_cube([1, 2, np.nan, 4, 5, 6, 7, 8])
+    partial_result = stat_anova(_AnovaSelf(), y, x_partial)
+    assert np.isfinite(partial_result["F_statistic"].values[0, 0])
+    assert np.isfinite(partial_result["raw_p_value"].values[0, 0])
+    assert np.isfinite(partial_result["p_value"].values[0, 0])
 
-    result = stat_anova(_AnovaSelf(), y, x)
-
+    x_all_nan = _anova_cube([np.nan] * 8)
+    result = stat_anova(_AnovaSelf(), y, x_all_nan)
     assert np.isnan(result["F_statistic"].values[0, 0])
     assert np.isnan(result["raw_p_value"].values[0, 0])
     assert np.isnan(result["p_value"].values[0, 0])
+
+    x_too_few = _anova_cube([1, 2, 3, np.nan, np.nan, np.nan, np.nan, np.nan])
+    few_result = stat_anova(_AnovaSelf(), y, x_too_few)
+    assert np.isnan(few_result["F_statistic"].values[0, 0])
+    assert np.isnan(few_result["raw_p_value"].values[0, 0])
+    assert np.isnan(few_result["p_value"].values[0, 0])
 
 
 def test_oneway_anova_all_negative_predictor_is_not_treated_as_empty():
