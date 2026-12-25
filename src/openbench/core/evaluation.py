@@ -118,19 +118,20 @@ def _threshold_tag(thr: float) -> str:
     return f"_thr{text}"
 
 
-def _load_climatology_for_acc(path: str, target: xr.DataArray, item: str | None = None) -> xr.DataArray:
+def _load_climatology_for_acc(
+    path: str,
+    target: xr.DataArray,
+    item: str | None = None,
+    *,
+    preferred_vars: tuple[str | None, ...] = (),
+) -> xr.DataArray:
     """Load and align a climatology field onto ``target``'s time and grid for WMO ACC."""
     from openbench.data.coordinates import COORDINATE_MAP, normalize_ecmwf_cds_coords
     from openbench.util.names import select_data_array
 
     with open_nc_dataset(xr.open_dataset, path) as ds:
         ds = normalize_ecmwf_cds_coords(ds)
-        var_name = next(iter(ds.data_vars)) if len(ds.data_vars) == 1 else None
-        clim = (
-            select_data_array(ds, var_name, item)
-            if item
-            else (ds[var_name] if var_name else ds[next(iter(ds.data_vars))])
-        )
+        clim = select_data_array(ds, item, getattr(target, "name", None), *preferred_vars)
         clim = Convert_Type.convert_nc(clim).load()
 
     rename_map = {}
@@ -143,6 +144,15 @@ def _load_climatology_for_acc(path: str, target: xr.DataArray, item: str | None 
             rename_map[alias] = canonical
     if rename_map:
         clim = clim.rename(rename_map)
+
+    if "lon" in target.coords and "lon" in clim.coords:
+        clim_lon = clim["lon"].values
+        tgt_lon = target["lon"].values
+        if clim_lon.size and tgt_lon.size:
+            if float(np.nanmax(clim_lon)) > 180.0 and float(np.nanmin(tgt_lon)) < 0.0:
+                clim = clim.assign_coords(lon=(((clim["lon"] + 180.0) % 360.0) - 180.0)).sortby("lon")
+            elif float(np.nanmin(clim_lon)) < 0.0 and float(np.nanmax(tgt_lon)) > 180.0:
+                clim = clim.assign_coords(lon=(clim["lon"] % 360.0)).sortby("lon")
 
     if "lat" in target.coords and "lon" in target.coords and "lat" in clim.coords and "lon" in clim.coords:
         if (
@@ -718,7 +728,12 @@ class Evaluation_grid(_TaskMetrics):
 
             clim_file = getattr(self, "climatology_file", None)
             if clim_file and "ACC" in self.metrics:
-                self.climatology = _load_climatology_for_acc(clim_file, o, item=getattr(self, "item", None))
+                self.climatology = _load_climatology_for_acc(
+                    clim_file,
+                    o,
+                    item=getattr(self, "item", None),
+                    preferred_vars=(getattr(self, "ref_varname", None), getattr(self, "sim_varname", None)),
+                )
 
             if not _has_any_valid_pair(s, o):
                 logging.warning(

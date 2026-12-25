@@ -371,6 +371,54 @@ def test_r5_p2_8_acc_climatology_normalizes_latitude_longitude(tmp_path):
     assert aligned.shape == target.shape
 
 
+def test_load_climatology_for_acc_multivar_and_lon_wrap(tmp_path):
+    clim_path = tmp_path / "clim_multi_0_360.nc"
+    lons_360 = np.array([10.0, 170.0, 190.0, 350.0])
+    lats = np.array([10.0, 20.0])
+    tas_vals = np.broadcast_to(lons_360[None, None, :], (12, 2, 4)).astype(np.float32) + 200.0
+    pr_vals = np.broadcast_to(np.arange(1, 13, dtype=np.float32)[:, None, None], (12, 2, 4)).copy()
+    xr.Dataset(
+        {
+            "tas": (("month", "latitude", "longitude"), tas_vals),
+            "pr": (("month", "latitude", "longitude"), pr_vals),
+        },
+        coords={"month": np.arange(1, 13), "latitude": lats, "longitude": lons_360},
+    ).to_netcdf(clim_path)
+
+    target_tas = xr.DataArray(
+        np.zeros((2, 2, 4), dtype=np.float32),
+        dims=("time", "lat", "lon"),
+        coords={
+            "time": pd.date_range("2026-01-01", periods=2, freq="MS"),
+            "lat": lats,
+            "lon": np.array([-170.0, -10.0, 10.0, 170.0]),
+        },
+        name="tas",
+    )
+    aligned_tas = _load_climatology_for_acc(str(clim_path), target_tas, "Surface_Air_Temperature")
+    assert np.isfinite(aligned_tas.values).all()
+    np.testing.assert_allclose(aligned_tas.values[0, 0, :], [390.0, 550.0, 210.0, 370.0])
+
+    # Generic target.name still resolves via preferred_vars (e.g. ref_varname/sim_varname).
+    target_pr = target_tas.copy().rename("generic_var")
+    aligned_pr = _load_climatology_for_acc(
+        str(clim_path),
+        target_pr,
+        "Precipitation",
+        preferred_vars=("pr",),
+    )
+    assert np.isfinite(aligned_pr.values).all()
+    np.testing.assert_allclose(aligned_pr.values[:, 0, 0], [1.0, 2.0])
+
+    with pytest.raises(KeyError, match="cannot disambiguate"):
+        _load_climatology_for_acc(
+            str(clim_path),
+            target_pr,
+            "Unrelated_Item",
+            preferred_vars=("missing_var",),
+        )
+
+
 def test_r5_p2_11_interval_aggregation_handles_mid_month_bounds():
     times = [datetime(2026, 6, 15) + pd.Timedelta(days=i) for i in range(32)]
     records = ((t, {"x": np.array([1.0])}) for t in times)
