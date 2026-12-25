@@ -39,9 +39,43 @@ def _normalize_path(path_value: object | None) -> str:
     return normalized.replace("\\", "/")
 
 
+_REF_ROOT_TOKEN_RE = re.compile(r"\$\{OPENBENCH_REF_ROOT\}|\$OPENBENCH_REF_ROOT\b")
+
+
+def _expand_path_with_ref_root(path_value: object) -> str:
+    raw = str(path_value)
+    protected: dict[str, str] = {}
+    if _REF_ROOT_TOKEN_RE.search(raw):
+        env_value = os.environ.get("OPENBENCH_REF_ROOT")
+        if env_value:
+            from pathlib import Path
+
+            ref_root = str(Path(os.path.expandvars(os.path.expanduser(env_value))).resolve())
+        else:
+            from openbench.config.user_settings import resolve_reference_root
+
+            ref_root = resolve_reference_root()
+        if ref_root:
+            raw = _REF_ROOT_TOKEN_RE.sub(lambda _m: ref_root, raw)
+        elif os.environ.get("OPENBENCH_REF_ROOT") == "":
+
+            def _protect(match: re.Match[str]) -> str:
+                token = f"__OPENBENCH_REF_ROOT_UNSET_{len(protected)}__"
+                protected[token] = match.group(0)
+                return token
+
+            raw = _REF_ROOT_TOKEN_RE.sub(_protect, raw)
+    expanded = os.path.expanduser(os.path.expandvars(raw))
+    for token, original in protected.items():
+        expanded = expanded.replace(token, original)
+    return expanded
+
+
 def _resolve_root_relative_path(path_value: str, root_dir: str | None) -> str:
     """Resolve relative catalog paths against their dataset root_dir."""
-    expanded = os.path.expanduser(os.path.expandvars(str(path_value)))
+    expanded = _expand_path_with_ref_root(path_value)
+    if _REF_ROOT_TOKEN_RE.search(expanded):
+        return expanded.replace("\\", "/")
     if os.path.isabs(expanded) or not root_dir:
         return _normalize_path(expanded)
     return _normalize_path(os.path.join(root_dir, expanded))

@@ -852,9 +852,12 @@ class ComparisonProcessing_only_drawing(metrics, scores, statistics_calculate):
                                             all_empty_legal = False
                                             break
                                 elif name == "Rank_Histogram":
-                                    m = int(s.sizes[ens])
-                                    ens_vals = s.transpose(*o.dims, ens).values.reshape(-1, m)
-                                    obs_vals = o.values.ravel()
+                                    try:
+                                        m = int(s.sizes[ens])
+                                        ens_vals = s.transpose(*o.dims, ens).values.reshape(-1, m)
+                                        obs_vals = o.values.ravel()
+                                    except ValueError:
+                                        continue
                                     if (np.isfinite(obs_vals) & np.isfinite(ens_vals).all(axis=1)).any():
                                         all_empty_legal = False
                                 if not all_empty_legal:

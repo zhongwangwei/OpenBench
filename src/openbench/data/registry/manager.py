@@ -240,16 +240,34 @@ def _same_concrete_path(left: Any, right: Any) -> bool:
         return False
 
 
+_REF_ROOT_TOKEN_RE = re.compile(r"\$\{OPENBENCH_REF_ROOT\}|\$OPENBENCH_REF_ROOT\b")
+
+
 def _expand_env_path(value, context: str = "", *, ref_root: str | None = None) -> Optional[str]:
     """Expand catalog templates, retaining unresolved variables for validation."""
     if not isinstance(value, str) or "$" not in value:
         return value
-    if "OPENBENCH_REF_ROOT" in value and "OPENBENCH_REF_ROOT" not in os.environ:
+    protected: dict[str, str] = {}
+    if _REF_ROOT_TOKEN_RE.search(value):
         if ref_root is None:
-            ref_root = resolve_reference_root()
+            env_value = os.environ.get("OPENBENCH_REF_ROOT")
+            if env_value:
+                ref_root = str(Path(os.path.expandvars(os.path.expanduser(env_value))).resolve())
+            else:
+                ref_root = resolve_reference_root()
         if ref_root:
-            value = value.replace("${OPENBENCH_REF_ROOT}", ref_root).replace("$OPENBENCH_REF_ROOT", ref_root)
+            value = _REF_ROOT_TOKEN_RE.sub(lambda _m: ref_root, value)
+        elif os.environ.get("OPENBENCH_REF_ROOT") == "":
+            # Prevent empty OPENBENCH_REF_ROOT="" from collapsing into "/Station/...".
+            def _protect(match: re.Match[str]) -> str:
+                token = f"__OPENBENCH_REF_ROOT_UNSET_{len(protected)}__"
+                protected[token] = match.group(0)
+                return token
+
+            value = _REF_ROOT_TOKEN_RE.sub(_protect, value)
     expanded = os.path.expandvars(value)
+    for token, original in protected.items():
+        expanded = expanded.replace(token, original)
     warn_unresolved_path(expanded, context, catalog_template=True)
     return expanded
 

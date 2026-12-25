@@ -871,3 +871,179 @@ def test_r12_p2_5_coalesce_duplicate_nat_first_order():
     _ = dask
     lazy = coalesce_duplicate_times(da.chunk({"time": 2})).compute().values.ravel()
     np.testing.assert_allclose(lazy, [5.0, 1.0])
+
+
+# ---------------------------------------------------------------------------
+# Round 13 conditional P2 & P3 regressions
+# ---------------------------------------------------------------------------
+
+
+def test_r13_p2_relative_and_empty_openbench_ref_root_fulllist(tmp_path, monkeypatch):
+    import yaml
+
+    from openbench.config.adapter import _resolve_root_relative_path
+    from openbench.data.registry import manager as registry_manager
+
+    ref_dir = tmp_path / "Reference"
+    stn_csv = ref_dir / "Station" / "Water" / "Runoff" / "MyStn" / "list.csv"
+    comp_csv = ref_dir / "Station" / "Composite" / "CompStn" / "list.csv"
+    stn_csv.parent.mkdir(parents=True)
+    comp_csv.parent.mkdir(parents=True)
+    stn_csv.write_text("ID,lat,lon\nS1,0,0\n", encoding="utf-8")
+    comp_csv.write_text("ID,lat,lon\nS1,0,0\n", encoding="utf-8")
+
+    # 1. Relative OPENBENCH_REF_ROOT="Reference" resolves to absolute path without doubling root_dir.
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("OPENBENCH_REF_ROOT", "Reference")
+    monkeypatch.delenv("OPENBENCH_REF_ROOT_EXTRA", raising=False)
+    for tmpl, root_dir, expected in (
+        ("${OPENBENCH_REF_ROOT}/Station/Water/Runoff/MyStn/list.csv", "Reference/Station", stn_csv),
+        ("${OPENBENCH_REF_ROOT}/Station/Composite/CompStn/list.csv", "Reference/Station/Composite/CompStn", comp_csv),
+    ):
+        expanded = registry_manager._expand_env_path(tmpl, context="Demo.fulllist")
+        assert Path(expanded) == expected.resolve()
+        resolved = _resolve_root_relative_path(tmpl, root_dir)
+        assert Path(resolved) == expected.resolve()
+
+    # $OPENBENCH_REF_ROOT_EXTRA must remain untouched.
+    extra = registry_manager._expand_env_path("${OPENBENCH_REF_ROOT}/$OPENBENCH_REF_ROOT_EXTRA", context="Demo.extra")
+    assert extra.endswith("/$OPENBENCH_REF_ROOT_EXTRA")
+
+    # 2. Empty OPENBENCH_REF_ROOT="" falls back to persisted settings.yaml.
+    home = tmp_path / "home"
+    (home / ".openbench").mkdir(parents=True)
+    (home / ".openbench" / "settings.yaml").write_text(
+        yaml.safe_dump({"reference_root": str(ref_dir)}), encoding="utf-8"
+    )
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.setenv("OPENBENCH_REF_ROOT", "")
+    tmpl = "${OPENBENCH_REF_ROOT}/Station/Water/Runoff/MyStn/list.csv"
+    assert Path(registry_manager._expand_env_path(tmpl, context="Demo.fulllist")) == stn_csv.resolve()
+    assert Path(_resolve_root_relative_path(tmpl, str(ref_dir / "Station"))) == stn_csv.resolve()
+
+    # 3. Empty OPENBENCH_REF_ROOT="" with NO persisted root preserves token unexpanded.
+    empty_home = tmp_path / "empty_home"
+    empty_home.mkdir()
+    monkeypatch.setenv("HOME", str(empty_home))
+    monkeypatch.setenv("USERPROFILE", str(empty_home))
+    assert registry_manager._expand_env_path(tmpl, context="Demo.fulllist") == tmpl
+    assert _resolve_root_relative_path(tmpl, str(ref_dir / "Station")) == tmpl
+
+
+def test_r13_p3_only_drawing_rank_extra_dim_does_not_crash(tmp_path, caplog):
+    times = pd.date_range("2026-01-01", periods=2, freq="D")
+    ref = xr.DataArray(
+        np.ones((2, 2, 2)),
+        dims=("time", "lat", "lon"),
+        coords={"time": times, "lat": [0.0, 1.0], "lon": [0.0, 1.0]},
+    )
+    sim = xr.DataArray(
+        np.ones((2, 3, 2, 2, 2)),
+        dims=("time", "member", "height", "lat", "lon"),
+        coords={"time": times, "member": [0, 1, 2], "height": [2.0, 10.0], "lat": [0.0, 1.0], "lon": [0.0, 1.0]},
+    )
+    ref_nml, sim_nml = _write_case_nc(tmp_path, "Temperature", "Ref", "Ens", ref, sim)
+    h = _ForecastHarness(threshold=0.5)
+    h.scenarios_Rank_Histogram_comparison(str(tmp_path), sim_nml, ref_nml, ["Temperature"], {}, {}, {})
+    assert not (tmp_path / "comparisons" / "Rank_Histogram").exists()
+
+    drawer = _make_drawer(tmp_path, threshold=0.5)
+    with caplog.at_level(logging.WARNING):
+        drawer.scenarios_Rank_Histogram_comparison(str(tmp_path), sim_nml, ref_nml, ["Temperature"], {}, {}, {})
+    assert "Skipping Rank_Histogram only_drawing" in caplog.text
+
+
+def test_r13_p3_new_reference_profile_nested_station_dirname(tmp_path, monkeypatch):
+    # Case 1: Configured ref_root with nested Station dataset name.
+    nested_dir = tmp_path / "Reference" / "Station" / "Water" / "Runoff" / "Station"
+    nested_dir.mkdir(parents=True)
+    xr.Dataset({"q": ("time", [1.0, 2.0])}, coords={"time": pd.date_range("2020-01-01", periods=2)}).to_netcdf(
+        nested_dir / "s1.nc"
+    )
+    (nested_dir / "list.csv").write_text("ID,lat,lon\nS1,0,0\n", encoding="utf-8")
+    monkeypatch.setenv("OPENBENCH_REF_ROOT", str(tmp_path / "Reference"))
+
+    runner = CliRunner()
+    captured = {}
+
+    @cli.command("_test_nested_station_prof")
+    def _cmd():
+        captured["res"] = new_reference(lambda _n: None, profile=True)
+
+    try:
+        inputs = f"NestedStn\n{nested_dir}\nstn\nDay\nlist.csv\nTotal_Runoff\nq\nmm day-1\nyes\n"
+        out = runner.invoke(cli, ["_test_nested_station_prof"], input=inputs)
+        assert out.exit_code == 0, out.output
+    finally:
+        cli.commands.pop("_test_nested_station_prof", None)
+    assert captured["res"] is not None
+    assert captured["res"]["fulllist"] == "${OPENBENCH_REF_ROOT}/Station/Water/Runoff/Station/list.csv"
+
+    # Case 2: Configured ref_root points elsewhere -> outside Station path stores absolute path (no dangling token).
+    other_dir = tmp_path / "Other" / "Station" / "Water" / "Runoff" / "MyStn"
+    other_dir.mkdir(parents=True)
+    xr.Dataset({"q": ("time", [1.0, 2.0])}, coords={"time": pd.date_range("2020-01-01", periods=2)}).to_netcdf(
+        other_dir / "s1.nc"
+    )
+    (other_dir / "list.csv").write_text("ID,lat,lon\nS1,0,0\n", encoding="utf-8")
+    captured_out = {}
+
+    @cli.command("_test_outside_station_prof")
+    def _cmd_out():
+        captured_out["res"] = new_reference(lambda _n: None, profile=True)
+
+    try:
+        inputs = f"OutsideStn\n{other_dir}\nstn\nDay\nlist.csv\nTotal_Runoff\nq\nmm day-1\nyes\n"
+        out = runner.invoke(cli, ["_test_outside_station_prof"], input=inputs)
+        assert out.exit_code == 0, out.output
+    finally:
+        cli.commands.pop("_test_outside_station_prof", None)
+    assert captured_out["res"]["fulllist"] == str((other_dir / "list.csv").resolve())
+
+    # Case 3: Unconfigured ref_root with BOTH outer and inner Station dirs picks canonical Ref/Station.
+    empty_home = tmp_path / "empty_home_r14"
+    empty_home.mkdir()
+    monkeypatch.setenv("HOME", str(empty_home))
+    monkeypatch.setenv("USERPROFILE", str(empty_home))
+    monkeypatch.delenv("OPENBENCH_REF_ROOT", raising=False)
+    multi_dir = tmp_path / "home" / "Station" / "Ref" / "Station" / "Water" / "Runoff" / "Station"
+    multi_dir.mkdir(parents=True)
+    xr.Dataset({"q": ("time", [1.0, 2.0])}, coords={"time": pd.date_range("2020-01-01", periods=2)}).to_netcdf(
+        multi_dir / "s1.nc"
+    )
+    (multi_dir / "list.csv").write_text("ID,lat,lon\nS1,0,0\n", encoding="utf-8")
+    captured_multi = {}
+
+    @cli.command("_test_multi_station_prof")
+    def _cmd_multi():
+        captured_multi["res"] = new_reference(lambda _n: None, profile=True)
+
+    try:
+        inputs = f"MultiStn\n{multi_dir}\nstn\nDay\nlist.csv\nTotal_Runoff\nq\nmm day-1\nyes\n"
+        out = runner.invoke(cli, ["_test_multi_station_prof"], input=inputs)
+        assert out.exit_code == 0, out.output
+    finally:
+        cli.commands.pop("_test_multi_station_prof", None)
+    assert captured_multi["res"]["fulllist"] == "${OPENBENCH_REF_ROOT}/Station/Water/Runoff/Station/list.csv"
+
+
+def test_r14_p3_prob_and_obs_extra_dim_broadcasts():
+    from openbench.core._comparison_forecast import _prob_and_obs
+
+    times = pd.date_range("2026-01-01", periods=2, freq="D")
+    o = xr.DataArray(
+        np.array([[[1.0, 0.0], [0.0, 1.0]], [[0.0, 1.0], [1.0, 0.0]]]),
+        dims=("time", "lat", "lon"),
+        coords={"time": times, "lat": [0.0, 1.0], "lon": [0.0, 1.0]},
+    )
+    s = xr.DataArray(
+        np.ones((2, 3, 2, 2, 2)),
+        dims=("time", "member", "height", "lat", "lon"),
+        coords={"time": times, "member": [0, 1, 2], "height": [2.0, 10.0], "lat": [0.0, 1.0], "lon": [0.0, 1.0]},
+    )
+    probs, obs, m = _prob_and_obs(s, o, "member", 0.5)
+    assert m == 3
+    assert probs.ndim == 1 and obs.ndim == 1
+    assert probs.size == obs.size == 16
+    assert np.isfinite(probs).all() and np.isfinite(obs).all()

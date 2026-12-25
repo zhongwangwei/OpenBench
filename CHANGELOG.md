@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Fixed
+- Resolve relative `OPENBENCH_REF_ROOT` values to absolute paths and fall back to the persisted reference root (or keep `${OPENBENCH_REF_ROOT}` unexpanded) when `OPENBENCH_REF_ROOT=""` in `_expand_env_path` and `_resolve_root_relative_path`, preventing double-prepended `Reference/Station/Reference/Station/...` paths and keeping `$OPENBENCH_REF_ROOT_EXTRA` untouched.
+- Catch `ValueError` during `Rank_Histogram` transpose in `only_drawing` when an ensemble simulation carries extra dimensions that do not match the reference.
+- Use `${OPENBENCH_REF_ROOT}/Station/...` in `new_reference(..., profile=True)` only when the CSV sits inside the configured reference root (or matches the canonical `Station/<cat>/<var>/<dataset>` / `Station/Composite/<dataset>` layout when unconfigured), falling back to an absolute path otherwise to avoid dangling placeholders or mis-matched `Station` ancestors.
+- Broadcast `prob`, `obs`, and `valid` in `_prob_and_obs` so ensemble simulations carrying extra non-ensemble dimensions do not raise `IndexError` in `ROC_Curve` / `Reliability_Diagram`.
+
 ## [3.4.2] - 2026-12-25
 
 ### Fixed

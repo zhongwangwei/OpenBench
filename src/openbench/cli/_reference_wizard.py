@@ -76,8 +76,27 @@ def new_reference(lookup, *, profile=False):
                 with path.open(encoding="utf-8-sig", newline="") as handle:
                     if "ID" in next(csv.reader(handle), []):
                         if profile:
-                            station_dir = next((p for p in path.parents if p.name == "Station"), None)
-                            if station_dir is not None:
+                            from pathlib import Path
+
+                            from openbench.config.user_settings import resolve_reference_root
+
+                            ref_root = resolve_reference_root()
+                            if ref_root:
+                                candidate = Path(ref_root) / "Station"
+                                if path.is_relative_to(candidate):
+                                    return "${OPENBENCH_REF_ROOT}/Station/" + path.relative_to(candidate).as_posix()
+                                return str(path.resolve())
+                            root = draft["root"]
+                            station_dir = None
+                            if len(root.parents) > 2 and root.parents[2].name == "Station":
+                                station_dir = root.parents[2]
+                            elif (
+                                len(root.parents) > 1
+                                and root.parents[1].name == "Station"
+                                and root.parents[0].name == "Composite"
+                            ):
+                                station_dir = root.parents[1]
+                            if station_dir is not None and path.is_relative_to(station_dir):
                                 return "${OPENBENCH_REF_ROOT}/Station/" + path.relative_to(station_dir).as_posix()
                             return str(path.resolve())
                         return str(path)

@@ -257,6 +257,7 @@ def _prob_and_obs(s: xr.DataArray, o: xr.DataArray, ens: str, thr: float) -> tup
     valid = np.isfinite(o) & (m_cnt > 0)
     prob = ((s >= thr) & s_fin).sum(dim=ens).astype("float64") / m_cnt.where(m_cnt > 0)
     obs = (o >= thr).astype("float64")
+    prob, obs, valid = xr.broadcast(prob, obs, valid)
     v = valid.values
     return prob.values[v], obs.values[v], m
 
