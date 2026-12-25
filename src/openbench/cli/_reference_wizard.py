@@ -40,6 +40,9 @@ def new_reference(lookup, *, profile=False):
             if info.get("all_data_vars") and not any(
                 info.get(k) for k in ("inspection_failed", "unreadable_samples", "inconsistent_data_type")
             ):
+                if draft.get("root") != root:
+                    draft.pop("variables", None)
+                    draft.pop("fulllist", None)
                 draft.update(root=root, info=info)
                 return str(root)
             click.echo("Choose a directory with readable NetCDF files of one data type.")
@@ -72,7 +75,12 @@ def new_reference(lookup, *, profile=False):
             try:
                 with path.open(encoding="utf-8-sig", newline="") as handle:
                     if "ID" in next(csv.reader(handle), []):
-                        return value if profile else str(path)
+                        if profile:
+                            station_dir = next((p for p in path.parents if p.name == "Station"), None)
+                            if station_dir is not None:
+                                return path.relative_to(station_dir).as_posix()
+                            return str(path.resolve())
+                        return str(path)
                 click.echo("Station CSV needs an ID column.")
             except (OSError, UnicodeError, csv.Error) as exc:
                 click.echo(f"Cannot read station CSV: {exc}")
@@ -96,6 +104,7 @@ def new_reference(lookup, *, profile=False):
             file_glob=None,
             allow_skip_single=False,
             include_root_sub_dir=False,
+            initial_entries=draft.get("variables"),
         )
         if not mappings:
             raise BackRequested

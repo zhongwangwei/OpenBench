@@ -2,7 +2,7 @@
 
 import logging
 import os
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
@@ -71,87 +71,95 @@ def run(config, dry_run, cores, variables, remote, dump_config, comparison_only,
             raise click.ClickException(f"Config error: {e}") from e
     _use_file_only_matplotlib_backend()
 
-    if remote:
-        raise click.ClickException(remote_not_implemented_message(remote))
+    with ExitStack() as dry_run_stack:
+        if dry_run:
+            from openbench.data._preview_cache import read_only as preview_read_only
+            from openbench.data.registry.overlay_audit import suspend_sync
 
-    _expand_config_paths(cfg)
+            token = preview_read_only.set(True)
+            dry_run_stack.callback(preview_read_only.reset, token)
+            dry_run_stack.callback(suspend_sync())
+        if remote:
+            raise click.ClickException(remote_not_implemented_message(remote))
 
-    # Apply CLI overrides
-    if cores is not None:
-        if cores < 1:
-            raise click.ClickException(f"--cores must be >= 1, got {cores}")
-        cfg.project.num_cores = cores
-    if output_dir is not None:
-        cfg.project.output_dir = _expand_path_value(output_dir)
-    if variables:
-        cfg.evaluation.variables = resolve_variable_filters(variables, cfg.evaluation.variables)
+        _expand_config_paths(cfg)
 
-    missing_refs = [var for var in cfg.evaluation.variables if not cfg.reference.sources.get(var)]
-    if missing_refs:
-        raise click.ClickException("Config error:\n  missing reference source for: " + ", ".join(missing_refs))
+        # Apply CLI overrides
+        if cores is not None:
+            if cores < 1:
+                raise click.ClickException(f"--cores must be >= 1, got {cores}")
+            cfg.project.num_cores = cores
+        if output_dir is not None:
+            cfg.project.output_dir = _expand_path_value(output_dir)
+        if variables:
+            cfg.evaluation.variables = resolve_variable_filters(variables, cfg.evaluation.variables)
 
-    if comparison_only and not cfg.comparison.enabled:
-        raise click.ClickException("--comparison-only requires comparison.enabled: true in the config")
-    if comparison_only and cfg.project.only_drawing:
-        raise click.ClickException("--comparison-only conflicts with project.only_drawing=true; choose one mode")
+        missing_refs = [var for var in cfg.evaluation.variables if not cfg.reference.sources.get(var)]
+        if missing_refs:
+            raise click.ClickException("Config error:\n  missing reference source for: " + ", ".join(missing_refs))
 
-    if resume and comparison_only:
-        raise click.ClickException("--resume conflicts with --comparison-only; resume already continues evaluation")
-    if resume and cfg.project.only_drawing:
-        raise click.ClickException("--resume conflicts with project.only_drawing=true")
-    if resume and (force or cfg.project.force):
-        raise click.ClickException(
-            "--resume conflicts with --force/project.force because force rebuilds evaluation inputs"
-        )
+        if comparison_only and not cfg.comparison.enabled:
+            raise click.ClickException("--comparison-only requires comparison.enabled: true in the config")
+        if comparison_only and cfg.project.only_drawing:
+            raise click.ClickException("--comparison-only conflicts with project.only_drawing=true; choose one mode")
 
-    output_only = comparison_only or cfg.project.only_drawing
-    _run_static_preflight(cfg, check_metric_applicability=not output_only)
+        if resume and comparison_only:
+            raise click.ClickException("--resume conflicts with --comparison-only; resume already continues evaluation")
+        if resume and cfg.project.only_drawing:
+            raise click.ClickException("--resume conflicts with project.only_drawing=true")
+        if resume and (force or cfg.project.force):
+            raise click.ClickException(
+                "--resume conflicts with --force/project.force because force rebuilds evaluation inputs"
+            )
 
-    if not output_only:
-        sim_errors = simulation_root_errors(cfg)
-        if sim_errors:
-            details = "\n  ".join(f"{label}: {message}" for label, message in sim_errors)
-            raise click.ClickException(f"Config error:\n  {details}")
-        fulllist_errors = _simulation_fulllist_errors(cfg)
-        if fulllist_errors:
-            details = "\n  ".join(fulllist_errors)
-            raise click.ClickException(f"Config error:\n  {details}")
+        output_only = comparison_only or cfg.project.only_drawing
+        _run_static_preflight(cfg, check_metric_applicability=not output_only)
 
-    resolved = _resolve_references_for_run(cfg)
-    _run_model_preflight(cfg, output_only=output_only)
+        if not output_only:
+            sim_errors = simulation_root_errors(cfg)
+            if sim_errors:
+                details = "\n  ".join(f"{label}: {message}" for label, message in sim_errors)
+                raise click.ClickException(f"Config error:\n  {details}")
+            fulllist_errors = _simulation_fulllist_errors(cfg)
+            if fulllist_errors:
+                details = "\n  ".join(fulllist_errors)
+                raise click.ClickException(f"Config error:\n  {details}")
 
-    if dry_run or dump_config:
-        from openbench.config.zenodo import prepare_zenodo
-        from openbench.util.exceptions import DataProcessingError
+        resolved = _resolve_references_for_run(cfg)
+        _run_model_preflight(cfg, output_only=output_only)
 
-        try:
-            cfg = prepare_zenodo(cfg, resolved=resolved, resume=resume, output_only=output_only)
-        except DataProcessingError as exc:
-            raise click.ClickException(str(exc)) from exc
+        if dry_run or dump_config:
+            from openbench.config.zenodo import prepare_zenodo
+            from openbench.util.exceptions import DataProcessingError
 
-    if dry_run and comparison_only:
-        _validate_comparison_only_dry_run(cfg)
-    elif dry_run and cfg.project.only_drawing:
-        _validate_existing_outputs_dry_run(cfg)
-    elif dry_run:
-        _validate_data_files_dry_run(cfg, resolved)
+            try:
+                cfg = prepare_zenodo(cfg, resolved=resolved, resume=resume, output_only=output_only)
+            except DataProcessingError as exc:
+                raise click.ClickException(str(exc)) from exc
 
-    if dry_run:
-        click.secho("Dry run — config valid, would evaluate:", bold=True)
-        click.echo(f"  Project: {cfg.project.name}")
-        click.echo(f"  Variables: {', '.join(cfg.evaluation.variables)}")
-        click.echo(f"  Simulations: {', '.join(cfg.simulation.keys())}")
-        click.echo(f"  Metrics: {cfg.metrics or 'all'}")
-        click.echo(f"  Force: {force or cfg.project.force}")
-        click.echo(f"  Resume: {resume}")
-        click.echo(f"  Time alignment: {cfg.project.time_alignment}")
-        click.echo(f"  Unified mask: {cfg.project.unified_mask}")
-        for r in resolved or []:
-            status_icon = "✓" if r.status == "ok" else "⚠" if r.status == "not_found" else "✗"
-            click.echo(f"  {status_icon} {r.var_name} → {r.resolved_name} [{r.provenance or r.status}]")
-        if dump_config:
-            click.echo("  Debug config dump skipped in dry-run mode.")
-        return
+        if dry_run and comparison_only:
+            _validate_comparison_only_dry_run(cfg)
+        elif dry_run and cfg.project.only_drawing:
+            _validate_existing_outputs_dry_run(cfg)
+        elif dry_run:
+            _validate_data_files_dry_run(cfg, resolved)
+
+        if dry_run:
+            click.secho("Dry run — config valid, would evaluate:", bold=True)
+            click.echo(f"  Project: {cfg.project.name}")
+            click.echo(f"  Variables: {', '.join(cfg.evaluation.variables)}")
+            click.echo(f"  Simulations: {', '.join(cfg.simulation.keys())}")
+            click.echo(f"  Metrics: {cfg.metrics or 'all'}")
+            click.echo(f"  Force: {force or cfg.project.force}")
+            click.echo(f"  Resume: {resume}")
+            click.echo(f"  Time alignment: {cfg.project.time_alignment}")
+            click.echo(f"  Unified mask: {cfg.project.unified_mask}")
+            for r in resolved or []:
+                status_icon = "✓" if r.status == "ok" else "⚠" if r.status == "not_found" else "✗"
+                click.echo(f"  {status_icon} {r.var_name} → {r.resolved_name} [{r.provenance or r.status}]")
+            if dump_config:
+                click.echo("  Debug config dump skipped in dry-run mode.")
+            return
 
     # Dump intermediate config only after the same reference resolver path has
     # succeeded, so failed configs and dry-runs do not leave debug artifacts behind.

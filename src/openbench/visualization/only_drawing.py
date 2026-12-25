@@ -789,7 +789,11 @@ class ComparisonProcessing_only_drawing(metrics, scores, statistics_calculate):
                     csv_path = os.path.join(dir_path, f"{name}_{evaluation_item}_{ref_source}.csv")
                     if not os.path.exists(csv_path):
                         if ens_only and gridded_sims:
+                            from openbench.core._comparison_forecast import _load_pair, _prob_and_obs, _thresholds
+                            from openbench.util.names import select_data_array
+
                             all_det = True
+                            all_empty_legal = True
                             for sim in gridded_sims:
                                 sim_var = sim_nml.get(evaluation_item, {}).get(f"{sim}_varname")
                                 sim_nc = (
@@ -799,14 +803,52 @@ class ComparisonProcessing_only_drawing(metrics, scores, statistics_calculate):
                                 )
                                 if not sim_nc or not os.path.exists(sim_nc):
                                     all_det = False
+                                    all_empty_legal = False
                                     break
                                 with open_nc_dataset(xr.open_dataset, sim_nc) as ds_sim:
-                                    if _ens_dim(ds_sim) is not None:
-                                        all_det = False
-                                        break
+                                    sim_da = select_data_array(ds_sim, sim_var, evaluation_item)
+                                    ens = _ens_dim(sim_da)
+                                if ens is None:
+                                    continue
+                                all_det = False
+                                if name not in {"ROC_Curve", "Rank_Histogram"}:
+                                    all_empty_legal = False
+                                    break
+                                try:
+                                    s, o = _load_pair(self, casedir, evaluation_item, ref_source, sim, ref_nml, sim_nml)
+                                except (FileNotFoundError, KeyError, OSError, ValueError):
+                                    all_empty_legal = False
+                                    break
+                                ens = _ens_dim(s)
+                                if ens is None:
+                                    continue
+                                if name == "ROC_Curve":
+                                    for thr in _thresholds(self):
+                                        _probs, obs, _m = _prob_and_obs(s, o, ens, thr)
+                                        oy = obs >= 0.5
+                                        if obs.size > 0 and int(oy.sum()) > 0 and int((~oy).sum()) > 0:
+                                            all_empty_legal = False
+                                            break
+                                elif name == "Rank_Histogram":
+                                    m = int(s.sizes[ens])
+                                    ens_vals = s.transpose(*o.dims, ens).values.reshape(-1, m)
+                                    obs_vals = o.values.ravel()
+                                    if (np.isfinite(obs_vals) & np.isfinite(ens_vals).all(axis=1)).any():
+                                        all_empty_legal = False
+                                if not all_empty_legal:
+                                    break
                             if all_det:
                                 logging.warning(
                                     "Skipping %s only_drawing for deterministic-only %s/%s (no ensemble CSV produced)",
+                                    name,
+                                    evaluation_item,
+                                    ref_source,
+                                )
+                                continue
+                            if all_empty_legal:
+                                logging.warning(
+                                    "Skipping %s only_drawing for %s/%s (no valid CSV produced from degenerate "
+                                    "or partial-missing ensemble samples)",
                                     name,
                                     evaluation_item,
                                     ref_source,

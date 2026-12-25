@@ -14,6 +14,11 @@ from openbench.data.time_utils import normalize_cftime_axis
 logger = logging.getLogger(__name__)
 
 
+def _dask_coalesce_finite(work: xr.DataArray, cand: xr.DataArray) -> xr.DataArray:
+    """Replace non-finite entries of ``work`` only where ``cand`` is finite."""
+    return xr.where(np.isfinite(cand) & (~np.isfinite(work)), cand, work)
+
+
 def coalesce_duplicate_times(ds: xr.Dataset | xr.DataArray) -> xr.Dataset | xr.DataArray:
     """Collapse duplicate ``time`` entries by preferring the first finite value."""
     if "time" not in ds.dims or ds.sizes["time"] <= 1:
@@ -21,7 +26,10 @@ def coalesce_duplicate_times(ds: xr.Dataset | xr.DataArray) -> xr.Dataset | xr.D
     time_index = pd.Index(ds["time"].values)
     if not time_index.has_duplicates:
         return ds
-    codes, _ = pd.factorize(time_index, sort=False, use_na_sentinel=False)
+    try:
+        codes, _ = pd.factorize(time_index, sort=False, use_na_sentinel=False)
+    except TypeError:
+        codes, _ = pd.factorize(time_index, sort=False, na_sentinel=None)
     occ = pd.Series(np.arange(len(time_index))).groupby(time_index, sort=False, dropna=False).cumcount().to_numpy()
     first_pos = np.flatnonzero(occ == 0)
     merged = ds.isel(time=first_pos)
@@ -72,7 +80,7 @@ def coalesce_duplicate_times(ds: xr.Dataset | xr.DataArray) -> xr.Dataset | xr.D
             work = work_base
             for src_idx, _ in dup_steps:
                 cand = raw_work.isel(time=src_idx).assign_coords(time=work_base["time"])
-                work = xr.where(np.isfinite(work), work, cand)
+                work = _dask_coalesce_finite(work, cand)
             out = base.copy(data=work.data)
             out.attrs = dict(da.attrs)
             out.encoding = dict(da.encoding)
@@ -91,17 +99,23 @@ def coalesce_duplicate_times(ds: xr.Dataset | xr.DataArray) -> xr.Dataset | xr.D
                 seg = work_base.isel(time=slice(dp, dp + 1))
                 for s_i in sources_by_dst[dp]:
                     cand = raw_work.isel(time=slice(s_i, s_i + 1)).assign_coords(time=seg["time"])
-                    seg = xr.where(np.isfinite(seg), seg, cand)
+                    seg = _dask_coalesce_finite(seg, cand)
                 segments.append(seg)
                 prev = dp + 1
             if prev < n_unique:
                 segments.append(work_base.isel(time=slice(prev, n_unique)))
             if len(segments) <= 16:
                 work = xr.concat(segments, dim="time")
-                out = base.copy(data=work.data)
-                out.attrs = dict(da.attrs)
-                out.encoding = dict(da.encoding)
-                return out
+            else:
+                pos_index = np.arange(n_unique)
+                work = work_base.assign_coords(time=pos_index)
+                for src_idx, dst_idx in dup_steps:
+                    cand = raw_work.isel(time=src_idx).assign_coords(time=dst_idx).reindex(time=pos_index)
+                    work = _dask_coalesce_finite(work, cand)
+            out = base.copy(data=work.data)
+            out.attrs = dict(da.attrs)
+            out.encoding = dict(da.encoding)
+            return out
 
         work = work_base
         for src_idx, _ in dup_steps:

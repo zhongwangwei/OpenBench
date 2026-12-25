@@ -156,14 +156,17 @@ def _fss_scale_integral(
     s_det: xr.DataArray, o: xr.DataArray, thr: float, windows: list[int]
 ) -> tuple[float, dict[int, float]]:
     """Compute base rate and pooled FSS across ``windows`` in O(N) per window via 2D prefix sums."""
+    s_det, o = xr.broadcast(s_det, o)
     other_dims = [d for d in s_det.dims if d not in ("lat", "lon")]
     target_order = (*other_dims, "lat", "lon")
     ny = int(s_det.sizes["lat"])
     nx = int(s_det.sizes["lon"])
+    if s_det.size == 0 or ny == 0 or nx == 0:
+        return float("nan"), {w: float("nan") for w in windows}
     s_2d = np.asarray(s_det.transpose(*target_order).values).reshape(-1, ny, nx)
     o_2d = np.asarray(o.transpose(*target_order).values).reshape(-1, ny, nx)
     n_frames = s_2d.shape[0]
-    if n_frames == 0 or ny == 0 or nx == 0:
+    if n_frames == 0:
         return float("nan"), {w: float("nan") for w in windows}
 
     p_dtype = np.int32 if ny * nx < 2_000_000_000 else np.int64
@@ -582,10 +585,12 @@ class ForecastVerificationComparisonMixin:
                                         n_neg,
                                     )
                                     continue
-                                pts: list[tuple[float, float, float]] = [(1.01, 0.0, 0.0)]
-                                for k in range(1, m + 1):
-                                    p_k = k / float(m)
-                                    warn = probs >= p_k - 1e-9
+                                fin_probs = probs[np.isfinite(probs)]
+                                unique_pos = np.sort(np.unique(fin_probs[fin_probs > 0.0]))
+                                pts: list[tuple[float, float, float]] = []
+                                for p_val in unique_pos:
+                                    p_k = float(p_val)
+                                    warn = probs >= p_k - 1e-12
                                     hits = int((warn & oy).sum())
                                     misses = int(((~warn) & oy).sum())
                                     fa = int((warn & (~oy)).sum())
@@ -593,12 +598,15 @@ class ForecastVerificationComparisonMixin:
                                     pod = _ratio(hits, hits + misses)
                                     pofd = _ratio(fa, fa + cn)
                                     pts.append((p_k, pod, pofd))
-                                pts.append((0.0, 1.0, 1.0))
+                                if (fin_probs == 0.0).any():
+                                    pts.append((0.0, 1.0, 1.0))
 
-                                finite_pts = sorted(
-                                    ((pofd, pod) for _, pod, pofd in pts if np.isfinite(pofd) and np.isfinite(pod)),
-                                    key=lambda pair: (pair[0], pair[1]),
-                                )
+                                curve_pts = [
+                                    (0.0, 0.0),
+                                    *((pofd, pod) for _, pod, pofd in pts if np.isfinite(pofd) and np.isfinite(pod)),
+                                    (1.0, 1.0),
+                                ]
+                                finite_pts = sorted(curve_pts, key=lambda pair: (pair[0], pair[1]))
                                 if len(finite_pts) >= 2:
                                     xs = [p[0] for p in finite_pts]
                                     ys = [p[1] for p in finite_pts]

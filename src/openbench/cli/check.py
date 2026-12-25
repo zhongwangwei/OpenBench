@@ -754,14 +754,14 @@ def data_file_findings(
                     "check they belong to one dataset, or set sub_dir to choose one folder"
                 )
     if mode and str(data_groupby).strip().lower() == "month":
-        from openbench.data._processing_transforms import effective_date_bounds
+        from openbench.data._processing_transforms import monthly_date_bounds
         from openbench.data.sim_scanner import filename_coverage
 
         gaps = []
         for year in years:
             eff_start = eff_end = None
             if date_range:
-                eff_start, eff_end = effective_date_bounds(year, year, date_range)
+                eff_start, eff_end = monthly_date_bounds(year, year, date_range)
                 if eff_start is None or eff_end is None:
                     continue
             paths = selected.get(year, [])

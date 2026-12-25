@@ -3537,6 +3537,13 @@ def _is_excluded(path: Path, exclude_patterns: tuple[str, ...]) -> bool:
 
 def _derive_case_label(root: Path, nc_dir: Path) -> str:
     try:
+        if hasattr(root, "resolve"):
+            root = root.resolve()
+        if hasattr(nc_dir, "resolve"):
+            nc_dir = nc_dir.resolve()
+    except OSError:
+        pass
+    try:
         parts = nc_dir.relative_to(root).parts
     except ValueError:
         parts = nc_dir.parts

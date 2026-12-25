@@ -168,33 +168,50 @@ def _fss_box_mean_2d(
 
 
 def _crps_block(ens_vals: np.ndarray, obs_vals: np.ndarray) -> np.ndarray:
-    """Vectorized empirical CRPS along the trailing ensemble axis."""
-    obs_vals = np.asarray(obs_vals, dtype=np.float64)
-    ens_vals = np.asarray(ens_vals, dtype=np.float64)
-    m_max = ens_vals.shape[-1]
+    """Vectorized, memory-bounded empirical CRPS along the trailing ensemble axis."""
+    obs_arr = np.asarray(obs_vals)
+    ens_arr = np.asarray(ens_vals)
+    m_max = ens_arr.shape[-1]
+    out_shape = np.broadcast_shapes(obs_arr.shape, ens_arr.shape[:-1])
     if m_max == 0:
-        return np.full(obs_vals.shape, np.nan, dtype=np.float64)
-    valid_o = np.isfinite(obs_vals)
-    fin_m = np.isfinite(ens_vals)
-    if fin_m.all():
-        s_sorted = np.sort(ens_vals, axis=-1)
-        obs_clean = np.where(valid_o, obs_vals, 0.0)
-        term1 = np.mean(np.abs(s_sorted - obs_clean[..., None]), axis=-1)
-        coeff = (2.0 * np.arange(1, m_max + 1, dtype=np.float64) - m_max - 1.0) / (m_max * m_max)
-        term2 = np.tensordot(s_sorted, coeff, axes=([-1], [0]))
-        return np.where(valid_o, term1 - term2, np.nan)
-    m_cnt = fin_m.sum(axis=-1)
-    valid = valid_o & (m_cnt > 0)
-    s_sorted = np.sort(np.where(fin_m, ens_vals, np.inf), axis=-1)
+        return np.full(out_shape, np.nan, dtype=np.float64)
+    n_pts = int(np.prod(out_shape)) if out_shape else 1
+    if n_pts == 0:
+        return np.empty(out_shape, dtype=np.float64)
+
+    obs_flat = np.broadcast_to(obs_arr, out_shape).reshape(n_pts)
+    ens_flat = np.broadcast_to(ens_arr, (*out_shape, m_max)).reshape(n_pts, m_max)
+    out = np.empty(n_pts, dtype=np.float64)
+    batch = max(1, min(n_pts, 1_000_000 // max(1, m_max)))
     k = np.arange(1, m_max + 1, dtype=np.float64)
-    mask_k = k <= m_cnt[..., None]
-    s_clean = np.where(mask_k, s_sorted, 0.0)
-    obs_clean = np.where(valid_o, obs_vals, 0.0)
-    safe_m = np.where(m_cnt > 0, m_cnt, 1).astype(np.float64)
-    term1 = np.sum(np.where(mask_k, np.abs(s_clean - obs_clean[..., None]), 0.0), axis=-1) / safe_m
-    coeff = 2.0 * k - m_cnt[..., None] - 1.0
-    term2 = np.sum(np.where(mask_k, coeff * s_clean, 0.0), axis=-1) / (safe_m * safe_m)
-    return np.where(valid, term1 - term2, np.nan)
+    full_coeff = (2.0 * k - m_max - 1.0) / (m_max * m_max)
+
+    for start in range(0, n_pts, batch):
+        stop = min(start + batch, n_pts)
+        ob = np.asarray(obs_flat[start:stop], dtype=np.float64)
+        eb = np.asarray(ens_flat[start:stop], dtype=np.float64)
+        valid_o = np.isfinite(ob)
+        fin_m = np.isfinite(eb)
+        if fin_m.all():
+            s_sorted = np.sort(eb, axis=-1)
+            obs_clean = np.where(valid_o, ob, 0.0)
+            term1 = np.mean(np.abs(s_sorted - obs_clean[:, None]), axis=-1)
+            term2 = np.tensordot(s_sorted, full_coeff, axes=([-1], [0]))
+            out[start:stop] = np.where(valid_o, term1 - term2, np.nan)
+        else:
+            m_cnt = fin_m.sum(axis=-1)
+            valid = valid_o & (m_cnt > 0)
+            s_sorted = np.sort(np.where(fin_m, eb, np.inf), axis=-1)
+            mask_k = k <= m_cnt[:, None]
+            s_clean = np.where(mask_k, s_sorted, 0.0)
+            obs_clean = np.where(valid_o, ob, 0.0)
+            safe_m = np.where(m_cnt > 0, m_cnt, 1).astype(np.float64)
+            term1 = np.sum(np.where(mask_k, np.abs(s_clean - obs_clean[:, None]), 0.0), axis=-1) / safe_m
+            coeff = 2.0 * k - m_cnt[:, None] - 1.0
+            term2 = np.sum(np.where(mask_k, coeff * s_clean, 0.0), axis=-1) / (safe_m * safe_m)
+            out[start:stop] = np.where(valid, term1 - term2, np.nan)
+
+    return out.reshape(out_shape)
 
 
 class metrics:
@@ -1355,6 +1372,7 @@ class metrics:
     def FSS(self, s, o, threshold=None, window=None):
         """Fractions Skill Score (Roberts & Lean, 2008) over a spatial neighborhood."""
         s, o = self._validate_inputs(s, o)
+        out_dims = [d for d in s.dims if d != "time"]
         thr = float(
             threshold if threshold is not None else self._primary_scalar(getattr(self, "forecast_threshold", None), 0.1)
         )
@@ -1391,7 +1409,10 @@ class metrics:
             fs, fo = bs, bo
         num = ((fs - fo) ** 2).sum(dim="time")
         denom = (fs**2 + fo**2).sum(dim="time")
-        return xr.where(denom > 0, 1.0 - num / denom, np.nan)
+        result = xr.where(denom > 0, 1.0 - num / denom, np.nan)
+        if set(result.dims) == set(out_dims) and list(result.dims) != out_dims:
+            result = result.transpose(*out_dims)
+        return result
 
     def ACC(self, s, o, climatology=None):
         """Anomaly Correlation Coefficient (climatological if provided, else spatial/temporal anomaly)."""
@@ -1428,8 +1449,8 @@ class metrics:
 
         crps_t = xr.apply_ufunc(
             _crps_block,
-            s_a.astype("float64"),
-            o_a.astype("float64"),
+            s_a,
+            o_a,
             input_core_dims=[[ens_dim], []],
             output_core_dims=[[]],
             vectorize=False,

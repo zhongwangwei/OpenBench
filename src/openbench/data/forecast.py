@@ -839,7 +839,41 @@ def _open_run_dataset(
     raise ValueError(f"Unexpected layout {layout!r} in _open_run_dataset")
 
 
-_FORECAST_META_COORDS = ("time", "step", "valid_time", "forecast_period", "lead_time", "lead")
+_FORECAST_META_COORDS = (
+    "time",
+    "step",
+    "valid_time",
+    "forecast_period",
+    "lead_time",
+    "lead",
+    "init_time",
+    "forecast_reference_time",
+    "reference_time",
+    "init",
+)
+
+
+def _extract_cftime_init(ds: xr.Dataset, init_ts: pd.Timestamp) -> Any:
+    """Return a cftime init timestamp preserving non-Gregorian calendars even when ``time`` is 0-D scalar."""
+    for key in ("forecast_reference_time", "init_time", "reference_time", "init"):
+        if key in ds.coords and ds.coords[key].size > 0:
+            val = np.atleast_1d(ds.coords[key].values)[0]
+            if _is_cftime_value(val):
+                return val
+    if "time" in ds.coords and ds.coords["time"].size > 0:
+        val = np.atleast_1d(ds.coords["time"].values)[0]
+        if _is_cftime_value(val):
+            cf_cls = type(val)
+            return cf_cls(
+                int(init_ts.year),
+                int(init_ts.month),
+                int(init_ts.day),
+                int(init_ts.hour),
+                int(init_ts.minute),
+                int(init_ts.second),
+                int(init_ts.microsecond),
+            )
+    return None
 
 
 def _drop_non_dim_forecast_coords(piece: xr.DataArray) -> xr.DataArray:
@@ -968,8 +1002,8 @@ def _extract_variable_series(
                     if run.padded:
                         if (
                             "time" not in ds.coords
-                            or ds.sizes.get("time", 0) == 0
-                            or not _is_non_gregorian_cftime(ds.coords["time"].values[0])
+                            or ds.coords["time"].size == 0
+                            or not _is_non_gregorian_cftime(np.atleast_1d(ds.coords["time"].values)[0])
                         ):
                             skip_padded = True
                             break
@@ -979,6 +1013,13 @@ def _extract_variable_series(
                         if "time" in da.coords and _is_cftime_value(da.coords["time"].values[0]):
                             step_time = da.coords["time"].values[0]
                         da = da.isel(time=0, drop=True)
+                    elif "time" in da.coords and da.coords["time"].ndim == 0:
+                        raw_t = da.coords["time"].values.item()
+                        if _is_cftime_value(raw_t):
+                            step_time = raw_t
+                    for cand in _STEP_DIM_CANDIDATES:
+                        if cand in da.dims and da.sizes[cand] == 1:
+                            da = da.isel({cand: 0}, drop=True)
                     parts.append(_drop_non_dim_forecast_coords(da.load()).expand_dims(time=[step_time]))
                     used_steps.append(step_key)
                 finally:
@@ -1008,15 +1049,37 @@ def _extract_variable_series(
                 drop_scalar_number=drop_scalar_number,
             )
             try:
+                init_cf = _extract_cftime_init(ds, run.init_time)
                 if run.padded:
                     if (
                         "time" not in ds.coords
-                        or ds.sizes.get("time", 0) == 0
-                        or not _is_non_gregorian_cftime(ds.coords["time"].values[0])
+                        or ds.coords["time"].size == 0
+                        or not _is_non_gregorian_cftime(np.atleast_1d(ds.coords["time"].values)[0])
                     ):
                         continue
-                    pad_times = ds.coords["time"].values
-                    pad_steps = _time_deltas_hours(pad_times, run.init_time)
+                    pad_step_dim = next(
+                        (cand for cand in _STEP_DIM_CANDIDATES if cand in ds.dims and cand in ds.coords),
+                        None,
+                    )
+                    if "time" in ds.dims:
+                        pad_times = ds.coords["time"].values
+                        pad_steps = _time_deltas_hours(pad_times, run.init_time)
+                        pad_coord = ds["time"]
+                        pad_dim = "time"
+                    elif pad_step_dim is not None:
+                        pad_steps = _to_step_hours(ds.coords[pad_step_dim])
+                        pad_coord = ds[pad_step_dim]
+                        pad_dim = pad_step_dim
+                    else:
+                        scalar_step = next(
+                            (cand for cand in _STEP_DIM_CANDIDATES if cand in ds.coords and ds.coords[cand].size == 1),
+                            None,
+                        )
+                        if scalar_step is None:
+                            continue
+                        pad_steps = _to_step_hours(np.atleast_1d(ds.coords[scalar_step].values))
+                        pad_coord = ds[scalar_step]
+                        pad_dim = scalar_step
                     if "lead_window" in opts:
                         s_h, e_h = float(opts["lead_window"][0]), float(opts["lead_window"][1])
                         if accum == "run":
@@ -1030,7 +1093,7 @@ def _extract_variable_series(
                         if not has_step:
                             continue
                         if win_bounds is not None and not _run_window_matches(
-                            ds["time"], "time", run.init_time, opts, run.init_time, win_bounds
+                            pad_coord, pad_dim, run.init_time, opts, run.init_time, win_bounds, init_cf=init_cf
                         ):
                             continue
                     else:
@@ -1038,9 +1101,11 @@ def _extract_variable_series(
                         pad_idx = _pick_step_index(pad_steps, lead_h)
                         if pad_idx is None:
                             continue
-                        pad_valid = _valid_timestamp(ds["time"], "time", run.init_time, lead_h, idx=pad_idx)
+                        pad_valid = _valid_timestamp(
+                            pad_coord, pad_dim, run.init_time, lead_h, idx=pad_idx, init_cf=init_cf
+                        )
                         if win_bounds is not None and not _run_window_matches(
-                            ds["time"], "time", run.init_time, opts, pad_valid, win_bounds
+                            pad_coord, pad_dim, run.init_time, opts, pad_valid, win_bounds, init_cf=init_cf
                         ):
                             continue
                 da, eff_unit = _extract_variable_from_ds(ds, binding, var_name, member)
@@ -1072,10 +1137,10 @@ def _extract_variable_series(
                         step_dim = scalar_step
                         steps = _to_step_hours(da.coords[step_dim])
                 piece, valid_ts, eff_unit, deaccumulated = _slice_one_series(
-                    da, steps, run.init_time, opts, binding, eff_unit, step_dim=step_dim
+                    da, steps, run.init_time, opts, binding, eff_unit, step_dim=step_dim, init_cf=init_cf
                 )
                 if win_bounds is not None and not _run_window_matches(
-                    da, step_dim, run.init_time, opts, valid_ts, win_bounds
+                    da, step_dim, run.init_time, opts, valid_ts, win_bounds, init_cf=init_cf
                 ):
                     continue
                 if not sample_only:

@@ -63,6 +63,7 @@ VALID_TIM_RES_VALUES = {
     "climatology-year",
 }
 _MULTI_MONTH_RE = re.compile(r"[1-9]\d*month")
+_MULTI_HOUR_RE = re.compile(r"([1-9]\d*)hour", re.IGNORECASE)
 
 
 class ConfigError(Exception):
@@ -743,10 +744,14 @@ def _validated_optional_tim_res(raw: Any, path: str) -> str | None:
     # `data_type: GRID` accepted but `tim_res: month` rejected, which is
     # arbitrary and surprising.
     canonical = _TIM_RES_CANONICAL.get(raw.lower())
-    if canonical is None and not _MULTI_MONTH_RE.fullmatch(raw):
-        valid = ", ".join([*sorted(VALID_TIM_RES_VALUES), "Nmonth"])
-        raise ConfigError(f"{path} must be a supported time resolution: {valid}")
-    return canonical or raw
+    if canonical is not None:
+        return canonical
+    if _MULTI_MONTH_RE.fullmatch(raw):
+        return raw
+    if hour_match := _MULTI_HOUR_RE.fullmatch(raw):
+        return f"{int(hour_match.group(1))}Hour"
+    valid = ", ".join([*sorted(VALID_TIM_RES_VALUES), "Nmonth", "Nhour"])
+    raise ConfigError(f"{path} must be a supported time resolution: {valid}")
 
 
 def _validated_optional_positive_number(raw: Any, path: str) -> float | int | None:

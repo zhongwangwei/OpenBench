@@ -73,6 +73,7 @@ def test_matching_nc_files_honors_uppercase_explicit_glob(tmp_path: Path):
 
 
 def test_registry_page_reference_edit_preserves_hidden_descriptor_fields():
+    pytest.importorskip("PySide6")
     from openbench.gui.pages.page_registry import _merge_reference_editor_dataset
 
     existing = ReferenceDataset(
@@ -205,6 +206,7 @@ def test_model_save_snapshot_preserves_clear_and_delete_on_reload(monkeypatch, t
 
 
 def test_model_editor_preserves_hidden_fields_and_explicit_clears():
+    pytest.importorskip("PySide6")
     from openbench.data.registry.schema import ModelProfile
     from openbench.gui.pages.page_registry import _merge_model_editor_profile
 
@@ -281,6 +283,7 @@ def test_model_snapshot_removes_nested_offset_fields():
 
 
 def test_registry_page_refresh_surfaces_registry_load_failure(monkeypatch):
+    pytest.importorskip("PySide6")
     from openbench.gui.pages import page_registry
     from openbench.gui.pages.page_registry import PageRegistry
 

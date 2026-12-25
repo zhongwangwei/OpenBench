@@ -2413,9 +2413,7 @@ def init_cmd(
                         return expanded
 
                 def project_year(key, text):
-                    value = _wizard_prompt(text, type=int, default=project_defaults[key])
-                    project_defaults[key] = value
-                    return value
+                    return _wizard_prompt(text, type=int, default=project_defaults[key])
 
                 fields = prompt_steps(
                     [
@@ -2444,6 +2442,8 @@ def init_cmd(
                         raise click.ClickException(message)
                     click.secho(f"  {message}", fg="yellow")
                     continue
+                project_defaults["syear"] = syear
+                project_defaults["eyear"] = eyear
                 step = 2
                 continue
 

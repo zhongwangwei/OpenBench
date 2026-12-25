@@ -21,11 +21,12 @@ TIM_RES_VALUES = (
 )
 _TIM_RES_CANONICAL = {value.lower(): value for value in TIM_RES_VALUES}
 _MULTI_MONTH_RE = re.compile(r"[1-9]\d*month")
+_MULTI_HOUR_RE = re.compile(r"([1-9]\d*)hour", re.IGNORECASE)
 UNRESOLVED_ENV_RE = re.compile(r"(\$\{?[A-Za-z_][A-Za-z0-9_]*\}?|%[A-Za-z_][A-Za-z0-9_]*%)")
 
 
 class TimResParamType(click.ParamType):
-    name = "Month|Day|Hour|Year|3Hour|6Hour|8Day|Nmonth|climatology-month|climatology-year"
+    name = "Month|Day|Hour|Year|3Hour|6Hour|8Day|Nhour|Nmonth|climatology-month|climatology-year"
 
     def convert(self, value, param, ctx):
         text = str(value).strip()
@@ -34,6 +35,8 @@ class TimResParamType(click.ParamType):
             return _TIM_RES_CANONICAL[lowered]
         if _MULTI_MONTH_RE.fullmatch(lowered):
             return lowered
+        if hour_match := _MULTI_HOUR_RE.fullmatch(text):
+            return f"{int(hour_match.group(1))}Hour"
         self.fail(f"{value!r} is not a supported time resolution", param, ctx)
 
 

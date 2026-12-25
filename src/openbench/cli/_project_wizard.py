@@ -49,12 +49,30 @@ def choose_project(*, run: bool):
     navigation_hint()
     draft: dict = {}
 
+    def pick_config():
+        cfg = _choose_config()
+        key = (
+            cfg.project.name,
+            cfg.project.output_dir,
+            tuple(cfg.evaluation.variables),
+            bool(cfg.project.only_drawing),
+            bool(cfg.project.force),
+            bool(cfg.comparison.enabled),
+        )
+        if draft.get("_cfg_key") != key:
+            for stale in ("variables", "mode", "cores"):
+                draft.pop(stale, None)
+            draft["_cfg_key"] = key
+        return cfg
+
     def variables():
         items = draft["cfg"].evaluation.variables
         for i, name in enumerate(items, 1):
             click.echo(f"  [{i}] {name}")
+        prev = draft.get("variables")
+        default_vars = ",".join(prev) if prev else "all"
         while True:
-            selection = prompt("Variables (comma-separated numbers or names)", default="all")
+            selection = prompt("Variables (comma-separated numbers or names)", default=default_vars)
             try:
                 return _parse_variable_selection(selection, items, allow_numbers=True)
             except click.ClickException as exc:
@@ -74,8 +92,10 @@ def choose_project(*, run: bool):
             choices.append("comparison")
         if run:
             choices.append("dry-run")
+        prev_mode = draft.get("mode")
+        default_mode = prev_mode if prev_mode in choices else choices[0]
         return prompt(
-            "Mode (" + "/".join(choices) + ")", type=click.Choice(choices, case_sensitive=False), default=choices[0]
+            "Mode (" + "/".join(choices) + ")", type=click.Choice(choices, case_sensitive=False), default=default_mode
         )
 
     def review():
@@ -94,7 +114,7 @@ def choose_project(*, run: bool):
     try:
         prompt_steps(
             [
-                ("cfg", "project", _choose_config),
+                ("cfg", "project", pick_config),
                 ("variables", "variables", variables),
                 ("mode", "mode", mode),
                 (
@@ -103,7 +123,11 @@ def choose_project(*, run: bool):
                     lambda: prompt(
                         "CPU cores (auto or a positive number)",
                         type=_NumCoresType(),
-                        default=draft["cfg"].project.num_cores or "auto",
+                        default=(
+                            ("auto" if draft["cores"] is None else draft["cores"])
+                            if "cores" in draft
+                            else (draft["cfg"].project.num_cores or "auto")
+                        ),
                     ),
                     lambda: run,
                 ),

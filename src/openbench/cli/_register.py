@@ -12,7 +12,22 @@ import yaml
 from openbench.cli._wizard import BackRequested, navigation_hint, prompt_fields
 from openbench.cli._wizard import prompt as wizard_prompt
 from openbench.data.registry.station_names import is_station_product
-from openbench.util.names import get_mapping_key_case_insensitive
+from openbench.util.names import (
+    canonical_variable_name,
+    get_mapping_key_case_insensitive,
+    normalize_name,
+)
+
+
+def _check_canonical_variable_conflicts(variables: dict[str, dict]) -> None:
+    seen: dict[str, str] = {}
+    for var_name in variables:
+        canon_key = normalize_name(canonical_variable_name(var_name))
+        if canon_key in seen:
+            raise click.ClickException(
+                f"Conflicting variable names: '{seen[canon_key]}' and '{var_name}' map to the same canonical variable."
+            )
+        seen[canon_key] = var_name
 
 
 def _bundled_reference_descriptor(name: str) -> tuple[str, dict] | None:
@@ -127,6 +142,14 @@ def register_reference(
             if not var_name:
                 del entries[index:]
                 break
+            canon_key = normalize_name(canonical_variable_name(var_name))
+            existing_canon = {
+                normalize_name(canonical_variable_name(n)) for i, (n, _e) in enumerate(entries) if i != index
+            }
+            if canon_key in existing_canon:
+                click.secho(f"  Standard variable '{var_name}' conflicts with an already-added variable.", fg="yellow")
+                draft_name = ""
+                continue
             defaults = previous[1] if previous else {}
             try:
                 fields = prompt_fields(
@@ -161,6 +184,7 @@ def register_reference(
         click.secho("No variables defined. Registration cancelled.", fg="yellow")
         return
 
+    _check_canonical_variable_conflicts(new_vars)
     data_type_override = data_type
 
     if data_type is None and root_dir:
@@ -374,6 +398,7 @@ def register_reference_profile(
         category, fulllist = details["category"], details.get("fulllist")
     else:
         new_vars = parse_variables(variable)
+    _check_canonical_variable_conflicts(new_vars)
     profile_path = get_writable_reference_profiles_path()
     profile_path.parent.mkdir(parents=True, exist_ok=True)
 

@@ -42,14 +42,31 @@ def _threshold_groups(df: pd.DataFrame) -> list[tuple[float, str, str, pd.DataFr
         lbl = f"{thr:g}"
         tag_counts[tag] = tag_counts.get(tag, 0) + 1
         label_counts[lbl] = label_counts.get(lbl, 0) + 1
-    result: list[tuple[float, str, str, pd.DataFrame]] = []
+    candidates: list[tuple[float, str, str, pd.DataFrame]] = []
+    high_tag_counts: dict[str, int] = {}
+    high_lbl_counts: dict[str, int] = {}
     for thr, tdf in raw_groups:
         tag = str(tdf["Threshold_Tag"].iloc[0])
         lbl = f"{thr:g}"
         if tag_counts[tag] > 1:
-            tag = f"thr{thr:.12g}".replace("-", "neg").replace(".", "p")
+            tag = f"thr{thr:.17g}".replace("-", "neg").replace(".", "p")
         if label_counts[lbl] > 1:
-            lbl = f"{thr:.12g}"
+            lbl = f"{thr:.17g}"
+        high_tag_counts[tag] = high_tag_counts.get(tag, 0) + 1
+        high_lbl_counts[lbl] = high_lbl_counts.get(lbl, 0) + 1
+        candidates.append((thr, tag, lbl, tdf))
+    seen_tags: dict[str, int] = {}
+    seen_lbls: dict[str, int] = {}
+    result: list[tuple[float, str, str, pd.DataFrame]] = []
+    for thr, tag, lbl, tdf in candidates:
+        if high_tag_counts[tag] > 1:
+            idx = seen_tags.get(tag, 0) + 1
+            seen_tags[tag] = idx
+            tag = f"{tag}_{idx}"
+        if high_lbl_counts[lbl] > 1:
+            idx = seen_lbls.get(lbl, 0) + 1
+            seen_lbls[lbl] = idx
+            lbl = f"{lbl} (#{idx})"
         result.append((thr, tag, lbl, tdf))
     return result
 
@@ -420,9 +437,16 @@ def make_scenarios_comparison_ROC_Curve(
         for model in models:
             mdf = tdf[tdf["Model"].astype(str) == model].dropna(subset=["POFD", "POD"]).sort_values(["POFD", "POD"])
             auc = float(mdf["AUC"].iloc[0]) if not mdf.empty and np.isfinite(mdf["AUC"].iloc[0]) else float("nan")
+            pts_xy = list(zip(mdf["POFD"].to_numpy(dtype=float), mdf["POD"].to_numpy(dtype=float), strict=True))
+            if not any(abs(x) < 1e-12 and abs(y) < 1e-12 for x, y in pts_xy):
+                pts_xy.insert(0, (0.0, 0.0))
+            if not any(abs(x - 1.0) < 1e-12 and abs(y - 1.0) < 1e-12 for x, y in pts_xy):
+                pts_xy.append((1.0, 1.0))
+            xs = [p[0] for p in pts_xy]
+            ys = [p[1] for p in pts_xy]
             ax.plot(
-                mdf["POFD"],
-                mdf["POD"],
+                xs,
+                ys,
                 marker="o",
                 linewidth=2.0,
                 markersize=4.5,

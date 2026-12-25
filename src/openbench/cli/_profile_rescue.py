@@ -293,6 +293,8 @@ def _prompt_grid_dataset_choice_profile(skip_path: str, parts: tuple[str, ...], 
         if return_to_child:
             continue
         break
+    if not variables:
+        raise click.ClickException(f"No variables were added to profile '{profile_name}'.")
     for entry in variables.values():
         entry["sub_dir"] = nc_dir.relative_to(ref_root / "Grid" / parts[1]).as_posix()
     return profile_name, {
@@ -434,9 +436,12 @@ def _prompt_profile_variables_for_child(
     default_std: str | None,
     allow_skip_single: bool,
     include_root_sub_dir: bool,
+    initial_entries: dict[str, dict] | None = None,
 ) -> dict[str, dict]:
     if len(all_vars) > 1:
-        entries = []
+        entries: list[tuple[str, dict]] = (
+            [(name, dict(entry)) for name, entry in initial_entries.items()] if initial_entries else []
+        )
         index = 0
         while True:
             previous = entries[index] if index < len(entries) else None
@@ -451,7 +456,7 @@ def _prompt_profile_variables_for_child(
                     ),
                     default_unit=previous[1]["varunit"] if previous else default_unit,
                     existing_names=existing_names | {name for i, (name, _entry) in enumerate(entries) if i != index},
-                    allow_empty=True,
+                    allow_empty=(index > 0 or allow_skip_single),
                 )
             except BackRequested:
                 if index == 0:
@@ -475,12 +480,13 @@ def _prompt_profile_variables_for_child(
                 entries.append((std_name, entry))
             index += 1
 
+    prev_single = next(iter(initial_entries.items()), None) if initial_entries else None
     result = _prompt_profile_variable(
         child_rel=child_rel,
         all_vars=all_vars,
-        default_std=default_std,
-        default_nc=default_nc,
-        default_unit=default_unit,
+        default_std=prev_single[0] if prev_single else default_std,
+        default_nc=prev_single[1]["varname"] if prev_single else default_nc,
+        default_unit=prev_single[1]["varunit"] if prev_single else default_unit,
         existing_names=existing_names,
         allow_empty=allow_skip_single,
     )
@@ -579,6 +585,9 @@ def _prompt_standard_variable_name(
     default: str | None,
     allow_empty: bool,
 ) -> str:
+    from openbench.util.names import canonical_variable_name, normalize_name
+
+    existing_canonical = {normalize_name(canonical_variable_name(n)) for n in existing_names}
     while True:
         if default is None:
             prompt_text = (
@@ -598,7 +607,7 @@ def _prompt_standard_variable_name(
                 return ""
             click.secho(f"    Standard variable name cannot be empty for {child_rel}.", fg="yellow")
             continue
-        if value in existing_names:
+        if value in existing_names or normalize_name(canonical_variable_name(value)) in existing_canonical:
             click.secho(f"    Standard variable '{value}' already exists in this profile.", fg="yellow")
             default = None
             continue
