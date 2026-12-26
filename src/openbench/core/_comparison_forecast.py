@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import gc
+import glob
 import logging
 import os
 import sys
@@ -110,6 +111,7 @@ def _ratio(num: float, den: float) -> float:
 
 
 def _contingency(s_det: xr.DataArray, o: xr.DataArray, thr: float) -> dict[str, float | int]:
+    s_det, o = xr.broadcast(s_det, o)
     s_vals = s_det.values
     o_vals = o.values
     valid = np.isfinite(s_vals) & np.isfinite(o_vals)
@@ -269,10 +271,30 @@ def _comparison_callable(name: str):
     raise AttributeError(f"openbench.core.comparison.{name} is not available")
 
 
+def _remove_matching_files(dir_path: str, pattern: str) -> None:
+    if not os.path.isdir(dir_path):
+        return
+    for match in glob.glob(os.path.join(dir_path, pattern)):
+        if os.path.isfile(match):
+            try:
+                os.remove(match)
+            except OSError as exc:
+                logging.warning("Could not remove stale forecast output %s: %s", match, exc)
+
+
+def _cleanup_stale_outputs(name: str, dir_path: str, item: str, ref_source: str) -> None:
+    stem = f"{glob.escape(name)}_{glob.escape(item)}_{glob.escape(ref_source)}"
+    _remove_matching_files(dir_path, f"{stem}.*")
+    _remove_matching_files(dir_path, f"{stem}_thr*.*")
+
+
 def _emit(name: str, dir_path: str, item: str, ref_source: str, rows: list[dict], option) -> None:
     if not rows:
+        _cleanup_stale_outputs(name, dir_path, item, ref_source)
         return
     os.makedirs(dir_path, exist_ok=True)
+    stem = f"{glob.escape(name)}_{glob.escape(item)}_{glob.escape(ref_source)}"
+    _remove_matching_files(dir_path, f"{stem}_thr*.*")
     df = pd.DataFrame(rows)
     csv_path = os.path.join(dir_path, f"{name}_{item}_{ref_source}.csv")
     _write_csv_atomic(df, csv_path, index=False)
@@ -292,6 +314,7 @@ class ForecastVerificationComparisonMixin:
                 sims = _sim_sources(sim_nml, item)
                 for ref in _ref_sources(ref_nml, item):
                     rows: list[dict] = []
+                    io_errors: list[str] = []
                     for sim in sims:
                         if _is_station_pair(item, ref, sim, ref_nml, sim_nml):
                             logging.info("Skipping %s for station pair %s/%s/%s", name, item, ref, sim)
@@ -307,8 +330,14 @@ class ForecastVerificationComparisonMixin:
                                 }
                                 row.update(_contingency(s_det, o, thr))
                                 rows.append(row)
-                        except (FileNotFoundError, KeyError, OSError, ValueError) as exc:
+                        except (FileNotFoundError, OSError) as exc:
+                            io_errors.append(f"{item}/{ref}/{sim}: {exc}")
+                        except (KeyError, ValueError) as exc:
                             logging.warning("%s skipped %s/%s/%s: %s", name, item, ref, sim, exc)
+                    if io_errors:
+                        raise FileNotFoundError(
+                            f"{name} missing or unreadable preprocessed inputs: " + "; ".join(io_errors)
+                        )
                     _emit(name, dir_path, item, ref, rows, option)
         finally:
             gc.collect()
@@ -325,6 +354,7 @@ class ForecastVerificationComparisonMixin:
                 sims = _sim_sources(sim_nml, item)
                 for ref in _ref_sources(ref_nml, item):
                     loaded: list[tuple[str, xr.DataArray, xr.DataArray]] = []
+                    io_errors: list[str] = []
                     for sim in sims:
                         if _is_station_pair(item, ref, sim, ref_nml, sim_nml):
                             logging.info("Skipping %s for station pair %s/%s/%s", name, item, ref, sim)
@@ -332,9 +362,16 @@ class ForecastVerificationComparisonMixin:
                         try:
                             s, o = _load_pair(self, casedir, item, ref, sim, ref_nml, sim_nml)
                             loaded.append((sim, _deterministic(s), o))
-                        except (FileNotFoundError, KeyError, OSError, ValueError) as exc:
+                        except (FileNotFoundError, OSError) as exc:
+                            io_errors.append(f"{item}/{ref}/{sim}: {exc}")
+                        except (KeyError, ValueError) as exc:
                             logging.warning("%s skipped %s/%s/%s: %s", name, item, ref, sim, exc)
+                    if io_errors:
+                        raise FileNotFoundError(
+                            f"{name} missing or unreadable preprocessed inputs: " + "; ".join(io_errors)
+                        )
                     if not loaded:
+                        _emit(name, dir_path, item, ref, [], option)
                         continue
 
                     thrs = list(base_thrs)
@@ -371,6 +408,7 @@ class ForecastVerificationComparisonMixin:
                 sims = _sim_sources(sim_nml, item)
                 for ref in _ref_sources(ref_nml, item):
                     rows: list[dict] = []
+                    io_errors: list[str] = []
                     for sim in sims:
                         if _is_station_pair(item, ref, sim, ref_nml, sim_nml):
                             logging.info("Skipping %s for station pair %s/%s/%s", name, item, ref, sim)
@@ -416,8 +454,14 @@ class ForecastVerificationComparisonMixin:
                                             "FSS_Useful": fss_useful,
                                         }
                                     )
-                        except (FileNotFoundError, KeyError, OSError, ValueError) as exc:
+                        except (FileNotFoundError, OSError) as exc:
+                            io_errors.append(f"{item}/{ref}/{sim}: {exc}")
+                        except (KeyError, ValueError) as exc:
                             logging.warning("%s skipped %s/%s/%s: %s", name, item, ref, sim, exc)
+                    if io_errors:
+                        raise FileNotFoundError(
+                            f"{name} missing or unreadable preprocessed inputs: " + "; ".join(io_errors)
+                        )
                     _emit(name, dir_path, item, ref, rows, option)
         finally:
             gc.collect()
@@ -435,6 +479,7 @@ class ForecastVerificationComparisonMixin:
                 sims = _sim_sources(sim_nml, item)
                 for ref in _ref_sources(ref_nml, item):
                     rows: list[dict] = []
+                    io_errors: list[str] = []
                     for sim in sims:
                         if _is_station_pair(item, ref, sim, ref_nml, sim_nml):
                             logging.info("Skipping %s for station pair %s/%s/%s", name, item, ref, sim)
@@ -473,8 +518,14 @@ class ForecastVerificationComparisonMixin:
                                             "Climatology": clim,
                                         }
                                     )
-                        except (FileNotFoundError, KeyError, OSError, ValueError) as exc:
+                        except (FileNotFoundError, OSError) as exc:
+                            io_errors.append(f"{item}/{ref}/{sim}: {exc}")
+                        except (KeyError, ValueError) as exc:
                             logging.warning("%s skipped %s/%s/%s: %s", name, item, ref, sim, exc)
+                    if io_errors:
+                        raise FileNotFoundError(
+                            f"{name} missing or unreadable preprocessed inputs: " + "; ".join(io_errors)
+                        )
                     _emit(name, dir_path, item, ref, rows, option)
         finally:
             gc.collect()
@@ -488,6 +539,7 @@ class ForecastVerificationComparisonMixin:
                 sims = _sim_sources(sim_nml, item)
                 for ref in _ref_sources(ref_nml, item):
                     rows: list[dict] = []
+                    io_errors: list[str] = []
                     for sim in sims:
                         if _is_station_pair(item, ref, sim, ref_nml, sim_nml):
                             logging.info("Skipping %s for station pair %s/%s/%s", name, item, ref, sim)
@@ -541,8 +593,14 @@ class ForecastVerificationComparisonMixin:
                                         "Members": m,
                                     }
                                 )
-                        except (FileNotFoundError, KeyError, OSError, ValueError) as exc:
+                        except (FileNotFoundError, OSError) as exc:
+                            io_errors.append(f"{item}/{ref}/{sim}: {exc}")
+                        except (KeyError, ValueError) as exc:
                             logging.warning("%s skipped %s/%s/%s: %s", name, item, ref, sim, exc)
+                    if io_errors:
+                        raise FileNotFoundError(
+                            f"{name} missing or unreadable preprocessed inputs: " + "; ".join(io_errors)
+                        )
                     _emit(name, dir_path, item, ref, rows, option)
         finally:
             gc.collect()
@@ -558,6 +616,7 @@ class ForecastVerificationComparisonMixin:
                 sims = _sim_sources(sim_nml, item)
                 for ref in _ref_sources(ref_nml, item):
                     rows: list[dict] = []
+                    io_errors: list[str] = []
                     for sim in sims:
                         if _is_station_pair(item, ref, sim, ref_nml, sim_nml):
                             logging.info("Skipping %s for station pair %s/%s/%s", name, item, ref, sim)
@@ -627,8 +686,14 @@ class ForecastVerificationComparisonMixin:
                                             "AUC": auc,
                                         }
                                     )
-                        except (FileNotFoundError, KeyError, OSError, ValueError) as exc:
+                        except (FileNotFoundError, OSError) as exc:
+                            io_errors.append(f"{item}/{ref}/{sim}: {exc}")
+                        except (KeyError, ValueError) as exc:
                             logging.warning("%s skipped %s/%s/%s: %s", name, item, ref, sim, exc)
+                    if io_errors:
+                        raise FileNotFoundError(
+                            f"{name} missing or unreadable preprocessed inputs: " + "; ".join(io_errors)
+                        )
                     _emit(name, dir_path, item, ref, rows, option)
         finally:
             gc.collect()

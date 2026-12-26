@@ -670,7 +670,7 @@ def data_file_findings(
             uncertain.append(year)
             continue
         if date_range and not single and files:
-            files = filter_files_by_date_range(files, date_range)
+            files = filter_files_by_date_range(files, date_range, data_groupby=data_groupby)
         selected[year] = files
         if used_compute:
             computed[year] = files

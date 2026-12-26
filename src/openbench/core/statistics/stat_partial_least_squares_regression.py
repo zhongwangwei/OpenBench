@@ -72,38 +72,31 @@ def stat_partial_least_squares_regression(self, *variables):
     max_components = min(int(configured_max_components), X_data.shape[1], min_train_size)
     if max_components < 1:
         raise ValueError("Partial Least Squares Regression requires at least one predictor and CV training sample")
-    # Standardize data. Guard zero-variance columns (constant predictors,
-    # e.g. mask layers) — naive division would yield inf/NaN that pollute
-    # every grid cell in that predictor and silently propagate downstream
-    # via the per-cell NaN filter in compute_plsr / compute_best_components.
-    # NaN-aware std: any NaN in an input column made `np.std` return NaN for
-    # the whole column, defeating the `where=X_std != 0` guard (NaN != 0 is
-    # True), which then produced NaN/inf in `X_stand` and silently NaN-d that
-    # cell downstream.
-    X_mean = np.nanmean(X_data, axis=0)
-    X_std = np.nanstd(X_data, axis=0)
-    X_stand = np.divide(
-        X_data - X_mean,
-        X_std,
-        out=np.full_like(X_data, np.nan, dtype=np.float64),
-        where=X_std != 0,
-    )
 
-    Y_mean = np.nanmean(Y_data, axis=0)
-    Y_std = np.nanstd(Y_data, axis=0)
-    Y_stand = np.divide(
-        Y_data - Y_mean,
-        Y_std,
-        out=np.full_like(Y_data, np.nan, dtype=np.float64),
-        where=Y_std != 0,
-    )
+    # Standardize per grid cell only AFTER applying the joint finite mask across
+    # Y and all predictors so excluded timestamps cannot contaminate column
+    # means, variances, R², p-values, or rescaled anomaly coefficients.
+    def _prepare_cell(lat, lon):
+        x_raw = X_data[:, :, lat, lon]
+        y_raw = Y_data[:, lat, lon]
+        valid = np.isfinite(y_raw) & np.all(np.isfinite(x_raw), axis=1)
+        x_v = np.asarray(x_raw[valid], dtype=np.float64)
+        y_v = np.asarray(y_raw[valid], dtype=np.float64)
+        if len(y_v) == 0:
+            return None
+        x_mean = x_v.mean(axis=0)
+        x_std = x_v.std(axis=0)
+        y_mean = float(y_v.mean())
+        y_std = float(y_v.std())
+        if y_std == 0.0 or np.any(x_std == 0.0):
+            return None
+        return (x_v - x_mean) / x_std, (y_v - y_mean) / y_std, x_std, y_std
 
     def compute_best_components(lat, lon):
-        x = X_stand[:, :, lat, lon]
-        y = Y_stand[:, lat, lon]
-        valid = np.isfinite(y) & np.all(np.isfinite(x), axis=1)
-        x = x[valid]
-        y = y[valid]
+        prepared = _prepare_cell(lat, lon)
+        if prepared is None:
+            return lat, lon, np.nan
+        x, y, _x_std, _y_std = prepared
         if len(y) < n_splits + 2:
             return lat, lon, np.nan
 
@@ -128,13 +121,22 @@ def stat_partial_least_squares_regression(self, *variables):
         return lat, lon, best_n_components
 
     def compute_plsr(lat, lon, n_components):
-        x = X_stand[:, :, lat, lon]
-        y = Y_stand[:, lat, lon]
-        valid = np.isfinite(y) & np.all(np.isfinite(x), axis=1)
-        x = x[valid]
-        y = y[valid]
+        n_vars = X_data.shape[1]
+        empty = (
+            lat,
+            lon,
+            np.full(n_vars, np.nan),
+            np.nan,
+            np.full(n_vars, np.nan),
+            np.nan,
+            np.full(n_vars, np.nan),
+        )
+        prepared = _prepare_cell(lat, lon)
+        if prepared is None:
+            return empty
+        x, y, x_std, y_std = prepared
         if n_components < 1 or len(y) <= n_components + 1:
-            return lat, lon, np.full(X_data.shape[1], np.nan), np.nan, np.full(X_data.shape[1], np.nan), np.nan
+            return empty
 
         pls = PLSRegression(n_components=n_components, scale=False)
         pls.fit(x, y)
@@ -143,21 +145,10 @@ def stat_partial_least_squares_regression(self, *variables):
         residuals = y - pls.predict(x).ravel()
         # Residual degrees of freedom: n - n_components - 1 (the PLS
         # latent components plus the intercept consume parameters).
-        # Previously this used `df = n - 1`, which inflated DF, deflated
-        # t critical values, and made p-values appear more significant
-        # than they were. Guard df > 0 for series too short for the
-        # chosen number of components.
         df = len(y) - n_components - 1
         if df <= 0:
-            return lat, lon, np.full(X_data.shape[1], np.nan), np.nan, np.full(X_data.shape[1], np.nan), np.nan
+            return empty
         mse = np.sum(residuals**2) / df
-        # Per-coefficient SE via the OLS approximation
-        # Cov(beta) ≈ mse * (X'X)^-1. The previous formula
-        # `sqrt(mse/n)` gave every coefficient the *same* SE
-        # (sample-mean SE), so t/p values ignored the variability
-        # contribution of each predictor. Use pinv for numerical
-        # stability with collinear standardized predictors; clip
-        # tiny negative numerics from pinv to zero.
         try:
             xtx_inv_diag = np.diag(np.linalg.pinv(x.T @ x))
             coef_var = mse * np.maximum(xtx_inv_diag, 0.0)
@@ -165,13 +156,15 @@ def stat_partial_least_squares_regression(self, *variables):
             with np.errstate(divide="ignore", invalid="ignore"):
                 t_vals = np.where(coef_std_err > 0, coef.ravel() / coef_std_err, np.nan)
         except np.linalg.LinAlgError:
-            t_vals = np.full(X_data.shape[1], np.nan)
+            t_vals = np.full(n_vars, np.nan)
         p_vals = 2 * (1 - t.cdf(np.abs(t_vals), df))
-        # Mask p-values for cells where SE was undefined.
         p_vals = np.where(np.isnan(t_vals), np.nan, p_vals)
         r_squared = pls.score(x, y)
+        # Convert standardized coefficients back to original predictor units
+        # using the exact same joint-valid sample standard deviations.
+        anomaly = coef.ravel() * (y_std / x_std)
 
-        return lat, lon, coef.ravel(), intercept.ravel(), p_vals, r_squared
+        return lat, lon, coef.ravel(), intercept.ravel(), p_vals, r_squared, anomaly
 
     results = Parallel(n_jobs=n_jobs)(
         delayed(compute_best_components)(lat, lon) for lat in range(Y_data.shape[1]) for lon in range(Y_data.shape[2])
@@ -192,23 +185,14 @@ def stat_partial_least_squares_regression(self, *variables):
     intercept_values = np.zeros((X_data.shape[1], Y_data.shape[1], Y_data.shape[2]))
     p_values = np.zeros((X_data.shape[1], Y_data.shape[1], Y_data.shape[2]))
     r_squared_values = np.zeros((Y_data.shape[1], Y_data.shape[2]))
+    anomaly = np.zeros((X_data.shape[1], Y_data.shape[1], Y_data.shape[2]))
 
-    for lat, lon, coef, intercept, p_vals, r_squared in results:
+    for lat, lon, coef, intercept, p_vals, r_squared, anom in results:
         coef_values[:, lat, lon] = coef
         intercept_values[:, lat, lon] = intercept
         p_values[:, lat, lon] = p_vals
         r_squared_values[lat, lon] = r_squared
-
-    # Convert standardized coefficients back to original predictor units:
-    # dy/dx = beta_std * Y_std / X_std. Without the X_std term, predictors
-    # with different units/scales produce incomparable anomaly magnitudes.
-    scale = np.divide(
-        Y_std[np.newaxis, :, :],
-        X_std,
-        out=np.full_like(coef_values, np.nan, dtype=np.float64),
-        where=X_std != 0,
-    )
-    anomaly = coef_values * scale
+        anomaly[:, lat, lon] = anom
     ds = xr.Dataset(
         data_vars={
             "best_n_components": (["lat", "lon"], best_n_components),

@@ -146,21 +146,42 @@ def _load_climatology_for_acc(
         clim = clim.rename(rename_map)
 
     if "lon" in target.coords and "lon" in clim.coords:
-        clim_lon = clim["lon"].values
-        tgt_lon = target["lon"].values
+        clim_lon = np.asarray(clim["lon"].values, dtype=np.float64)
+        tgt_lon = np.asarray(target["lon"].values, dtype=np.float64)
         if clim_lon.size and tgt_lon.size:
             if float(np.nanmax(clim_lon)) > 180.0 and float(np.nanmin(tgt_lon)) < 0.0:
-                clim = clim.assign_coords(lon=(((clim["lon"] + 180.0) % 360.0) - 180.0)).sortby("lon")
+                norm_lon = ((clim_lon + 180.0) % 360.0) - 180.0
+                clim = clim.assign_coords(lon=norm_lon).sortby("lon")
             elif float(np.nanmin(clim_lon)) < 0.0 and float(np.nanmax(tgt_lon)) > 180.0:
-                clim = clim.assign_coords(lon=(clim["lon"] % 360.0)).sortby("lon")
+                norm_lon = clim_lon % 360.0
+                clim = clim.assign_coords(lon=norm_lon).sortby("lon")
+            sorted_lon = np.asarray(clim["lon"].values, dtype=np.float64)
+            if sorted_lon.size > 1:
+                keep_idx = [0]
+                for i in range(1, sorted_lon.size):
+                    if abs(sorted_lon[i] - sorted_lon[keep_idx[-1]]) > 1e-6:
+                        keep_idx.append(i)
+                if len(keep_idx) != sorted_lon.size:
+                    clim = clim.isel(lon=keep_idx)
 
     if "lat" in target.coords and "lon" in target.coords and "lat" in clim.coords and "lon" in clim.coords:
         if (
-            clim.sizes.get("lat") != target.sizes.get("lat")
-            or clim.sizes.get("lon") != target.sizes.get("lon")
-            or not np.allclose(clim["lat"].values, target["lat"].values, atol=1e-6)
-            or not np.allclose(clim["lon"].values, target["lon"].values, atol=1e-6)
+            clim.sizes.get("lat") == target.sizes.get("lat")
+            and clim.sizes.get("lon") == target.sizes.get("lon")
+            and np.allclose(clim["lat"].values, target["lat"].values, atol=1e-5)
+            and np.allclose(clim["lon"].values, target["lon"].values, atol=1e-5)
         ):
+            clim = clim.assign_coords(lat=target["lat"].values, lon=target["lon"].values)
+        else:
+            lon_vals = np.asarray(clim["lon"].values, dtype=np.float64)
+            if lon_vals.size >= 2:
+                diffs = np.diff(lon_vals)
+                step = float(np.median(diffs))
+                span = float(lon_vals[-1] - lon_vals[0])
+                if step > 0.0 and span + step >= 360.0 - max(1.0, 0.5 * step):
+                    left = clim.isel(lon=slice(-1, None)).assign_coords(lon=[lon_vals[-1] - 360.0])
+                    right = clim.isel(lon=slice(0, 1)).assign_coords(lon=[lon_vals[0] + 360.0])
+                    clim = xr.concat([left, clim, right], dim="lon")
             clim = clim.interp(lat=target["lat"], lon=target["lon"])
 
     if "month" in clim.dims and "time" in target.coords:

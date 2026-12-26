@@ -302,6 +302,18 @@ _CSI_TABLE_COLUMNS = {
 }
 
 
+_FORECAST_DATA_COMPARISONS = frozenset(
+    {
+        "Performance_Diagram",
+        "Threshold_Skill",
+        "FSS_Scale",
+        "Reliability_Diagram",
+        "Rank_Histogram",
+        "ROC_Curve",
+    }
+)
+
+
 def expected_output_paths(
     output_dir: Path,
     task: dict[str, Any],
@@ -337,6 +349,26 @@ def expected_output_paths(
     pair_ref = pair_ref_path(output_dir, task)
     if pair_ref is not None:
         expected.append(pair_ref)
+
+    bindings = task.get("bindings")
+    if bindings is not None:
+        cfg_comp = getattr(getattr(bindings, "cfg", None), "comparison", None)
+        runner_cfg = getattr(bindings, "runner_cfg", None)
+        if cfg_comp is not None:
+            comp_items = list(getattr(cfg_comp, "items", ()) or ()) if getattr(cfg_comp, "enabled", False) else []
+        elif runner_cfg is not None and getattr(runner_cfg, "general", {}).get("comparison", False):
+            comp_items = list(getattr(runner_cfg, "comparisons", ()) or ())
+        else:
+            comp_items = []
+        if set(comp_items) & _FORECAST_DATA_COMPARISONS:
+            namelists = getattr(bindings, "namelists", None)
+            if namelists is not None:
+                sim_var = getattr(namelists, "simulation", {}).get(var_name, {}).get(f"{sim_source}_varname")
+                ref_var = getattr(namelists, "reference", {}).get(var_name, {}).get(f"{ref_source}_varname")
+                if sim_var:
+                    expected.append(output_dir / "data" / f"{var_name}_sim_{sim_source}_{sim_var}.nc")
+                if pair_ref is None and ref_var:
+                    expected.append(output_dir / "data" / f"{var_name}_ref_{ref_source}_{ref_var}.nc")
     return expected
 
 

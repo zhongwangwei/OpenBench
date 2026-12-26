@@ -2,11 +2,26 @@
 
 ## [Unreleased]
 
+## [3.4.3] - 2026-12-26
+
 ### Fixed
-- Resolve relative `OPENBENCH_REF_ROOT` values to absolute paths and fall back to the persisted reference root (or keep `${OPENBENCH_REF_ROOT}` unexpanded) when `OPENBENCH_REF_ROOT=""` in `_expand_env_path` and `_resolve_root_relative_path`, preventing double-prepended `Reference/Station/Reference/Station/...` paths and keeping `$OPENBENCH_REF_ROOT_EXTRA` untouched.
-- Catch `ValueError` during `Rank_Histogram` transpose in `only_drawing` when an ensemble simulation carries extra dimensions that do not match the reference.
-- Use `${OPENBENCH_REF_ROOT}/Station/...` in `new_reference(..., profile=True)` only when the CSV sits inside the configured reference root (or matches the canonical `Station/<cat>/<var>/<dataset>` / `Station/Composite/<dataset>` layout when unconfigured), falling back to an absolute path otherwise to avoid dangling placeholders or mis-matched `Station` ancestors.
-- Broadcast `prob`, `obs`, and `valid` in `_prob_and_obs` so ensemble simulations carrying extra non-ensemble dimensions do not raise `IndexError` in `ROC_Curve` / `Reliability_Diagram`.
+- **Forecast verification & comparison integrity**:
+  - Broadcast `s_det` and `o` in `_contingency` so extra non-ensemble dimensions (e.g., length-1 `height`) no longer misalign counts or degrade `Performance_Diagram` / `Threshold_Skill` scores.
+  - Broadcast `prob`, `obs`, and `valid` in `_prob_and_obs` so extra non-ensemble dimensions do not raise `IndexError` in `ROC_Curve` / `Reliability_Diagram`.
+  - Check preprocessed grid input files in `expected_output_paths` whenever any of the six forecast-verification comparisons is enabled, and raise missing/unreadable input errors in `_comparison_forecast.py` instead of silently succeeding with incomplete models.
+  - Remove stale CSV and figure outputs when a forecast-verification comparison rerun legally produces zero rows (e.g., raising `forecast_threshold` makes `ROC_Curve` degenerate), and clean stale `_thr*` figures before re-rendering.
+  - Preserve `Model` and `Threshold_Tag` as raw strings when reading forecast-verification CSVs in `Fig_Forecast_Verification.py` so labels like `"01"` and `"1"` are not merged into one curve.
+  - Catch `ValueError` during `Rank_Histogram` transpose in `only_drawing` and log `"incompatible dimensions"` instead of misreporting missing/degenerate samples.
+- **Date pruning, statistics, and WMO ACC**:
+  - Pass `data_groupby` to `filter_files_by_date_range` from both `cli/check.py` and `_processing_selection.py` so day-labelled monthly/yearly files (e.g., `q_20120101.nc`) are pruned by their full month/year coverage instead of a single day.
+  - Apply the per-cell joint finite mask across `Y` and all predictors **before** standardizing in `stat_partial_least_squares_regression` (and compute rescaled `anomaly` coefficients from the same valid-sample stds), preventing excluded timestamps from distorting `R²`, `p_values`, or coefficients.
+  - Normalize climatology longitudes in `float64`, deduplicate seam longitudes (`0°`/`360°`) within `1e-6`, snap near-identical coordinates to target labels before `s - clim`, and pad global periodic longitude grids cyclically before interpolation in `_load_climatology_for_acc`.
+- **Path expansion, CLI wizards, and `cftime` / colorbars**:
+  - Centralize `OPENBENCH_REF_ROOT` handling in `user_settings.expand_path_with_ref_root` across `manager.py`, `adapter.py`, and `cli/run.py` / `cli/check.py` so relative `OPENBENCH_REF_ROOT` values resolve cleanly to absolute paths and empty `OPENBENCH_REF_ROOT=""` falls back to the persisted reference root (or preserves the placeholder unexpanded) without leaving `$OPENBENCH_REF_ROOT_EXTRA` altered.
+  - Resolve `path` and `Station` ancestor directories before checking `is_relative_to` in `new_reference(..., profile=True)` so relative paths escaping outside `OPENBENCH_REF_ROOT` store absolute paths rather than dangling templates, and match canonical `Station` hierarchy when `ref_root` is unconfigured.
+  - Track the resolved YAML file path (`_source_path`) in `choose_project` so switching between two files with identical name/output/variables clears prior `variables`, `mode`, and `cores` selections.
+  - Use extracted `init_cf` (even without a separate `time` coordinate) when checking padded non-Gregorian `cftime` `file_per_init` runs in `forecast.py`.
+  - Compute precision from tick step size, filter ticks strictly inside `[vmin, vmax]`, and swap inverted `vmin > vmax` bounds across `Fig_ANOVA`, `Fig_Hellinger_Distance`, `Fig_Partial_Least_Squares_Regression`, and `Fig_Three_Cornered_Hat`.
 
 ## [3.4.2] - 2026-12-25
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 from hashlib import sha256
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -104,6 +105,43 @@ def get_persisted_reference_root(user_dir: str | Path | None = None) -> str | No
     if not isinstance(value, str) or not value.strip():
         return None
     return str(Path(os.path.expandvars(os.path.expanduser(value))).resolve())
+
+
+_REF_ROOT_TOKEN_RE = re.compile(r"\$\{OPENBENCH_REF_ROOT\}|\$OPENBENCH_REF_ROOT\b")
+
+
+def expand_path_with_ref_root(
+    path_value: object,
+    *,
+    ref_root: str | None = None,
+    resolve_root_fn=None,
+) -> str:
+    """Expand env vars and user home while normalizing relative/empty ``OPENBENCH_REF_ROOT``."""
+    raw = str(path_value)
+    if "$" not in raw and "~" not in raw:
+        return raw
+    protected: dict[str, str] = {}
+    if _REF_ROOT_TOKEN_RE.search(raw):
+        if ref_root is None:
+            env_value = os.environ.get("OPENBENCH_REF_ROOT")
+            if env_value:
+                ref_root = str(Path(os.path.expandvars(os.path.expanduser(env_value))).resolve())
+            else:
+                ref_root = (resolve_root_fn or resolve_reference_root)()
+        if ref_root:
+            raw = _REF_ROOT_TOKEN_RE.sub(lambda _m: ref_root, raw)
+        elif os.environ.get("OPENBENCH_REF_ROOT") == "":
+
+            def _protect(match: re.Match[str]) -> str:
+                token = f"__OPENBENCH_REF_ROOT_UNSET_{len(protected)}__"
+                protected[token] = match.group(0)
+                return token
+
+            raw = _REF_ROOT_TOKEN_RE.sub(_protect, raw)
+    expanded = os.path.expanduser(os.path.expandvars(raw))
+    for token, original in protected.items():
+        expanded = expanded.replace(token, original)
+    return expanded
 
 
 def resolve_reference_root(user_dir: str | Path | None = None) -> str | None:

@@ -774,7 +774,7 @@ class SelectionMixin:
         )
         date_range = getattr(self, "date_range", None)
         if date_range and str(grouping).strip().lower() != "single" and files:
-            files = filter_files_by_date_range(files, date_range)
+            files = filter_files_by_date_range(files, date_range, data_groupby=grouping)
         return files, used_compute
 
     def _find_single_file(

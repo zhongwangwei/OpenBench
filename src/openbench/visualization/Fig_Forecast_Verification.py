@@ -20,6 +20,15 @@ _ZERO_LINES = frozenset({"ETS", "HSS"})
 _ONE_LINES = frozenset({"FBI"})
 
 
+def _read_verification_csv(csv_path: str) -> pd.DataFrame:
+    """Read verification CSV keeping ``Model`` / ``Threshold_Tag`` as raw strings (no int/NA coercion)."""
+    df = pd.read_csv(csv_path, dtype={"Model": str, "Threshold_Tag": str}, keep_default_na=False)
+    for col in df.columns:
+        if col not in ("Model", "Threshold_Tag"):
+            df[col] = pd.to_numeric(df[col], errors="coerce")
+    return df
+
+
 def _parse_opts(option: dict | None) -> tuple[str, int]:
     opts = option or {}
     fmt = str(opts.get("saving_format", "jpg")).lstrip(".")
@@ -76,7 +85,7 @@ def make_scenarios_comparison_Performance_Diagram(
     csv_path: str, item: str, ref_source: str, option: dict | None = None
 ) -> list[str]:
     """Roebber Performance Diagram (SR vs POD with CSI contours and FBI bias lines)."""
-    df = pd.read_csv(csv_path)
+    df = _read_verification_csv(csv_path)
     if df.empty:
         return []
     if not (np.isfinite(df["SR"].to_numpy(dtype=float)) & np.isfinite(df["POD"].to_numpy(dtype=float))).any():
@@ -174,7 +183,7 @@ def make_scenarios_comparison_Threshold_Skill(
     csv_path: str, item: str, ref_source: str, option: dict | None = None
 ) -> list[str]:
     """2x3 multi-threshold skill curves (ETS, CSI, HSS, POD, FAR, FBI)."""
-    df = pd.read_csv(csv_path)
+    df = _read_verification_csv(csv_path)
     if df.empty:
         return []
     if not any(np.isfinite(df[m].to_numpy(dtype=float)).any() for m in _THRESHOLD_METRICS if m in df.columns):
@@ -233,7 +242,7 @@ def make_scenarios_comparison_FSS_Scale(
     csv_path: str, item: str, ref_source: str, option: dict | None = None
 ) -> list[str]:
     """FSS vs neighborhood window scale curves, one figure per threshold tag."""
-    df = pd.read_csv(csv_path)
+    df = _read_verification_csv(csv_path)
     if df.empty:
         return []
     fmt, dpi = _parse_opts(option)
@@ -286,7 +295,7 @@ def make_scenarios_comparison_Reliability_Diagram(
     csv_path: str, item: str, ref_source: str, option: dict | None = None
 ) -> list[str]:
     """Reliability diagram with sharpness histogram, one figure per threshold tag."""
-    df = pd.read_csv(csv_path)
+    df = _read_verification_csv(csv_path)
     if df.empty:
         return []
     fmt, dpi = _parse_opts(option)
@@ -372,7 +381,7 @@ def make_scenarios_comparison_Rank_Histogram(
     csv_path: str, item: str, ref_source: str, option: dict | None = None
 ) -> list[str]:
     """Talagrand rank histogram, one subplot per ensemble model."""
-    df = pd.read_csv(csv_path)
+    df = _read_verification_csv(csv_path)
     if df.empty:
         return []
     if not np.isfinite(df["Frequency"].to_numpy(dtype=float)).any():
@@ -414,7 +423,7 @@ def make_scenarios_comparison_ROC_Curve(
     csv_path: str, item: str, ref_source: str, option: dict | None = None
 ) -> list[str]:
     """ROC curve with AUC legend, one figure per threshold tag."""
-    df = pd.read_csv(csv_path)
+    df = _read_verification_csv(csv_path)
     if df.empty:
         return []
     fmt, dpi = _parse_opts(option)

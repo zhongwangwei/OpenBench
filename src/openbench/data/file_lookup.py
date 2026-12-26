@@ -588,16 +588,22 @@ def mixed_branches(
     return mixed
 
 
-def filter_files_by_date_range(paths: list[str], date_range) -> list[str]:
+def filter_files_by_date_range(paths: list[str], date_range, *, data_groupby: str | None = None) -> list[str]:
     """Conservatively prune filename-dated NetCDF lists to a padded ``date_range``.
 
     Adds ±1 day padding for day/hour-named files and ±1 month padding for
     month-named files so interval-boundary timestamps (e.g. ``end``-labelled
-    records or UTC offsets) are never dropped. Year-named files, range-named
-    files (multiple date tokens), and undated files are always kept. Falls back
-    to the original list if pruning would leave no files.
+    records or UTC offsets) are never dropped. When ``data_groupby`` is
+    ``Month`` or ``Year``, a day-labelled filename (such as a month-start
+    ``20120101``) is interpreted as covering the full month or year. Year-named
+    files, range-named files (multiple date tokens), and undated files are
+    always kept. Falls back to the original list if pruning would leave no
+    files.
     """
     if not date_range or len(date_range) != 2 or len(paths) <= 1:
+        return paths
+    groupby = str(data_groupby or "").strip().lower()
+    if groupby == "single":
         return paths
 
     import calendar
@@ -638,15 +644,29 @@ def filter_files_by_date_range(paths: list[str], date_range) -> list[str]:
         try:
             year = int(match.group("year"))
             if gran == "day":
-                file_day = date(year, int(match.group("month")), int(match.group("day")))
-                if day_start <= file_day <= day_end:
-                    filtered.append(path)
+                if groupby == "month":
+                    month = int(match.group("month"))
+                    m_start = date(year, month, 1)
+                    m_end = date(year, month, calendar.monthrange(year, month)[1])
+                    if m_end >= month_start and m_start <= month_end:
+                        filtered.append(path)
+                elif groupby == "year":
+                    if date(year, 12, 31) >= day_start and date(year, 1, 1) <= day_end:
+                        filtered.append(path)
+                else:
+                    file_day = date(year, int(match.group("month")), int(match.group("day")))
+                    if day_start <= file_day <= day_end:
+                        filtered.append(path)
             elif gran == "month":
-                month = int(match.group("month"))
-                m_start = date(year, month, 1)
-                m_end = date(year, month, calendar.monthrange(year, month)[1])
-                if m_end >= month_start and m_start <= month_end:
-                    filtered.append(path)
+                if groupby == "year":
+                    if date(year, 12, 31) >= month_start and date(year, 1, 1) <= month_end:
+                        filtered.append(path)
+                else:
+                    month = int(match.group("month"))
+                    m_start = date(year, month, 1)
+                    m_end = date(year, month, calendar.monthrange(year, month)[1])
+                    if m_end >= month_start and m_start <= month_end:
+                        filtered.append(path)
             else:
                 filtered.append(path)
         except (TypeError, ValueError):

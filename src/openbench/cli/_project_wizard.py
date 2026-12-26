@@ -38,6 +38,7 @@ def _choose_config():
             click.echo(str(exc))
             continue
         click.echo(f"{cfg.project.name} ({cfg.project.years[0]}–{cfg.project.years[1]})  {path}")
+        cfg._source_path = str(path.resolve())
         return cfg
 
 
@@ -51,14 +52,18 @@ def choose_project(*, run: bool):
 
     def pick_config():
         cfg = _choose_config()
-        key = (
-            cfg.project.name,
-            cfg.project.output_dir,
-            tuple(cfg.evaluation.variables),
-            bool(cfg.project.only_drawing),
-            bool(cfg.project.force),
-            bool(cfg.comparison.enabled),
-        )
+        src_path = getattr(cfg, "_source_path", None)
+        if src_path is not None:
+            key = ("file", src_path)
+        else:
+            key = (
+                cfg.project.name,
+                cfg.project.output_dir,
+                tuple(cfg.evaluation.variables),
+                bool(cfg.project.only_drawing),
+                bool(cfg.project.force),
+                bool(cfg.comparison.enabled),
+            )
         if draft.get("_cfg_key") != key:
             for stale in ("variables", "mode", "cores"):
                 draft.pop(stale, None)

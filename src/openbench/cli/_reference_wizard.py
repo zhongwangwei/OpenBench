@@ -80,13 +80,17 @@ def new_reference(lookup, *, profile=False):
 
                             from openbench.config.user_settings import resolve_reference_root
 
+                            resolved_path = path.resolve()
                             ref_root = resolve_reference_root()
                             if ref_root:
-                                candidate = Path(ref_root) / "Station"
-                                if path.is_relative_to(candidate):
-                                    return "${OPENBENCH_REF_ROOT}/Station/" + path.relative_to(candidate).as_posix()
-                                return str(path.resolve())
-                            root = draft["root"]
+                                candidate = (Path(ref_root) / "Station").resolve()
+                                if resolved_path.is_relative_to(candidate):
+                                    return (
+                                        "${OPENBENCH_REF_ROOT}/Station/"
+                                        + resolved_path.relative_to(candidate).as_posix()
+                                    )
+                                return str(resolved_path)
+                            root = draft["root"].resolve()
                             station_dir = None
                             if len(root.parents) > 2 and root.parents[2].name == "Station":
                                 station_dir = root.parents[2]
@@ -96,9 +100,11 @@ def new_reference(lookup, *, profile=False):
                                 and root.parents[0].name == "Composite"
                             ):
                                 station_dir = root.parents[1]
-                            if station_dir is not None and path.is_relative_to(station_dir):
-                                return "${OPENBENCH_REF_ROOT}/Station/" + path.relative_to(station_dir).as_posix()
-                            return str(path.resolve())
+                            if station_dir is not None and resolved_path.is_relative_to(station_dir):
+                                return (
+                                    "${OPENBENCH_REF_ROOT}/Station/" + resolved_path.relative_to(station_dir).as_posix()
+                                )
+                            return str(resolved_path)
                         return str(path)
                 click.echo("Station CSV needs an ID column.")
             except (OSError, UnicodeError, csv.Error) as exc:

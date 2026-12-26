@@ -20,7 +20,9 @@ from openbench.util._nc_paths import open_nc_dataset
 def get_index(vmin, vmax, colormap):
     if not np.isfinite(vmin) or not np.isfinite(vmax):
         raise ValueError(f"Non-finite colorbar limits: vmin={vmin}, vmax={vmax}")
-    if vmax <= vmin:
+    if vmax < vmin:
+        vmin, vmax = vmax, vmin
+    if vmax == vmin:
         vmin, vmax = float(vmin) - 0.5, float(vmax) + 0.5
 
     def get_ticks(vmin, vmax):
@@ -52,16 +54,14 @@ def get_index(vmin, vmax, colormap):
     colorbar_ticks = get_ticks(vmin, vmax)
     ticks = matplotlib.ticker.MultipleLocator(base=colorbar_ticks)
     mticks = ticks.tick_values(vmin=vmin, vmax=vmax)
-    mticks = [
-        round(tick, 2) if isinstance(tick, float) and "." in str(tick) and len(str(tick).split(".")[1]) > 2 else tick
-        for tick in mticks
-    ]
-    if mticks and mticks[0] < vmin and mticks[-1] < vmax:
-        mticks = mticks[1:]
-    elif mticks and mticks[0] > vmin and mticks[-1] > vmax:
-        mticks = mticks[:-1]
-    elif mticks and mticks[0] < vmin and mticks[-1] > vmax:
-        mticks = mticks[1:-1]
+    decimals = max(2, -math.floor(math.log10(colorbar_ticks)) + 1)
+    tol = 1e-12 * max(1.0, abs(float(vmin)), abs(float(vmax)))
+    rounded: list[float] = []
+    for tick in mticks:
+        val = round(float(tick), decimals)
+        if vmin - tol <= val <= vmax + tol and (not rounded or val > rounded[-1]):
+            rounded.append(val)
+    mticks = rounded
 
     cmap = matplotlib.colormaps.get_cmap(colormap)
     bnd = np.arange(vmin, vmax + colorbar_ticks / 2, colorbar_ticks / 2)
@@ -69,8 +69,8 @@ def get_index(vmin, vmax, colormap):
         bnd = np.linspace(vmin, vmax, 11)
     elif len(bnd) > cmap.N:
         bnd = np.linspace(vmin, vmax, min(21, cmap.N))
-    if len(mticks) == 0 or len(mticks) > 15:
-        mticks = np.linspace(vmin, vmax, 6)
+    if len(mticks) < 2 or len(mticks) > 15:
+        mticks = [round(float(t), decimals) for t in np.linspace(vmin, vmax, 6)]
     norm = colors.BoundaryNorm(bnd, cmap.N)
     return mticks, norm, bnd
 

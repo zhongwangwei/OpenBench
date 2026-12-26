@@ -811,6 +811,7 @@ class ComparisonProcessing_only_drawing(metrics, scores, statistics_calculate):
 
                             all_det = True
                             all_empty_legal = True
+                            dim_mismatch_sims: list[str] = []
                             for sim in gridded_sims:
                                 sim_var = sim_nml.get(evaluation_item, {}).get(f"{sim}_varname")
                                 sim_nc = (
@@ -857,6 +858,7 @@ class ComparisonProcessing_only_drawing(metrics, scores, statistics_calculate):
                                         ens_vals = s.transpose(*o.dims, ens).values.reshape(-1, m)
                                         obs_vals = o.values.ravel()
                                     except ValueError:
+                                        dim_mismatch_sims.append(sim)
                                         continue
                                     if (np.isfinite(obs_vals) & np.isfinite(ens_vals).all(axis=1)).any():
                                         all_empty_legal = False
@@ -871,13 +873,22 @@ class ComparisonProcessing_only_drawing(metrics, scores, statistics_calculate):
                                 )
                                 continue
                             if all_empty_legal:
-                                logging.warning(
-                                    "Skipping %s only_drawing for %s/%s (no valid CSV produced from degenerate "
-                                    "or partial-missing ensemble samples)",
-                                    name,
-                                    evaluation_item,
-                                    ref_source,
-                                )
+                                if dim_mismatch_sims:
+                                    logging.warning(
+                                        "Skipping %s only_drawing for %s/%s: incompatible dimensions for %s",
+                                        name,
+                                        evaluation_item,
+                                        ref_source,
+                                        ", ".join(dim_mismatch_sims),
+                                    )
+                                else:
+                                    logging.warning(
+                                        "Skipping %s only_drawing for %s/%s (no valid CSV produced from degenerate "
+                                        "or partial-missing ensemble samples)",
+                                        name,
+                                        evaluation_item,
+                                        ref_source,
+                                    )
                                 continue
                         csv_path = _require_only_drawing_file(csv_path, producer="comparison")
                     renderer(csv_path, evaluation_item, ref_source, option)

@@ -17,7 +17,6 @@ from __future__ import annotations
 from dataclasses import replace
 from importlib.resources import files
 import logging
-import os
 from pathlib import Path
 import re
 from typing import Any, Optional
@@ -240,34 +239,13 @@ def _same_concrete_path(left: Any, right: Any) -> bool:
         return False
 
 
-_REF_ROOT_TOKEN_RE = re.compile(r"\$\{OPENBENCH_REF_ROOT\}|\$OPENBENCH_REF_ROOT\b")
-
-
 def _expand_env_path(value, context: str = "", *, ref_root: str | None = None) -> Optional[str]:
     """Expand catalog templates, retaining unresolved variables for validation."""
     if not isinstance(value, str) or "$" not in value:
         return value
-    protected: dict[str, str] = {}
-    if _REF_ROOT_TOKEN_RE.search(value):
-        if ref_root is None:
-            env_value = os.environ.get("OPENBENCH_REF_ROOT")
-            if env_value:
-                ref_root = str(Path(os.path.expandvars(os.path.expanduser(env_value))).resolve())
-            else:
-                ref_root = resolve_reference_root()
-        if ref_root:
-            value = _REF_ROOT_TOKEN_RE.sub(lambda _m: ref_root, value)
-        elif os.environ.get("OPENBENCH_REF_ROOT") == "":
-            # Prevent empty OPENBENCH_REF_ROOT="" from collapsing into "/Station/...".
-            def _protect(match: re.Match[str]) -> str:
-                token = f"__OPENBENCH_REF_ROOT_UNSET_{len(protected)}__"
-                protected[token] = match.group(0)
-                return token
+    from openbench.config.user_settings import expand_path_with_ref_root
 
-            value = _REF_ROOT_TOKEN_RE.sub(_protect, value)
-    expanded = os.path.expandvars(value)
-    for token, original in protected.items():
-        expanded = expanded.replace(token, original)
+    expanded = expand_path_with_ref_root(value, ref_root=ref_root, resolve_root_fn=resolve_reference_root)
     warn_unresolved_path(expanded, context, catalog_template=True)
     return expanded
 

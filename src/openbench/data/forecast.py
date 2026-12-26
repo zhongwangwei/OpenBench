@@ -1104,11 +1104,12 @@ def _extract_variable_series(
             try:
                 init_cf = _extract_cftime_init(ds, run.init_time)
                 if run.padded:
-                    if (
-                        "time" not in ds.coords
-                        or ds.coords["time"].size == 0
-                        or not _is_non_gregorian_cftime(np.atleast_1d(ds.coords["time"].values)[0])
-                    ):
+                    has_non_greg_time = (
+                        "time" in ds.coords
+                        and ds.coords["time"].size > 0
+                        and _is_non_gregorian_cftime(np.atleast_1d(ds.coords["time"].values)[0])
+                    )
+                    if not (init_cf is not None and _is_non_gregorian_cftime(init_cf)) and not has_non_greg_time:
                         continue
                     pad_step_dim = next(
                         (cand for cand in _STEP_DIM_CANDIDATES if cand in ds.dims and cand in ds.coords),
