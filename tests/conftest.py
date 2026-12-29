@@ -34,6 +34,25 @@ def _clear_loaded_registry_cache():
         manager.clear_registry_cache()
 
 
+_QT_WIDGETS_CACHE: tuple[bool, object] | None = None
+
+
+def require_qt_widgets():
+    """PySide6 can import even when the platform's Qt DLLs cannot load."""
+    global _QT_WIDGETS_CACHE
+    if _QT_WIDGETS_CACHE is None:
+        try:
+            import PySide6.QtWidgets as qt_widgets
+        except (ImportError, OSError) as exc:
+            _QT_WIDGETS_CACHE = (False, str(exc))
+        else:
+            _QT_WIDGETS_CACHE = (True, qt_widgets)
+    ok, value = _QT_WIDGETS_CACHE
+    if not ok:
+        pytest.skip(f"QtWidgets unavailable: {value}", allow_module_level=True)
+    return value
+
+
 @pytest.fixture
 def qapp():
     """Reuse QApplication, but do not leak widgets or event filters across tests."""

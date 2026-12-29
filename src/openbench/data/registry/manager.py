@@ -14,12 +14,19 @@ Same for model_catalog.yaml / models/*.yaml.
 
 from __future__ import annotations
 
+import copy
 from dataclasses import replace
 from importlib.resources import files
 import logging
 from pathlib import Path
 import re
+import sys
 from typing import Any, Optional
+
+if sys.version_info >= (3, 11):
+    from importlib.resources.abc import Traversable
+else:
+    from importlib.abc import Traversable
 
 import yaml
 
@@ -56,6 +63,133 @@ REGISTRY_DIR = files("openbench.data.registry")
 
 _RESERVED_REFERENCE_FILES = {"reference_catalog.yaml", "reference_profiles.yaml"}
 _RESERVED_MODEL_FILES = {"model_catalog.yaml", "aliases.yaml"}
+_RESOLUTION_SUFFIXES = ("_LowRes", "_MidRes", "_HigRes")
+# These old labels point to the same files. Preserve frequency and resolution.
+GRID_REFERENCE_ALIASES = {
+    "ET_Xu_etal_2025_MidRes": "ET_Xu_etal_2025_0p25_MidRes",
+    "Rn-Xu2022_MidRes": "Rn-Xu2022_0p25_MidRes",
+    "MSWX_0p25_LowRes": "MSWX_LowRes",
+    "MSWX_MidRes": "MSWX_0p25_MidRes",
+}
+_GRID_ALIAS_NAMES = {normalize_name(name): name for name in GRID_REFERENCE_ALIASES}
+_RETIRED_REFERENCE_ALIASES = {
+    **{normalize_name(name): normalize_name(target) for name, target in GRID_REFERENCE_ALIASES.items()},
+    "giems_mc": "giems-mc_v1.1_lowres",
+    "giems_mc_lowres": "giems-mc_v1.1_lowres",
+    "giems-mc": "giems-mc_v1.1_lowres",
+    "giems-mc_lowres": "giems-mc_v1.1_lowres",
+}
+# Legacy built-in entries retained strictly for migrating sparse user overlays.
+_RETIRED_REFERENCE_BASES: dict[str, dict[str, Any]] = {
+    "giems_mc_lowres": {
+        "name": "GIEMS_MC_LowRes",
+        "description": (
+            "Legacy sum of GIEMS-MC wetlands, permanent water and rice paddies (can exceed 100%; diagnostic only)"
+        ),
+        "category": "Water",
+        "data_type": "grid",
+        "tim_res": "Month",
+        "data_groupby": "single",
+        "timezone": 0,
+        "root_dir": "${OPENBENCH_REF_ROOT}/Grid/LowRes",
+        "years": [1992, 2020],
+        "grid_res": 0.25,
+        "variables": {
+            "Inundation_Area": {
+                "varname": "water_surface_area",
+                "varunit": "m2",
+                "sub_dir": "Water/Inundation_Area/GIEMS_MC",
+                "prefix": "GIEMS-MC_water_area_map_setrange",
+            },
+            "Inundation_Fraction": {
+                "varname": "total_water_fraction",
+                "varunit": "fraction",
+                "sub_dir": "Water/Inundation_Fraction/GIEMS_MC",
+                "prefix": "GIEMS-MC_water_fraction_map_setrange",
+            },
+        },
+        "_provenance": {
+            "data_groupby": "profile",
+            "tim_res": "nc",
+            "grid_res": "scan",
+        },
+    }
+}
+
+
+def _retired_descriptor(key: str) -> dict | None:
+    name = _GRID_ALIAS_NAMES.get(key)
+    if name is None:
+        return _RETIRED_REFERENCE_BASES.get(key)
+    # Sparse overlays inherit the shipped descriptor, never another user's edits.
+    with _open_yaml_resource(REGISTRY_DIR / "reference_catalog.yaml") as stream:
+        raw = yaml.load(stream, Loader=_CATALOG_LOADER).get(GRID_REFERENCE_ALIASES[name])
+    if raw is not None:
+        raw["name"] = name
+        if name == "MSWX_0p25_LowRes":
+            raw["variables"].pop("Precipitation", None)
+    return raw
+
+
+def _retired_reference_base(key: str, overlay: dict) -> ReferenceDataset | None:
+    """Recover a retired base only for an overlay, never a standalone registration."""
+    raw = _retired_descriptor(key)
+    if raw is None or not isinstance(overlay, dict) or overlay.get("_deleted") or overlay.get("_standalone"):
+        return None
+    variables = overlay.get("variables")
+    has_location = bool(overlay.get("root_dir") or overlay.get("fulllist"))
+    if overlay.get("data_type") and overlay.get("tim_res") and has_location and isinstance(variables, dict):
+        # Compaction could leave type, frequency, and root_dir alongside edited
+        # varname/varunit fields without standalone metadata.
+        matched_raw = False
+        for name, mapping in variables.items():
+            if not isinstance(mapping, dict):
+                break
+            if get_mapping_key_case_insensitive(raw["variables"], name) is not None:
+                matched_raw = True
+                if ("varname" not in mapping and "compute" not in mapping) or "varunit" not in mapping:
+                    break
+        else:
+            if not matched_raw or any(
+                str(overlay[field]).casefold() != raw[field].casefold() for field in ("data_type", "tim_res")
+            ):
+                return None
+            # Old saves removed unchanged fields individually. Metadata and
+            # paths can all be edits, but a repeated default rules out a delta.
+            from openbench.data.registry.overlay_audit import _raw_delta, _strip_name
+
+            entry = _strip_name(overlay, raw["name"])
+            if _raw_delta(raw, entry) != entry:
+                return None
+    with quiet_unresolved_env():
+        return _build_reference(copy.deepcopy(raw))
+
+
+def reference_lookup_key(
+    name: str,
+    references: dict[str, ReferenceDataset],
+    variable: str | None = None,
+    *,
+    deleted: set[str] | frozenset[str] | None = None,
+    resolve_retired_alias: bool = True,
+) -> str:
+    """Prefer explicit user registrations and deletion tombstones over retired aliases."""
+    key = normalize_name(canonical_station_name(name, variable))
+    if key in references or not resolve_retired_alias:
+        return key
+    if deleted and key in deleted:
+        return key
+    if any(f"{key}{normalize_name(suffix)}" in references for suffix in _RESOLUTION_SUFFIXES):
+        return key
+    if deleted and any(f"{key}{normalize_name(suffix)}" in deleted for suffix in _RESOLUTION_SUFFIXES):
+        return key
+    target = _RETIRED_REFERENCE_ALIASES.get(key)
+    if target is None:
+        return key
+    siblings = [alias for alias, alias_target in _RETIRED_REFERENCE_ALIASES.items() if alias_target == target]
+    if (deleted and any(alias in deleted for alias in siblings)) or any(alias in references for alias in siblings):
+        return key
+    return target
 
 
 def canonical_model_key(name: str) -> str:
@@ -241,13 +375,45 @@ def _same_concrete_path(left: Any, right: Any) -> bool:
 
 def _expand_env_path(value, context: str = "", *, ref_root: str | None = None) -> Optional[str]:
     """Expand catalog templates, retaining unresolved variables for validation."""
-    if not isinstance(value, str) or "$" not in value:
+    if not isinstance(value, str):
         return value
     from openbench.config.user_settings import expand_path_with_ref_root
 
     expanded = expand_path_with_ref_root(value, ref_root=ref_root, resolve_root_fn=resolve_reference_root)
     warn_unresolved_path(expanded, context, catalog_template=True)
     return expanded
+
+
+def _clear_omitted_reference_fields(snapshot: dict, base: dict) -> None:
+    """Encode removals in a complete reference so a deep merge cannot undo them."""
+    for key in ("time_position", "grid_res", "root_dir", "fulllist", "station_matching", "_provenance"):
+        if key in base:
+            snapshot.setdefault(key, None)
+    if "years" in base:
+        snapshot.setdefault("years", [])
+    variables = _canonical_variable_overlays(snapshot.get("variables"))
+    snapshot["variables"] = variables
+    names = {normalize_name(variable): variable for variable in variables}
+    for name, fields in base["variables"].items():
+        variable = names.get(normalize_name(name))
+        if variable is None:
+            variables[name] = None
+        elif variables[variable] is not None:
+            for field in fields:
+                variables[variable].setdefault(field, "" if field in {"prefix", "suffix"} else None)
+
+
+def _preserve_reference_paths(
+    snapshot: dict, overlay: dict, base: dict | None = None, *, root_dir=None, fulllist=None
+) -> None:
+    """Keep unchanged path expressions and explicit pins when writing an expanded reference."""
+    key = normalize_name(snapshot["name"])
+    if base is None and _retired_reference_base(key, overlay) is not None:
+        base = _retired_descriptor(key)
+    for field, explicit in (("root_dir", root_dir), ("fulllist", fulllist)):
+        original = overlay.get(field, (base or {}).get(field))
+        if explicit is None and original is not None and snapshot.get(field) == _expand_env_path(original):
+            snapshot[field] = original
 
 
 def warn_unresolved_path(value: str | None, context: str, *, catalog_template: bool = False) -> None:
@@ -302,6 +468,7 @@ class RegistryManager:
 
     def __init__(self, user_dir: Optional[Path] = None):
         self._references: dict[str, ReferenceDataset] = {}
+        self._deleted_references: set[str] = set()
         self._corrected_references: dict[str, ReferenceDataset] = {}
         self._corrected_reference_conflicts: dict[str, str] = {}
         self._models: dict[str, ModelProfile] = {}
@@ -314,6 +481,9 @@ class RegistryManager:
         self._load_reference_dir(REGISTRY_DIR / "references")
         self._load_model_catalog(REGISTRY_DIR / "model_catalog.yaml")
         self._load_model_dir(REGISTRY_DIR / "models")
+        # Deletion must distinguish bundled entries from later user additions.
+        self._bundled_references = frozenset(self._references)
+        self._bundled_models = frozenset(self._models)
 
         # User overlay: deep-merge user directory on top of built-in
         # (only if different from package dir and exists)
@@ -438,6 +608,23 @@ class RegistryManager:
 
     # --- User overlay (deep merge) ---
 
+    def _merge_reference_entry(self, name: str, data: dict, path: Path) -> None:
+        data = _migrate_legacy_entry_aliases(data, context=f"{path}:{name}")
+        key = normalize_name(name)
+        if isinstance(data, dict) and data.get("_deleted"):
+            self._references.pop(key, None)
+            self._deleted_references.add(key)
+            logger.debug("Deleted reference '%s' via overlay tombstone (%s)", name, path.name)
+            return
+        self._deleted_references.discard(key)
+        base = self._references.get(key) or _retired_reference_base(key, data)
+        if base is not None:
+            self._references[key] = _deep_merge_reference(base, data)
+            logger.debug("Merged user overlay for reference '%s' from %s", name, path.name)
+        else:
+            self._references[key] = _build_reference(self._reference_entry_with_name(name, data))
+            logger.debug("Added new user reference '%s' from %s", name, path.name)
+
     def _merge_reference_catalog(self, path: Path) -> None:
         """Deep-merge user reference catalog on top of built-in entries."""
         if not path.exists():
@@ -448,19 +635,7 @@ class RegistryManager:
             canonical_entries = canonical_station_overlays(catalog, strict=False)
             for name, data in canonical_entries.items():
                 try:
-                    data = _migrate_legacy_entry_aliases(data, context=f"{path}:{name}")
-                    key = normalize_name(name)
-                    if isinstance(data, dict) and data.get("_deleted"):
-                        self._references.pop(key, None)
-                        logger.debug("Deleted reference '%s' via user overlay tombstone", name)
-                        continue
-                    if key in self._references:
-                        self._references[key] = _deep_merge_reference(self._references[key], data)
-                        logger.debug("Merged user overlay for reference '%s'", name)
-                    else:
-                        ref = _build_reference(self._reference_entry_with_name(name, data))
-                        self._references[key] = ref
-                        logger.debug("Added new user reference '%s'", name)
+                    self._merge_reference_entry(name, data, path)
                 except Exception as e:
                     raise RuntimeError(f"Failed to merge user reference {name!r} from {path}: {e}") from e
         except Exception as e:
@@ -484,19 +659,7 @@ class RegistryManager:
                 else:
                     entries = data
                 for name, entry in canonical_station_overlays(entries, strict=False).items():
-                    entry = _migrate_legacy_entry_aliases(entry, context=f"{path}:{name}")
-                    key = normalize_name(name)
-                    if isinstance(entry, dict) and entry.get("_deleted"):
-                        self._references.pop(key, None)
-                        logger.debug("Deleted reference '%s' via overlay tombstone (%s)", name, path.name)
-                        continue
-                    if key in self._references:
-                        self._references[key] = _deep_merge_reference(self._references[key], entry)
-                        logger.debug("Merged user overlay for reference '%s' from %s", name, path.name)
-                    else:
-                        ref = _build_reference(self._reference_entry_with_name(name, entry))
-                        self._references[key] = ref
-                        logger.debug("Added new user reference '%s' from %s", name, path.name)
+                    self._merge_reference_entry(name, entry, path)
             except Exception as e:
                 raise RuntimeError(f"Failed to read user reference file {path}: {e}") from e
 
@@ -575,7 +738,7 @@ class RegistryManager:
                 logger.warning("Failed to merge user model from %s: %s", path.name, e)
 
     # --- Resolution suffixes ---
-    RESOLUTION_SUFFIXES = ("_LowRes", "_MidRes", "_HigRes")
+    RESOLUTION_SUFFIXES = _RESOLUTION_SUFFIXES
 
     # --- Queries ---
 
@@ -593,6 +756,7 @@ class RegistryManager:
         sim_grid_res: Optional[float] = None,
         *,
         var_name: str | None = None,
+        resolve_retired_alias: bool = True,
     ) -> Optional[ReferenceDataset]:
         """Get a reference dataset by name, with optional auto-resolve.
 
@@ -610,11 +774,13 @@ class RegistryManager:
         After a call, ``last_resolve_reason`` contains the decision trace
         (empty string for exact matches, human-readable for auto-resolve).
         """
-        # Case-insensitive lookup
-        key = normalize_name(canonical_station_name(name, var_name))
-
-        # Try alias first
-        key = self.REFERENCE_ALIASES.get(key, key)
+        key = reference_lookup_key(
+            name,
+            self._references,
+            var_name,
+            deleted=self._deleted_references,
+            resolve_retired_alias=resolve_retired_alias,
+        )
 
         # Exact match — always wins
         if key in self._corrected_reference_conflicts:
@@ -629,7 +795,7 @@ class RegistryManager:
             return reference
 
         # Base name — try auto-resolve if sim resolution is provided
-        variants = self.get_resolution_variants(key)
+        variants = self.get_resolution_variants(key, resolve_retired_alias=resolve_retired_alias)
         if not variants:
             self.last_resolve_reason = ""
             return None
@@ -645,7 +811,12 @@ class RegistryManager:
         self.last_resolve_reason = reason
         return ref
 
-    def get_resolution_variants(self, base_name: str) -> dict[str, ReferenceDataset]:
+    def get_resolution_variants(
+        self,
+        base_name: str,
+        *,
+        resolve_retired_alias: bool = True,
+    ) -> dict[str, ReferenceDataset]:
         """Find all resolution variants of a dataset.
 
         Args:
@@ -655,14 +826,23 @@ class RegistryManager:
             Dict mapping resolution label to ReferenceDataset.
             E.g., {'LowRes': ..., 'MidRes': ..., 'HigRes': ...}
         """
-        variants = {}
-        base_key = normalize_name(canonical_station_name(base_name))
-        base_key = self.REFERENCE_ALIASES.get(base_key, base_key)
+        variants: dict[str, ReferenceDataset] = {}
+        base_key = reference_lookup_key(
+            base_name,
+            self._references,
+            deleted=self._deleted_references,
+            resolve_retired_alias=resolve_retired_alias,
+        )
         if base_key in self._corrected_reference_conflicts:
             return variants
 
         for suffix in self.RESOLUTION_SUFFIXES:
-            full_key = f"{base_key}{normalize_name(suffix)}"
+            full_key = reference_lookup_key(
+                f"{base_key}{suffix}",
+                self._references,
+                deleted=self._deleted_references,
+                resolve_retired_alias=resolve_retired_alias,
+            )
             if full_key in self._references and full_key not in self._corrected_reference_conflicts:
                 label = suffix[1:]  # Strip leading underscore
                 variants[label] = self._references[full_key]
@@ -675,9 +855,6 @@ class RegistryManager:
 
     def list_models(self) -> list[ModelProfile]:
         return sorted(self._models.values(), key=lambda m: m.name)
-
-    # Reserved for future use — add entries like {"old_name": "new_name"} when needed
-    REFERENCE_ALIASES: dict[str, str] = {}
 
     # Alias map: alternative names → canonical name (all lowercase)
     MODEL_ALIASES: dict[str, str] = {
@@ -798,7 +975,7 @@ class RegistryManager:
                 if normalize_name(candidate) in {key, canonical}:
                     catalog_key = candidate
                     break
-            bundled = self._is_bundled("models", canonical)
+            bundled = canonical in self._bundled_models
             if catalog_key is not None and not bundled:
                 catalog.pop(catalog_key, None)
                 self._write_catalog(catalog_path, catalog)
@@ -848,46 +1025,19 @@ class RegistryManager:
             bundled_key = get_mapping_key_case_insensitive(bundled_data, name)
             raw_base = bundled_data[bundled_key] if bundled_key else None
             if raw_base:
-                # Omission inherits bundled fields; explicitly cleared values need
-                # a null tombstone so reload does not restore bundled defaults.
-                if dataset.time_position is None and raw_base.get("time_position") is not None:
-                    snapshot["time_position"] = None
-                bundled_variables = _canonical_variable_overlays(raw_base.get("variables"))
-                for var_name, mapping in dataset.variables.items():
-                    base_key = get_mapping_key_case_insensitive(bundled_variables, var_name)
-                    base_mapping = bundled_variables.get(base_key, {})
-                    if mapping.vertical_datum is None and base_mapping.get("vertical_datum") is not None:
-                        snapshot["variables"][var_name]["vertical_datum"] = None
-                    if mapping.years is None and base_mapping.get("years") is not None:
-                        snapshot["variables"][var_name]["years"] = None
-                    if mapping.time_position is None and base_mapping.get("time_position") is not None:
-                        snapshot["variables"][var_name]["time_position"] = None
-                    if mapping.grid_res is None and base_mapping.get("grid_res") is not None:
-                        snapshot["variables"][var_name]["grid_res"] = None
+                current = _build_reference({**raw_base, "name": bundled_key}, expand_paths=False)
+                _clear_omitted_reference_fields(snapshot, current.to_dict())
             raw_overlay = _migrate_legacy_entry_aliases(
                 catalog.get(existing_key, {}) if existing_key else {}, context=f"{catalog_path}:{name}"
             )
-            current = _build_reference({**raw_base, "name": bundled_key}) if raw_base else None
-            if current is not None:
-                # The saved dataset lists every variable it keeps. A deep merge
-                # cannot drop a bundled variable, so a removed one is a null.
-                for var_name in current.variables:
-                    if get_mapping_key_case_insensitive(dataset.variables, canonical_variable_name(var_name)) is None:
-                        snapshot.setdefault("variables", {})[var_name] = None
-                current = _deep_merge_reference(current, raw_overlay)
-            elif raw_overlay and not raw_overlay.get("_deleted"):
-                current = _build_reference({**raw_overlay, "name": name})
-            # Loaded paths may be expanded. Preserve their original expression
-            # when the editor did not change them, including an explicit pin.
-            for path_field in ("root_dir", "fulllist"):
-                if current is not None and getattr(dataset, path_field) == getattr(current, path_field):
-                    if path_field in raw_overlay:
-                        snapshot[path_field] = raw_overlay[path_field]
-                    elif path_field in (raw_base or {}):
-                        snapshot[path_field] = raw_base[path_field]
+            if (raw_base or existing_name is not None) and not raw_overlay.get("_deleted"):
+                _preserve_reference_paths(snapshot, raw_overlay, raw_base)
+            if normalize_name(name) in _RETIRED_REFERENCE_ALIASES:
+                snapshot["_standalone"] = True
             catalog[name] = snapshot
             check_saved_entry_against_separate_files("references", catalog_path, name, dataset)
             self._write_catalog(catalog_path, catalog)
+        self._deleted_references.discard(normalize_name(name))
         self._references[normalize_name(name)] = dataset
         self._build_var_index()
         logger.info("Saved reference '%s' to %s", name, catalog_path)
@@ -906,35 +1056,32 @@ class RegistryManager:
         with _catalog_write_lock(catalog_path):
             catalog = canonical_station_overlays(self._read_catalog(catalog_path), strict=False)
             catalog_key = get_mapping_key_case_insensitive(catalog, name)
-            bundled = self._is_bundled("references", key)
-            if catalog_key is not None and not bundled:
+            bundled = key in self._bundled_references
+            bundled_or_retired = bundled or key in _RETIRED_REFERENCE_ALIASES
+            if catalog_key is not None and not bundled_or_retired:
                 catalog.pop(catalog_key, None)
                 self._write_catalog(catalog_path, catalog)
-            elif key in self._references or bundled:
-                # A bundled reference needs a tombstone so the deletion survives a
+            elif key in self._references or bundled_or_retired:
+                # A bundled/retired reference needs a tombstone so the deletion survives a
                 # restart (mirrors delete_model): dropping only its overlay, or
-                # writing nothing, would let the bundled catalog resurrect it.
+                # writing nothing, would let the bundled catalog or alias resurrect it.
                 ref_name = self._references[key].name if key in self._references else name
                 if catalog_key is not None:
                     catalog.pop(catalog_key, None)
                 catalog[ref_name] = {"name": ref_name, "_deleted": True}
                 self._write_catalog(catalog_path, catalog)
+                self._deleted_references.add(key)
         self._references.pop(key, None)
         self._build_var_index()
         logger.info("Deleted reference '%s'", name)
 
     @staticmethod
-    def _is_bundled(kind: str, key: str) -> bool:
-        """Whether the package itself defines this entry, apart from any user overlay."""
-        bundled = RegistryManager(user_dir=REGISTRY_DIR)  # REGISTRY_DIR as user dir loads no overlay
-        return key in (bundled._models if kind == "models" else bundled._references)
-
-    @staticmethod
-    def _read_catalog(path: Path) -> dict:
-        if path.exists():
-            with open(path, encoding="utf-8-sig") as f:
+    def _read_catalog(path: Traversable) -> dict:
+        try:
+            with path.open("r", encoding="utf-8-sig") as f:
                 return yaml.safe_load(f) or {}
-        return {}
+        except FileNotFoundError:
+            return {}
 
     @staticmethod
     def _write_catalog(path: Path, catalog: dict) -> None:
@@ -1187,7 +1334,7 @@ def _build_reference(data: dict, *, ref_root: str | None = None, expand_paths: b
             return value
         return _expand_env_path(value, context=f"{name}.{field}", ref_root=ref_root)
 
-    variables = {}
+    variables: dict[str, VariableMapping] = {}
     for var_name, var_data in (data.get("variables") or {}).items():
         years = var_data.get("years")
         if years and len(years) >= 2 and years[0] > years[1]:
@@ -1264,7 +1411,7 @@ def _build_reference(data: dict, *, ref_root: str | None = None, expand_paths: b
 
 def _build_model(data: dict) -> ModelProfile:
     """Build a ModelProfile from a raw dict."""
-    variables = {}
+    variables: dict[str, VariableMapping] = {}
     for var_name, var_data in (data.get("variables") or {}).items():
         _add_canonical_variable(
             variables, var_name, _merge_variable_mapping(None, var_data, include_reference_fields=False)
@@ -1517,6 +1664,8 @@ def _deep_merge_reference(existing: ReferenceDataset, overlay: dict) -> Referenc
     sm_overlay = overlay.get("station_matching")
     if isinstance(sm_overlay, dict):
         station_matching = _parse_station_matching(sm_overlay, name)
+    elif "station_matching" in overlay and sm_overlay is None:
+        station_matching = None
     else:
         station_matching = existing.station_matching
 

@@ -1035,7 +1035,11 @@ Rn-Xu2022_0p25:
     root_sub_dir: Grid/MidRes/Heat/Net_Radiation/Rn-Xu2022
     nc_sub_dir: .
     file_glob: AVHRR_Rn_*.nc
-  description: Rn-Xu2022 0.25 degree net radiation
+  description: >-
+    Rn-Xu2022 0.25 degree daily net radiation. Zenodo record 24997375
+    contains 1,089 additional missing days and 388 all-zero days.
+    Version 1.0.1 (Zenodo 25658962) restores these days.
+    Check older copies for missing or all-zero days before use.
   category: Energy
   tim_res: Day
   data_groupby: Month
@@ -1132,7 +1136,10 @@ ERA5LAND:
       varunit: m day-1
 
 CLARA_3:
-  description: CM SAF CLARA-A3 radiation dataset
+  description: >-
+    CLARA-A3 monthly radiation. The OpenBench files lack longwave components
+    and net radiation in August 1981 and all seven radiation fields in
+    February 1985. Surface albedo is available in both months.
   variables:
     Net_Radiation:
       varname: Rn
@@ -1161,7 +1168,7 @@ CLARA_3:
 
 FLUXCOM-X-BASE: &fluxcom_x_base
   description: FLUXCOM-X machine learning flux estimates
-  years: [2001, 2020]
+  years: [2001, 2021]
   variables:
     Gross_Primary_Productivity:
       varname: GPP
@@ -1177,7 +1184,63 @@ FLUXCOM-X-BASE: &fluxcom_x_base
       varunit: mm hr-1
 FLUXCOM-X-BASE_MidRes:
   <<: *fluxcom_x_base
-  years: [2001, 2021]
+FLUXCOM-X-BASE_LowRes: &fluxcom_monthly
+  <<: *fluxcom_x_base
+  dataset_name: FLUXCOM-X-BASE
+  category: Carbon
+  tim_res: Month
+  data_groupby: Year
+  scan: &fluxcom_monthly_scan
+    layout: grid_composite_files
+    root_sub_dir: Grid/LowRes/Bio/Gross_Primary_Productivity/FLUXCOM-X-BASE
+    file_glob: '*_050_monthly.nc'
+    require_variable: true
+  variables:
+    Gross_Primary_Productivity:
+      varname: GPP
+      varunit: gC m-2 d-1
+      file_glob: 'GPP_*_050_monthly.nc'
+    Net_Ecosystem_Exchange:
+      varname: NEE
+      varunit: gC m-2 d-1
+      root_sub_dir: Grid/LowRes/Bio/Net_Ecosystem_Exchange/FLUXCOM-X-BASE
+      file_glob: 'NEE_*_050_monthly.nc'
+    Evapotranspiration:
+      varname: ET
+      varunit: mm hr-1
+      root_sub_dir: Grid/LowRes/Water/Evapotranspiration/FLUXCOM-X-BASE
+      file_glob: 'ET_[0-9]*_050_monthly.nc'
+    Canopy_Transpiration:
+      varname: ET_T
+      varunit: mm hr-1
+      root_sub_dir: Grid/LowRes/Water/Canopy_Transpiration/FLUXCOM-X-BASE
+      file_glob: 'ET_T_*_050_monthly.nc'
+FLUXCOM-X-BASE_0p25_Monthly_LowRes:
+  <<: *fluxcom_monthly
+  dataset_name: FLUXCOM-X-BASE_0p25_Monthly
+  scan:
+    <<: *fluxcom_monthly_scan
+    file_glob: '*_025_monthly.nc'
+  variables:
+    Gross_Primary_Productivity:
+      varname: GPP
+      varunit: gC m-2 d-1
+      file_glob: 'GPP_*_025_monthly.nc'
+    Net_Ecosystem_Exchange:
+      varname: NEE
+      varunit: gC m-2 d-1
+      root_sub_dir: Grid/LowRes/Bio/Net_Ecosystem_Exchange/FLUXCOM-X-BASE
+      file_glob: 'NEE_*_025_monthly.nc'
+    Evapotranspiration:
+      varname: ET
+      varunit: mm hr-1
+      root_sub_dir: Grid/LowRes/Water/Evapotranspiration/FLUXCOM-X-BASE
+      file_glob: 'ET_[0-9]*_025_monthly.nc'
+    Canopy_Transpiration:
+      varname: ET_T
+      varunit: mm hr-1
+      root_sub_dir: Grid/LowRes/Water/Canopy_Transpiration/FLUXCOM-X-BASE
+      file_glob: 'ET_T_*_025_monthly.nc'
 
 FLUXCOM_RS_METEO_Ensemble_LowRes:
   dataset_name: FLUXCOM_RS_METEO_Ensemble
@@ -1575,18 +1638,15 @@ GIEMS-MC_v1.1:
     Inundation_Area:
       varname: water_surface_area
       varunit: m2
-GIEMS_MC:
-  description: Legacy sum of GIEMS-MC wetlands, permanent water and rice paddies (can exceed 100%; diagnostic only)
-  category: Water
-  tim_res: Month
-  data_groupby: single
-  variables:
-    Inundation_Fraction:
-      varname: total_water_fraction
-      varunit: fraction
-    Inundation_Area:
-      varname: water_surface_area
-      varunit: m2
+# The retired diagnostic totals include rice and cannot substitute for v1.1.
+GIEMS_MC_LegacyArea:
+  scan:
+    layout: ignore
+    root_sub_dir: Grid/LowRes/Water/Inundation_Area/GIEMS_MC
+GIEMS_MC_LegacyFraction:
+  scan:
+    layout: ignore
+    root_sub_dir: Grid/LowRes/Water/Inundation_Fraction/GIEMS_MC
 GIWUED:
   description: GIWUED reference dataset (LowRes)
   category: Urban
@@ -1679,7 +1739,7 @@ HOMTS:
     Surface_Soil_Temperature:
       varname: TS
       varunit: degC
-LGS_Reco:
+LGS_Reco: &lgs_reco
   description: LGS-Reco daily ecosystem respiration (Tagesson et al.)
   category: Carbon
   tim_res: Day
@@ -1689,7 +1749,42 @@ LGS_Reco:
     Ecosystem_Respiration:
       varname: Reco
       varunit: gC m-2 day-1
-Linetal2023:
+LGS_Reco_LowRes:
+  <<: *lgs_reco
+  dataset_name: LGS_Reco
+  scan:
+    layout: grid_composite_files
+    root_sub_dir: Grid/LowRes/Bio/Ecosystem_Respiration/LGS_Reco
+    file_glob: ['LGS_Reco_198[5-9].nc', 'LGS_Reco_199?.nc', 'LGS_Reco_200?.nc', 'LGS_Reco_201[0-5].nc']
+LGS_Reco_1982_1983_LowRes:
+  <<: *lgs_reco
+  dataset_name: LGS_Reco_1982_1983
+  years: [1982, 1983]
+  scan:
+    layout: grid_composite_files
+    root_sub_dir: Grid/LowRes/Bio/Ecosystem_Respiration/LGS_Reco
+    file_glob: ['LGS_Reco_198[23].nc']
+LGS_Reco_MidRes:
+  <<: *lgs_reco
+  dataset_name: LGS_Reco
+  scan:
+    layout: grid_composite_files
+    root_sub_dir: Grid/MidRes/Bio/Ecosystem_Respiration/LGS_Reco
+    file_glob: ['LGS_Reco_198[5-9]_0p25.nc', 'LGS_Reco_199?_0p25.nc', 'LGS_Reco_200?_0p25.nc', 'LGS_Reco_201[0-5]_0p25.nc']
+LGS_Reco_1982_1983_MidRes:
+  <<: *lgs_reco
+  dataset_name: LGS_Reco_1982_1983
+  years: [1982, 1983]
+  scan:
+    layout: grid_composite_files
+    root_sub_dir: Grid/MidRes/Bio/Ecosystem_Respiration/LGS_Reco
+    file_glob: ['LGS_Reco_198[23]_0p25.nc']
+Linetal2023: &linetal2023
+  years: [2000, 2020]
+  scan: &linetal_scan
+    layout: grid_composite_files
+    root_sub_dir: Grid/LowRes/Bio/Leaf_Area_Index/Linetal2023
+    file_glob: lai_8-day_????_0p25.nc
   description: Yuan, Dai and Li (2020) reprocessed MODIS LAI V6 (8-day, 0.25°)
   category: Carbon
   tim_res: 8Day
@@ -1698,6 +1793,13 @@ Linetal2023:
     Leaf_Area_Index:
       varname: lai
       varunit: m2 m-2
+Linetal2023_Monthly:
+  <<: *linetal2023
+  description: Monthly means of reprocessed MODIS LAI V6 8-day samples (0.25°)
+  tim_res: Month
+  scan:
+    <<: *linetal_scan
+    file_glob: lai_monmean_????_0p25.nc
 MCD43A3:
   description: MODIS MCD43A3 V6.1 urban albedo climatology (2001–2020, monthly labels in 2010)
   category: Urban
@@ -1707,17 +1809,41 @@ MCD43A3:
     Urban_Albedo:
       varname: Albedo_wsa
       varunit: '1'
-MODIS_LST:
-  description: MODIS_LST reference dataset (LowRes)
+MODIS_LST: &modis_lst
+  description: MODIS daytime urban land surface temperature (0.5°)
   category: Urban
   tim_res: Month
-  data_groupby: Year
+  data_groupby: Single
+  years: [2003, 2020]
+  scan:
+    layout: grid_composite_files
+    root_sub_dir: Grid/LowRes/Anth/Urban/MODIS_LST
+    file_glob: MODIS_LST_2003-2020.nc
+    require_variable: true
   variables:
     Urban_Surface_Temperature:
       varname: LST_D
       varunit: degC
+      prefix: MODIS_LST_2003-2020
+      suffix: ''
+MODIS_LST_Night:
+  <<: *modis_lst
+  description: MODIS nighttime urban land surface temperature (0.5°)
+  scan:
+    layout: grid_composite_files
+    root_sub_dir: Grid/LowRes/Anth/Urban/MODIS_LST
+    file_glob: ['MODIS_LST_2003-2020.nc', 'MODIS_LST_Nit_2003-2020_monmean.nc']
+    require_variable: true
+  variables:
+    Urban_Surface_Temperature:
+      varname: LST_N
+      varunit: degC
+      suffix: ''
 MODIS_MOD10CM:
-  description: MODIS Terra MOD10CM Collection 6.1 monthly snow cover (0.25°)
+  description: >-
+    MODIS Terra MOD10CM Collection 6.1 monthly snow cover (0.25°).
+    Source gaps in 2001-06, 2002-03, 2003-12, 2016-02 and 2022-10 remain missing.
+  years: [2001, 2024]
   category: Water
   tim_res: Month
   data_groupby: Single
@@ -1725,6 +1851,25 @@ MODIS_MOD10CM:
     Snow_Cover_Extent:
       varname: Snow_Cover_Monthly_CMG
       varunit: percent
+SWAMPS_v3.2_MidRes:
+  dataset_name: SWAMPS_v3.2
+  description: SWAMPS v3.2 daily inundation fraction (2000–2020)
+  time_position: start
+  category: Water
+  tim_res: Day
+  data_groupby: Single
+  years: [2000, 2020]
+  scan:
+    layout: grid_dataset_choice
+    root_sub_dir: Grid/MidRes/Water/Inundation_Fraction/SWAMPS_v3.2
+    nc_sub_dir: .
+    file_glob: SWAMPS_v3.2_regridded_0.25deg_zip1.nc
+  variables:
+    Inundation_Fraction:
+      varname: fw
+      varunit: percent
+      prefix: SWAMPS_v3.2_regridded_0.25deg_zip1
+      suffix: ''
 SMAPL3:
   description: SMAPL3 reference dataset (LowRes)
   category: Water

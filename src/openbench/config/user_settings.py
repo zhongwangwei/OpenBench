@@ -107,7 +107,7 @@ def get_persisted_reference_root(user_dir: str | Path | None = None) -> str | No
     return str(Path(os.path.expandvars(os.path.expanduser(value))).resolve())
 
 
-_REF_ROOT_TOKEN_RE = re.compile(r"\$\{OPENBENCH_REF_ROOT\}|\$OPENBENCH_REF_ROOT\b")
+_REF_ROOT_TOKEN_RE = re.compile(r"\$\{OPENBENCH_REF_ROOT\}|\$OPENBENCH_REF_ROOT\b|(?i:%OPENBENCH_REF_ROOT%)")
 
 
 def expand_path_with_ref_root(
@@ -118,7 +118,7 @@ def expand_path_with_ref_root(
 ) -> str:
     """Expand env vars and user home while normalizing relative/empty ``OPENBENCH_REF_ROOT``."""
     raw = str(path_value)
-    if "$" not in raw and "~" not in raw:
+    if "$" not in raw and "~" not in raw and "%" not in raw:
         return raw
     protected: dict[str, str] = {}
     if _REF_ROOT_TOKEN_RE.search(raw):

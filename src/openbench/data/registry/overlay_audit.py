@@ -654,6 +654,10 @@ def _built(kind: str, name: str, data: dict):
     build = registry_manager._build_model if kind == "models" else registry_manager._build_reference
     data = registry_manager._migrate_legacy_entry_aliases(data, context=f"{kind} overlay audit: {name}")
     with registry_manager.quiet_unresolved_env():
+        if kind == "references":
+            retired = registry_manager._retired_reference_base(normalize_name(name), data)
+            if retired is not None:
+                return registry_manager._deep_merge_reference(retired, data)
         return build({**data, "name": data.get("name") or name})
 
 

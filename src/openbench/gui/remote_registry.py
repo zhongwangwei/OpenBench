@@ -14,6 +14,7 @@ from openbench.data.registry.manager import (
     _build_reference,
     canonical_model_key,
     model_snapshot_overlay,
+    reference_lookup_key,
 )
 from openbench.data.registry.schema import ModelProfile, ReferenceDataset
 from openbench.data.registry.station_names import canonical_station_name, canonical_station_overlays, station_products
@@ -34,6 +35,7 @@ except Exception:
     hints = []
 print(json.dumps({
     "references": [ref.to_dict() for ref in registry.list_references()],
+    "deleted_references": sorted(getattr(registry, "_deleted_references", ())),
     "models": [model.to_dict() for model in registry.list_models()],
     "model_aliases": getattr(registry, "_model_aliases", {}),
     "overlay_hints": hints,
@@ -160,7 +162,6 @@ class RemoteRegistrySnapshot:
 
     supports_variable_grid_resolution = True
     RESOLUTION_SUFFIXES = ("_LowRes", "_MidRes", "_HigRes")
-    REFERENCE_ALIASES: dict[str, str] = {}
 
     def __init__(self, controller, identity: tuple, payload: dict[str, Any], *, cache_key: tuple | None = None):
         self._controller = controller
@@ -182,6 +183,8 @@ class RemoteRegistrySnapshot:
         self._references.clear()
         self._models.clear()
         items = payload.get("references", []) if isinstance(payload, dict) else []
+        deleted = payload.get("deleted_references") if isinstance(payload, dict) else None
+        self._deleted_references = {normalize_name(name) for name in deleted or ()}
         raw_refs = {item["name"]: item for item in items if isinstance(item, dict) and "name" in item}
         try:
             canonical_refs = canonical_station_overlays(raw_refs, rename_lists=False)
@@ -228,6 +231,7 @@ class RemoteRegistrySnapshot:
         self._replace(
             {
                 "references": [ref.to_dict() for ref in fresh.list_references()],
+                "deleted_references": fresh._deleted_references,
                 "models": [model.to_dict() for model in fresh.list_models()],
                 "model_aliases": fresh._model_aliases,
                 "overlay_hints": fresh.overlay_hints,
@@ -246,15 +250,21 @@ class RemoteRegistrySnapshot:
         sim_grid_res: float | None = None,
         *,
         var_name: str | None = None,
+        resolve_retired_alias: bool = True,
     ) -> ReferenceDataset | None:
         self._ensure_current_target()
-        key = normalize_name(canonical_station_name(name, var_name))
-        key = self.REFERENCE_ALIASES.get(key, key)
+        key = reference_lookup_key(
+            name,
+            self._references,
+            var_name,
+            deleted=self._deleted_references,
+            resolve_retired_alias=resolve_retired_alias,
+        )
         if key in self._references:
             self.last_resolve_reason = ""
             return self._references[key]
 
-        variants = self.get_resolution_variants(key)
+        variants = self.get_resolution_variants(key, resolve_retired_alias=resolve_retired_alias)
         if not variants:
             self.last_resolve_reason = ""
             return None
@@ -267,13 +277,27 @@ class RemoteRegistrySnapshot:
         self.last_resolve_reason = reason
         return ref
 
-    def get_resolution_variants(self, base_name: str) -> dict[str, ReferenceDataset]:
+    def get_resolution_variants(
+        self,
+        base_name: str,
+        *,
+        resolve_retired_alias: bool = True,
+    ) -> dict[str, ReferenceDataset]:
         self._ensure_current_target()
         variants = {}
-        base_key = normalize_name(canonical_station_name(base_name))
-        base_key = self.REFERENCE_ALIASES.get(base_key, base_key)
+        base_key = reference_lookup_key(
+            base_name,
+            self._references,
+            deleted=self._deleted_references,
+            resolve_retired_alias=resolve_retired_alias,
+        )
         for suffix in self.RESOLUTION_SUFFIXES:
-            full_key = f"{base_key}{normalize_name(suffix)}"
+            full_key = reference_lookup_key(
+                f"{base_key}{suffix}",
+                self._references,
+                deleted=self._deleted_references,
+                resolve_retired_alias=resolve_retired_alias,
+            )
             if full_key in self._references:
                 variants[suffix[1:]] = self._references[full_key]
         if base_key in self._references and not variants:

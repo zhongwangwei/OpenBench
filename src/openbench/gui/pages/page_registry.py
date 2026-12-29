@@ -31,7 +31,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QSignalBlocker, Qt
 
 from openbench.gui.pages.base_page import BasePage
 from openbench.gui.path_utils import browse_directory
@@ -75,6 +75,17 @@ def _confirm_replace(parent, kind: str, name: str) -> bool:
         QMessageBox.No,
     )
     return reply == QMessageBox.Yes
+
+
+def _get_exact_reference(registry, name: str):
+    """Look up a reference by exact name without following retired aliases."""
+    import inspect
+
+    fn = registry.get_reference
+    params = inspect.signature(fn).parameters
+    if "resolve_retired_alias" in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return fn(name, resolve_retired_alias=False)
+    return fn(name)
 
 
 def _forget_current_item(list_widget) -> None:
@@ -833,6 +844,7 @@ class PageRegistry(BasePage):
     def _refresh_dataset_list(self):
         """Populate the dataset list, grouping resolution variants under base name."""
         self.dataset_list.clear()
+        self._editing_dataset_row = -1
         # _ds_group_map: base_name → [(full_name, suffix_label, ref)]
         self._ds_group_map: Dict[str, list] = {}
         try:
@@ -891,18 +903,19 @@ class PageRegistry(BasePage):
                 0,
                 False,
             )
-            if not ok:
-                return
-            name = chosen
+            name = chosen if ok else None
         else:
             name = item.data(Qt.UserRole)
 
-        ref = self._registry().get_reference(name)
+        ref = _get_exact_reference(self._registry(), name) if name else None
         if ref is None:
+            with QSignalBlocker(self.dataset_list):
+                self.dataset_list.setCurrentRow(getattr(self, "_editing_dataset_row", -1))
             return
         # The list item stores the group's first variant; saving must merge onto
         # the variant actually loaded, not copy another resolution's hidden fields.
         self._editing_dataset_name = ref.name
+        self._editing_dataset_row = row
         self._populate_dataset_editor(ref)
 
     def _populate_dataset_editor(self, ref):
@@ -975,6 +988,7 @@ class PageRegistry(BasePage):
         self.ds_timezone.setText("0")
         self.ds_var_table.setRowCount(0)
         self._editing_dataset_name = None
+        self._editing_dataset_row = -1
         _forget_current_item(self.dataset_list)
 
     def _scan_directory(self):
@@ -1072,7 +1086,9 @@ class PageRegistry(BasePage):
         registry = self._registry()
         for variant in variants:
             existing = (
-                registry.get_reference(variant.registry_name) if variant.registry_name in existing_names else None
+                _get_exact_reference(registry, variant.registry_name)
+                if variant.registry_name in existing_names
+                else None
             )
             existing_vars = existing.variables if existing is not None else {}
             inspections = getattr(variant, "nc_inspections", None)
@@ -1187,7 +1203,7 @@ class PageRegistry(BasePage):
         item = self.dataset_list.currentItem()
         if item is None:
             return
-        name = item.data(Qt.UserRole)
+        name = getattr(self, "_editing_dataset_name", None) or item.data(Qt.UserRole)
         reply = QMessageBox.question(
             self,
             "Delete Dataset",
@@ -1270,8 +1286,8 @@ class PageRegistry(BasePage):
         item = self.dataset_list.currentItem()
         if item is None:
             return
-        name = item.data(Qt.UserRole)
-        ref = self._registry().get_reference(name)
+        name = getattr(self, "_editing_dataset_name", None) or item.data(Qt.UserRole)
+        ref = _get_exact_reference(self._registry(), name)
         if ref:
             self._populate_dataset_editor(ref)
 
@@ -1368,13 +1384,11 @@ class PageRegistry(BasePage):
             if item is not None:
                 existing_name = getattr(self, "_editing_dataset_name", None) or item.data(Qt.UserRole) or name
             registry = self._registry()
-            if (
-                item is None
-                and registry.get_reference(name) is not None
-                and not _confirm_replace(self, "dataset", name)
-            ):
+            existing_by_name = _get_exact_reference(registry, name)
+            if item is None and existing_by_name is not None and not _confirm_replace(self, "dataset", name):
                 return
-            dataset = _merge_reference_editor_dataset(registry.get_reference(existing_name), dataset)
+            merge_target = existing_by_name if existing_name == name else _get_exact_reference(registry, existing_name)
+            dataset = _merge_reference_editor_dataset(merge_target, dataset)
             registry.save_reference(name, dataset)
             self._clear_registry_cache(remote=False)
             self._refresh_dataset_list()

@@ -5,6 +5,7 @@ from types import SimpleNamespace
 import pytest
 
 from openbench.data.registry.schema import ModelProfile, ReferenceDataset, VariableMapping
+from tests.conftest import require_qt_widgets
 
 
 def _ref(name="RemoteRef_LowRes", variable="Runoff"):
@@ -118,6 +119,42 @@ def test_remote_snapshot_does_not_call_local_registry_or_write_paths(monkeypatch
     assert calls[0][2] == {"python_path": "~/venv/bin/python", "conda_env": "ob"}
     assert "sys.path.insert" in calls[0][1]
     assert "~/OpenBench/src" in calls[0][1]
+
+
+def test_remote_snapshot_preserves_deleted_references_on_load_and_refresh(monkeypatch):
+    import io
+    from contextlib import redirect_stdout
+
+    from openbench.data.registry import manager, overlay_audit
+    from openbench.gui import remote_registry
+
+    name = "GIEMS_MC_LowRes"
+    modern = "GIEMS-MC_v1.1_LowRes"
+    server = SimpleNamespace(
+        list_references=lambda: [_ref(modern)], list_models=lambda: [], _deleted_references={name.lower()}
+    )
+    monkeypatch.setattr(manager, "get_registry", lambda: server)
+    monkeypatch.setattr(overlay_audit, "overlay_hints", lambda: [])
+
+    def execute(_controller, script):
+        with redirect_stdout(io.StringIO()) as output:
+            exec(compile(script, "<remote-snapshot>", "exec"), {})
+        return json.loads(output.getvalue())
+
+    monkeypatch.setattr(remote_registry, "_remote_json", execute)
+    controller = FakeController(FakeSSH(("direct", "snapshot", 22)))
+    registry = remote_registry.get_registry(controller, refresh=True)
+    assert registry.get_reference(modern).name == modern
+    assert registry.get_reference(name) is None
+    assert registry.get_resolution_variants("GIEMS_MC") == {}
+
+    del server._deleted_references  # Older servers have no deletion metadata.
+    registry.refresh()
+    assert registry.get_reference(name).name == modern
+    server._deleted_references = {name.lower()}
+    registry.refresh()
+    assert registry.get_reference(name) is None
+    assert registry.get_resolution_variants(name) == {}
 
 
 def test_remote_snapshot_collapses_old_colm_profiles():
@@ -488,6 +525,7 @@ def test_remote_crud_payload_is_a_mapping():
 
 
 def test_remote_pages_select_remote_registry_without_local_fallback(monkeypatch):
+    require_qt_widgets()
     from openbench.gui import remote_registry
     from openbench.gui.pages import page_ref_data, page_registry, page_sim_data
 
@@ -515,6 +553,7 @@ def test_remote_pages_select_remote_registry_without_local_fallback(monkeypatch)
 
 
 def test_remote_ref_page_preserves_saved_config_when_registry_is_offline(monkeypatch):
+    require_qt_widgets()
     from openbench.gui.pages.page_ref_data import PageRefData
     from openbench.remote.storage import RemoteStorage
     from tests.gui_fakes import FakeLineEdit
@@ -648,3 +687,22 @@ def test_remote_reference_preview_propagates_transitive_import_failure(monkeypat
     monkeypatch.setattr(remote_registry, "_remote_json", execute)
     with pytest.raises(ModuleNotFoundError, match="missing runtime dependency"):
         registry.reference_statuses(["Precipitation"], (2000, 2002))
+
+
+def test_remote_registry_exact_lookup_and_sibling_deleted_aliases():
+    from openbench.gui import remote_registry
+
+    ssh = FakeSSH(("direct", "preview", 22))
+    controller = FakeController(ssh, {})
+    modern = _ref("GIEMS-MC_v1.1_LowRes")
+    snap = remote_registry.RemoteRegistrySnapshot(controller, ssh.identity, _snapshot(refs=[modern]))
+    assert snap.get_reference("GIEMS_MC_LowRes") is not None
+    assert snap.get_reference("GIEMS_MC_LowRes", resolve_retired_alias=False) is None
+
+    payload = _snapshot(refs=[modern])
+    payload["deleted_references"] = ["GIEMS_MC_LowRes"]
+    deleted_snap = remote_registry.RemoteRegistrySnapshot(controller, ssh.identity, payload)
+    for spelling in ("GIEMS_MC_LowRes", "GIEMS_MC", "GIEMS-MC", "GIEMS-MC_LowRes"):
+        assert deleted_snap.get_reference(spelling) is None
+    assert deleted_snap.get_reference("GIEMS-MC_v1.1_LowRes") is not None
+    assert snap.get_reference("GIEMS_MC_LowRes", "Month", 0.25, resolve_retired_alias=False) is None

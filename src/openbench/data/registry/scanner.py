@@ -21,13 +21,15 @@ import logging
 import math
 import os
 import re
+import sys
 from dataclasses import dataclass, field
 from importlib.resources import files
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Optional, TypedDict
 
 import yaml
 
+from openbench.data.file_lookup import annual_cache_prefix, prefix_candidates
 from openbench.data.registry._tim_res import _TIM_RES_RANK, _tim_res_rank  # noqa: F401 (re-exported)
 from openbench.data.registry.station_names import (
     canonical_station_name,
@@ -36,7 +38,7 @@ from openbench.data.registry.station_names import (
     station_products,
 )
 from openbench.config.schema import DEFAULT_NUM_CORES
-from openbench.config.user_settings import resolve_home_dir, resolve_reference_root
+from openbench.config.user_settings import expand_path_with_ref_root, resolve_home_dir, resolve_reference_root
 from openbench.util.names import AmbiguousNameError, canonical_variable_name
 from openbench.util.netcdf import open_raw_station_dataset, write_file_atomic
 
@@ -147,7 +149,7 @@ class _DiscoveryCache:
 
     listings: dict[Path, tuple[list[Path], list[str]]] = field(default_factory=dict)
     resolved: dict[Path, Path] = field(default_factory=dict)
-    inspections: dict[Path, dict] = field(default_factory=dict)
+    inspections: dict[tuple, dict] = field(default_factory=dict)
 
 
 _discovery: ContextVar[_DiscoveryCache | None] = ContextVar("reference_discovery", default=None)
@@ -182,11 +184,16 @@ class _LocalInspection(dict):
 
     stamps: tuple
     paths: list[Path]
+    sample_fields: dict[Path, list[str]]
+    directory: Path
     directory_stamp: tuple
 
     def validate(self, directory: Path, file_glob) -> None:
         # Normal case: only stat the directory and the three names already sampled.
         try:
+            # A saved root expands to an absolute path even for a relative or symlinked preview.
+            if directory != self.directory and directory.samefile(self.directory):
+                directory = self.directory
             if self.directory_stamp == _sample_stamps([directory]):
                 if self.stamps == _sample_stamps(self.paths):
                     return
@@ -209,13 +216,14 @@ def _sample_stamps(paths: list[Path]) -> tuple:
     return tuple(stamps)
 
 
-def _discovery_inspection(directory: Path) -> dict:
+def _discovery_inspection(directory: Path, file_glob=None) -> dict:
     cache = _discovery.get()
     if cache is None:
-        return _inspect_nc_file(directory)
-    if directory not in cache.inspections:
-        cache.inspections[directory] = _inspect_nc_file(directory)
-    return cache.inspections[directory]
+        return _inspect_nc_file(directory, file_glob=file_glob)
+    key = directory, tuple(file_glob) if isinstance(file_glob, list) else file_glob
+    if key not in cache.inspections:
+        cache.inspections[key] = _inspect_nc_file(directory, file_glob=file_glob)
+    return cache.inspections[key]
 
 
 def _count_nc(directory: Path) -> int:
@@ -282,11 +290,10 @@ def _load_builtin_catalog_for_user_overlay(catalog_path: Path) -> dict:
         package_catalog = registry_manager.REGISTRY_DIR / "reference_catalog.yaml"
         if Path(catalog_path).resolve() != user_catalog.resolve():
             return {}
-        if Path(catalog_path).resolve() == package_catalog.resolve():
+        if registry_manager._same_concrete_path(catalog_path, package_catalog):
             return {}
-        if not package_catalog.exists():
-            return {}
-        return _safe_load_catalog(package_catalog)
+        catalog = registry_manager.RegistryManager._read_catalog(package_catalog)
+        return canonical_station_overlays(catalog, strict=False)
     except Exception as e:
         logger.debug("Could not load bundled catalog for overlay diff: %s", e)
         return {}
@@ -296,7 +303,8 @@ def _merge_descriptor_overlay(base: Optional[dict], overlay: Optional[dict]) -> 
     """Merge a raw user overlay dict onto a raw bundled descriptor dict."""
     from openbench.data.registry.manager import _migrate_legacy_entry_aliases
 
-    overlay = _migrate_legacy_entry_aliases(overlay, context="existing scan catalog")
+    if overlay is not None:
+        overlay = _migrate_legacy_entry_aliases(overlay, context="existing scan catalog")
     if base is None:
         return overlay
     if not overlay:
@@ -456,14 +464,17 @@ def _catalog_write_lock(catalog_path: Path):
     except OSError as e:
         raise RuntimeError(f"failed to acquire catalog lock {lock_path}: {e}") from e
 
-    lock_file = open(lock_path, "a+", encoding="utf-8")
+    lock_file = open(lock_path, "a+b")
     have_lock = False
     release = None
     try:
         try:
-            if os.name == "nt":
+            if sys.platform == "win32":
                 import msvcrt
 
+                if lock_file.seek(0, os.SEEK_END) == 0:
+                    lock_file.write(b"\0")
+                    lock_file.flush()
                 lock_file.seek(0)
                 msvcrt.locking(lock_file.fileno(), msvcrt.LK_LOCK, 1)
 
@@ -604,8 +615,13 @@ CATEGORY_MAP = {
     "Composite": "Other",
 }
 
-# Map resolution directory names to metadata
-RESOLUTION_MAP = {
+
+class _ResolutionInfo(TypedDict):
+    label: str
+    typical_grid_res: float
+
+
+RESOLUTION_MAP: dict[str, _ResolutionInfo] = {
     "LowRes": {"label": "Low Resolution", "typical_grid_res": 0.5},
     "MidRes": {"label": "Mid Resolution", "typical_grid_res": 0.25},
     "HigRes": {"label": "High Resolution", "typical_grid_res": 0.1},
@@ -662,7 +678,10 @@ class ScannedDataset:
         """Name for registry entry: 'GLEAM_v4.3a_LowRes'."""
         if self.data_type == "stn":
             return self.name
-        return f"{self.name}_{self.resolution}"
+        from openbench.data.registry.manager import GRID_REFERENCE_ALIASES
+
+        label = f"{self.name}_{self.resolution}"
+        return GRID_REFERENCE_ALIASES.get(label, label)
 
 
 @dataclass
@@ -723,8 +742,8 @@ def _skip_candidate_registry_names(skip: ScanSkip) -> set[str]:
 
 
 def _expand_path(path_value: str | Path) -> Path:
-    """Expand environment variables and user markers in scanner path values."""
-    return Path(os.path.expandvars(os.path.expanduser(str(path_value))))
+    """Use the same reference root during discovery and registration."""
+    return Path(expand_path_with_ref_root(path_value))
 
 
 def _portable_root_dir(path: Path) -> str:
@@ -921,7 +940,7 @@ def _resolution_label(name: str) -> str | None:
 
 def _grid_resolution_roots(grid_dir: Path) -> list[tuple[str | None, Path]]:
     """Return named resolution roots plus any legacy flat Grid root."""
-    roots = [
+    roots: list[tuple[str | None, Path]] = [
         (res_name, res_dir)
         for res_name in RESOLUTION_MAP
         if (res_dir := _child_dir_case_insensitive(grid_dir, res_name)).is_dir()
@@ -977,11 +996,18 @@ def _matching_nc_files(directory: Path, pattern: str | list[str] | tuple[str, ..
     from pathlib import PurePosixPath
 
     if isinstance(pattern, (list, tuple)):
-        patterns = [str(p) for p in pattern]
+        raw_patterns = [str(p) for p in pattern]
     elif pattern:
-        patterns = [str(pattern)]
+        raw_patterns = [str(pattern)]
     else:
         return _glob_nc(directory)
+
+    expanded: list[str] = []
+    for pat in raw_patterns:
+        expanded.append(pat)
+        if pat.casefold().endswith(".nc"):
+            expanded.append(f"{pat}4")
+    patterns = list(dict.fromkeys(expanded))
 
     if all("/" not in pat and "**" not in pat and "\\" not in pat for pat in patterns):
         folded = [(pat, pat.casefold()) for pat in patterns]
@@ -1194,6 +1220,8 @@ def _scan_grid_composite_files_profile(
     profile: dict,
     scan: dict,
     on_skip=None,
+    owned_dirs: dict[Path, list[str]] | None = None,
+    reported_inspection_failures: set[tuple[Path, str]] | None = None,
 ) -> tuple[ScannedDataset | None, set[Path]]:
     """Aggregate profile variables from file patterns under composite folders."""
     default_root_sub_dir = scan.get("root_sub_dir")
@@ -1209,6 +1237,7 @@ def _scan_grid_composite_files_profile(
     file_count = 0
     detected_tim_res = ""
     mixed_resolution = False
+    inspections: dict[str, dict] = {}
 
     for var_name, var_profile in profile_vars.items():
         if not isinstance(var_profile, dict):
@@ -1219,7 +1248,7 @@ def _scan_grid_composite_files_profile(
         var_res_name = _grid_resolution_from_subdir(root_sub_dir)
         if not var_res_name:
             continue
-        if res_name is None:
+        if res_name is None or res_dir is None:
             res_name = var_res_name
             res_dir = ref_root / "Grid" / res_name
         elif var_res_name != res_name:
@@ -1245,12 +1274,79 @@ def _scan_grid_composite_files_profile(
         nc_dir = _profile_root(ref_root, str(root_sub_dir), profile_name)
         if nc_dir is None:
             return None, consumed
-        files = _matching_nc_files(nc_dir, var_profile.get("file_glob") or scan.get("file_glob"))
-        if not files:
-            continue
+        if owned_dirs is not None and nc_dir.is_dir():
+            owned_dirs.setdefault(nc_dir, []).append(profile_name)
+        file_glob = var_profile.get("file_glob") or scan.get("file_glob")
+        if scan.get("require_variable"):
+            field_name = str(var_profile.get("varname", var_name))
+            candidate_globs = list(file_glob) if isinstance(file_glob, (list, tuple)) else [file_glob]
+            matched_glob = None
+            matched_files: list[Path] = []
+            matched_info = None
+            inspection_failures: list[str] = []
+            missing_files: list[str] = []
+            for cand_glob in candidate_globs:
+                cand_files = _matching_nc_files(nc_dir, cand_glob)
+                if not cand_files:
+                    continue
+                consumed.add(nc_dir)
+                info = _discovery_inspection(nc_dir, cand_glob)
+                if not isinstance(info, _LocalInspection):
+                    inspection_failures.append(f"No matching samples remain for {cand_glob}.")
+                    continue
+                failure = info.get("inspection_failed") or info.get("unreadable_samples")
+                if failure:
+                    inspection_failures.append(str(failure))
+                    continue
+                missing = [
+                    path.name
+                    for path, fields in info.sample_fields.items()
+                    if field_name.casefold() not in map(str.casefold, fields)
+                ]
+                if missing:
+                    missing_files.extend(missing)
+                    continue
+                matched_glob = cand_glob
+                matched_files = cand_files
+                matched_info = info
+                break
+            if matched_info is None:
+                if inspection_failures:
+                    err_text = "; ".join(dict.fromkeys(inspection_failures))
+                    key = (nc_dir, err_text)
+                    if reported_inspection_failures is None or key not in reported_inspection_failures:
+                        if reported_inspection_failures is not None:
+                            reported_inspection_failures.add(key)
+                        rel_dir = nc_dir.relative_to(ref_root).as_posix()
+                        _notify_skip(
+                            on_skip,
+                            _scan_skip(
+                                ref_root,
+                                nc_dir,
+                                "inspection_failed",
+                                f"Failed to inspect NetCDF files under {rel_dir}: {err_text}",
+                            ),
+                        )
+                elif missing_files:
+                    _notify_skip(
+                        on_skip,
+                        _scan_skip(
+                            ref_root,
+                            nc_dir,
+                            "missing_grid_variable",
+                            f"{profile_name} requires {field_name}, missing in {', '.join(missing_files)}.",
+                        ),
+                    )
+                continue
+            files = matched_files
+            file_glob = matched_glob
+            inspections[var_name] = matched_info
+        else:
+            files = _matching_nc_files(nc_dir, file_glob)
+            if not files:
+                continue
 
         variables[var_name] = nc_dir.relative_to(res_dir).as_posix()
-        file_glob = var_profile.get("file_glob") or scan.get("file_glob")
         if file_glob:
             file_globs[var_name] = file_glob
         consumed.add(nc_dir)
@@ -1262,7 +1358,7 @@ def _scan_grid_composite_files_profile(
         return None, consumed
 
     if not variables or res_name is None or res_dir is None:
-        return None, set()
+        return None, consumed
 
     if default_root_sub_dir:
         consumed.add(ref_root / default_root_sub_dir)
@@ -1275,6 +1371,7 @@ def _scan_grid_composite_files_profile(
         root_dir=_portable_root_dir(res_dir),
         variables=variables,
         file_globs=file_globs,
+        nc_inspections=inspections,
         file_count=file_count,
         tim_res=profile.get("tim_res") or detected_tim_res,
     )
@@ -1469,6 +1566,8 @@ def _scan_profile_layouts(
     """Scan profile-declared layouts before generic directory walking."""
     groups: dict[str, DatasetGroup] = {}
     consumed_dirs: set[Path] = set()
+    owned_dirs: dict[Path, list[str]] = {}
+    reported_inspection_failures: set[tuple[Path, str]] = set()
 
     for profile_name, profile, scan in _profile_scan_specs():
         root_sub_dir = str(scan.get("root_sub_dir", ""))
@@ -1485,7 +1584,13 @@ def _scan_profile_layouts(
             scanned, consumed = _scan_grid_composite_children_profile(ref_root, profile_name, profile, scan)
         elif layout == "grid_composite_files":
             scanned, consumed = _scan_grid_composite_files_profile(
-                ref_root, profile_name, profile, scan, on_skip=on_skip
+                ref_root,
+                profile_name,
+                profile,
+                scan,
+                on_skip=on_skip,
+                owned_dirs=owned_dirs,
+                reported_inspection_failures=reported_inspection_failures,
             )
         elif layout == "grid_nested_root":
             scanned, consumed = _scan_grid_nested_root_profile(ref_root, profile_name, profile, scan, on_skip=on_skip)
@@ -1502,6 +1607,23 @@ def _scan_profile_layouts(
         if scanned is None:
             continue
         _add_scanned_variant(groups, scanned)
+
+    for owned_dir, owners in owned_dirs.items():
+        if _is_profile_consumed(owned_dir, consumed_dirs):
+            continue
+        if _glob_nc(owned_dir):
+            consumed_dirs.add(owned_dir)
+            owner_list = ", ".join(dict.fromkeys(owners))
+            rel_dir = owned_dir.relative_to(ref_root).as_posix()
+            _notify_skip(
+                on_skip,
+                _scan_skip(
+                    ref_root,
+                    owned_dir,
+                    "unmatched_profile_files",
+                    f"NetCDF files under {rel_dir} did not match declared profile patterns for {owner_list}.",
+                ),
+            )
 
     return groups, consumed_dirs
 
@@ -2133,15 +2255,15 @@ def register_scanned_dataset(
         pending = _PendingRegistration()
         base_descriptor = builtin_catalog.get(scanned.registry_name)
         existing = existing_descriptor
+        user_descriptor = existing_descriptor
         if existing is None:
-            existing = _merge_descriptor_overlay(
-                base_descriptor,
-                catalog.get(scanned.registry_name),
-            )
+            user_descriptor = catalog.get(scanned.registry_name)
+            existing = _merge_descriptor_overlay(base_descriptor, user_descriptor)
         _register_to_dict(
             scanned,
             catalog,
             existing_descriptor=existing,
+            user_descriptor=user_descriptor,
             on_multi_var=on_multi_var,
             station_list_dir=_station_list_dir_for_catalog(scanned, catalog_path),
             pending=pending,
@@ -2196,9 +2318,10 @@ def register_scanned_datasets_batch(
 
             # Merge with existing descriptor to preserve hand-edited fields
             base_descriptor = builtin_catalog.get(scanned.registry_name)
+            user_descriptor = catalog.get(scanned.registry_name)
             existing = _merge_descriptor_overlay(
                 base_descriptor,
-                catalog.get(scanned.registry_name),
+                user_descriptor,
             )
             try:
                 _register_to_dict(
@@ -2208,6 +2331,7 @@ def register_scanned_datasets_batch(
                     on_multi_var=on_multi_var,
                     station_list_dir=_station_list_dir_for_catalog(scanned, catalog_path),
                     pending=pending,
+                    user_descriptor=user_descriptor,
                 )
             except InvalidStationProduct as exc:
                 skipped += 1
@@ -2233,6 +2357,9 @@ def register_scanned_datasets_batch(
     return catalog_path
 
 
+_USER_DESCRIPTOR_UNSET = object()
+
+
 def _register_to_dict(
     scanned,
     catalog: dict,
@@ -2240,6 +2367,7 @@ def _register_to_dict(
     on_multi_var=None,
     station_list_dir: Optional[Path] = None,
     pending: _PendingRegistration | None = None,
+    user_descriptor: Any = _USER_DESCRIPTOR_UNSET,
 ) -> None:
     """Build descriptor and add to catalog dict without writing the catalog file.
 
@@ -2254,21 +2382,48 @@ def _register_to_dict(
 
     if station_products(scanned.registry_name):
         raise ValueError("Scan individual station products before registering them.")
-    existing_descriptor = _migrate_legacy_entry_aliases(
-        existing_descriptor, context=f"existing scan catalog:{scanned.registry_name}"
-    )
-    prov: dict[str, str] = {}
+    if existing_descriptor is not None:
+        existing_descriptor = _migrate_legacy_entry_aliases(
+            existing_descriptor, context=f"existing scan catalog:{scanned.registry_name}"
+        )
+    if user_descriptor is _USER_DESCRIPTOR_UNSET:
+        user_descriptor = existing_descriptor
+    elif user_descriptor is not None:
+        user_descriptor = _migrate_legacy_entry_aliases(
+            user_descriptor, context=f"user scan catalog:{scanned.registry_name}"
+        )
+    prov: dict[str, Any] = {}
 
     # Stage 1: base descriptor
     descriptor = _build_base_descriptor(scanned, prov)
+    registered = (existing_descriptor or {}).get("variables") or {}
+    # Composite directory names stand in for all bindings, even when one binding
+    # happens to be an alias of the directory name.
+    composite = (
+        scanned.data_type == "grid"
+        and scanned.variables == {scanned.name: ""}
+        and registered
+        and set(registered) != {canonical_variable_name(scanned.name)}
+    )
 
     # Stage 2: build variable entries
-    variables = _build_variables(scanned, descriptor, existing_descriptor, on_multi_var, pending)
+    variables = _build_variables(
+        scanned,
+        descriptor,
+        existing_descriptor,
+        None if composite else on_multi_var,
+        pending,
+        user_descriptor=user_descriptor,
+    )
 
     # Stage 3: apply NC-detected corrections
     _apply_nc_corrections(scanned, descriptor, variables, prov)
 
     # Stage 4: apply reference profile overrides
+    if composite:
+        variables = {name: _public_existing_var_fields(v) for name, v in registered.items() if v}
+        if existing_descriptor and existing_descriptor.get("data_groupby"):
+            descriptor["data_groupby"] = existing_descriptor["data_groupby"]
     variables = _apply_profile_overrides(scanned, descriptor, variables, prov, existing_descriptor)
 
     # Stage 5: finalize (grid_res, provenance, fulllist)
@@ -2398,7 +2553,9 @@ def _check_station_matching_fields(descriptor: dict, name: str) -> None:
             filename,
         )
         return
-    root = os.path.expanduser(_expand_env_path(str(root), context=f"{name}.root_dir"))
+    root = _expand_env_path(str(root), context=f"{name}.root_dir")
+    if not root:
+        return
     path = resolve_station_dataset(root, filename)
     if path is None:
         logger.warning(
@@ -2540,8 +2697,28 @@ def _detect_data_groupby(scanned) -> str:
 # ---------------------------------------------------------------------------
 
 
+def _filename_pattern(mapping: dict) -> dict:
+    return {key: mapping.get(key) or "" for key in ("prefix", "suffix")}
+
+
+def _pattern_matches_scanned_file(existing_var: dict, nc_info: dict, *, single: bool = False) -> bool:
+    # Compare the full pattern around the date token on both local and remote scans.
+    pattern = _filename_pattern(existing_var)
+    prefixes = prefix_candidates(pattern["prefix"], existing_var.get("prefix_fallback"))
+    if single and nc_info.get("sample_stem"):
+        return any(prefix + pattern["suffix"] == nc_info["sample_stem"] for prefix in prefixes)
+    sample = _filename_pattern(nc_info)
+    return sample["prefix"] in prefixes and sample["suffix"] == pattern["suffix"]
+
+
 def _build_variables(
-    scanned, descriptor: dict, existing_descriptor, on_multi_var, pending: _PendingRegistration | None = None
+    scanned,
+    descriptor: dict,
+    existing_descriptor,
+    on_multi_var,
+    pending: _PendingRegistration | None = None,
+    *,
+    user_descriptor: dict | None = None,
 ) -> dict:
     """Build per-variable entries.
 
@@ -2559,6 +2736,8 @@ def _build_variables(
     )
     profile_vars = _canonical_variable_overlays(profile_vars)
     existing_vars = _canonical_variable_overlays((existing_descriptor or {}).get("variables"))
+    user_vars = _canonical_variable_overlays((user_descriptor or {}).get("variables"))
+    scanned_patterns = ((user_descriptor or {}).get("_provenance") or {}).get("scanned_patterns") or {}
     scanned_vars = _migrate_legacy_variable_aliases(
         scanned.variables, context=f"scan {scanned.registry_name} under {scanned.root_dir}"
     )
@@ -2580,6 +2759,8 @@ def _build_variables(
 
         canonical_name = canonical_variable_name(var_name)
         existing_var = existing_vars.get(canonical_name)
+        user_var = user_vars.get(canonical_name)
+        prefer_scanned_filename_pattern = False
         profile_var = profile_vars.get(canonical_name)
         profile_defines_varname = isinstance(profile_var, dict) and bool(profile_var.get("varname"))
         suppress_multi_var_prompt = profile_defines_varname or profile_replaces_placeholder_variables
@@ -2617,6 +2798,18 @@ def _build_variables(
                     pending.checks.append((nc_info, dataset_path, file_glob))
                 else:
                     nc_info.validate(dataset_path, file_glob)
+            if scanned.data_type == "grid" and existing_var and existing_var.get("prefix_fallback"):
+                native = existing_var.get("prefix") or ""
+                archive = annual_cache_prefix(prefix_candidates(native, existing_var["prefix_fallback"]))
+                if archive:
+                    # A single annual cache can represent many native monthly or daily files.
+                    if existing_descriptor and existing_descriptor.get("data_groupby"):
+                        descriptor["data_groupby"] = existing_descriptor["data_groupby"]
+                    sample = nc_info.get("prefix") or ""
+                    if sample != archive and sample.startswith(native.removesuffix("_") + "_zenodo_"):
+                        # A sibling archive in the same folder cannot define this binding.
+                        variables[var_name] = _public_existing_var_fields(existing_var)
+                        continue
             all_vars = nc_info.get("all_data_vars", [])
             if len(all_vars) > 1 and on_multi_var and existing_var is None and not suppress_multi_var_prompt:
                 chosen = on_multi_var(var_name, sub_dir, all_vars)
@@ -2630,6 +2823,8 @@ def _build_variables(
 
             if nc_info.get("merged_station") and existing_var and "prefix" not in existing_var:
                 var_entry["prefix"] = nc_info["prefix"]
+            # An empty grid prefix is a real pattern for files such as 2020.nc.
+            grid_pattern = scanned.data_type == "grid" and nc_info.get("prefix") is not None
             if existing_var is None:
                 if nc_info.get("varname"):
                     var_entry["varname"] = nc_info["varname"]
@@ -2642,12 +2837,41 @@ def _build_variables(
                 suppress_existing_filename_pattern = not infer_filename_pattern
                 if infer_filename_pattern and nc_info.get("prefix"):
                     var_entry["prefix"] = nc_info["prefix"]
+                if infer_filename_pattern and grid_pattern:
+                    var_entry["_prefer_scanned_pattern"] = _filename_pattern(nc_info)
                 if infer_filename_pattern and nc_info.get("suffix"):
                     var_entry["suffix"] = nc_info["suffix"]
             else:
-                suppress_existing_filename_pattern = (
+                is_multi_file_station = (
                     scanned.data_type == "stn" or nc_info.get("detected_data_type") == "stn"
                 ) and nc_info.get("nc_file_count", 0) > 1
+                infer_filename_pattern = not is_multi_file_station
+                suppress_existing_filename_pattern = not infer_filename_pattern
+                # A sparse user overlay may contain just one half of the last
+                # inferred pattern. Compare both effective fields to detect edits.
+                was_scanned = scanned_patterns.get(canonical_name) == _filename_pattern(existing_var)
+                user_pinned = isinstance(user_var, dict) and any(
+                    user_var.get(key) is not None for key in ("prefix", "suffix")
+                )
+                if infer_filename_pattern and (nc_info.get("prefix") or grid_pattern):
+                    groupby = (profile or {}).get("data_groupby") or descriptor.get("data_groupby")
+                    matches = _pattern_matches_scanned_file(
+                        existing_var, nc_info, single=str(groupby).casefold() == "single"
+                    )
+                    if was_scanned or (not user_pinned and not matches):
+                        prefer_scanned_filename_pattern = True
+                        pattern = _filename_pattern(existing_var if matches else nc_info)
+                        var_entry.update(pattern)
+                        var_entry["_prefer_scanned_pattern"] = pattern
+                    elif matches and grid_pattern:
+                        # A missing half of a matching pair denotes an empty prefix/suffix.
+                        var_entry.update(_filename_pattern(existing_var))
+                    elif user_pinned and grid_pattern:
+                        logger.warning(
+                            "%s/%s: keeping the explicit filename pattern despite a mismatch with the scanned sample",
+                            scanned.registry_name,
+                            canonical_name,
+                        )
 
             if nc_info.get("syear"):
                 nc_years = [nc_info["syear"], nc_info.get("eyear", nc_info["syear"])]
@@ -2679,10 +2903,14 @@ def _build_variables(
                     continue
                 if key in _SCANNER_TEMP_VAR_KEYS or str(key).startswith("_"):
                     continue
-                if key in {"prefix", "suffix"} and suppress_existing_filename_pattern:
+                if key in {"prefix", "suffix"} and (
+                    suppress_existing_filename_pattern or prefer_scanned_filename_pattern
+                ):
                     continue
                 # These nulls explicitly clear bundled binding metadata on rescan.
-                if (value is None and key in {"years", "vertical_datum"}) or (value is not None and value != ""):
+                if (value is None and key in {"years", "vertical_datum"}) or (
+                    value is not None and (value != "" or key in {"prefix", "suffix"})
+                ):
                     var_entry[key] = value
 
         variables[var_name] = var_entry
@@ -2813,9 +3041,9 @@ def _apply_nc_corrections(scanned, descriptor: dict, variables: dict, prov: dict
         )
 
     if nc_grid_res:
-        res_info = RESOLUTION_MAP.get(scanned.resolution, {})
-        bucket_grid_res = res_info.get("typical_grid_res")
-        if bucket_grid_res is not None and abs(float(nc_grid_res) - float(bucket_grid_res)) > 1e-6:
+        res_info = RESOLUTION_MAP.get(scanned.resolution)
+        bucket_grid_res = res_info["typical_grid_res"] if res_info else None
+        if bucket_grid_res is not None and abs(float(nc_grid_res) - bucket_grid_res) > 1e-6:
             logger.warning(
                 "Dataset '%s': resolution bucket '%s' implies grid_res=%s "
                 "but NC coordinates suggest %s. Using NC-detected grid_res.",
@@ -2846,6 +3074,10 @@ def _merge_profile_var_fields(
     def set_field(key: str, value) -> None:
         if value is None:
             return
+        if key in {"prefix", "suffix"} and (
+            target.get("_prefer_scanned_pattern") or (not overwrite_existing and target.get(key) == "")
+        ):
+            return  # A scanned or explicitly empty pattern is complete.
         if not overwrite_existing and key in {"years", "vertical_datum"} and key in target and target[key] is None:
             return  # An explicit clear is not a missing profile default.
         if overwrite_existing or target.get(key) in (None, ""):
@@ -2914,9 +3146,12 @@ def _apply_profile_overrides(
                 # that the profile does not mention.
                 for vn, pv in profile_vars.items():
                     if vn in variables:
+                        prefer_scanned = bool(variables[vn].get("_prefer_scanned_pattern"))
                         existing_var = existing_vars.get(vn)
                         if isinstance(existing_var, dict):
                             for key, value in _public_existing_var_fields(existing_var).items():
+                                if prefer_scanned and key in {"prefix", "suffix"}:
+                                    continue
                                 if (value is None and key in {"years", "vertical_datum"}) or (
                                     value is not None and value != ""
                                 ):
@@ -2969,6 +3204,11 @@ def _apply_profile_overrides(
                 scanned.name,
             )
 
+    for vn, var_entry in variables.items():
+        if isinstance(var_entry, dict):
+            inferred = var_entry.pop("_prefer_scanned_pattern", None)
+            if inferred and scanned.data_type == "grid" and inferred == _filename_pattern(var_entry):
+                prov.setdefault("scanned_patterns", {})[vn] = inferred
     return variables
 
 
@@ -3001,8 +3241,8 @@ def _finalize_descriptor(
     final_dtype = descriptor["data_type"]
 
     if final_dtype == "grid" and "grid_res" not in descriptor:
-        res_info = RESOLUTION_MAP.get(scanned.resolution, {})
-        descriptor["grid_res"] = res_info.get("typical_grid_res", 0.25)
+        res_info = RESOLUTION_MAP.get(scanned.resolution)
+        descriptor["grid_res"] = res_info["typical_grid_res"] if res_info else 0.25
         prov["grid_res"] = "default"
     elif final_dtype == "stn":
         # Remove grid_res if data_type was corrected from grid to stn
@@ -3446,6 +3686,7 @@ def _inspect_nc_file(
     sample_files = _sample_nc_files(nc_files)
     result = _LocalInspection(nc_file_count=len(nc_files))
     result.paths = sample_files
+    result.directory = dataset_dir
     primary_file = sample_files[0]
 
     try:
@@ -3470,18 +3711,15 @@ def _inspect_nc_file(
                 result["detected_data_type"] = votes[0]
                 if len(set(votes)) > 1:
                     result["inconsistent_data_type"] = sorted(set(votes))
-                _inspect_primary_variables(samples[primary_file], result)
+                result.sample_fields = {path: _data_variable_names(nc, result) for path, nc in samples.items()}
+                _inspect_primary_variables(samples[primary_file], result.sample_fields[primary_file], result)
                 geometry = scan_geometry(samples[primary_file])
                 if votes[0] == "grid" and geometry:
                     result["geometry"] = geometry
                     result["nc_source"] = getattr(samples[primary_file], "source", "")
                     if geometry == "indexed":
                         result["title"] = getattr(samples[primary_file], "TITLE", "")
-                empty = [
-                    path.name
-                    for path, nc in samples.items()
-                    if not (result["all_data_vars"] if path == primary_file else _data_variable_names(nc, result))
-                ]
+                empty = [path.name for path, fields in result.sample_fields.items() if not fields]
                 if empty:
                     result["empty_samples"] = ", ".join(empty)
                 if errors:
@@ -3494,6 +3732,8 @@ def _inspect_nc_file(
         logger.debug("NC inspection failed for %s: %s", primary_file.name, e)
 
     fname = nc_stem(primary_file)
+    if len(nc_files) == 1:
+        result["sample_stem"] = fname
     if len(nc_files) == 1 and result.get("detected_data_type") == "stn" and is_station_product("", fname):
         from openbench.data.coordinates import STN_DIM_NAMES
 
@@ -3514,7 +3754,7 @@ def _inspect_nc_file(
             )
         return result
     date_match = _filename_split_match(fname)
-    if date_match:
+    if date_match and not (len(nc_files) == 1 and _is_year_range_endpoint(fname, date_match)):
         result["prefix"] = fname[: date_match.start("token")]
         result["suffix"] = fname[date_match.end("token") :]
     else:
@@ -3615,8 +3855,7 @@ def _data_variable_names(nc, result: dict) -> list[str]:
     ]
 
 
-def _inspect_primary_variables(nc, result: dict) -> None:
-    data_vars = _data_variable_names(nc, result)
+def _inspect_primary_variables(nc, data_vars: list[str], result: dict) -> None:
     ids = native_id_fields(nc)
     result["all_data_vars"] = []
     for dv in data_vars:

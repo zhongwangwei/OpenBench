@@ -67,7 +67,7 @@ def _catalog_variable_names(data: dict) -> set[str]:
 def _reference_entry_for_legacy_lowres(catalog: dict, legacy_name: str) -> str | None:
     aliases = {
         "CRU_TS_4.08_LowRes_Precipitation": "CRU_TS_4.08_LowRes",
-        "GIEMS-MC": "GIEMS_MC_LowRes",
+        "GIEMS-MC": "GIEMS-MC_v1.1_LowRes",
     }
     candidates = [
         aliases.get(legacy_name),
@@ -581,7 +581,7 @@ def test_promoted_reference_scan_entries_are_bundled_and_portable():
     expected = {
         "ET_Xu_etal_2025_0p25_MidRes": ("grid", "${OPENBENCH_REF_ROOT}/Grid/MidRes", ["Evapotranspiration"]),
         "MSWEP_0p25_MidRes": ("grid", "${OPENBENCH_REF_ROOT}/Grid/MidRes", ["Precipitation"]),
-        "MSWX_0p25_LowRes": (
+        "MSWX_LowRes": (
             "grid",
             "${OPENBENCH_REF_ROOT}/Grid/LowRes",
             [
@@ -592,6 +592,7 @@ def test_promoted_reference_scan_entries_are_bundled_and_portable():
                 "Surface_Air_Temperature",
                 "Surface_Specific_Humidity",
                 "Surface_Wind_Speed",
+                "Precipitation",
             ],
         ),
         "MSWX_0p25_MidRes": (

@@ -49,7 +49,7 @@ def _bundled_reference_descriptor(name: str) -> tuple[str, dict] | None:
     key = get_mapping_key_case_insensitive(catalog, name)
     if key is None:
         return None
-    return key, _build_reference(catalog[key]).to_dict()
+    return key, _build_reference(catalog[key], expand_paths=False).to_dict()
 
 
 def register_reference(
@@ -71,13 +71,20 @@ def register_reference(
     """Register or update a reference dataset in the registry."""
     from openbench.cli._parsing import parse_fallbacks, parse_variables
     from openbench.data.registry import RegistryManager
-    from openbench.data.registry.manager import get_writable_reference_catalog_path
+    from openbench.data.registry.manager import (
+        _clear_omitted_reference_fields,
+        _preserve_reference_paths,
+        get_writable_reference_catalog_path,
+    )
     from openbench.data.registry.scanner import (
         _backup_then_write,
         _catalog_write_lock,
         _invalidate_registry_caches,
         validate_station_products,
     )
+
+    def _get_exact_reference(ref_name):
+        return RegistryManager().get_reference(ref_name, resolve_retired_alias=False)
 
     guided = name is None
     groupby = "Year"
@@ -86,7 +93,7 @@ def register_reference(
         from openbench.cli._wizard import require_bare
 
         require_bare("NAME")
-        details = new_reference(RegistryManager().get_reference)
+        details = new_reference(_get_exact_reference)
         if not details:
             click.echo("Registration cancelled.")
             return
@@ -104,15 +111,14 @@ def register_reference(
     existing_catalog = load_catalog_for_cli_fn(catalog_path)
 
     def _resolve_existing(catalog):
-        catalog_name = name
-        existing_ref = RegistryManager().get_reference(name)
+        existing_ref = _get_exact_reference(name)
         if existing_ref is not None:
             return existing_ref.name, existing_ref.to_dict()
         existing_key = get_mapping_key_case_insensitive(catalog, name)
         existing = catalog.get(existing_key) if existing_key is not None else None
         if existing is not None:
-            return existing_key, existing
-        return catalog_name, {}
+            return existing_key, {} if existing.get("_deleted") else existing
+        return name, {}
 
     _, existing = _resolve_existing(existing_catalog)
     is_new = not bool(existing)
@@ -227,8 +233,6 @@ def register_reference(
                 click.echo(f"  Auto-detected data_type: {data_type}")
             else:
                 click.echo("  Could not auto-detect data_type from NC file, using default: grid")
-    if is_new and data_type is None:
-        data_type = "grid"
     if (
         is_new
         and not guided
@@ -279,7 +283,7 @@ def register_reference(
             if latest_is_new:
                 descriptor.setdefault("description", f"{name} reference dataset")
                 descriptor.setdefault("category", category)
-                descriptor.setdefault("data_type", data_type)
+                descriptor.setdefault("data_type", data_type or "grid")
                 descriptor.setdefault("tim_res", tim_res or "Month")
                 descriptor.setdefault("data_groupby", groupby)
                 descriptor.setdefault("timezone", 0)
@@ -305,6 +309,7 @@ def register_reference(
                     descriptor.get("root_dir") or root_dir,
                 )
 
+            bundled = _bundled_reference_descriptor(catalog_name)
             merged_vars = deepcopy(descriptor.get("variables") or {})
             for var_name, var_descriptor in vars_to_merge.items():
                 existing_key = _find_canonical_key(merged_vars, var_name)
@@ -313,6 +318,8 @@ def register_reference(
                     added.append(var_name)
                 else:
                     updated.append(target_key)
+                    if bundled is not None:
+                        var_descriptor = {**merged_vars[target_key], **var_descriptor}
                 merged_vars[target_key] = var_descriptor
             _check_canonical_variable_conflicts(merged_vars)
             descriptor["variables"] = merged_vars
@@ -328,14 +335,29 @@ def register_reference(
             except ValueError as exc:
                 raise click.ClickException(str(exc)) from exc
 
-            bundled = _bundled_reference_descriptor(catalog_name)
+            overlay_key = get_mapping_key_case_insensitive(latest_catalog, catalog_name)
+            if not latest_is_new:
+                _preserve_reference_paths(
+                    descriptor,
+                    latest_catalog.get(overlay_key) or {},
+                    bundled[1] if bundled else None,
+                    root_dir=root_dir,
+                    fulllist=fulllist,
+                )
             stored_descriptor = descriptor
             if bundled is not None:
                 from openbench.data.registry.overlay_audit import _sparse_delta
 
                 catalog_name, bundled_descriptor = bundled
+                # A recreated entry is a complete replacement. On later updates,
+                # keep its removals even though to_dict() omits empty fields.
+                _clear_omitted_reference_fields(descriptor, bundled_descriptor)
                 stored_descriptor = _sparse_delta(bundled_descriptor, descriptor)
-            overlay_key = get_mapping_key_case_insensitive(latest_catalog, catalog_name)
+            if bundled is None and stored_descriptor:
+                from openbench.data.registry.manager import _RETIRED_REFERENCE_ALIASES
+
+                if normalize_name(catalog_name) in _RETIRED_REFERENCE_ALIASES:
+                    stored_descriptor["_standalone"] = True
             if overlay_key is not None:
                 latest_catalog.pop(overlay_key)
             if stored_descriptor:

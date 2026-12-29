@@ -205,7 +205,10 @@ CERES_EBAF_Ed4.2_LowRes:
     grid_res: scan
 CLARA_3_LowRes:
   name: CLARA_3_LowRes
-  description: CLARA_3 reference dataset (LowRes)
+  description: >-
+    CLARA-A3 monthly radiation. The OpenBench files lack longwave components
+    and net radiation in August 1981 and all seven radiation fields in
+    February 1985. Surface albedo is available in both months.
   category: Energy
   data_type: grid
   tim_res: Month
@@ -916,33 +919,9 @@ ET_Xu_etal_2025_LowRes:
     data_groupby: scan
     tim_res: nc
     grid_res: scan
-ET_Xu_etal_2025_MidRes:
-  name: ET_Xu_etal_2025_MidRes
-  description: ET_Xu_etal_2025 reference dataset (MidRes)
-  category: Water
-  data_type: grid
-  tim_res: Day
-  data_groupby: Year
-  timezone: 0
-  root_dir: ${OPENBENCH_REF_ROOT}/Grid/MidRes
-  years:
-  - 1950
-  - 2024
-  grid_res: 0.25
-  variables:
-    Evapotranspiration:
-      varname: ET
-      varunit: mm day-1
-      sub_dir: Water/Evapotranspiration/ET_Xu_etal_2025_0p25
-      prefix: AutoML_predict_
-      suffix: _1D_0p25
-  _provenance:
-    data_groupby: scan
-    tim_res: nc
-    grid_res: scan
 FLUXCOM-X-BASE_LowRes:
   name: FLUXCOM-X-BASE_LowRes
-  description: FLUXCOM-X-BASE reference dataset (LowRes)
+  description: FLUXCOM-X-BASE monthly fluxes (0.5°)
   category: Carbon
   data_type: grid
   tim_res: Month
@@ -951,7 +930,7 @@ FLUXCOM-X-BASE_LowRes:
   root_dir: ${OPENBENCH_REF_ROOT}/Grid/LowRes
   years:
   - 2001
-  - 2020
+  - 2021
   grid_res: 0.5
   variables:
     Gross_Primary_Productivity:
@@ -972,15 +951,54 @@ FLUXCOM-X-BASE_LowRes:
       sub_dir: Water/Evapotranspiration/FLUXCOM-X-BASE
       prefix: ET_
       suffix: _050_monthly
-      years:
-        - 2001
-        - 2020
     Canopy_Transpiration:
       varname: ET_T
       varunit: mm hr-1
       sub_dir: Water/Canopy_Transpiration/FLUXCOM-X-BASE
       prefix: ET_T_
       suffix: _050_monthly
+  _provenance:
+    data_groupby: scan
+    tim_res: nc
+    grid_res: scan
+FLUXCOM-X-BASE_0p25_Monthly_LowRes:
+  name: FLUXCOM-X-BASE_0p25_Monthly_LowRes
+  description: FLUXCOM-X-BASE monthly fluxes (0.25°)
+  category: Carbon
+  data_type: grid
+  tim_res: Month
+  data_groupby: Year
+  timezone: 0
+  root_dir: ${OPENBENCH_REF_ROOT}/Grid/LowRes
+  years:
+  - 2001
+  - 2021
+  grid_res: 0.25
+  variables:
+    Gross_Primary_Productivity:
+      varname: GPP
+      varunit: gC m-2 d-1
+      sub_dir: Bio/Gross_Primary_Productivity/FLUXCOM-X-BASE
+      prefix: GPP_
+      suffix: _025_monthly
+    Net_Ecosystem_Exchange:
+      varname: NEE
+      varunit: gC m-2 d-1
+      sub_dir: Bio/Net_Ecosystem_Exchange/FLUXCOM-X-BASE
+      prefix: NEE_
+      suffix: _025_monthly
+    Evapotranspiration:
+      varname: ET
+      varunit: mm hr-1
+      sub_dir: Water/Evapotranspiration/FLUXCOM-X-BASE
+      prefix: ET_
+      suffix: _025_monthly
+    Canopy_Transpiration:
+      varname: ET_T
+      varunit: mm hr-1
+      sub_dir: Water/Canopy_Transpiration/FLUXCOM-X-BASE
+      prefix: ET_T_
+      suffix: _025_monthly
   _provenance:
     data_groupby: scan
     tim_res: nc
@@ -1382,34 +1400,6 @@ GGMSEUD_LowRes:
     data_groupby: profile
     tim_res: nc
     grid_res: scan
-GIEMS_MC_LowRes:
-  name: GIEMS_MC_LowRes
-  description: Legacy sum of GIEMS-MC wetlands, permanent water and rice paddies (can exceed 100%; diagnostic only)
-  category: Water
-  data_type: grid
-  tim_res: Month
-  data_groupby: single
-  timezone: 0
-  root_dir: ${OPENBENCH_REF_ROOT}/Grid/LowRes
-  years:
-  - 1992
-  - 2020
-  grid_res: 0.25
-  variables:
-    Inundation_Area:
-      varname: water_surface_area
-      varunit: m2
-      sub_dir: Water/Inundation_Area/GIEMS_MC
-      prefix: GIEMS-MC_water_area_map_setrange
-    Inundation_Fraction:
-      varname: total_water_fraction
-      varunit: fraction
-      sub_dir: Water/Inundation_Fraction/GIEMS_MC
-      prefix: GIEMS-MC_water_fraction_map_setrange
-  _provenance:
-    data_groupby: profile
-    tim_res: nc
-    grid_res: scan
 GIEMS_v2_LowRes:
   name: GIEMS_v2_LowRes
   description: >-
@@ -1458,7 +1448,7 @@ GIMMS_LAI4g_LowRes:
   variables:
     Leaf_Area_Index:
       varname: LAI
-      varunit: ''
+      varunit: m2 m-2
       sub_dir: Bio/Leaf_Area_Index/GIMMS_LAI4g
       prefix: GIMMS_LAI4g_V1.2_
   _provenance:
@@ -2543,6 +2533,29 @@ LGS_Reco_LowRes:
     data_groupby: profile
     tim_res: nc
     grid_res: nc
+LGS_Reco_1982_1983_LowRes:
+  name: LGS_Reco_1982_1983_LowRes
+  description: LGS-Reco daily ecosystem respiration, 1982–1983 (0.25°, −180–180° longitude)
+  category: Carbon
+  data_type: grid
+  tim_res: Day
+  data_groupby: Year
+  timezone: 0
+  root_dir: ${OPENBENCH_REF_ROOT}/Grid/LowRes
+  years:
+  - 1982
+  - 1983
+  grid_res: 0.25
+  variables:
+    Ecosystem_Respiration:
+      varname: Reco
+      varunit: gC m-2 day-1
+      sub_dir: Bio/Ecosystem_Respiration/LGS_Reco
+      prefix: LGS_Reco_
+  _provenance:
+    data_groupby: profile
+    tim_res: nc
+    grid_res: nc
 Linetal2023_LowRes:
   name: Linetal2023_LowRes
   description: Yuan, Dai and Li (2020) reprocessed MODIS LAI V6 (8-day, 0.25°)
@@ -2562,6 +2575,30 @@ Linetal2023_LowRes:
       varunit: m2 m-2
       sub_dir: Bio/Leaf_Area_Index/Linetal2023
       prefix: lai_8-day_
+      suffix: _0p25
+  _provenance:
+    data_groupby: profile
+    tim_res: nc
+    grid_res: nc
+Linetal2023_Monthly_LowRes:
+  name: Linetal2023_Monthly_LowRes
+  description: Yuan, Dai and Li (2020) reprocessed MODIS LAI V6 (monthly means of 8-day samples, 0.25°)
+  category: Carbon
+  data_type: grid
+  tim_res: Month
+  data_groupby: Year
+  timezone: 0
+  root_dir: ${OPENBENCH_REF_ROOT}/Grid/LowRes
+  years:
+  - 2000
+  - 2020
+  grid_res: 0.25
+  variables:
+    Leaf_Area_Index:
+      varname: lai
+      varunit: m2 m-2
+      sub_dir: Bio/Leaf_Area_Index/Linetal2023
+      prefix: lai_monmean_
       suffix: _0p25
   _provenance:
     data_groupby: profile
@@ -2593,7 +2630,7 @@ MCD43A3_LowRes:
     grid_res: nc
 MODIS_LST_LowRes:
   name: MODIS_LST_LowRes
-  description: MODIS_LST reference dataset (LowRes)
+  description: MODIS daytime urban land surface temperature (0.5°)
   category: Urban
   data_type: grid
   tim_res: Month
@@ -2615,9 +2652,36 @@ MODIS_LST_LowRes:
     data_groupby: profile
     tim_res: nc
     grid_res: scan
+MODIS_LST_Night_LowRes:
+  name: MODIS_LST_Night_LowRes
+  description: MODIS nighttime urban land surface temperature (0.5°)
+  category: Urban
+  data_type: grid
+  tim_res: Month
+  data_groupby: Single
+  timezone: 0
+  root_dir: ${OPENBENCH_REF_ROOT}/Grid/LowRes
+  years:
+  - 2003
+  - 2020
+  grid_res: 0.5
+  variables:
+    Urban_Surface_Temperature:
+      sub_dir: Anth/Urban/MODIS_LST
+      varname: LST_N
+      varunit: degC
+      prefix: MODIS_LST_2003-2020
+      suffix: ''
+  _provenance:
+    data_groupby: profile
+    tim_res: nc
+    grid_res: scan
 MODIS_MOD10CM_LowRes:
   name: MODIS_MOD10CM_LowRes
-  description: MODIS Terra MOD10CM Collection 6.1 monthly snow cover (0.25°)
+  description: >-
+    MODIS Terra MOD10CM Collection 6.1 monthly snow cover (0.25°).
+    Source gaps in 2001-06, 2002-03, 2003-12, 2016-02 and 2022-10 remain missing.
+  years: [2001, 2024]
   category: Water
   data_type: grid
   tim_res: Month
@@ -2681,61 +2745,6 @@ MSWEP_V280_LowRes:
     data_groupby: scan
     tim_res: nc
     grid_res: scan
-MSWX_0p25_LowRes:
-  name: MSWX_0p25_LowRes
-  description: >-
-    MSWX monthly data on a 0.25° grid. Maximum and minimum air temperatures
-    are monthly means of daily extrema.
-  category: Energy
-  data_type: grid
-  tim_res: Month
-  data_groupby: Year
-  timezone: 0
-  root_dir: ${OPENBENCH_REF_ROOT}/Grid/LowRes
-  years:
-  - 1979
-  - 2020
-  grid_res: 0.25
-  variables:
-    Surface_Downward_LW_Radiation:
-      varname: downward_longwave_radiation
-      varunit: W m-2
-      sub_dir: Heat/Surface_Downward_LW_Radiation/MSWX
-      prefix: LWd_
-    Surface_Downward_SW_Radiation:
-      varname: downward_shortwave_radiation
-      varunit: W m-2
-      sub_dir: Heat/Surface_Downward_SW_Radiation/MSWX
-      prefix: SWd_
-    Diurnal_Max_Temperature:
-      varname: air_temperature
-      varunit: degree_Celsius
-      sub_dir: Meteo/Diurnal_Max_Temperature/MSWX
-      prefix: Tmax_
-    Diurnal_Min_Temperature:
-      varname: air_temperature
-      varunit: degree_Celsius
-      sub_dir: Meteo/Diurnal_Min_Temperature/MSWX
-      prefix: Tmin_
-    Surface_Air_Temperature:
-      varname: air_temperature
-      varunit: degree_Celsius
-      sub_dir: Meteo/Surface_Air_Temperature/MSWX
-      prefix: Temp_
-    Surface_Specific_Humidity:
-      varname: specific_humidity
-      varunit: kg kg-1
-      sub_dir: Meteo/Surface_Specific_Humidity/MSWX
-      prefix: SpecHum_
-    Surface_Wind_Speed:
-      varname: wind_speed
-      varunit: m s-1
-      sub_dir: Meteo/Surface_Wind_Speed/MSWX
-      prefix: Wind_
-  _provenance:
-    data_groupby: scan
-    tim_res: nc
-    grid_res: nc
 MSWX_0p25_MidRes:
   name: MSWX_0p25_MidRes
   description: MSWX_0p25 reference dataset (MidRes)
@@ -3139,30 +3148,6 @@ OpenBench_ResOpsUS_Storage_Daily:
     Dam_Water_Storage:
       varname: Dam_Water_Storage
       varunit: m3
-Rn-Xu2022_MidRes:
-  _provenance:
-    data_groupby: scan
-    grid_res: nc
-    tim_res: nc
-  category: Energy
-  data_groupby: Month
-  data_type: grid
-  description: Rn-Xu2022 reference dataset (MidRes)
-  grid_res: 0.25
-  name: Rn-Xu2022_MidRes
-  root_dir: ${OPENBENCH_REF_ROOT}/Grid/MidRes
-  tim_res: Day
-  timezone: 0
-  years:
-    - 1982
-    - 2019
-  variables:
-    Net_Radiation:
-      sub_dir: Heat/Net_Radiation/Rn-Xu2022
-      varname: Rn
-      varunit: W m-2
-      prefix: AVHRR_Rn_
-      prefix_fallback: [_zenodo_]
 SMAPL3_LowRes:
   name: SMAPL3_LowRes
   description: SMAPL3 reference dataset (LowRes)
@@ -3345,6 +3330,7 @@ SWAMPS_v3.2_LowRes:
 SWAMPS_v3.2_MidRes:
   name: SWAMPS_v3.2_MidRes
   description: SWAMPS v3.2 daily inundation fraction (2000–2020)
+  time_position: start
   category: Water
   data_type: grid
   tim_res: Day
@@ -3595,6 +3581,30 @@ LGS_Reco_MidRes:
   years:
   - 1985
   - 2015
+  variables:
+    Ecosystem_Respiration:
+      varname: Reco
+      varunit: gC m-2 day-1
+      sub_dir: Bio/Ecosystem_Respiration/LGS_Reco
+      prefix: LGS_Reco_
+      suffix: _0p25
+  grid_res: 0.25
+  _provenance:
+    data_groupby: profile
+    tim_res: nc
+    grid_res: nc
+LGS_Reco_1982_1983_MidRes:
+  name: LGS_Reco_1982_1983_MidRes
+  description: LGS-Reco daily ecosystem respiration, 1982–1983 (0.25°, 0–360° longitude)
+  category: Carbon
+  data_type: grid
+  tim_res: Day
+  data_groupby: Year
+  timezone: 0
+  root_dir: ${OPENBENCH_REF_ROOT}/Grid/MidRes
+  years:
+  - 1982
+  - 1983
   variables:
     Ecosystem_Respiration:
       varname: Reco
@@ -4023,7 +4033,11 @@ ReaLSAT_LakeArea:
     tim_res: profile
 Rn-Xu2022_0p25_MidRes:
   name: Rn-Xu2022_0p25_MidRes
-  description: Rn-Xu2022 0.25 degree net radiation
+  description: >-
+    Rn-Xu2022 daily net radiation on a 0.25° grid.
+    Zenodo record 24997375 contains 1,089 additional missing days and 388
+    all-zero days. Version 1.0.1 (Zenodo 25658962) restores these days.
+    Check older copies for missing or all-zero days before use.
   category: Energy
   data_type: grid
   tim_res: Day
@@ -4047,7 +4061,10 @@ Rn-Xu2022_0p25_MidRes:
     grid_res: nc
 Rn-Xu2022_HigRes:
   name: Rn-Xu2022_HigRes
-  description: Rn-Xu2022 reference dataset (HigRes)
+  description: >-
+    Rn-Xu2022 daily 0.05 degree net radiation. The source archive lacks
+    72 daily files and has 123 fully masked days. All 195 dates remain
+    missing in the OpenBench series.
   category: Energy
   data_type: grid
   tim_res: Day

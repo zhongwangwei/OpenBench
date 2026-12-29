@@ -506,6 +506,78 @@ GLEAM_v4.2a_MidRes:
       concept_doi: 10.5281/zenodo.25081802
     Sensible_Heat:
       concept_doi: 10.5281/zenodo.25081911
+GLEAM_v4.3a_LowRes:
+  variables:
+    Canopy_Evaporation:
+      concept_doi: 10.5281/zenodo.25203056
+    Canopy_Transpiration:
+      concept_doi: 10.5281/zenodo.25200495
+    Evapotranspiration:
+      concept_doi: 10.5281/zenodo.25195155
+    Open_Water_Evaporation:
+      concept_doi: 10.5281/zenodo.25206825
+    Root_Zone_Soil_Moisture:
+      concept_doi: 10.5281/zenodo.25208696
+    Sensible_Heat:
+      concept_doi: 10.5281/zenodo.25207497
+    Soil_Evaporation:
+      concept_doi: 10.5281/zenodo.25204642
+    Surface_Soil_Moisture:
+      concept_doi: 10.5281/zenodo.25208272
+GLEAM_v4.3a_MidRes:
+  variables:
+    Canopy_Evaporation:
+      concept_doi: 10.5281/zenodo.25311221
+    Canopy_Transpiration:
+      concept_doi: 10.5281/zenodo.25299611
+    Evapotranspiration:
+      concept_doi: 10.5281/zenodo.25214921
+    Open_Water_Evaporation:
+      concept_doi: 10.5281/zenodo.25343136
+    Root_Zone_Soil_Moisture:
+      concept_doi: 10.5281/zenodo.25367629
+    Sensible_Heat:
+      concept_doi: 10.5281/zenodo.25359520
+    Soil_Evaporation:
+      concept_doi: 10.5281/zenodo.25337027
+    Surface_Soil_Moisture:
+      concept_doi: 10.5281/zenodo.25364691
+GLEAM_v4.3b_LowRes:
+  variables:
+    Canopy_Evaporation:
+      concept_doi: 10.5281/zenodo.25202212
+    Canopy_Transpiration:
+      concept_doi: 10.5281/zenodo.25199301
+    Evapotranspiration:
+      concept_doi: 10.5281/zenodo.25192678
+    Open_Water_Evaporation:
+      concept_doi: 10.5281/zenodo.25206107
+    Root_Zone_Soil_Moisture:
+      concept_doi: 10.5281/zenodo.25208561
+    Sensible_Heat:
+      concept_doi: 10.5281/zenodo.25207300
+    Soil_Evaporation:
+      concept_doi: 10.5281/zenodo.25204345
+    Surface_Soil_Moisture:
+      concept_doi: 10.5281/zenodo.25208005
+GLEAM_v4.3b_MidRes:
+  variables:
+    Canopy_Evaporation:
+      concept_doi: 10.5281/zenodo.25310181
+    Canopy_Transpiration:
+      concept_doi: 10.5281/zenodo.25254381
+    Evapotranspiration:
+      concept_doi: 10.5281/zenodo.25208991
+    Open_Water_Evaporation:
+      concept_doi: 10.5281/zenodo.25340011
+    Root_Zone_Soil_Moisture:
+      concept_doi: 10.5281/zenodo.25366160
+    Sensible_Heat:
+      concept_doi: 10.5281/zenodo.25345534
+    Soil_Evaporation:
+      concept_doi: 10.5281/zenodo.25334227
+    Surface_Soil_Moisture:
+      concept_doi: 10.5281/zenodo.25362807
 GloFlux_LowRes:
   variables:
     Ecosystem_Respiration:
@@ -644,6 +716,15 @@ MODIS_LST_LowRes:
   variables:
     Urban_Surface_Temperature:
       concept_doi: 10.5281/zenodo.24825247
+MODIS_LST_Night_LowRes:
+  variables:
+    Urban_Surface_Temperature:
+      concept_doi: 10.5281/zenodo.24825247
+      manifest_dataset: MODIS_LST_LowRes
+MODIS_MOD10CM_LowRes:
+  variables:
+    Snow_Cover_Extent:
+      concept_doi: 10.5281/zenodo.25643907
 MSWEP_0p25_MidRes:
   variables:
     Precipitation:

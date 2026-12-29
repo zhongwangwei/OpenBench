@@ -1983,7 +1983,8 @@ def test_ref_register_updates_existing_reference_via_user_overlay(tmp_path, monk
     )
 
     class FakeRegistryManager:
-        def get_reference(self, name):
+        def get_reference(self, name, *, resolve_retired_alias):
+            assert resolve_retired_alias is False
             return existing if name == "BuiltinDS" else None
 
     monkeypatch.setenv("HOME", str(home))
@@ -2043,7 +2044,8 @@ def test_ref_register_updates_existing_reference_metadata_options(tmp_path, monk
     )
 
     class FakeRegistryManager:
-        def get_reference(self, name):
+        def get_reference(self, name, *, resolve_retired_alias):
+            assert resolve_retired_alias is False
             return existing if name == "BuiltinDS" else None
 
     monkeypatch.setenv("HOME", str(home))
@@ -2097,7 +2099,8 @@ def test_ref_register_existing_grid_to_station_drops_grid_res(tmp_path, monkeypa
     )
 
     class FakeRegistryManager:
-        def get_reference(self, name):
+        def get_reference(self, name, *, resolve_retired_alias):
+            assert resolve_retired_alias is False
             return existing if name == "BuiltinDS" else None
 
     monkeypatch.setenv("HOME", str(home))
@@ -2142,7 +2145,8 @@ def test_ref_register_does_not_default_existing_station_reference_to_grid(tmp_pa
     )
 
     class FakeRegistryManager:
-        def get_reference(self, name):
+        def get_reference(self, name, *, resolve_retired_alias):
+            assert resolve_retired_alias is False
             return existing if name == "MyStn" else None
 
     monkeypatch.setenv("HOME", str(home))
@@ -2179,7 +2183,8 @@ def test_ref_register_reports_metadata_only_update(tmp_path, monkeypatch):
     )
 
     class FakeRegistryManager:
-        def get_reference(self, name):
+        def get_reference(self, name, *, resolve_retired_alias):
+            assert resolve_retired_alias is False
             return existing if name == "BuiltinDS" else None
 
     monkeypatch.setenv("HOME", str(home))
@@ -2190,6 +2195,38 @@ def test_ref_register_reports_metadata_only_update(tmp_path, monkeypatch):
 
     assert result.exit_code == 0, result.output
     assert "metadata updated" in result.output
+
+
+def test_ref_register_recreates_deleted_reference_without_redirecting_to_alias(tmp_path):
+    from openbench.data.registry.manager import get_writable_reference_catalog_path
+
+    name = "GIEMS_MC_LowRes"
+    modern = "GIEMS-MC_v1.1_LowRes"
+    catalog = get_writable_reference_catalog_path()
+    catalog.parent.mkdir(parents=True, exist_ok=True)
+    deleted = {name: {"name": name, "_deleted": True}}
+    catalog.write_text(yaml.safe_dump(deleted), encoding="utf-8")
+    initial = RegistryManager()
+    assert initial.get_reference(name) is None
+    before = initial.get_reference(modern)
+
+    args = ["ref", "register", name.lower(), "-v", "Inundation_Area:water_surface_area:m2:legacy"]
+    missing_root = runner.invoke(cli, args)
+    assert missing_root.exit_code != 0
+    assert "--root-dir is required" in missing_root.output
+    assert yaml.safe_load(catalog.read_text(encoding="utf-8")) == deleted
+
+    result = runner.invoke(cli, [*args, "--root-dir", str(tmp_path)])
+    assert result.exit_code == 0, result.output
+    assert "Created" in result.output
+    saved = yaml.safe_load(catalog.read_text(encoding="utf-8"))
+    assert list(saved) == [name]
+    assert "_deleted" not in saved[name]
+    registry = RegistryManager()
+    restored = registry.get_reference(name)
+    assert restored.name == name
+    assert restored.variables["Inundation_Area"].prefix == "legacy"
+    assert registry.get_reference(modern) == before
 
 
 def test_ref_register_handles_null_variables_in_catalog(tmp_path, monkeypatch):
@@ -2264,7 +2301,8 @@ def test_ref_register_merges_against_latest_catalog_under_write_lock(tmp_path, m
     assert set(variables) == {"V1", "V3", "V4"}
 
 
-def test_ref_register_rechecks_new_dataset_root_dir_under_write_lock(tmp_path, monkeypatch):
+@pytest.mark.parametrize("latest_catalog", [{}, {"RaceRef": {"_deleted": True}}])
+def test_ref_register_rechecks_new_dataset_root_dir_under_write_lock(tmp_path, monkeypatch, latest_catalog):
     import copy
     from contextlib import nullcontext
 
@@ -2286,7 +2324,7 @@ def test_ref_register_rechecks_new_dataset_root_dir_under_write_lock(tmp_path, m
             "variables": {"V1": {"varname": "v1", "varunit": ""}},
         }
     }
-    loads = [stale_catalog, {}]
+    loads = [stale_catalog, latest_catalog]
     written = {}
 
     monkeypatch.setattr(manager_module, "get_writable_reference_catalog_path", lambda: catalog_path)
@@ -3029,7 +3067,8 @@ def test_ref_register_preserves_canonical_reference_name_when_input_case_differs
     )
 
     class FakeRegistryManager:
-        def get_reference(self, name):
+        def get_reference(self, name, *, resolve_retired_alias):
+            assert resolve_retired_alias is False
             return existing if name.lower() == "canonicalref" else None
 
     monkeypatch.setenv("HOME", str(home))

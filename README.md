@@ -72,8 +72,8 @@ file changes. OpenBench turns that into one declarative config:
 
 - **Unified configuration** — a single `openbench.yaml` replaces the 4–6 file
   setup of earlier versions, with `_defaults` merging and `!include` splitting.
-- **Reference data registry** — **274** built-in reference datasets
-  (115 gridded and 159 station datasets). You can list, inspect, scan, and register data sources.
+- **Reference data registry** — **275** built-in reference datasets
+  (116 gridded and 159 station datasets). You can list, inspect, scan, and register data sources.
 - **Model profiles** — **37** built-in profiles (CoLM, CLM5, CAM6, ECLand, LM4, NoahMP5,
   JULES7, VIC5, ERA5, ERA5-Land, IFS, AIFS, GloFAS, EC-Earth3, GLDAS2, MATSIRO, CaMa-Flood, ICON, WRF, WRF-Hydro, CWRF, …) supplying
   variable name mappings and unit conversions automatically.
@@ -1445,13 +1445,24 @@ CARE_LowRes                    Energy       grid   0.25°    2000-2020      1
 CARE_MidRes                    Energy       grid   0.25°    2000-2020      1
 CERES_EBAF_Ed4.2_LowRes        Energy       grid   1.0°     ?              7
 ...
-Total: 274 datasets
+Total: 275 datasets
 ```
 
 Many datasets come in multiple resolutions (`_LowRes`, `_MidRes`); a base name
 like `GLEAM_v4.3a` resolves to its family, or you can pin a specific one such as
 `ET_Xu_etal_2025_LowRes`. GLEAM examples use v4.3a (1980–2025); v4.2a
 remains available under its original names for existing configurations.
+
+The reference selector lists each of these grids once. Older YAML files
+can still use the names in the second column. Explicit user registrations
+under those names take precedence.
+
+| Listed dataset | Compatible name | Coverage |
+| --- | --- | --- |
+| ET_Xu_etal_2025_0p25_MidRes | ET_Xu_etal_2025_MidRes | Daily evapotranspiration |
+| Rn-Xu2022_0p25_MidRes | Rn-Xu2022_MidRes | Daily net radiation |
+| MSWX_LowRes | MSWX_0p25_LowRes | Monthly meteorology including precipitation |
+| MSWX_0p25_MidRes | MSWX_MidRes | Daily meteorology |
 
 ### Evaluate reservoir storage
 
@@ -1465,9 +1476,11 @@ check --deep to verify the field and check for conflicting units.
 
 OpenBench supports on-demand downloads for the reference datasets
 listed below. Enable downloads for a project to fetch missing files.
-Sources outside the download catalog still use local files. For example,
-GLEAM v4.3a and v4.3b require local data in this release. Selecting either
-version never substitutes a different GLEAM release.
+Sources outside the download catalog still use local files.
+GLEAM v4.3a (1980–2025) and v4.3b (2003–2025) are available as monthly
+0.5° and daily 0.25° products. Each daily year is split into two parts.
+OpenBench downloads the selected release and resolution. The regridded
+v4.3 products use [CC BY-NC-ND 4.0](https://creativecommons.org/licenses/by-nc-nd/4.0/).
 
 In the interactive wizard, **Local** and **Partial** describe estimated coverage
 from filenames or merged station metadata. Neither guarantees complete observations.
@@ -1781,7 +1794,39 @@ annual downloads by Concept DOI.
 | GLEAM_v4.2a_MidRes (Sensible_Heat) | 1980–2023 (daily) | [25081911](https://doi.org/10.5281/zenodo.25081911) | [1.0.0](https://doi.org/10.5281/zenodo.25081912) |
 | GLEAM_v4.2a_MidRes (Soil_Evaporation) | 1980–2023 (daily) | [25081454](https://doi.org/10.5281/zenodo.25081454) | [1.0.0](https://doi.org/10.5281/zenodo.25081455) |
 | GLEAM_v4.2a_MidRes (Surface_Soil_Moisture) | 1980–2023 (daily) | [25081802](https://doi.org/10.5281/zenodo.25081802) | [1.0.0](https://doi.org/10.5281/zenodo.25081803) |
-| Rn-Xu2022_0p25_MidRes (Net_Radiation) | 1982–2019 (daily) | [24997374](https://doi.org/10.5281/zenodo.24997374) | [1.0.0](https://doi.org/10.5281/zenodo.24997375) |
+| GLEAM_v4.3a_LowRes (Canopy_Evaporation) | 1980–2025 (monthly) | [25203056](https://doi.org/10.5281/zenodo.25203056) | [1.0.0](https://doi.org/10.5281/zenodo.25203057) |
+| GLEAM_v4.3a_LowRes (Canopy_Transpiration) | 1980–2025 (monthly) | [25200495](https://doi.org/10.5281/zenodo.25200495) | [1.0.0](https://doi.org/10.5281/zenodo.25200496) |
+| GLEAM_v4.3a_LowRes (Evapotranspiration) | 1980–2025 (monthly) | [25195155](https://doi.org/10.5281/zenodo.25195155) | [1.0.0](https://doi.org/10.5281/zenodo.25195156) |
+| GLEAM_v4.3a_LowRes (Open_Water_Evaporation) | 1980–2025 (monthly) | [25206825](https://doi.org/10.5281/zenodo.25206825) | [1.0.0](https://doi.org/10.5281/zenodo.25206826) |
+| GLEAM_v4.3a_LowRes (Root_Zone_Soil_Moisture) | 1980–2025 (monthly) | [25208696](https://doi.org/10.5281/zenodo.25208696) | [1.0.0](https://doi.org/10.5281/zenodo.25208697) |
+| GLEAM_v4.3a_LowRes (Sensible_Heat) | 1980–2025 (monthly) | [25207497](https://doi.org/10.5281/zenodo.25207497) | [1.0.0](https://doi.org/10.5281/zenodo.25207498) |
+| GLEAM_v4.3a_LowRes (Soil_Evaporation) | 1980–2025 (monthly) | [25204642](https://doi.org/10.5281/zenodo.25204642) | [1.0.0](https://doi.org/10.5281/zenodo.25204643) |
+| GLEAM_v4.3a_LowRes (Surface_Soil_Moisture) | 1980–2025 (monthly) | [25208272](https://doi.org/10.5281/zenodo.25208272) | [1.0.0](https://doi.org/10.5281/zenodo.25208273) |
+| GLEAM_v4.3a_MidRes (Canopy_Evaporation) | 1980–2025 (daily) | [25311221](https://doi.org/10.5281/zenodo.25311221) | [1.0.0](https://doi.org/10.5281/zenodo.25311222) |
+| GLEAM_v4.3a_MidRes (Canopy_Transpiration) | 1980–2025 (daily) | [25299611](https://doi.org/10.5281/zenodo.25299611) | [1.0.0](https://doi.org/10.5281/zenodo.25299612) |
+| GLEAM_v4.3a_MidRes (Evapotranspiration) | 1980–2025 (daily) | [25214921](https://doi.org/10.5281/zenodo.25214921) | [1.0.0](https://doi.org/10.5281/zenodo.25214922) |
+| GLEAM_v4.3a_MidRes (Open_Water_Evaporation) | 1980–2025 (daily) | [25343136](https://doi.org/10.5281/zenodo.25343136) | [1.0.0](https://doi.org/10.5281/zenodo.25343137) |
+| GLEAM_v4.3a_MidRes (Root_Zone_Soil_Moisture) | 1980–2025 (daily) | [25367629](https://doi.org/10.5281/zenodo.25367629) | [1.0.0](https://doi.org/10.5281/zenodo.25367630) |
+| GLEAM_v4.3a_MidRes (Sensible_Heat) | 1980–2025 (daily) | [25359520](https://doi.org/10.5281/zenodo.25359520) | [1.0.0](https://doi.org/10.5281/zenodo.25359521) |
+| GLEAM_v4.3a_MidRes (Soil_Evaporation) | 1980–2025 (daily) | [25337027](https://doi.org/10.5281/zenodo.25337027) | [1.0.0](https://doi.org/10.5281/zenodo.25337028) |
+| GLEAM_v4.3a_MidRes (Surface_Soil_Moisture) | 1980–2025 (daily) | [25364691](https://doi.org/10.5281/zenodo.25364691) | [1.0.0](https://doi.org/10.5281/zenodo.25364692) |
+| GLEAM_v4.3b_LowRes (Canopy_Evaporation) | 2003–2025 (monthly) | [25202212](https://doi.org/10.5281/zenodo.25202212) | [1.0.0](https://doi.org/10.5281/zenodo.25202213) |
+| GLEAM_v4.3b_LowRes (Canopy_Transpiration) | 2003–2025 (monthly) | [25199301](https://doi.org/10.5281/zenodo.25199301) | [1.0.0](https://doi.org/10.5281/zenodo.25199302) |
+| GLEAM_v4.3b_LowRes (Evapotranspiration) | 2003–2025 (monthly) | [25192678](https://doi.org/10.5281/zenodo.25192678) | [1.0.0](https://doi.org/10.5281/zenodo.25192679) |
+| GLEAM_v4.3b_LowRes (Open_Water_Evaporation) | 2003–2025 (monthly) | [25206107](https://doi.org/10.5281/zenodo.25206107) | [1.0.0](https://doi.org/10.5281/zenodo.25206108) |
+| GLEAM_v4.3b_LowRes (Root_Zone_Soil_Moisture) | 2003–2025 (monthly) | [25208561](https://doi.org/10.5281/zenodo.25208561) | [1.0.0](https://doi.org/10.5281/zenodo.25208562) |
+| GLEAM_v4.3b_LowRes (Sensible_Heat) | 2003–2025 (monthly) | [25207300](https://doi.org/10.5281/zenodo.25207300) | [1.0.0](https://doi.org/10.5281/zenodo.25207301) |
+| GLEAM_v4.3b_LowRes (Soil_Evaporation) | 2003–2025 (monthly) | [25204345](https://doi.org/10.5281/zenodo.25204345) | [1.0.0](https://doi.org/10.5281/zenodo.25204346) |
+| GLEAM_v4.3b_LowRes (Surface_Soil_Moisture) | 2003–2025 (monthly) | [25208005](https://doi.org/10.5281/zenodo.25208005) | [1.0.0](https://doi.org/10.5281/zenodo.25208006) |
+| GLEAM_v4.3b_MidRes (Canopy_Evaporation) | 2003–2025 (daily) | [25310181](https://doi.org/10.5281/zenodo.25310181) | [1.0.0](https://doi.org/10.5281/zenodo.25310182) |
+| GLEAM_v4.3b_MidRes (Canopy_Transpiration) | 2003–2025 (daily) | [25254381](https://doi.org/10.5281/zenodo.25254381) | [1.0.0](https://doi.org/10.5281/zenodo.25254382) |
+| GLEAM_v4.3b_MidRes (Evapotranspiration) | 2003–2025 (daily) | [25208991](https://doi.org/10.5281/zenodo.25208991) | [1.0.0](https://doi.org/10.5281/zenodo.25208992) |
+| GLEAM_v4.3b_MidRes (Open_Water_Evaporation) | 2003–2025 (daily) | [25340011](https://doi.org/10.5281/zenodo.25340011) | [1.0.0](https://doi.org/10.5281/zenodo.25340012) |
+| GLEAM_v4.3b_MidRes (Root_Zone_Soil_Moisture) | 2003–2025 (daily) | [25366160](https://doi.org/10.5281/zenodo.25366160) | [1.0.0](https://doi.org/10.5281/zenodo.25366161) |
+| GLEAM_v4.3b_MidRes (Sensible_Heat) | 2003–2025 (daily) | [25345534](https://doi.org/10.5281/zenodo.25345534) | [1.0.0](https://doi.org/10.5281/zenodo.25345535) |
+| GLEAM_v4.3b_MidRes (Soil_Evaporation) | 2003–2025 (daily) | [25334227](https://doi.org/10.5281/zenodo.25334227) | [1.0.0](https://doi.org/10.5281/zenodo.25334228) |
+| GLEAM_v4.3b_MidRes (Surface_Soil_Moisture) | 2003–2025 (daily) | [25362807](https://doi.org/10.5281/zenodo.25362807) | [1.0.0](https://doi.org/10.5281/zenodo.25362808) |
+| Rn-Xu2022_0p25_MidRes (Net_Radiation) | 1982–2019 (daily) | [24997374](https://doi.org/10.5281/zenodo.24997374) | [1.0.1](https://doi.org/10.5281/zenodo.25658962) |
 | Rn-Xu2022_HigRes (Net_Radiation) | 1982–2002 (daily, 0.05°) | [25060208](https://doi.org/10.5281/zenodo.25060208) | [1.0.0](https://doi.org/10.5281/zenodo.25060209) |
 | Rn-Xu2022_HigRes (Net_Radiation) | 2003–2019 (daily, 0.05°) | [25082043](https://doi.org/10.5281/zenodo.25082043) | [1.0.0](https://doi.org/10.5281/zenodo.25082044) |
 | Transpiration_Li_etal2024_LowRes (Canopy_Transpiration) | 2000–2020 (daily) | [25004531](https://doi.org/10.5281/zenodo.25004531) | [1.0.0](https://doi.org/10.5281/zenodo.25004532) |
@@ -1806,6 +1851,12 @@ annual downloads by Concept DOI.
 | SMAP_L4_Soil_MidRes | 2016–2024 (daily) | [24984879](https://doi.org/10.5281/zenodo.24984879) | [1.0.0](https://doi.org/10.5281/zenodo.24984880) |
 | FLUXCOM-X-BASE_LowRes | 2001–2020 | [24826712](https://doi.org/10.5281/zenodo.24826712) | [1.0.1](https://doi.org/10.5281/zenodo.24977216) |
 | FLUXCOM-X-BASE_MidRes | 2001–2021 (daily) | [24985689](https://doi.org/10.5281/zenodo.24985689) | [1.0.0](https://doi.org/10.5281/zenodo.24985690) |
+
+ERA5LAND_MidRes has no daily maximum or minimum air temperature observations
+for October 29–31, 1970 and August 21–31, 1976. The archived daily files
+omit these dates. Align by calendar date and keep those days missing.
+The corresponding ERA5LAND_LowRes monthly means cover 28 and 20 days,
+respectively.
 
 GRADES and GRFR retain the original VIC runoff values, including local
 extremes. On the 0.25° grid, monthly and daily downloads use distinct
@@ -1968,6 +2019,21 @@ on a 0.25° grid. OpenBench downloads one file per requested year, with 46
 eight-day time steps per file. The [regridded archive](https://zenodo.org/records/25173128)
 is available under CC BY 4.0.
 
+The following choices are available in the reference selector.
+
+- Linetal2023_Monthly_LowRes uses local monthly means of the 8-day samples
+  (2000–2020). Each sample belongs to the month of its timestamp.
+- FLUXCOM-X-BASE_0p25_Monthly_LowRes selects local 0.25° monthly GPP, NEE,
+  ET and canopy transpiration for 2001–2021. FLUXCOM-X-BASE_LowRes selects
+  0.5° monthly files. Its 2021 files are local additions. Zenodo coverage
+  for this 0.5° product ends in 2020.
+- LGS_Reco_1982_1983_LowRes and LGS_Reco_1982_1983_MidRes select local daily
+  respiration on the −180–180° and 0–360° longitude grids, respectively.
+  Both grids have 0.25° spacing. The main series starts in 1985 because
+  the 1984 respiration field is missing.
+- MODIS_LST_LowRes selects daytime LST_D. MODIS_LST_Night_LowRes selects
+  nighttime LST_N from the same downloadable file (2003–2020).
+
 SWAMPS v3.2 provides monthly and daily inundation fractions. For daily
 evaluation, select SWAMPS_v3.2_MidRes and years within 2000–2020. OpenBench
 downloads the 14 parts once and verifies the assembled NetCDF. The file
@@ -2088,6 +2154,7 @@ uses the same Concept DOI for 21 model and forcing combinations.
 | GRUN_ENSEMBLE_LowRes | July 1901–December 2019 | [24807434](https://doi.org/10.5281/zenodo.24807434) | [1.0.1](https://doi.org/10.5281/zenodo.24987685) |
 | Johnson_etal_2022_LowRes | 2003–2015 monthly climatology | [24827304](https://doi.org/10.5281/zenodo.24827304) | [1.0.1](https://doi.org/10.5281/zenodo.24987815) |
 | MODIS_LST_LowRes | 2003–2020 | [24825247](https://doi.org/10.5281/zenodo.24825247) | [1.0.1](https://doi.org/10.5281/zenodo.24987687) |
+| MODIS_MOD10CM_LowRes (Snow_Cover_Extent) | 2001–2024 monthly, 0.25°. Missing months are 2001-06, 2002-03, 2003-12, 2016-02 and 2022-10. | [25643907](https://doi.org/10.5281/zenodo.25643907) | [1.0.0](https://doi.org/10.5281/zenodo.25643908) |
 | WAD2M_v2.0_LowRes | 2000–2020 | [24805471](https://doi.org/10.5281/zenodo.24805471) | [1.0.1](https://doi.org/10.5281/zenodo.24987689) |
 | globsnow_v3_LowRes | February–May, 1979–2018 | [24827040](https://doi.org/10.5281/zenodo.24827040) | [1.0.1](https://doi.org/10.5281/zenodo.24987690) |
 | MIRCA2000_v1.1_LowRes | 1998–2002 monthly baseline | [24792861](https://doi.org/10.5281/zenodo.24792861) | [1.0.1](https://doi.org/10.5281/zenodo.24987693) |
@@ -2150,8 +2217,11 @@ October each year. Static water and seasonal rice maps contain no year-to-year
 variation. Use compatible model output and avoid temporal correlation scores
 for constant fields.
 
-GIEMS_MC_LowRes retains the legacy diagnostic sum including rice, which can
-exceed one. GIEMS_v2_LowRes has a different definition of surface water.
+GIEMS_MC and GIEMS_MC_LowRes now select GIEMS-MC_v1.1_LowRes unless you
+registered a source under the old name. Scans skip the old GIEMS_MC folders
+and leave the files untouched. Recompute earlier inundation results before
+comparing them with v1.1 because the old totals included rice.
+GIEMS_v2_LowRes has a different definition of surface water.
 Credit [Bernard et al. (2025)](https://doi.org/10.5194/essd-17-2985-2025)
 and the [source data](https://doi.org/10.5281/zenodo.16530038) under
 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/), and identify the

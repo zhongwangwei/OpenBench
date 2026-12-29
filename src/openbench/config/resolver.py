@@ -423,16 +423,6 @@ def resolve_all_references(
             source_names = list(source_value)
         seen_sources: set[str] = set()
         for source_name in source_names:
-            norm_source = str(source_name).lower()
-            if norm_source in seen_sources:
-                message = f"Variable '{var_name}' contains duplicate reference source '{source_name}'."
-                if strict:
-                    errors.append(message)
-                    continue
-                raise ConfigError(message)
-            seen_sources.add(norm_source)
-
-        for source_name in source_names:
             ctx: TargetResolutionContext | None = base_ctx
             variants = registry.get_resolution_variants(source_name)
             if variants:
@@ -451,6 +441,15 @@ def resolve_all_references(
                 target_tim_res=ctx.tim_res if ctx else None,
                 target_grid_res=ctx.grid_res if ctx else None,
             )
+
+            norm_source = (r.resolved_name or source_name).casefold()
+            if norm_source in seen_sources:
+                message = f"Variable '{var_name}' contains duplicate reference source '{source_name}'."
+                if strict:
+                    errors.append(message)
+                    continue
+                raise ConfigError(message)
+            seen_sources.add(norm_source)
 
             # In strict mode, non-ok results are hard errors
             if strict and r.status != "ok":

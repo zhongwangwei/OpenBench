@@ -838,6 +838,7 @@ def test_resolve_all_references_multi_source_per_variable():
 
     Regression for the v3.0a1 multi-ref capability lost during schema simplification.
     """
+    from types import SimpleNamespace
     from unittest.mock import MagicMock
 
     cfg = OpenBenchConfig(
@@ -855,11 +856,9 @@ def test_resolve_all_references_multi_source_per_variable():
 
     # Mock registry to return distinct ReferenceDataset per source
     registry = MagicMock()
-    fake_ds = MagicMock()
-    fake_ds.name = "fake"
-    fake_ds.variables = {"ET": MagicMock()}
-    fake_ds._provenance = {}
-    registry.get_reference.return_value = fake_ds
+    registry.get_reference.side_effect = lambda name, **kwargs: SimpleNamespace(
+        name=name, variables={"ET": MagicMock()}, _provenance={}
+    )
     registry.last_resolve_reason = ""
 
     results = resolve_all_references(cfg, registry, strict=False)

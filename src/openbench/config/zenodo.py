@@ -51,11 +51,24 @@ def zenodo_version(cfg: OpenBenchConfig, dataset: str, variable: str) -> ZenodoV
     return versions.get(dataset, {}).get(variable)
 
 
+def _grid_binding_key(entries, ref):
+    """Honor explicit pins and pre-rename run manifests for the selected grid only."""
+    from openbench.data.registry.manager import GRID_REFERENCE_ALIASES
+
+    key = ref.resolved_name
+    if key not in entries:
+        source = getattr(ref, "source_name", "")
+        if source in entries and GRID_REFERENCE_ALIASES.get(source) == key:
+            return source
+    return key
+
+
 def configured_zenodo_files(cfg: OpenBenchConfig, resolved_ref) -> ZenodoFile | dict[int, ZenodoFile] | None:
     version = zenodo_version(cfg, resolved_ref.resolved_name, resolved_ref.var_name)
     if version is not None:
         return version.file if version.file is not None else version.years
-    configured = (getattr(cfg.reference, "zenodo", None) or {}).get(resolved_ref.resolved_name)
+    entries = getattr(cfg.reference, "zenodo", None) or {}
+    configured = entries.get(_grid_binding_key(entries, resolved_ref))
     return None if isinstance(configured, ZenodoConcepts) else configured
 
 
@@ -295,14 +308,16 @@ def prepare_zenodo(cfg: OpenBenchConfig, *, resolved=None, resume=False, output_
                 if variable.casefold() in excluded:
                     bindings.setdefault((dataset, variable), None)
     for (dataset, variable), ref in bindings.items():
-        entry = entries.get(dataset)
+        key = _grid_binding_key(entries, ref) if ref is not None else dataset
+        entry = entries.get(key)
         if not isinstance(entry, ZenodoConcepts):
             continue
         options = get_mapping_value_case_insensitive(entry.variables, variable)
         if options is None:
             continue
-        manifest_dataset = options.get("manifest_dataset", dataset)
-        previous = get_mapping_value_case_insensitive(saved.get(dataset, {}), variable)
+        manifest_dataset = options.get("manifest_dataset", key)
+        saved_key = _grid_binding_key(saved, ref) if ref is not None else dataset
+        previous = get_mapping_value_case_insensitive(saved.get(saved_key, {}), variable)
         if previous is None and (output_only or ref is None):
             continue
         if previous is None and entry.fallback:
@@ -314,7 +329,7 @@ def prepare_zenodo(cfg: OpenBenchConfig, *, resolved=None, resume=False, output_
                         _check_native_extension(cfg, ref, options, manifest_dataset, fetched)
                     continue
         if previous is not None and (
-            not isinstance(previous, dict) or previous.get("manifest_dataset", dataset) != manifest_dataset
+            not isinstance(previous, dict) or previous.get("manifest_dataset", saved_key) != manifest_dataset
         ):
             raise DataProcessingError(f"Saved Zenodo manifest dataset differs for {dataset}/{variable}")
 

@@ -88,6 +88,10 @@ def _check_pin(source, dataset, variable, record):
     ref = get_registry().get_reference(dataset)
     mapping = ref.variables[variable]
     first, last = reference_years(ref, mapping)
+    if record == 24826713:
+        # The pinned FLUXCOM-X-BASE archive predates the local 2021 extension.
+        assert (first, last) == (2001, 2021)
+        last = 2020
     years = _validate_zenodo_years(data["years"], record, str(source))
     assert sorted(years) == list(range(first, last + 1))
     for year, entry in years.items():
@@ -119,7 +123,39 @@ def test_readme_annual_pins_match_source_layouts():
     for source, (dataset, variable, record) in bindings.items():
         assert f"](docs/manual/{source})" in readme
         assert f"/10.5281/zenodo.{record})" in readme
-        _check_pin(_MANUAL / source, dataset, variable, record)
+        span = _check_pin(_MANUAL / source, dataset, variable, record)
+        if record == 24826713:
+            assert f"[{span} YAML](docs/manual/{source})" in readme
+
+
+def test_gleam_downloads_keep_versions_and_resolutions_separate():
+    catalog = load_zenodo_catalog()
+    registry = get_registry()
+    seen = set()
+    for version in ("4.2a", "4.3a", "4.3b"):
+        for resolution in ("LowRes", "MidRes"):
+            name = f"GLEAM_v{version}_{resolution}"
+            bindings = catalog[name].variables
+            assert bindings.keys() == registry.get_reference(name).variables.keys()
+            assert "Soil_Evaporation" in bindings
+            for options in bindings.values():
+                assert options.get("manifest_dataset", name) == name
+                doi = options["concept_doi"]
+                assert doi not in seen
+                seen.add(doi)
+
+
+def test_modis_night_download_reuses_the_daytime_file():
+    registry = get_registry()
+    variable = "Urban_Surface_Temperature"
+    night = registry.get_reference("MODIS_LST_Night_LowRes")
+    binding = load_zenodo_catalog()[night.name].variables[variable]
+    assert binding["manifest_dataset"] == "MODIS_LST_LowRes"
+    day = registry.get_reference(binding["manifest_dataset"])
+    assert day.root_dir == night.root_dir
+    d, n = day.variables[variable], night.variables[variable]
+    assert (d.sub_dir, d.prefix, d.suffix) == (n.sub_dir, n.prefix, n.suffix)
+    assert (d.varname, n.varname) == ("LST_D", "LST_N")
 
 
 def test_era5_land_pins_match_tables_and_annual_file_layout():

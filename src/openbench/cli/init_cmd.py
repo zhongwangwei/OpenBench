@@ -1869,7 +1869,7 @@ def _format_reference_choice(ref, variable: str, *, catalog=None, years=None, ca
     return f"{label}{suffix}"
 
 
-def _parse_reference_selection(selection: str, available: list, variable: str):
+def _parse_reference_selection(selection: str, available: list, variable: str, *, registry=None):
     selection = selection.strip() or "1"
     if selection == "0":
         return None
@@ -1889,6 +1889,11 @@ def _parse_reference_selection(selection: str, available: list, variable: str):
             ref = next((ref for ref in available if item == ref.name), None)
             if ref is None:
                 ref = next((ref for ref in available if item.lower() == ref.name.lower()), None)
+            if ref is None and registry is not None and item:
+                # A retired spelling is valid only if its target is in this menu.
+                target = registry.get_reference(item)
+                if target is not None:
+                    ref = next((choice for choice in available if choice.name == target.name), None)
         if ref is None:
             raise click.ClickException(
                 f"Invalid reference selection for {variable}: {item!r}. "
@@ -2570,7 +2575,7 @@ def init_cmd(
                                 default=reference_defaults.get(var, "1"),
                             )
                             try:
-                                choice = _parse_reference_selection(raw_choice, available, var)
+                                choice = _parse_reference_selection(raw_choice, available, var, registry=mgr)
                                 break
                             except click.ClickException as exc:
                                 if not sys.stdin.isatty():

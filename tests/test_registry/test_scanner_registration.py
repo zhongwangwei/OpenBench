@@ -10,6 +10,7 @@ import openbench.cli.data as cli_data
 import openbench.data.registry.manager as registry_manager_module
 import openbench.data.registry.scanner as scanner_module
 from openbench.data.registry.scanner import ScannedDataset, register_scanned_dataset
+from tests.conftest import require_qt_widgets
 
 
 @pytest.mark.parametrize("operation", ["read", "write"])
@@ -57,7 +58,7 @@ def test_register_scanned_dataset_does_not_persist_unverified_default_years(tmp_
 def test_bundled_reference_catalog_has_no_scanner_temporary_variable_fields():
     catalog_path = Path(scanner_module.__file__).with_name("reference_catalog.yaml")
     catalog = yaml.safe_load(catalog_path.read_text(encoding="utf-8")) or {}
-    leaks = []
+    leaks: list[str] = []
     for dataset_name, descriptor in catalog.items():
         for variable_name, variable in (descriptor.get("variables") or {}).items():
             leaks.extend(f"{dataset_name}.{variable_name}.{field}" for field in variable if field.startswith("_"))
@@ -478,6 +479,38 @@ def test_register_scanned_dataset_writes_station_list_to_openbench_home(
     assert expected.exists()
 
 
+def test_zipped_catalog_supports_scan_save_and_delete(tmp_path, monkeypatch):
+    import zipfile
+    from dataclasses import replace
+
+    from openbench.data.registry import overlay_audit
+
+    archive = tmp_path / "registry.zip"
+    with zipfile.ZipFile(archive, "w") as package:
+        package.writestr("reference_catalog.yaml", "Demo: {data_type: grid, tim_res: Month}")
+        package.writestr("model_catalog.yaml", "Sim: {name: Sim}")
+
+    with zipfile.ZipFile(archive) as package:
+        monkeypatch.setattr(registry_manager_module, "REGISTRY_DIR", zipfile.Path(package))
+        monkeypatch.setattr(overlay_audit, "_bundled_catalog", overlay_audit._bundled_catalog.__wrapped__)
+        catalog = registry_manager_module.get_writable_reference_catalog_path()
+        assert "Demo" in scanner_module._load_builtin_catalog_for_user_overlay(catalog)
+        registry = registry_manager_module.RegistryManager()
+        ref, model = registry.get_reference("Demo"), registry.get_model("Sim")
+        assert ref is not None and model is not None
+        registry.save_reference("Demo", replace(ref, description="Edited"))
+        registry.save_model("Sim", replace(model, description="Edited"))
+        registry = registry_manager_module.RegistryManager()
+        ref, model = registry.get_reference("Demo"), registry.get_model("Sim")
+        assert ref is not None and ref.description == "Edited"
+        assert model is not None and model.description == "Edited"
+        registry.delete_reference("Demo")
+        registry.delete_model("Sim")
+        registry = registry_manager_module.RegistryManager()
+        assert registry.get_reference("Demo") is None
+        assert registry.get_model("Sim") is None
+
+
 def test_register_scanned_builtin_identical_descriptor_does_not_shadow_user_overlay(
     tmp_path: Path,
     monkeypatch,
@@ -789,6 +822,7 @@ def test_reference_profiles_user_overlay_deep_merges_package_profile(monkeypatch
 
     profile = scanner_module.get_reference_profile("DemoProfile")
 
+    assert profile is not None
     assert profile["description"] == "package profile"
     assert profile["tim_res"] == "Day"
     assert profile["variables"]["Runoff"] == {
@@ -950,7 +984,7 @@ def test_data_type_correction_grid_to_stn_generates_fulllist(tmp_path: Path):
         variables={"Evapotranspiration": "Water/Evapotranspiration/FakeGrid"},
     )
 
-    catalog = {}
+    catalog: dict[str, dict] = {}
     _register_to_dict(variant, catalog)
     entry = catalog["FakeGrid_LowRes"]
 
@@ -993,7 +1027,7 @@ def test_data_type_correction_stn_to_grid_adds_grid_res(tmp_path: Path):
         variables={"Sensible_Heat": "Heat/Sensible_Heat/FakeStn"},
     )
 
-    catalog = {}
+    catalog: dict[str, dict] = {}
     _register_to_dict(variant, catalog)
     entry = catalog["FakeStn"]
 
@@ -1032,7 +1066,7 @@ def test_scanner_discovers_nc4_files(tmp_path: Path):
         variables={"Runoff": "Water/Runoff/TestNC4"},
     )
 
-    catalog = {}
+    catalog: dict[str, dict] = {}
     _register_to_dict(variant, catalog)
     entry = catalog["TestNC4_LowRes"]
 
@@ -1121,7 +1155,7 @@ def test_register_to_dict_nc_tim_res_overrides_profile(tmp_path: Path):
         variables={"StreamFlow": "Water/StreamFlow/Daily"},
     )
 
-    catalog = {}
+    catalog: dict[str, dict] = {}
     _register_to_dict(variant, catalog)
     entry = catalog["Daily"]
 
@@ -1249,7 +1283,7 @@ def test_register_to_dict_native_nc_grid_res_wins_over_resolution_bucket(tmp_pat
         variables={"Runoff": "Water/Runoff/TestRes"},
     )
 
-    catalog = {}
+    catalog: dict[str, dict] = {}
     _register_to_dict(variant, catalog)
     entry = catalog["TestRes_LowRes"]
 
@@ -1426,7 +1460,7 @@ def test_scan_skips_dataset_with_multiple_nc_bearing_children(tmp_path: Path, ca
         )
         ds.to_netcdf(sub_dir / f"{sub}_2010.nc")
 
-    skipped = []
+    skipped: list[scanner_module.ScanSkip] = []
     with caplog.at_level(logging.WARNING, logger="openbench.data.registry.scanner"):
         groups = scan_reference_directory(ref_root, on_skip=skipped.append)
 
@@ -1844,7 +1878,7 @@ def test_rescan_warns_about_preserved_station_variable_names(tmp_path, caplog, b
         root_dir=str(tmp_path),
         variables={"Streamflow": "."},
     )
-    catalog = {}
+    catalog: dict[str, dict] = {}
     with caplog.at_level(logging.WARNING):
         _register_to_dict(scanned, catalog, existing_descriptor=existing)
 
@@ -2167,16 +2201,13 @@ def test_tim_res_provenance_default_when_no_evidence(tmp_path: Path):
     )
 
 
-def test_register_invalidates_registry_singleton_cache(tmp_path: Path, monkeypatch):
+def test_register_invalidates_registry_singleton_cache(tmp_path: Path):
     """register_scanned_dataset[s_batch] must clear the registry singleton
     cache so subsequent get_registry() reads see the newly written entry.
     Long-lived processes (GUI, Jupyter) hit this without the fix.
     """
-    from openbench.data.registry import manager as mgr_mod
-    from openbench.data.registry.scanner import register_scanned_dataset
-
-    # Set a sentinel cache value so we can detect when it's cleared
-    mgr_mod._REGISTRY_CACHE = "SENTINEL_NOT_NONE"
+    registry_manager_module.get_registry()
+    assert registry_manager_module._REGISTRY_CACHE is not None
 
     catalog_path = tmp_path / "reference_catalog.yaml"
     scanned = ScannedDataset(
@@ -2189,7 +2220,7 @@ def test_register_invalidates_registry_singleton_cache(tmp_path: Path, monkeypat
     )
     register_scanned_dataset(scanned, catalog_path=catalog_path)
 
-    assert mgr_mod._REGISTRY_CACHE is None, (
+    assert registry_manager_module._REGISTRY_CACHE is None, (
         "Write API must invalidate the singleton cache so get_registry() "
         "re-loads from the updated YAML; cache was not cleared."
     )
@@ -2749,6 +2780,26 @@ def test_generate_station_list_preserves_existing_csv_on_write_failure(tmp_path:
     assert output.read_text(encoding="utf-8") == original
 
 
+def test_windows_catalog_lock_seeds_and_locks_first_byte(tmp_path: Path, monkeypatch):
+    import os
+    import sys
+
+    calls = []
+
+    def locking(fd, mode, count):
+        assert os.fstat(fd).st_size == 1
+        assert os.lseek(fd, 0, os.SEEK_CUR) == 0
+        calls.append((mode, count))
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setitem(sys.modules, "msvcrt", SimpleNamespace(LK_LOCK=1, LK_UNLCK=2, locking=locking))
+    for _ in range(2):
+        with scanner_module._catalog_write_lock(tmp_path / "catalog.yaml"):
+            assert calls[-1] == (1, 1)
+    assert calls == [(1, 1), (2, 1)] * 2
+    assert (tmp_path / "catalog.yaml.lock").read_bytes() == b"\0"
+
+
 def test_catalog_write_lock_fails_closed_when_lock_file_cannot_be_created(tmp_path: Path, monkeypatch):
     from openbench.data.registry import scanner
 
@@ -2833,6 +2884,7 @@ def test_single_station_source_id_and_station_id_priority(tmp_path, as_attribute
 
     row = _parse_single_station_file(path)
 
+    assert row is not None
     assert row[0] == ("canonical-a" if with_station_id else "source-a")
 
 
@@ -3349,7 +3401,7 @@ def test_stn_scan_skips_multi_year_subdirs_as_ambiguous(tmp_path: Path, caplog):
         for stn in (1, 2):
             (ydir / f"stn_{stn:03d}.nc").write_text("")
 
-    skipped = []
+    skipped: list[scanner_module.ScanSkip] = []
     with caplog.at_level(logging.WARNING, logger="openbench.data.registry.scanner"):
         groups = scan_reference_directory(ref_root, on_skip=skipped.append)
 
@@ -3593,6 +3645,7 @@ def test_usgs_pr_scans_separately_from_global_hourly_discharge(tmp_path, monkeyp
     register_scanned_dataset(variant, catalog_path=catalog)
     entry = yaml.safe_load(catalog.read_text(encoding="utf-8"))[name]
     bundled = registry_manager_module.RegistryManager().get_reference(name)
+    assert bundled is not None
     assert entry["time_position"] == bundled.time_position == "instant"
     assert list(entry["years"]) == list(bundled.years) == [2011, 2012]
     assert entry["tim_res"] == bundled.tim_res == "Hour"
@@ -3750,7 +3803,7 @@ def test_grid_composite_multi_child_root_reports_profile_skip(monkeypatch, tmp_p
         )
         ds.to_netcdf(nc_dir / f"{child}_2010.nc")
 
-    skipped = []
+    skipped: list[scanner_module.ScanSkip] = []
     groups = scan_reference_directory(ref_root, on_skip=skipped.append)
 
     assert groups == []
@@ -3886,7 +3939,7 @@ def test_profile_scan_grid_composite_files_reports_mixed_resolution_skip(monkeyp
         )
         ds.to_netcdf(nc_dir / f"{glob_name}_2010.nc")
 
-    skipped = []
+    skipped: list[scanner_module.ScanSkip] = []
     groups = scan_reference_directory(ref_root, on_skip=skipped.append)
 
     assert skipped
@@ -3929,7 +3982,7 @@ def test_profile_scan_grid_nested_root_registers_ambiguous_children(monkeypatch,
         )
         ds.to_netcdf(nc_dir / f"{crop}_2010.nc")
 
-    skipped = []
+    skipped: list[scanner_module.ScanSkip] = []
     groups = scan_reference_directory(ref_root, on_skip=skipped.append)
     assert groups == []
     assert skipped
@@ -4504,7 +4557,7 @@ def test_cli_scan_dry_run_does_not_write_catalog(tmp_path: Path, monkeypatch):
 
 def test_gui_multi_variable_selector_returns_chosen_nc_name(monkeypatch):
     """GUI scan registration should ask which NC variable to use."""
-    pytest.importorskip("PySide6")
+    require_qt_widgets()
     from openbench.gui.dialogs import data_discovery
 
     def fake_get_item(parent, title, label, items, current, editable):
@@ -4640,8 +4693,7 @@ def test_build_variables_uses_injected_remote_inspection(tmp_path):
         chooser_calls.append((var_name, sub_dir, [v["name"] for v in all_vars]))
         return "ro2"
 
-    descriptor = {}
-    variables = _build_variables(scanned, descriptor, None, on_multi_var)
+    variables = _build_variables(scanned, {}, None, on_multi_var)
 
     assert chooser_calls == [("Runoff", "Runoff/RemoteSet", ["ro", "ro2"])]
     assert variables["Total_Runoff"]["varname"] == "ro2"
@@ -4781,7 +4833,7 @@ def test_rescan_keeps_going_past_a_malformed_station_matching_block(tmp_path, ca
         root_dir=str(tmp_path),
         variables={"Streamflow": "."},
     )
-    catalog = {}
+    catalog: dict[str, dict] = {}
     with caplog.at_level(logging.WARNING):
         _register_to_dict(scanned, catalog, existing_descriptor=existing)
 
@@ -4809,7 +4861,7 @@ def test_rescan_keeps_going_when_the_station_matching_check_fails(tmp_path, capl
         root_dir=str(tmp_path),
         variables={"Streamflow": "."},
     )
-    catalog = {}
+    catalog: dict[str, dict] = {}
     with caplog.at_level(logging.WARNING):
         _register_to_dict(scanned, catalog, existing_descriptor=existing)
 
@@ -4921,3 +4973,86 @@ def test_scanner_descriptor_overlay_matches_water_aliases_without_losing_fields(
     merged = scanner_module._merge_descriptor_overlay(base, overlay)
     assert merged == {"variables": {"Total_Runoff": {**base["variables"]["Total_Runoff"], "prefix": "user_"}}}
     assert scanner_module._descriptor_overlay_diff(base, merged) == merged
+
+
+def test_giems_mc_scan_skips_retired_rice_inclusive_totals(tmp_path):
+    root = tmp_path / "Grid/LowRes/Water"
+    for variable in ("Inundation_Area", "Inundation_Fraction"):
+        for product in ("GIEMS_MC", "GIEMS-MC_v1.1"):
+            folder = root / variable / product
+            folder.mkdir(parents=True)
+            (folder / "data.nc").touch()
+    groups = scanner_module.scan_reference_directory(tmp_path)
+    assert [group.base_name for group in groups] == ["GIEMS-MC_v1.1"]
+    assert set(groups[0].variants["LowRes"].variables) == {"Inundation_Area", "Inundation_Fraction"}
+
+
+@pytest.mark.parametrize("batch", [False, True])
+@pytest.mark.parametrize(
+    "old_prefix,new_prefix", [("oldprefix_", "newprefix_"), ("", "newprefix_"), ("oldprefix_", "")]
+)
+def test_custom_grid_rescan_follows_renamed_files_without_glob(tmp_path, batch, old_prefix, new_prefix):
+    import xarray as xr
+
+    folder = tmp_path / "Grid/LowRes/Water/Evapotranspiration/CustomET"
+    folder.mkdir(parents=True)
+    path = folder / f"{old_prefix}2020.nc"
+    xr.DataArray([[1, 2], [3, 4]], coords={"lat": [0.0, 0.5], "lon": [0.0, 0.5]}, name="ET").to_netcdf(path)
+
+    def rescan():
+        (group,) = scanner_module.scan_reference_directory(tmp_path)
+        scanned = group.variants["LowRes"]
+        assert not scanned.file_globs
+        if batch:
+            scanner_module.register_scanned_datasets_batch([scanned])
+        else:
+            register_scanned_dataset(scanned)
+        ref = registry_manager_module.RegistryManager().get_reference(scanned.registry_name)
+        assert ref is not None
+        return ref.variables["Evapotranspiration"]
+
+    assert rescan().prefix == old_prefix
+    path.rename(folder / f"{new_prefix}2020_corrected.nc")
+    updated = rescan()
+    assert (updated.prefix, updated.suffix) == (new_prefix, "_corrected")
+
+
+@pytest.mark.parametrize("batch,edited_field", [(False, "prefix"), (True, "suffix")])
+def test_modis_rescan_tracks_selected_file_until_user_edits_pattern(tmp_path, monkeypatch, batch, edited_field):
+    monkeypatch.setenv("OPENBENCH_HOME", str(tmp_path / "home"))
+    variable = "Urban_Surface_Temperature"
+    night = ScannedDataset(
+        name="MODIS_LST_Night",
+        resolution="LowRes",
+        category="Anth",
+        data_type="grid",
+        root_dir=str(tmp_path / "Grid/LowRes"),
+        variables={variable: "Anth/Urban/MODIS_LST"},
+        detected_data_groupby="Single",
+    )
+
+    def rescan(stem):
+        night.file_globs[variable] = f"{stem}.nc"
+        night.nc_inspections[variable] = {"prefix": stem, "varname": "LST_N"}
+        if batch:
+            scanner_module.register_scanned_datasets_batch([night])
+        else:
+            register_scanned_dataset(night)
+        registered = registry_manager_module.RegistryManager().get_reference(night.registry_name)
+        assert registered is not None
+        return registered.variables[variable]
+
+    standalone = "MODIS_LST_Nit_2003-2020_monmean"
+    combined = "MODIS_LST_2003-2020"
+    # Repeating an identical scan and compacting back to the bundled layout
+    # must both leave the next scan free to select a different file.
+    for stem in (standalone, standalone, combined, standalone):
+        assert rescan(stem).prefix == stem
+
+    catalog = registry_manager_module.get_writable_reference_catalog_path()
+    data = yaml.safe_load(catalog.read_text(encoding="utf-8"))
+    data[night.registry_name]["variables"][variable][edited_field] = "manual"
+    catalog.write_text(yaml.safe_dump(data), encoding="utf-8")
+    binding = rescan(combined)
+    assert binding.prefix == ("manual" if edited_field == "prefix" else standalone)
+    assert (binding.suffix or "") == ("manual" if edited_field == "suffix" else "")
