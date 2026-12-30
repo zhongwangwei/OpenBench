@@ -1,5 +1,7 @@
 """Lite uses the same filenames as the consolidated product's distribution fallback."""
 
+from pathlib import Path
+
 import pandas as pd
 import pytest
 import xarray as xr
@@ -39,7 +41,8 @@ def test_lite_scan_and_station_outputs_are_independent(tmp_path, monkeypatch, pe
     scanner.register_scanned_dataset(groups[lite].variants["Station"], catalog_path=catalog)
     entry = yaml.safe_load(catalog.read_text())[lite]
     ref = manager.get_registry().get_reference(lite)
-    assert entry["root_dir"].replace("${OPENBENCH_REF_ROOT}", str(tmp_path)) == ref.root_dir == str(folders[lite])
+    scanned_root = Path(entry["root_dir"].replace("${OPENBENCH_REF_ROOT}", str(tmp_path)))
+    assert scanned_root == Path(ref.root_dir) == folders[lite]
     assert entry["years"] == list(ref.years) == years
     assert entry["station_matching"]["dataset_file"] == ref.station_matching.dataset_file == filename
     assert entry["variables"]["Streamflow"]["prefix"] == ref.variables["Streamflow"].prefix == filename[:-3]
