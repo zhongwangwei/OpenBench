@@ -39,7 +39,7 @@ def _read_station_header(path, stamp, deep):
         header = _probe(path)
         return dict(vars(header), cell_methods=dict(header.cell_methods))
 
-    data = cached_preview(path, (2, stamp), "station", read)
+    data = cached_preview(path, stamp, "station", read)
     data["cell_methods"] = MappingProxyType(data["cell_methods"])
     return StationHeader(**data)
 
