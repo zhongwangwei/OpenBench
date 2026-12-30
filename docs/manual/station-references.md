@@ -15,7 +15,7 @@
 
 ## 按需下载
 
-已有项目在 reference 下设置 zenodo: auto。OpenBench 优先读取本地文件，缺少时按所选来源下载合并 NetCDF 并校验，无需另配 CSV。可用来源包括三套 Urban-PLUMBER、两套 PLUMBER2、两个频率的 Streamflow Lite、ResOpsUS、USGS_PR_Hourly 和 Transpiration_GLEAM_hybird。
+已有项目在 reference 下设置 zenodo: auto。OpenBench 优先读取本地文件，缺少时按所选来源下载合并 NetCDF 并校验，无需另配 CSV。可用来源包括三套 Urban-PLUMBER、两套 PLUMBER2、两个频率的 Streamflow Lite、三个频率的 Sediment、ResOpsUS、USGS_PR_Hourly 和 Transpiration_GLEAM_hybird。
 
 ## ResOpsUS 水库日数据
 
@@ -86,6 +86,7 @@ FLUXNET_PLUMBER2 提供 1992–2018 年 170 个站点的小时通量。PLUMBER2S
 | 来源名 | 适用范围 |
 |---|---|
 | OpenBench_Streamflow_Hourly、OpenBench_Streamflow_Daily、OpenBench_Streamflow_Monthly | 本地合并径流，按小时、日或月选择 |
+| OpenBench_Sediment_Daily、OpenBench_Sediment_Monthly、OpenBench_Sediment_Annual | 每个频率共用一份文件，含流量、悬沙浓度及输沙率，可按需下载 |
 | OpenBench_Streamflow_Lite_Daily、OpenBench_Streamflow_Lite_Monthly | 可按需下载的 GRDC/WMO 子集，v2 含 HII |
 | USGS_PR_Hourly | 波多黎各 75 站，2011–2012 年 UTC 整点瞬时流量，可按需下载 |
 

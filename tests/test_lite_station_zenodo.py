@@ -112,3 +112,44 @@ def test_lite_only_downloads_selected_station_file(tmp_path, monkeypatch, period
     assert reference_availability(ref, mapping, (1999, 2000), options, {}) == "No overlapping years"
     monkeypatch.setattr(zenodo_latest, "resolve_zenodo_manifest", lambda *_: pytest.fail("already local"))
     download_configured_references(prepare_zenodo(load_config(config)))
+
+
+@pytest.mark.parametrize("step", ["Daily", "Monthly", "Annual"])
+def test_sediment_downloads_one_file_for_all_three_variables(tmp_path, monkeypatch, step):
+    monkeypatch.setenv("OPENBENCH_REF_ROOT", str(tmp_path))
+    name = f"OpenBench_Sediment_{step}"
+    ref = get_registry().get_reference(name)
+    target = Path(ref.root_dir) / f"{name}_full.nc"
+    assert tmp_path in target.parents
+    variables = ["Discharge_For_Sediment", "Suspended_Sediment_Concentration", "Suspended_Sediment_Load"]
+    options = load_zenodo_catalog()[name].variables
+    assert set(options) == set(variables)
+    for key in variables:
+        mapping = ref.variables[key]
+        assert supports_catalog_download(ref, mapping, options[key])
+        assert not supports_catalog_download(ref, replace(mapping, prefix="Other"), options[key])
+        assert not supports_catalog_download(ref, replace(mapping, varname="unknown"), options[key])
+    project = yaml.safe_load((Path(__file__).parent / "test_config/fixtures/minimal.yaml").read_text())
+    project["project"].update(years=[1998, 1999], output_dir=str(tmp_path / "out"))
+    project["evaluation"]["variables"] = variables
+    project["reference"] = {**dict.fromkeys(variables, name), "zenodo": "auto"}
+    config = tmp_path / "project.yaml"
+    config.write_text(yaml.safe_dump(project))
+    payload = netcdf_bytes(1998, 1999)
+    file = dict(filename=target.name, coverage=[1998, 1999], size=len(payload), sha256=sha256(payload).hexdigest())
+
+    def resolve(doi):
+        assert doi == "10.5281/zenodo.25785158"
+        return 25785159, {"datasets": {name: {"files": dict.fromkeys(variables, file)}}}
+
+    requests = []
+
+    def fetch(*args, **kwargs):
+        requests.append(args)
+        return BytesIO(payload)
+
+    monkeypatch.setattr(zenodo_latest, "resolve_zenodo_manifest", resolve)
+    monkeypatch.setattr(zenodo, "build_opener", lambda *_: SimpleNamespace(open=fetch))
+    download_configured_references(prepare_zenodo(load_config(config)))
+    assert len(requests) == 1
+    assert target.read_bytes() == payload

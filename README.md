@@ -1671,6 +1671,23 @@ when sharing the data. The [CC BY-NC-SA 4.0 license](https://creativecommons.org
 limits use to noncommercial purposes and requires attribution, identification
 of changes and the same license for adaptations.
 
+### Evaluate river sediment
+
+Select **OpenBench_Sediment_Daily** (1948–2025), **OpenBench_Sediment_Monthly**
+(1938–2000) or **OpenBench_Sediment_Annual** (1912–2020). Each frequency has
+one station file containing discharge (m³/s), suspended sediment concentration
+(mg/L) and suspended sediment load (t/day). Station coverage varies.
+
+    reference:
+      Discharge_For_Sediment: OpenBench_Sediment_Daily
+      Suspended_Sediment_Concentration: OpenBench_Sediment_Daily
+      Suspended_Sediment_Load: OpenBench_Sediment_Daily
+      zenodo: auto
+
+OpenBench downloads the [sediment compilation](https://doi.org/10.5281/zenodo.25785158)
+once per selected frequency. Cite [SedRef by Wei et al.](https://doi.org/10.5281/zenodo.21896563)
+and retain the original provider and CaMa-Flood notices when redistributing.
+
 ### Evaluate reservoir storage
 
 Select Dam_Water_Storage and OpenBench_ResOpsUS_Storage_Daily for the

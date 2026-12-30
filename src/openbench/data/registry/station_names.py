@@ -217,6 +217,7 @@ def station_distribution_filename(ref_ds, mapping) -> str | None:
     match = getattr(ref_ds, "station_matching", None)
     name = getattr(ref_ds, "name", None)
     filename = getattr(match, "dataset_file", None)
+    sediment = name in {"OpenBench_Sediment_Daily", "OpenBench_Sediment_Monthly", "OpenBench_Sediment_Annual"}
     if match is None and name in {"FLUXNET_PLUMBER2", "PLUMBER2S"}:
         filename = f"OpenBench_{name}_Hourly_full.nc"
     elif match is None and name in URBAN_PRODUCTS:
@@ -225,6 +226,10 @@ def station_distribution_filename(ref_ds, mapping) -> str | None:
         if match is not None or getattr(mapping, "varname", None) != "et":
             return None
         filename = "gleam_history_T_daily.nc"
+    elif sediment:
+        expected = StationMatchingConfig(dataset_file=f"{name}_full.nc", area_var="upstream_area")
+        if match != expected or getattr(mapping, "varname", None) not in {"discharge", "ssc", "ssl"}:
+            return None
     elif name in _RESOPS_FIELDS:
         field = _RESOPS_FIELDS[name]
         expected = StationMatchingConfig(
@@ -251,7 +256,11 @@ def station_distribution_filename(ref_ds, mapping) -> str | None:
             or getattr(ref_ds, "fulllist", None)
             or mapping.compute
         )
-        and filename == f"{mapping.prefix}{mapping.suffix or ''}.nc"
+        and (
+            not (mapping.prefix or mapping.suffix)
+            if sediment
+            else filename == f"{mapping.prefix}{mapping.suffix or ''}.nc"
+        )
     ):
         return filename
     return None

@@ -862,6 +862,30 @@ OpenBench_ResOpsUS_Storage_Daily:
     Dam_Water_Storage:
       concept_doi: 10.5281/zenodo.25779928
       manifest_dataset: OpenBench_ResOpsUS_Daily
+OpenBench_Sediment_Annual:
+  variables:
+    Discharge_For_Sediment:
+      concept_doi: 10.5281/zenodo.25785158
+    Suspended_Sediment_Concentration:
+      concept_doi: 10.5281/zenodo.25785158
+    Suspended_Sediment_Load:
+      concept_doi: 10.5281/zenodo.25785158
+OpenBench_Sediment_Daily:
+  variables:
+    Discharge_For_Sediment:
+      concept_doi: 10.5281/zenodo.25785158
+    Suspended_Sediment_Concentration:
+      concept_doi: 10.5281/zenodo.25785158
+    Suspended_Sediment_Load:
+      concept_doi: 10.5281/zenodo.25785158
+OpenBench_Sediment_Monthly:
+  variables:
+    Discharge_For_Sediment:
+      concept_doi: 10.5281/zenodo.25785158
+    Suspended_Sediment_Concentration:
+      concept_doi: 10.5281/zenodo.25785158
+    Suspended_Sediment_Load:
+      concept_doi: 10.5281/zenodo.25785158
 OpenBench_Streamflow_Lite_Daily:
   variables:
     Streamflow:
