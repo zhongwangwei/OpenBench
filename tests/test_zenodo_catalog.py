@@ -137,13 +137,20 @@ def test_gleam_downloads_keep_versions_and_resolutions_separate():
     catalog = load_zenodo_catalog()
     registry = get_registry()
     seen = set()
+    paths = set()
     for version in ("4.2a", "4.3a", "4.3b"):
         for resolution in ("LowRes", "MidRes"):
             name = f"GLEAM_v{version}_{resolution}"
             bindings = catalog[name].variables
-            assert bindings.keys() == registry.get_reference(name).variables.keys()
-            assert "Soil_Evaporation" in bindings
-            for options in bindings.values():
+            ref = registry.get_reference(name)
+            assert len(bindings) == 8
+            assert bindings.keys() == ref.variables.keys()
+            assert ref.variables["Soil_Evaporation"].varname == "Eb"
+            for variable, options in bindings.items():
+                mapping = ref.variables[variable]
+                path = Path(ref.root_dir) / mapping.sub_dir / f"{mapping.prefix}2005{mapping.suffix}.nc"
+                assert path not in paths
+                paths.add(path)
                 assert options.get("manifest_dataset", name) == name
                 doi = options["concept_doi"]
                 assert doi not in seen

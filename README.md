@@ -1688,6 +1688,7 @@ GLEAM v4.3a (1980–2025) and v4.3b (2003–2025) are available as monthly
 0.5° and daily 0.25° products. Each daily year is split into two parts.
 OpenBench downloads the selected release and resolution. The regridded
 v4.3 products use [CC BY-NC-ND 4.0](https://creativecommons.org/licenses/by-nc-nd/4.0/).
+Please credit [GLEAM](https://www.gleam.eu/) and [Miralles et al. (2025)](https://doi.org/10.1038/s41597-025-04610-y).
 
 In the interactive wizard, **Local** and **Partial** describe estimated coverage
 from filenames or merged station metadata. Neither guarantees complete observations.
