@@ -133,7 +133,7 @@ def test_smap_v8_grid_paths_and_variables_are_independent(tmp_path, monkeypatch)
     for ref in (high, mid):
         mapping = ref.variables["Baseflow"]
         matches = year_matches(ref.root_dir, mapping.prefix, mapping.suffix, [2016], mapping.prefix_fallback)
-        assert matches[2016] == [str(Path(ref.root_dir) / "SMAP_L4_V8_SM_gph_201606.nc")]
+        assert [Path(path) for path in matches[2016]] == [Path(ref.root_dir) / "SMAP_L4_V8_SM_gph_201606.nc"]
 
 
 def test_all_v8_fields_are_selectable_and_resolve_on_both_grids(tmp_path, monkeypatch):

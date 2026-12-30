@@ -511,7 +511,15 @@ def test_recheck_forecast_load_error_preserves_prior_csv(tmp_path: Path):
     assert csv_path.exists() and csv_path.read_bytes() == before
 
 
-def test_recheck_only_drawing_redraw_without_data_dir(tmp_path: Path, monkeypatch):
+@pytest.fixture
+def offline_map(monkeypatch):
+    # Exercise the real redraw without fetching optional Natural Earth layers.
+    from openbench.visualization import Fig_Basic_Plot
+
+    monkeypatch.setattr(Fig_Basic_Plot, "add_map_features", lambda *a, **kw: None)
+
+
+def test_recheck_only_drawing_redraw_without_data_dir(tmp_path: Path, monkeypatch, offline_map):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("OPENBENCH_HOME", str(tmp_path / "test-home"))
@@ -670,7 +678,7 @@ def test_followup_non_overlapping_inputs_fail_and_keep_prior_csv(tmp_path: Path,
     assert csv_path.exists() and csv_path.read_bytes() == prior
 
 
-def test_followup_only_drawing_per_pair_without_data_dir(tmp_path: Path, monkeypatch):
+def test_followup_only_drawing_per_pair_without_data_dir(tmp_path: Path, monkeypatch, offline_map):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("OPENBENCH_HOME", str(tmp_path / "home"))

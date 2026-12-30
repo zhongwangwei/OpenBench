@@ -148,11 +148,7 @@ def test_reference_years_sparse_delta_drops_only_behaviorally_redundant_fields()
 
 
 def test_retired_colm_copy_prunes_idempotently_without_hash_mutation(tmp_path):
-    import subprocess
-
-    import yaml
-
-    raw = subprocess.check_output(["git", "show", "HEAD:src/openbench/data/registry/model_catalog.yaml"], text=True)
+    raw = (registry_manager.REGISTRY_DIR / "model_catalog.yaml").read_text(encoding="utf-8")
     retired_colm = yaml.safe_load(raw)["CoLM"]
     models_dir = tmp_path / "models"
     models_dir.mkdir()
