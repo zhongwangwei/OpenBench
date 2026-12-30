@@ -1673,8 +1673,8 @@ of changes and the same license for adaptations.
 
 ### Evaluate river sediment
 
-Select **OpenBench_Sediment_Daily** (1948–2025), **OpenBench_Sediment_Monthly**
-(1938–2000) or **OpenBench_Sediment_Annual** (1912–2020). Each frequency has
+Select **OpenBench_Sediment_Daily** (1908–2026), **OpenBench_Sediment_Monthly**
+(1938–2000 on Zenodo) or **OpenBench_Sediment_Annual** (1912–2020). Each frequency has
 one station file containing discharge (m³/s), suspended sediment concentration
 (mg/L) and suspended sediment load (t/day). Station coverage varies.
 
@@ -1685,7 +1685,12 @@ one station file containing discharge (m³/s), suspended sediment concentration
       zenodo: auto
 
 OpenBench downloads the [sediment compilation](https://doi.org/10.5281/zenodo.25785158)
-once per selected frequency. Cite [SedRef by Wei et al.](https://doi.org/10.5281/zenodo.21896563)
+once per selected frequency. Version 0.4.0 distributes only `*_dist.nc` files.
+OpenBench prefers a locally installed `*_full.nc` and keeps existing 0.3.0
+installations usable. Daily discharge starts in 1928, concentration spans
+1925–2025, and load starts in 1908. The final year is partial. The local
+full edition extends monthly discharge and load to 2024. Monthly concentration
+ends in 2000 in both editions. Cite [SedRef by Wei et al.](https://doi.org/10.5281/zenodo.21896563)
 and retain the original provider and CaMa-Flood notices when redistributing.
 
 ### Evaluate reservoir storage

@@ -98,7 +98,7 @@ FLUXNET_PLUMBER2 提供 1992–2018 年 170 个站点的小时通量。PLUMBER2S
 | 来源名 | 适用范围 |
 |---|---|
 | OpenBench_Streamflow_Hourly、OpenBench_Streamflow_Daily、OpenBench_Streamflow_Monthly | 本地合并径流，按小时、日或月选择 |
-| OpenBench_Sediment_Daily、OpenBench_Sediment_Monthly、OpenBench_Sediment_Annual | 每个频率共用一份文件，含流量、悬沙浓度及输沙率，可按需下载 |
+| OpenBench_Sediment_Daily、OpenBench_Sediment_Monthly、OpenBench_Sediment_Annual | 每个频率共用一份文件。优先用本地 full，Zenodo 0.4.0 只提供 dist。月流量、输沙率在 full 中到 2024 年，在 dist 中到 2000 年。月浓度均到 2000 年 |
 | OpenBench_Streamflow_Lite_Daily、OpenBench_Streamflow_Lite_Monthly | 可按需下载的 GRDC/WMO 子集，v2 含 HII |
 | USGS_PR_Hourly | 波多黎各 75 站，2011–2012 年 UTC 整点瞬时流量，可按需下载 |
 

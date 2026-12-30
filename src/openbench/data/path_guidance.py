@@ -18,6 +18,7 @@ from openbench.data.registry.station_names import (
     group_products,
     is_station_product,
     station_distribution_filename,
+    station_download_names,
     station_product_path,
 )
 from openbench.util.exceptions import DataProcessingError
@@ -240,7 +241,9 @@ def reference_availability(ref_ds, var_map, years: tuple[int, int], options, cac
             if all(p.is_file() for p in files):
                 return station_product_status(files[-1], ref_ds, var_map, years)
         if isinstance(pinned, ZenodoFile):
-            supported = distribution == pinned.filename and str(ref_ds.data_groupby).lower() == "single"
+            supported = (
+                pinned.filename in station_download_names(distribution) and str(ref_ds.data_groupby).lower() == "single"
+            )
         if supported and missing_catalog_inputs(ref_ds, var_map, root, directory, options or {}, requested):
             if distribution in STATION_FIRST_VALID_YEAR and years[1] < STATION_FIRST_VALID_YEAR[distribution]:
                 return "No overlapping years"

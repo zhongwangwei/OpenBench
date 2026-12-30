@@ -208,6 +208,7 @@ URBAN_PRODUCTS = {
 }
 
 
+_SEDIMENT = {"OpenBench_Sediment_Daily", "OpenBench_Sediment_Monthly", "OpenBench_Sediment_Annual"}
 _RESOPS_FIELDS = {
     "OpenBench_ResOpsUS_Inflow_Daily": "Dam_Inflow",
     "OpenBench_ResOpsUS_Outflow_Daily": "Dam_Outflow",
@@ -234,12 +235,22 @@ def station_product_path(directory, prefix: str, suffix: str = "") -> Path:
     return primary
 
 
+def station_download_names(filename: str | None) -> tuple[str, ...]:
+    """Sediment 0.3.0 receipts name the original full file, 0.4.0 publishes only dist."""
+    if not filename:
+        return ()
+    name = filename.removesuffix("_full.nc")
+    if name != filename and name in _SEDIMENT:
+        return filename, f"{name}_dist.nc"
+    return (filename,)
+
+
 def station_distribution_filename(ref_ds, mapping) -> str | None:
     """A downloadable station reference must read exactly one published file."""
     match = getattr(ref_ds, "station_matching", None)
     name = getattr(ref_ds, "name", None)
     filename = getattr(match, "dataset_file", None)
-    sediment = name in {"OpenBench_Sediment_Daily", "OpenBench_Sediment_Monthly", "OpenBench_Sediment_Annual"}
+    sediment = name in _SEDIMENT
     if match is None and name in {"FLUXNET_PLUMBER2", "PLUMBER2S"}:
         filename = f"OpenBench_{name}_Hourly_full.nc"
     elif match is None and name in URBAN_PRODUCTS:

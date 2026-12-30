@@ -4661,7 +4661,7 @@ FLUXNET-CH4_Monthly:
       varunit: mg CH4 m-2 d-1
 OpenBench_Sediment_Daily:
   name: OpenBench_Sediment_Daily
-  description: SedRef v1.0.0 daily river discharge, suspended sediment concentration and load at sediment gauges
+  description: OpenBench Sediment 0.4.0 daily river discharge, suspended sediment concentration and load at sediment gauges
   category: Water
   data_type: stn
   tim_res: Day
@@ -4669,8 +4669,8 @@ OpenBench_Sediment_Daily:
   timezone: 0
   root_dir: ${OPENBENCH_REF_ROOT}/Station/Water/Sediment/Daily
   years:
-  - 1948
-  - 2025
+  - 1908
+  - 2026
   station_matching:
     area_var: upstream_area
     dataset_file: OpenBench_Sediment_Daily_full.nc
@@ -4682,9 +4682,11 @@ OpenBench_Sediment_Daily:
     time_var: time
   variables:
     Discharge_For_Sediment:
+      years: [1928, 2026]
       varname: discharge
       varunit: m3 s-1
     Suspended_Sediment_Concentration:
+      years: [1925, 2025]
       varname: ssc
       varunit: mg L-1
     Suspended_Sediment_Load:
@@ -4692,7 +4694,7 @@ OpenBench_Sediment_Daily:
       varunit: t d-1
 OpenBench_Sediment_Monthly:
   name: OpenBench_Sediment_Monthly
-  description: SedRef v1.0.0 monthly river discharge, suspended sediment concentration and load at sediment gauges
+  description: OpenBench Sediment 0.4.0 monthly river discharge, suspended sediment concentration and load at sediment gauges
   category: Water
   data_type: stn
   tim_res: Month
@@ -4701,7 +4703,7 @@ OpenBench_Sediment_Monthly:
   root_dir: ${OPENBENCH_REF_ROOT}/Station/Water/Sediment/Monthly
   years:
   - 1938
-  - 2000
+  - 2024
   station_matching:
     area_var: upstream_area
     dataset_file: OpenBench_Sediment_Monthly_full.nc
@@ -4716,6 +4718,7 @@ OpenBench_Sediment_Monthly:
       varname: discharge
       varunit: m3 s-1
     Suspended_Sediment_Concentration:
+      years: [1938, 2000]
       varname: ssc
       varunit: mg L-1
     Suspended_Sediment_Load:
@@ -4723,7 +4726,7 @@ OpenBench_Sediment_Monthly:
       varunit: t d-1
 OpenBench_Sediment_Annual:
   name: OpenBench_Sediment_Annual
-  description: SedRef v1.0.0 annual river discharge, suspended sediment concentration and load at sediment gauges
+  description: OpenBench Sediment 0.4.0 annual river discharge, suspended sediment concentration and load at sediment gauges
   category: Water
   data_type: stn
   tim_res: Year

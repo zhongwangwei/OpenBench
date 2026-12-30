@@ -115,11 +115,12 @@ def test_lite_only_downloads_selected_station_file(tmp_path, monkeypatch, period
 
 
 @pytest.mark.parametrize("step", ["Daily", "Monthly", "Annual"])
-def test_sediment_downloads_one_file_for_all_three_variables(tmp_path, monkeypatch, step):
+@pytest.mark.parametrize("edition", ["full", "dist"])
+def test_sediment_downloads_one_file_for_all_three_variables(tmp_path, monkeypatch, step, edition):
     monkeypatch.setenv("OPENBENCH_REF_ROOT", str(tmp_path))
     name = f"OpenBench_Sediment_{step}"
     ref = get_registry().get_reference(name)
-    target = Path(ref.root_dir) / f"{name}_full.nc"
+    target = Path(ref.root_dir) / f"{name}_{edition}.nc"
     assert tmp_path in target.parents
     variables = ["Discharge_For_Sediment", "Suspended_Sediment_Concentration", "Suspended_Sediment_Load"]
     options = load_zenodo_catalog()[name].variables
@@ -140,7 +141,9 @@ def test_sediment_downloads_one_file_for_all_three_variables(tmp_path, monkeypat
 
     def resolve(doi):
         assert doi == "10.5281/zenodo.25785158"
-        return 25785159, {"datasets": {name: {"files": dict.fromkeys(variables, file)}}}
+        return (25785159 if edition == "full" else 25789243), {
+            "datasets": {name: {"files": dict.fromkeys(variables, file)}}
+        }
 
     requests = []
 
@@ -153,3 +156,37 @@ def test_sediment_downloads_one_file_for_all_three_variables(tmp_path, monkeypat
     download_configured_references(prepare_zenodo(load_config(config)))
     assert len(requests) == 1
     assert target.read_bytes() == payload
+
+    # Reuse a managed installation even if the latest record has since changed.
+    monkeypatch.setattr(zenodo_latest, "resolve_zenodo_manifest", lambda *_: pytest.fail("unexpected lookup"))
+    download_configured_references(prepare_zenodo(load_config(config)))
+    assert len(requests) == 1
+    if edition == "dist":
+        from openbench.data.station_matcher import resolve_station_dataset
+
+        full = target.with_name(f"{name}_full.nc")
+        assert resolve_station_dataset(target.parent, full.name) == target
+        full.write_bytes(payload)
+        assert resolve_station_dataset(target.parent, full.name) == full
+        download_configured_references(prepare_zenodo(load_config(config)))
+        assert len(requests) == 1
+
+
+def test_sediment_download_names_and_local_coverage():
+    from openbench.data.registry.schema import reference_years
+    from openbench.data.registry.station_names import station_download_names
+
+    assert station_download_names("OpenBench_Sediment_Daily_full.nc") == (
+        "OpenBench_Sediment_Daily_full.nc",
+        "OpenBench_Sediment_Daily_dist.nc",
+    )
+    for filename in ("Other_full.nc", "OpenBench_Sediment_Hourly_full.nc", "OpenBench_Sediment_Daily_dist.nc"):
+        assert station_download_names(filename) == (filename,)
+    for step, spans in {
+        "Daily": [[1928, 2026], [1925, 2025], [1908, 2026]],
+        "Monthly": [[1938, 2024], [1938, 2000], [1938, 2024]],
+        "Annual": [[1912, 2020]] * 3,
+    }.items():
+        ref = get_registry().get_reference(f"OpenBench_Sediment_{step}")
+        keys = ("Discharge_For_Sediment", "Suspended_Sediment_Concentration", "Suspended_Sediment_Load")
+        assert [reference_years(ref, ref.variables[key]) for key in keys] == spans

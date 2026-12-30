@@ -40,7 +40,11 @@ from openbench.data.file_lookup import (
     year_matches,
 )
 from openbench.data.registry.schema import reference_grid_res, reference_years
-from openbench.data.registry.station_names import station_distribution_filename, station_product_path
+from openbench.data.registry.station_names import (
+    station_distribution_filename,
+    station_download_names,
+    station_product_path,
+)
 from openbench.util._nc_paths import open_nc_header
 from openbench.util.exceptions import DataProcessingError
 from openbench.util.names import get_mapping_value_case_insensitive
@@ -810,7 +814,9 @@ def reference_download_plan(
     if isinstance(manifest, ZenodoFile):
         station_file = station_distribution_filename(ref_ds, var_map)
         expected = (
-            {station_file} if station_file else {f"{prefix}{suffix}{ext}" for prefix in prefixes for ext in NC_SUFFIXES}
+            station_download_names(station_file)
+            if station_file
+            else {f"{prefix}{suffix}{ext}" for prefix in prefixes for ext in NC_SUFFIXES}
         )
         if manifest.filename not in expected:
             if online:

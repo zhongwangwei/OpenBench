@@ -1895,7 +1895,7 @@ OpenBench_Sediment_Daily:
     layout: station_shared_files
     root_sub_dir: Station/Water/Sediment/Daily
     file_glob: OpenBench_Sediment_Daily*.nc
-  description: SedRef v1.0.0 daily river discharge, suspended sediment concentration and load at sediment gauges
+  description: OpenBench Sediment 0.4.0 daily river discharge, suspended sediment concentration and load at sediment gauges
   tim_res: Day
   data_groupby: single
   station_matching:
@@ -1923,7 +1923,7 @@ OpenBench_Sediment_Monthly:
     layout: station_shared_files
     root_sub_dir: Station/Water/Sediment/Monthly
     file_glob: OpenBench_Sediment_Monthly*.nc
-  description: SedRef v1.0.0 monthly river discharge, suspended sediment concentration and load at sediment gauges
+  description: OpenBench Sediment 0.4.0 monthly river discharge, suspended sediment concentration and load at sediment gauges
   tim_res: Month
   data_groupby: single
   station_matching:
@@ -1951,7 +1951,7 @@ OpenBench_Sediment_Annual:
     layout: station_shared_files
     root_sub_dir: Station/Water/Sediment/Annual
     file_glob: OpenBench_Sediment_Annual*.nc
-  description: SedRef v1.0.0 annual river discharge, suspended sediment concentration and load at sediment gauges
+  description: OpenBench Sediment 0.4.0 annual river discharge, suspended sediment concentration and load at sediment gauges
   tim_res: Year
   data_groupby: single
   station_matching:
