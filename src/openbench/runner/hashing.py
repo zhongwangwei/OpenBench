@@ -27,6 +27,7 @@ import openbench
 from openbench.config.schema import OpenBenchConfig, SimulationEntry
 from openbench.data.coordinates import is_metadata_path, is_nc_name, nc_stem
 from openbench.data.file_lookup import iter_netcdf_paths, prefix_candidates, single_file_paths
+from openbench.data.routing import RESERVOIR_STATION_MATCHED_ITEMS, is_station_matched_item
 
 logger = logging.getLogger(__name__)
 
@@ -781,6 +782,11 @@ def task_hash_payload(
             **(
                 {"fss_window": stable_hash_data(cfg.project.fss_window)}
                 if getattr(cfg.project, "fss_window", None) is not None
+                else {}
+            ),
+            **(
+                {"cama_allocation_mode": cfg.project.cama_allocation_mode}
+                if is_station_matched_item(var_name) and var_name.casefold() not in RESERVOIR_STATION_MATCHED_ITEMS
                 else {}
             ),
             **(

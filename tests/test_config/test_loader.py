@@ -21,6 +21,7 @@ def test_load_minimal():
     assert cfg.simulation["CoLM2024"].model == "CoLM2024"
     # Defaults applied
     assert cfg.project.time_alignment == "intersection"
+    assert cfg.project.cama_allocation_mode == "multi"
     assert cfg.comparison.enabled is False
 
 
@@ -158,6 +159,14 @@ def test_non_mapping_required_section_raises_config_error(section):
 
     with pytest.raises(ConfigError, match=f"'{section}' must be a mapping"):
         _build_config(raw)
+
+
+@pytest.mark.parametrize("mode", ["nearest", "both", True, 2, ["single"]])
+def test_invalid_cama_allocation_mode(mode):
+    from openbench.config.loader import _build_project
+
+    with pytest.raises(ConfigError, match="project.cama_allocation_mode"):
+        _build_project({"name": "x", "output_dir": ".", "years": [2000, 2010], "cama_allocation_mode": mode})
 
 
 def test_invalid_time_alignment():

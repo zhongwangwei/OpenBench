@@ -176,7 +176,7 @@ def test_algorithm_source_fingerprint_tracks_runner_processing_and_comparisons()
     assert "openbench.data.file_lookup" in modules
 
 
-def test_hii_threshold_changes_only_streamflow_preprocessing_signature(tmp_path):
+def test_station_options_change_only_relevant_preprocessing_signatures(tmp_path):
     from openbench.config.schema import EvaluationConfig, OpenBenchConfig, ProjectConfig, ReferenceConfig
     from openbench.runner.hashing import task_hash_payload
     from openbench.runner.orchestration import _resume_preprocess_signature
@@ -208,6 +208,15 @@ def test_hii_threshold_changes_only_streamflow_preprocessing_signature(tmp_path)
     runoff = signature("Runoff")
     cfg.project.streamflow_max_hii = 0.0
     assert signature("Streamflow") != unfiltered
+    assert signature("Runoff") == runoff
+
+    flow = signature("Streamflow")
+    sediment = signature("Suspended_Sediment_Load")
+    dam = signature("Dam_Inflow")
+    cfg.project.cama_allocation_mode = "single"
+    assert signature("Streamflow") != flow
+    assert signature("Suspended_Sediment_Load") != sediment
+    assert signature("Dam_Inflow") == dam
     assert signature("Runoff") == runoff
 
 

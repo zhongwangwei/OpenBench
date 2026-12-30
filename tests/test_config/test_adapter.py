@@ -36,6 +36,24 @@ def test_minimal_config_adapter():
     assert legacy["evaluation_items"]["Evapotranspiration"] is True
 
 
+def test_cama_allocation_mode_reaches_runtime_info():
+    from openbench.config.loader import _build_config
+    from openbench.config.runtime_info import GeneralInfoReader
+
+    cfg = _build_config(
+        {
+            "project": {"name": "test", "output_dir": ".", "years": [2000, 2001], "cama_allocation_mode": "SINGLE"},
+            "evaluation": {"variables": ["Streamflow"]},
+            "reference": {"Streamflow": "OpenBench_Streamflow_Daily"},
+            "simulation": {"M": {"model": "CoLM2024", "root_dir": "/sim", "tim_res": "Day", "grid_res": 0.25}},
+        }
+    )
+    main = to_legacy_config(cfg)
+    info = GeneralInfoReader.__new__(GeneralInfoReader)
+    info._safe_update(main["general"])
+    assert info.cama_allocation_mode == "single"
+
+
 def test_build_runner_config_returns_typed_inputs():
     """Adapter should expose runner-facing typed inputs alongside the legacy wrapper."""
     cfg = OpenBenchConfig(
@@ -166,6 +184,7 @@ def test_adapter_declares_legacy_general_key_contract():
         "max_lon",
         "basin_mask",
         "streamflow_max_hii",
+        "cama_allocation_mode",
         "forecast_threshold",
         "fss_window",
         "num_cores",

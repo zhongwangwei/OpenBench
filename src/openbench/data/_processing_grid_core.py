@@ -874,12 +874,21 @@ class GridProcessingCoreMixin:
         validate_station_geometry(self, datasource, metadata.geometry)
         stations = self.station_list
         if stations.empty or (y != x and dataset.sizes[y] == 1 and dataset.sizes[x] == 1):
+            from openbench.data.cama_pairs import active
+
+            if active(self, datasource):
+                raise ValueError("CaMa multi requires both outlets on the simulation grid")
             return dataset, None
 
         if indexers is None:
             indexers = self._station_grid_indexers(dataset, datasource, lat, lon, y, x)
         if not indexers:
             return xr.Dataset(), None
+        if datasource == "sim":
+            from openbench.data.cama_pairs import combine, expand
+
+            indexers, plan = expand(self, dataset, indexers, lat, lon)
+            return combine(dataset.isel(indexers), plan), (lat, lon)
         return dataset.isel(indexers), (lat, lon)
 
     def _station_grid_indexers(self, dataset, datasource, lat, lon, y, x):

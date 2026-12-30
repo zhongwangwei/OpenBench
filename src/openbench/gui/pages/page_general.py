@@ -23,6 +23,7 @@ from openbench.remote.ssh import expand_remote_home
 from openbench.gui.widgets._ssh_worker import execute_responsive
 from openbench.gui.widgets.no_scroll_widgets import NoScrollSpinBox, NoScrollDoubleSpinBox, NoScrollComboBox
 
+from openbench.config.loader import validated_cama_allocation_mode
 from openbench.config.schema import is_simple_project_name
 from openbench.gui.pages.base_page import BasePage
 from openbench.gui.path_utils import browse_directory, get_remote_ssh_manager, is_windows_absolute_path
@@ -185,6 +186,15 @@ class PageGeneral(BasePage):
         self.cb_streamflow_hii.toggled.connect(self.streamflow_max_hii_spin.setEnabled)
         st_layout.addWidget(self.cb_streamflow_hii, 7, 0)
         st_layout.addWidget(self.streamflow_max_hii_spin, 7, 1)
+
+        st_layout.addWidget(QLabel("CaMa gauge allocation:"), 7, 2)
+        self.cama_allocation_combo = NoScrollComboBox()
+        self.cama_allocation_combo.addItems(["multi", "single"])
+        self.cama_allocation_combo.setToolTip(
+            "For streamflow and sediment gauges, multi uses both allocated cells when available. "
+            "Single uses the first cell for both area screening and sampling."
+        )
+        st_layout.addWidget(self.cama_allocation_combo, 7, 3)
 
         # Optional exact date range (short / forecast evaluations)
         self.cb_date_range = QCheckBox("Date Range (optional)")
@@ -597,6 +607,7 @@ class PageGeneral(BasePage):
             self.min_year_spin,
             self.cb_streamflow_hii,
             self.streamflow_max_hii_spin,
+            self.cama_allocation_combo,
             self.cb_date_range,
             self.date_start_input,
             self.date_end_input,
@@ -684,6 +695,9 @@ class PageGeneral(BasePage):
             self.syear_spin.setValue(general.get("syear", 2000))
             self.eyear_spin.setValue(general.get("eyear", 2020))
             self.min_year_spin.setValue(general.get("min_year", 0.0))
+            self.cama_allocation_combo.setCurrentText(
+                validated_cama_allocation_mode(general.get("cama_allocation_mode"))
+            )
             max_hii = general.get("streamflow_max_hii")
             self.cb_streamflow_hii.setChecked(max_hii is not None)
             self.streamflow_max_hii_spin.setEnabled(max_hii is not None)
@@ -903,6 +917,7 @@ class PageGeneral(BasePage):
             "syear": self.syear_spin.value(),
             "eyear": self.eyear_spin.value(),
             "min_year": self.min_year_spin.value(),
+            "cama_allocation_mode": self.cama_allocation_combo.currentText(),
             "streamflow_max_hii": (
                 self.streamflow_max_hii_spin.value() if self.cb_streamflow_hii.isChecked() else None
             ),

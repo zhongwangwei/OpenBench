@@ -886,3 +886,56 @@ def test_native_id_reservoir_bypasses_angular_allocation(tmp_path, monkeypatch):
     reader._filter_stations()
     assert reader.station_matching_method == "native_id"
     assert reader.stn_list.ID.tolist() == ["001"]
+
+
+def test_multi_selects_combined_error_and_separates_cached_single(tmp_path):
+    from openbench.data.station_matcher import run_station_matching
+
+    path = tmp_path / "merged.nc"
+    ds = xr.Dataset(
+        {
+            key: ("station", value)
+            for key, value in {
+                "lon": [10.0, 20.0],
+                "lat": [20.0, 30.0],
+                "area": [10000.0, 10000.0],
+                "cama_lon_03min": [10.0, 20.0],
+                "cama_lat_03min": [20.0, 30.0],
+                "cama_alloc_err_03min": [-0.4, 0.05],
+                "cama_type_03min": [2, 0],
+                "cama_second_lon_03min": [10.05, np.nan],
+                "cama_second_lat_03min": [20.0, np.nan],
+                "cama_combined_alloc_err_03min": [0.0, np.nan],
+            }.items()
+        },
+        coords={"station": ["A", "B"], "time": pd.date_range("2000-01-01", periods=2)},
+    )
+    ds["discharge"] = (("station", "time"), [[1, 2], [2, 3]])
+    ds.to_netcdf(path)
+    info = SimpleNamespace(
+        item="Streamflow",
+        casedir=str(tmp_path),
+        sim_source="Sim",
+        sim_grid_res=0.05,
+        sim_syear=2000,
+        sim_eyear=2000,
+        syear=2000,
+        eyear=2000,
+        min_year=0,
+        min_lon=-180,
+        max_lon=180,
+        min_lat=-90,
+        max_lat=90,
+    )
+    run_station_matching(info, path, n_jobs=1)
+    assert list(info.stn_list.ID) == ["A", "B"]
+    assert info.stn_list.cama_second_lon.iloc[0] == 10.05
+    info.cama_allocation_mode = "single"
+    run_station_matching(info, path, n_jobs=1)
+    assert list(info.stn_list.ID) == ["B"]
+    assert "cama_second_lon" not in info.stn_list
+    info.cama_allocation_mode = "multi"
+    ds["cama_second_lon_03min"][0] = 10.0
+    ds.to_netcdf(path)
+    with pytest.raises(ValueError, match="Inconsistent"):
+        run_station_matching(info, path, n_jobs=1)

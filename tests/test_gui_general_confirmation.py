@@ -8,6 +8,23 @@ from openbench.gui.controller import WizardController  # noqa: E402
 from openbench.gui.pages.page_general import PageGeneral  # noqa: E402
 
 
+def test_cama_mode_edit_and_reload(qapp, tmp_path):
+    controller = WizardController()
+    controller.config["general"].update(basename="gauge", basedir=str(tmp_path), cama_allocation_mode="single")
+    page = PageGeneral(controller)
+    page.load_from_config()
+    assert page.cama_allocation_combo.currentText() == "single"
+    page._save_to_config_no_sync()
+    assert controller.config["general"]["cama_allocation_mode"] == "single"
+    page.cama_allocation_combo.setCurrentText("multi")
+    page._save_to_config_no_sync()
+    assert controller.config["general"]["cama_allocation_mode"] == "multi"
+    page.cama_allocation_combo.setCurrentText("single")
+    controller.config["general"].pop("cama_allocation_mode")
+    page.load_from_config()
+    assert page.cama_allocation_combo.currentText() == "multi"
+
+
 @pytest.mark.parametrize("threshold", [None, 0.0, 2.35, 10.0])
 def test_general_hii_threshold_load_save_and_disable(qapp, tmp_path, threshold):
     controller = WizardController()

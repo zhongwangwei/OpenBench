@@ -485,7 +485,10 @@ def open_native(path, *, processor=None, points=None, allow_partial: bool | None
 
     grid = regular_station_grid(processor, layout, path)
     indexers = processor._station_grid_indexers(grid, "sim", "lat", "lon", "lat", "lon")
-    return _read(path, layout, indexers)
+    from openbench.data.cama_pairs import combine, expand
+
+    indexers, plan = expand(processor, grid, indexers)
+    return combine(_read(path, layout, indexers), plan)
 
 
 def _read(path, layout, indexers=None):

@@ -112,6 +112,26 @@ def _runnable_config(tmp_path):
     }
 
 
+@pytest.mark.parametrize("mode", ["multi", "single", "SINGLE"])
+def test_cama_allocation_mode_survives_gui_roundtrip(tmp_path, mode):
+    manager = ConfigManager()
+    config = yaml.safe_load(manager.generate_config_yaml(_runnable_config(tmp_path)))
+    config["project"]["cama_allocation_mode"] = mode
+    gui = manager.unified_to_gui_config(config)
+    assert gui["general"]["cama_allocation_mode"] == mode.lower()
+    legacy = yaml.safe_load(manager.generate_main_nml(gui, str(tmp_path), str(tmp_path / "case")))
+    assert legacy["general"]["cama_allocation_mode"] == mode.lower()
+    second_export = yaml.safe_load(manager.generate_config_yaml(gui))
+    assert second_export["project"]["cama_allocation_mode"] == mode.lower()
+
+
+def test_invalid_cama_allocation_mode_rejected_on_gui_import():
+    from openbench.config.loader import ConfigError
+
+    with pytest.raises(ConfigError, match="project.cama_allocation_mode"):
+        ConfigManager().unified_to_gui_config({"project": {"cama_allocation_mode": "both"}})
+
+
 @pytest.mark.parametrize("threshold", [None, 0.0, 2.35, 10.0])
 def test_streamflow_hii_threshold_survives_gui_and_export_roundtrip(tmp_path, threshold):
     manager = ConfigManager()

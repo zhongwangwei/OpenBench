@@ -651,6 +651,11 @@ class YearlyPreprocessingMixin:
         return ds
 
     def _resample_grid_before_scratch(self, ds, datasource, tim_res):
+        from openbench.data.cama_pairs import active
+
+        if active(self, datasource):
+            # Pair the same native time steps before any temporal averaging.
+            return ds
         if getattr(self, f"{datasource}_data_type", "grid") != "stn" and not self._is_climatology_mode():
             source_rank = self._frequency_rank(tim_res)
             target_rank = self._frequency_rank(self.compare_tim_res)

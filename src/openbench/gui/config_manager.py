@@ -10,7 +10,7 @@ from pathlib import Path
 import yaml
 
 from openbench.config._legacy_text import read_legacy_text
-from openbench.config.loader import _merge_reference_sources
+from openbench.config.loader import _merge_reference_sources, validated_cama_allocation_mode
 from openbench.config.schema import DEFAULT_NUM_CORES, is_simple_project_name
 from openbench.core.evaluation_items import (
     LEGACY_CORRECTED_WSE,
@@ -624,6 +624,7 @@ class ConfigManager:
             **({"fss_window": project["fss_window"]} if project.get("fss_window") is not None else {}),
             "min_year": project.get("min_year_threshold", 0.0),
             "streamflow_max_hii": project.get("streamflow_max_hii"),
+            "cama_allocation_mode": validated_cama_allocation_mode(project.get("cama_allocation_mode")),
             "min_lat": lat_range[0] if len(lat_range) > 0 else -90.0,
             "max_lat": lat_range[1] if len(lat_range) > 1 else 90.0,
             "min_lon": lon_range[0] if len(lon_range) > 0 else -180.0,
@@ -889,6 +890,7 @@ class ConfigManager:
             "eyear": general.get("eyear", 2020),
             "min_year": general.get("min_year", 0.0),
             "streamflow_max_hii": general.get("streamflow_max_hii"),
+            "cama_allocation_mode": validated_cama_allocation_mode(general.get("cama_allocation_mode")),
             "max_lat": general.get("max_lat", 90.0),
             "min_lat": general.get("min_lat", -90.0),
             "max_lon": general.get("max_lon", 180.0),
@@ -1270,6 +1272,8 @@ class ConfigManager:
         min_year = general.get("min_year", 0.0)
         if min_year is not None and float(min_year) > 0:
             project["min_year_threshold"] = float(min_year)
+        if "cama_allocation_mode" in general:
+            project["cama_allocation_mode"] = validated_cama_allocation_mode(general["cama_allocation_mode"])
         if general.get("streamflow_max_hii") is not None:
             project["streamflow_max_hii"] = general["streamflow_max_hii"]
         lat_range = [general.get("min_lat", -90.0), general.get("max_lat", 90.0)]

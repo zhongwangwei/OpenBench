@@ -617,6 +617,10 @@ class SelectionMixin:
                 from openbench.data.routing import validate_allocation_grid
 
                 validate_allocation_grid(ds.coords, ds.dims, VarFile, self.sim_grid_res)
+                from openbench.data.cama_pairs import SSC, active, with_discharge
+
+                if str(self.item).casefold() == SSC and active(self, datasource):
+                    ds = with_discharge(ds, full_ds)
 
             # The chosen DataArray cannot carry a two-dimensional CF bounds variable.
             if datasource != "stat" and "time" in ds.coords:

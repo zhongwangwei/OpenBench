@@ -633,3 +633,93 @@ def test_comparison_only_preflight_cli_and_dump_skip_missing_cama_year(tmp_path,
 
     _dump_debug_config(cfg, comparison_only=True)
     assert (tmp_path / "out" / "region" / "debug" / "runner_config.yaml").is_file()
+
+
+@pytest.mark.parametrize("fmt", ["nc", "bin"])
+def test_native_two_outlets_sum_before_aggregation(tmp_path, fmt):
+    path = _output(tmp_path / "model", fmt, True)
+    proc = _processor(tmp_path, path, "stn")
+    proc.station_matching_method = "cama_allocation"
+    proc.station_list["cama_second_lat"] = 30.875
+    proc.station_list["cama_second_lon"] = 114.375
+    with cama.open_native(path, processor=proc) as ds:
+        np.testing.assert_array_equal(ds.outflw.values.ravel(), 10000 + np.arange(366) * 2)
+    proc.prepare_source("sim")
+    with xr.open_dataset(next((tmp_path / "data").rglob("*.nc"))) as result:
+        np.testing.assert_array_equal(result.outflw.values.ravel(), 10000 + np.arange(366) * 2)
+
+
+def test_multi_regular_preserves_positions_and_missing_pairs(tmp_path):
+    path = _output(tmp_path / "model", "nc", True)
+    p = _processor(tmp_path, path, "stn")
+    p.station_matching_method = "cama_allocation"
+    p.station_list = pd.concat([p.station_list] * 4, ignore_index=True)
+    p.station_list["cama_second_lat"] = [np.nan, np.nan, 30.875, 30.375]
+    p.station_list["cama_second_lon"] = [np.nan, np.nan, 114.375, 114.875]
+    p.station_list.loc[1, ["ref_lat", "ref_lon"]] = np.nan
+    with cama.open_native(path) as grid:
+        sample, _ = p._subset_grid_for_station_extraction(grid, "sim")
+        np.testing.assert_array_equal(sample._station_point, [0, 2, 3])
+        np.testing.assert_allclose(sample.outflw.isel(time=1), [10001, 10002, np.nan])
+        p.cama_allocation_mode = "single"
+        sample, _ = p._subset_grid_for_station_extraction(grid, "sim")
+        np.testing.assert_allclose(sample.outflw.isel(time=1), [10001, 10001, 10001])
+
+
+def test_multi_ssc_weights_and_invalid_flux(tmp_path):
+    from openbench.data.cama_pairs import with_discharge
+
+    path = _output(tmp_path / "model", "nc", True)
+    p = _processor(tmp_path, path, "stn")
+    p.station_matching_method = "cama_allocation"
+    p.item = "Suspended_Sediment_Concentration"
+    p.station_list["cama_second_lat"] = 30.875
+    p.station_list["cama_second_lon"] = 114.375
+    ds = xr.Dataset(
+        {
+            "ssc": (("time", "lat", "lon"), np.tile([[1.0, 2.0], [6.0, 9.0]], (4, 1, 1))),
+            "f_discharge": (("time", "lat", "lon"), np.tile([[3.0, 1.0], [1.0, 1.0]], (4, 1, 1)), {"units": "m^3/s"}),
+        },
+        coords={"lat": [30.875, 30.625], "lon": [114.375, 114.625], "time": np.arange(4)},
+    )
+    ds.f_discharge.values[1, :, :] = 0.0
+    ds.f_discharge.values[2, 0, 0] = -1.0
+    ds.f_discharge.values[3, 0, 0] = np.nan
+    field = with_discharge(ds.ssc, ds)
+    result, _ = p._subset_grid_for_station_extraction(field.to_dataset(), "sim")
+    np.testing.assert_allclose(result.ssc.values.ravel(), [3.0, np.nan, np.nan, np.nan])
+    with pytest.raises(ValueError, match="f_discharge"):
+        p._subset_grid_for_station_extraction(ds[["ssc"]], "sim")
+
+
+@pytest.mark.parametrize(
+    ("item", "name", "unit", "expected"),
+    [
+        ("Suspended_Sediment_Concentration", "ssc", "kg m-3", 3000.0),
+        ("Suspended_Sediment_Load", "ssl", "kg s-1", 864.0),
+        ("Discharge_For_Sediment", "discharge", "m3 s-1", 10.0),
+    ],
+)
+def test_regular_cama_pair_through_yearly_files(tmp_path, item, name, unit, expected):
+    path = tmp_path / "hydro2000.nc"
+    ds = xr.Dataset(
+        {
+            name: (("time", "lat", "lon"), np.tile([[1.0, 2.0], [6.0, 9.0]], (366, 1, 1)), {"units": unit}),
+            "f_discharge": (("time", "lat", "lon"), np.tile([[3.0, 1.0], [1.0, 1.0]], (366, 1, 1)), {"units": "m^3/s"}),
+        },
+        coords={"lat": [30.875, 30.625], "lon": [114.375, 114.625], "time": pd.date_range("2000-01-01", periods=366)},
+    )
+    ds.to_netcdf(path)
+    p = _processor(tmp_path, path, "stn")
+    p.flow_cama_format = None
+    p.flow_model = "custom"
+    p.station_matching_method = "cama_allocation"
+    p.item = item
+    p.sim_varname = [name]
+    p.sim_varunit = unit
+    p.station_list["cama_second_lat"] = 30.875
+    p.station_list["cama_second_lon"] = 114.375
+    p.prepare_source("sim")
+    with xr.open_dataset(next((tmp_path / "data").rglob("*.nc"))) as out:
+        assert "_cama_discharge" not in out
+        np.testing.assert_allclose(out[name].values.ravel(), expected)

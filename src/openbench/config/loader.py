@@ -92,6 +92,7 @@ _PROJECT_KEYS = {
     "lon_range",
     "basin_mask",
     "streamflow_max_hii",
+    "cama_allocation_mode",
     "forecast_threshold",
     "fss_window",
     "tim_res",
@@ -724,6 +725,10 @@ def _validated_optional_choice(raw: Any, path: str, choices: set[str]) -> str | 
     return raw.lower()
 
 
+def validated_cama_allocation_mode(raw: Any) -> str:
+    return _validated_optional_choice(raw, "project.cama_allocation_mode", {"multi", "single"}) or "multi"
+
+
 def _normalized_optional_lower_choice(raw: Any, path: str, choices: set[str]) -> Any:
     if raw is None:
         return None
@@ -1135,6 +1140,7 @@ def _build_project(raw: dict[str, Any]) -> ProjectConfig:
         lat_range=lat_range,
         lon_range=lon_range,
         basin_mask=basin_mask,
+        cama_allocation_mode=validated_cama_allocation_mode(raw.get("cama_allocation_mode")),
         streamflow_max_hii=_validated_optional_float_range(
             raw.get("streamflow_max_hii"), "project.streamflow_max_hii", lower=0.0, upper=10.0
         ),

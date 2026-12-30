@@ -496,6 +496,7 @@ statistics:
 |---|---|---|
 | `years` | `[start, end]` | Evaluation time window |
 | `lat_range` / `lon_range` | `[min, max]` | Spatial domain |
+| `cama_allocation_mode` | `multi` (default) / `single` | Use both allocated CaMa cells for a paired river gauge, or restrict sampling and area screening to the first cell |
 | `streamflow_max_hii` | 0–10 / `null` (default) | Retain Streamflow stations whose human impact index is at or below this value |
 | `grid_res` | float (degrees) | Common grid the data is regridded to |
 | `num_cores` | int / `null` | Automatic sizing uses available CPUs and reduces worker counts for small station sets |
@@ -1604,6 +1605,26 @@ NetCDF for all eight fluxes. The station index is embedded. Do not count the
 For legacy per-site files, run openbench ref scan --rescan to register their
 station list. The [source data](https://doi.org/10.25914/5fdb0902607e1) and
 these evaluation subsets use [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
+
+### Select CaMa-Flood gauge cells
+
+In the GUI, choose **General Settings → CaMa gauge allocation**.
+For a gauge with two allocated upstream cells, the default `multi` mode
+uses their combined area error and sums discharge or suspended sediment
+load at each time step. Single-cell references remain usable. To sample
+only the first cell and screen on its area error, set this in your YAML:
+
+```yaml
+project:
+  cama_allocation_mode: single
+```
+
+For paired CoLM suspended sediment concentrations, OpenBench weights the
+two concentrations by concurrent `f_discharge` from the same simulation
+file. Both cells must have valid concentrations and nonnegative flows,
+with positive total flow. Weighting period means is an approximation.
+If the flow field is unavailable, use `single`. This option does not
+change reservoir matching or station-ID matching.
 
 ### Evaluate station discharge with Streamflow Lite
 

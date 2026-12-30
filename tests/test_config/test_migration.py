@@ -27,7 +27,7 @@ def test_versioned_model_definition_migrates_to_colm():
 def test_migrate_nml_preserves_case_lookup_and_variable_overrides(tmp_path: Path):
     main = tmp_path / "main.nml"
     main.write_text(
-        "&general\n simulation_nml='sim.nml'\n/\n"
+        "&general\n simulation_nml='sim.nml', cama_allocation_mode='single'\n/\n"
         "&evaluation_items\n Precipitation=.true., Runoff=.false.\n/\n"
         "&metrics\n RMSE=.true.\n/\n",
         encoding="utf-8",
@@ -46,6 +46,7 @@ def test_migrate_nml_preserves_case_lookup_and_variable_overrides(tmp_path: Path
     result = CliRunner().invoke(cli, ["migrate", str(main), "-o", str(output)])
     assert result.exit_code == 0, result.output
     data = yaml.safe_load(output.read_text(encoding="utf-8"))
+    assert data["project"]["cama_allocation_mode"] == "single"
     assert data["evaluation"]["variables"] == ["precipitation"]
     assert data["metrics"] == ["rmse"]
     assert data["simulation"]["CaseA"] == {

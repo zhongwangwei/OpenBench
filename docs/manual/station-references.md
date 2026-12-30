@@ -89,6 +89,21 @@ FLUXNET_PLUMBER2 提供 1992–2018 年 170 个站点的小时通量。PLUMBER2S
 | OpenBench_Streamflow_Lite_Daily、OpenBench_Streamflow_Lite_Monthly | 可按需下载的 GRDC/WMO 子集，v2 含 HII |
 | USGS_PR_Hourly | 波多黎各 75 站，2011–2012 年 UTC 整点瞬时流量，可按需下载 |
 
+### CaMa 河网匹配
+
+在 GUI 的通用设置中，用“CaMa 测站匹配”选择 `multi` 或 `single`。导入已有 YAML 后再保存会保留该设置。
+
+`project.cama_allocation_mode` 默认为 `multi`。有两个上游格时，用合计面积误差筛选站点。每个时次分别将两格的流量（Streamflow、Discharge_For_Sediment）或悬沙输沙率（Suspended_Sediment_Load）相加。只有一个匹配格的站点仍按单格读取。水库和按站号匹配的任务不受此选项影响。
+
+CoLM 的悬沙浓度（Suspended_Sediment_Concentration）按同文件、同时次的 `f_discharge` 加权，计算式为 `(C₁Q₁ + C₂Q₂) / (Q₁ + Q₂)`。两格浓度和流量都必须有效，流量均非负且合计大于零。对时段平均值做流量加权只能得到近似值。
+
+如果缺少配套流量，或希望仅按第一格的面积误差筛选并读取该格，在原 YAML 的 project 下设置以下选项。
+
+```yaml
+project:
+  cama_allocation_mode: single
+```
+
 [WRF-Hydro 示例](wrf-hydro-usgs-pr.yaml)按站号匹配，示例河网能匹配 73 站。USGS_PR_Hourly.nc 位于 Station/Water/StreamFlow/Hourly/，可与完整版共存。自动下载只提供观测，模拟文件和 RouteLink 需另备。
 
 17 个旧版独立径流来源已退出内置目录和自动扫描规则。合并版、Lite 与原来源的站点范围可能不同。复现实验时，请用原文件自行注册原来源，并核对站号和时段。

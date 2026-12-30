@@ -566,7 +566,12 @@ def run_station_matching(
 
     list_path = f"{info.casedir}/stn_{ref_name}_{info.sim_source}_list.txt"
     source_stamp = file_stamp(dataset_path)
+    from openbench.data.cama_pairs import allocation_mode, paired_allocations
+
+    mode = allocation_mode(info) if method == "cama_allocation" else "single"
+    second = None
     key = (
+        mode,
         dataset_path.absolute(),
         source_stamp,
         scratch_dir.absolute(),
@@ -681,6 +686,8 @@ def run_station_matching(
             cama_lons = ds[cama_lon_key].values
             cama_lats = ds[cama_lat_key].values
             alloc_errs = ds[alloc_err_key].values
+            if mode == "multi":
+                alloc_errs, second = paired_allocations(ds, res_suffix, cama_lons, cama_lats, alloc_errs)
             station_indices = _cama_candidate_station_indices(
                 lons,
                 lats,
@@ -747,6 +754,10 @@ def run_station_matching(
         raise ValueError(f"No stations passed filters for {dataset_path.name}")
 
     df = pd.DataFrame(rows, columns=["ID", "ref_lon", "ref_lat", "use_syear", "use_eyear", "ref_dir"])
+    if second is not None:
+        selected = pd.Index(output_station_ids).get_indexer(df["ID"])
+        df["cama_second_lon"], df["cama_second_lat"] = (values[selected] for values in second)
+        df["cama_alloc_err"] = alloc_errs[selected]
     df["use_syear"] = df["use_syear"].astype(int)
     df["use_eyear"] = df["use_eyear"].astype(int)
 

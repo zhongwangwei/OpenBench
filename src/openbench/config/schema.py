@@ -103,6 +103,7 @@ class ProjectConfig:
     forecast_threshold: Optional[float | list[float]] = None  # Exceedance threshold(s) for POD/FAR/CSI/ETS/HSS/FBI/FSS
     fss_window: Optional[int | list[int]] = None  # Odd spatial neighborhood window(s) (grid cells) for FSS
     standalone_report: bool = False  # Also embed figures into a single HTML file
+    cama_allocation_mode: str = "multi"  # multi | single for river gauges
 
 
 def evaluation_years(project: ProjectConfig) -> list[int]:

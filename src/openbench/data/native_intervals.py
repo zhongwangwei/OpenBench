@@ -119,6 +119,9 @@ def extract_regular_stations(processor, params, files, read, reader):
         if not indexers:
             worker._extract_station_batch("sim", xr.Dataset(), None, 0)
             continue
+        from openbench.data.cama_pairs import combine, expand
+
+        indexers, plan = expand(worker, grid, indexers)
         year_aligned = len(files) == 1 or (
             not worker._is_climatology_mode()
             and _parse_time_res(getattr(worker, "compare_tim_res", None)) in {(1, "D"), (1, "ME")}
@@ -128,7 +131,7 @@ def extract_regular_stations(processor, params, files, read, reader):
             with read(path, native_points=(layout, indexers)) as points:
                 if name not in points:
                     raise ValueError(f"Missing native {reader} station field {name} in {path}")
-                field = station_field(points, params, year, path, reader)
+                field = station_field(combine(points, plan), params, year, path, reader)
                 if shift:
                     # Check and clip after joining the native years, so local midnight
                     # can select a sample from the previous or following UTC year.

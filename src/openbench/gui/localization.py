@@ -146,6 +146,11 @@ ZH_CN = {
     "Min Year Threshold:": "最少年数阈值：",
     "Minimum number of years of valid data required": "有效数据所需的最少年数",
     "Streamflow HII maximum": "径流人类影响指数上限",
+    "CaMa gauge allocation:": "CaMa 测站匹配：",
+    (
+        "For streamflow and sediment gauges, multi uses both allocated cells when available. "
+        "Single uses the first cell for both area screening and sampling."
+    ): "径流和泥沙站点有两个匹配格时，multi 联合使用两格。single 只用第一格筛选面积和提取模拟值。",
     (
         "Retain Streamflow stations whose Human Impact Index is at most this value. "
         "Requires HII in the reference data. Stations with missing or invalid HII are excluded."
