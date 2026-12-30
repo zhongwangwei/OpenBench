@@ -15,11 +15,11 @@
 
 ## 按需下载
 
-已有项目在 reference 下设置 zenodo: auto。OpenBench 优先读取本地文件，缺少时按所选来源下载合并 NetCDF 并校验，无需另配 CSV。可用来源包括三套 Urban-PLUMBER、两套 PLUMBER2、两个频率的 Streamflow Lite、USGS_PR_Hourly 和 Transpiration_GLEAM_hybird。
+已有项目在 reference 下设置 zenodo: auto。OpenBench 优先读取本地文件，缺少时按所选来源下载合并 NetCDF 并校验，无需另配 CSV。可用来源包括三套 Urban-PLUMBER、两套 PLUMBER2、两个频率的 Streamflow Lite、ResOpsUS、USGS_PR_Hourly 和 Transpiration_GLEAM_hybird。
 
 ## ResOpsUS 水库日数据
 
-[CoLM 水库示例](colm-resopsus.yaml)中的三个来源共用一个本地文件，可单选或合选。请将 OpenBench_ResOpsUS_Daily_full.nc 放在参考根目录下的 Station/Anth/Dam/ResOpsUS。已有的同名 _dist.nc 精简版仍可本地使用。
+[CoLM 水库示例](colm-resopsus.yaml)中的三个来源共用[一个下载文件](https://doi.org/10.5281/zenodo.25779928)。可单选或合选。手动安装时，将 OpenBench_ResOpsUS_Daily_full.nc 放在参考根目录下的 Station/Anth/Dam/ResOpsUS。已有的同名 _dist.nc 精简版仍可本地使用。
 
 | 来源 | 变量 | 有效水库数 | 首末有效日期 |
 |---|---|---:|---|

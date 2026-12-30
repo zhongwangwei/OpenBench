@@ -1741,7 +1741,8 @@ OpenBench warns if it cannot verify dates for static or non-CF inputs.
 
 For station data, automatic downloads include the two PLUMBER2 selections,
 the three [Urban-PLUMBER time scales](docs/manual/station-references.md),
-both Streamflow Lite frequencies, USGS_PR_Hourly and Transpiration_GLEAM_hybird.
+both Streamflow Lite frequencies, daily ResOpsUS reservoir operations,
+USGS_PR_Hourly and Transpiration_GLEAM_hybird.
 The latter provides historical SAPFLUXNET observations for Canopy_Transpiration.
 Check the [crown area, units and time conventions](docs/manual/station-references.md)
 before comparing with model output. The three full Streamflow series require local files.
@@ -2445,6 +2446,9 @@ uses the same Concept DOI for 21 model and forcing combinations.
 | Urban-PLUMBER_30min | 2003–2020, 17 station IDs | [25779406](https://doi.org/10.5281/zenodo.25779406) | [1.0.0](https://doi.org/10.5281/zenodo.25779407) |
 | Urban-PLUMBER_Hourly | 2002–2020, 21 station IDs | [25779406](https://doi.org/10.5281/zenodo.25779406) | [1.0.0](https://doi.org/10.5281/zenodo.25779407) |
 | Urban-PLUMBER_Daily | 2002–2020, 21 station IDs | [25779406](https://doi.org/10.5281/zenodo.25779406) | [1.0.0](https://doi.org/10.5281/zenodo.25779407) |
+| OpenBench_ResOpsUS_Inflow_Daily | 1884–2021, 315 reservoirs | [25779928](https://doi.org/10.5281/zenodo.25779928) | [1.0.0](https://doi.org/10.5281/zenodo.25779929) |
+| OpenBench_ResOpsUS_Outflow_Daily | 1869–2021, 518 reservoirs | [25779928](https://doi.org/10.5281/zenodo.25779928) | [1.0.0](https://doi.org/10.5281/zenodo.25779929) |
+| OpenBench_ResOpsUS_Storage_Daily | 1900–2021, 625 reservoirs | [25779928](https://doi.org/10.5281/zenodo.25779928) | [1.0.0](https://doi.org/10.5281/zenodo.25779929) |
 | USGS_PR_Hourly | 2011–2012 hourly, 75 gauges | [25778658](https://doi.org/10.5281/zenodo.25778658) | [1.0.0](https://doi.org/10.5281/zenodo.25778659) |
 | HOMTS_LowRes (Surface_Soil_Temperature) | 1960–2017 (monthly) | [24989846](https://doi.org/10.5281/zenodo.24989846) | [1.0.0](https://doi.org/10.5281/zenodo.24989847) |
 | HOMTS_MidRes (six soil temperature depths) | 1960–2017 (daily, mainland China) | [24991085](https://doi.org/10.5281/zenodo.24991085) | [1.0.0](https://doi.org/10.5281/zenodo.24991086) |

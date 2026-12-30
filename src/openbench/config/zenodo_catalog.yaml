@@ -847,6 +847,21 @@ PLUMBER2S:
       concept_doi: 10.5281/zenodo.25777270
     Net_Ecosystem_Exchange:
       concept_doi: 10.5281/zenodo.25777270
+OpenBench_ResOpsUS_Inflow_Daily:
+  variables:
+    Dam_Inflow:
+      concept_doi: 10.5281/zenodo.25779928
+      manifest_dataset: OpenBench_ResOpsUS_Daily
+OpenBench_ResOpsUS_Outflow_Daily:
+  variables:
+    Dam_Outflow:
+      concept_doi: 10.5281/zenodo.25779928
+      manifest_dataset: OpenBench_ResOpsUS_Daily
+OpenBench_ResOpsUS_Storage_Daily:
+  variables:
+    Dam_Water_Storage:
+      concept_doi: 10.5281/zenodo.25779928
+      manifest_dataset: OpenBench_ResOpsUS_Daily
 OpenBench_Streamflow_Lite_Daily:
   variables:
     Streamflow:

@@ -14,6 +14,7 @@ evaluation:
   variables: [Dam_Inflow, Dam_Outflow, Dam_Water_Storage]
 
 reference:
+  zenodo: auto
   Dam_Inflow: OpenBench_ResOpsUS_Inflow_Daily
   Dam_Outflow: OpenBench_ResOpsUS_Outflow_Daily
   Dam_Water_Storage: OpenBench_ResOpsUS_Storage_Daily

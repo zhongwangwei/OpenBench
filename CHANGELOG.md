@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+- Enable automatic downloads for ResOpsUS daily inflow, outflow and
+  storage. The three selections share one file and retain their own date ranges.
+
 ## [3.5.0] - 2026-12-30
 
 ### Added
