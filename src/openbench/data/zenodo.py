@@ -32,6 +32,7 @@ _RANGE_SIZE = 4 * _CHUNK_SIZE
 _PART_RANGE_SIZE = 16 * _CHUNK_SIZE
 _RANGE_WORKERS = 6
 _RETRY_BUDGET_SECONDS = 300
+_DOWNLOAD_TIMEOUTS = (45, 60, 120)
 _RANGE_THRESHOLD = 32 * _CHUNK_SIZE
 _USER_AGENT = "OpenBench (+https://github.com/CoLM-SYSU/OpenBench)"
 progress = logging.getLogger("openbench.zenodo")
@@ -146,7 +147,7 @@ def _retry_download(error: OSError | HTTPException, attempt: int, deadline: floa
         error.close()
         if error.code != 408 and not 500 <= error.code < 600:
             return False
-    if attempt >= 2:
+    if attempt + 1 >= len(_DOWNLOAD_TIMEOUTS):
         return False
     if (
         isinstance(error, HTTPError)
@@ -172,7 +173,9 @@ def _download_range(url: str, total: int, start: int, *, range_size: int) -> byt
         offset = start + len(data)
         request = Request(url, headers={"User-Agent": _USER_AGENT, "Range": f"bytes={offset}-{end}"})
         try:
-            with _open_rate_limited(opener, request, timeout=45, deadline=deadline) as response:
+            with _open_rate_limited(
+                opener, request, timeout=_DOWNLOAD_TIMEOUTS[attempt], deadline=deadline
+            ) as response:
                 if response.status == 200:
                     return None  # The server ignored Range, so fall back to a whole-file request.
                 if response.status != 206 or response.headers.get("Content-Range") != f"bytes {offset}-{end}/{total}":
@@ -213,13 +216,13 @@ def _download_whole(url: str, staged: Path, expected_size: int) -> str:
     request = Request(url, headers={"User-Agent": _USER_AGENT})
     opener = build_opener(_ZenodoRedirect())
     deadline = _retry_deadline()
-    for attempt in range(3):
+    for attempt, timeout in enumerate(_DOWNLOAD_TIMEOUTS):
         digest = hashlib.sha256()
         size = 0
         last_update = time.monotonic()
         try:
             with (
-                _open_rate_limited(opener, request, timeout=(45, 60, 120)[attempt], deadline=deadline) as response,
+                _open_rate_limited(opener, request, timeout=timeout, deadline=deadline) as response,
                 staged.open("wb") as stream,
             ):
                 while chunk := response.read(min(_CHUNK_SIZE, expected_size - size + 1)):
@@ -240,7 +243,7 @@ def _download_whole(url: str, staged: Path, expected_size: int) -> str:
         else:
             if size == expected_size:
                 return digest.hexdigest()
-        if attempt < 2:
+        if attempt + 1 < len(_DOWNLOAD_TIMEOUTS):
             _wait_to_retry(_retry_delay(attempt + 1, deadline), "Incomplete response")
     raise DataProcessingError(f"Zenodo file size mismatch at {url}: expected {expected_size}, received {size}")
 

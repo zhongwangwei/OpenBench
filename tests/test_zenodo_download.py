@@ -203,6 +203,22 @@ def test_download_respects_zenodo_rate_limit(tmp_path, monkeypatch, headers, del
     assert requests == [f"bytes=0-{len(_PAYLOAD) - 1}" if ranged else None] * 2
 
 
+def test_slow_range_retries_only_missing_bytes_with_longer_timeouts(monkeypatch):
+    opener = _stub_zenodo(monkeypatch)
+    monkeypatch.setattr(zenodo.time, "sleep", lambda _: None)
+    opener.open = Mock(
+        side_effect=[
+            _range_response(b"ab", 206, "bytes 0-3/4"),
+            TimeoutError("slow response"),
+            _range_response(b"cd", 206, "bytes 2-3/4"),
+        ]
+    )
+    assert zenodo._download_range("https://zenodo.org/file", 4, 0, range_size=4) == b"abcd"
+    calls = opener.open.call_args_list
+    assert [c.args[0].get_header("Range") for c in calls] == ["bytes=0-3", "bytes=2-3", "bytes=2-3"]
+    assert [c.kwargs["timeout"] for c in calls] == [45, 60, 120]
+
+
 def test_large_download_retries_a_truncated_range(tmp_path, monkeypatch):
     monkeypatch.setattr(zenodo, "_RANGE_THRESHOLD", 4)
     monkeypatch.setattr(zenodo, "_RANGE_SIZE", 4)
