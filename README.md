@@ -1635,17 +1635,20 @@ The files contain discharge in m³/s and CaMa-Flood allocations at 3, 6 and 15
 arc minutes. Stations without a usable allocation or outside the configured
 basin area range can be excluded. Lite has no hourly observations.
 
-[Streamflow Lite v2](https://doi.org/10.5281/zenodo.25739816) adds a static Human Impact Index (HII) on a scale of
+[Streamflow Lite v3](https://doi.org/10.5281/zenodo.25785234) records both
+CaMa-Flood cells when a gauge spans two outlets. It retains the observations
+and static Human Impact Index (HII) from [v2](https://doi.org/10.5281/zenodo.25739816).
+HII ranges from
 0–10. To restrict evaluation to less affected basins, set
 **streamflow_max_hii** to **2** in the **project** section. This includes
 scores equal to 2 and retains 1,634 stations at each frequency before
 spatial and time filters. One station at each frequency has no score.
 Omit the setting to keep stations regardless of HII.
 
-[Lite v1](https://doi.org/10.5281/zenodo.25737586) lacks HII. Both versions
+[Lite v1](https://doi.org/10.5281/zenodo.25737586) lacks HII. All three versions
 use the same filenames and source names. OpenBench preserves local files.
 For a previous automatic download, run **openbench check --zenodo-updates openbench.yaml**
-to check for v2. To keep v1 and download v2, use a new reference directory
+to check for v3. To keep an older release and download v3, use a new reference directory
 with automatic downloads enabled for a fresh run.
 
 Select one source in **openbench init** and enable Zenodo downloads, or use
@@ -1657,7 +1660,7 @@ this reference section in an existing Streamflow project.
 
 OpenBench downloads only the selected time step as a single NetCDF.
 No station CSV is required. For manual installation, extract the
-[Lite v2 ZIP](https://zenodo.org/records/25739816/files/OpenBench_Streamflow_Lite_GRDC_WMO_2025.zip)
+[Lite v3 ZIP](https://zenodo.org/records/25785234/files/OpenBench_Streamflow_Lite_GRDC_WMO_2025.zip)
 into **Station/Water/StreamFlow/Lite** under the reference root. Keep the nested
 Reference folder so Lite and the full series can coexist.
 
@@ -1665,8 +1668,8 @@ Reference folder so Lite and the full series can coexist.
 [GRDC WMO 2025 special release](https://doi.org/10.5281/zenodo.23587317)
 by Mischel, Plessow and Zentis (2026), with observations from WMO Members.
 Credit the original providers and retain the
-[processing notes](https://zenodo.org/records/25739816/files/README.txt) and
-[provider notices](https://zenodo.org/records/25739816/files/WMO_SGWRR_2025_Licences.txt)
+[processing notes](https://zenodo.org/records/25785234/files/README.txt) and
+[provider notices](https://zenodo.org/records/25785234/files/WMO_SGWRR_2025_Licences.txt)
 when sharing the data. The [CC BY-NC-SA 4.0 license](https://creativecommons.org/licenses/by-nc-sa/4.0/)
 limits use to noncommercial purposes and requires attribution, identification
 of changes and the same license for adaptations.
