@@ -5,7 +5,6 @@ from openbench.visualization._figure_io import save_figure
 from openbench.util.filenames import filename_component
 
 import cartopy.crs as ccrs
-import cartopy.feature as cfeature
 import matplotlib
 import matplotlib.pyplot as plt
 import numpy as np
@@ -13,7 +12,7 @@ import xarray as xr
 from matplotlib import colors, rcParams
 
 from openbench.util.converttype import Convert_Type
-from openbench.visualization._geo_axes import add_rivers, configure_geo_axis
+from openbench.visualization._geo_axes import add_map_features, configure_geo_axis
 from openbench.visualization._validation import finite_min_max
 
 from openbench.util._nc_paths import open_nc_dataset
@@ -57,11 +56,10 @@ def get_index(vmin, vmax, colormap):
     ticks = matplotlib.ticker.MultipleLocator(base=colorbar_ticks)
     mticks = ticks.tick_values(vmin=vmin, vmax=vmax)
     decimals = max(2, -math.floor(math.log10(colorbar_ticks)) + 1)
-    tol = 1e-12 * max(1.0, abs(float(vmin)), abs(float(vmax)))
     rounded: list[float] = []
     for tick in mticks:
         val = round(float(tick), decimals)
-        if vmin - tol <= val <= vmax + tol and (not rounded or val > rounded[-1]):
+        if vmin <= val <= vmax and (not rounded or val > rounded[-1]):
             rounded.append(val)
     mticks = rounded
 
@@ -72,7 +70,7 @@ def get_index(vmin, vmax, colormap):
     elif len(bnd) > cmap.N:
         bnd = np.linspace(vmin, vmax, min(21, cmap.N))
     if len(mticks) < 2 or len(mticks) > 15:
-        mticks = [round(float(t), decimals) for t in np.linspace(vmin, vmax, 6)]
+        mticks = [float(t) for t in np.linspace(vmin, vmax, 6)]
     norm = colors.BoundaryNorm(bnd, cmap.N)
     return mticks, norm, bnd
 
@@ -119,11 +117,7 @@ def map(file, method_name, data_sources, ilon, ilat, data, title, main_nml, opti
             data, cmap=option["cmap"], vmin=option["vmin"], vmax=option["vmax"], extent=extent, origin=origin
         )
 
-    coastline = cfeature.NaturalEarthFeature("physical", "coastline", "50m", edgecolor="0.6", facecolor="none")
-    ax.add_feature(cfeature.LAND, facecolor="0.9")
-    ax.add_feature(coastline, linewidth=0.6)
-    ax.add_feature(cfeature.LAKES, alpha=1, facecolor="white", edgecolor="white")
-    add_rivers(ax, option)
+    add_map_features(ax, option, coastline="50m")
     configure_geo_axis(
         ax,
         option,
@@ -184,13 +178,8 @@ def make_Three_Cornered_Hat(file, method_name, data_sources, main_nml, statistic
 
     relative_uncertainty = ds.relative_uncertainty
     uncertainty = ds.uncertainty
-    variables = ds.variable.values
-    # Iterate by positional index so the label arithmetic (`var_idx + 1`)
-    # works regardless of whether the `variable` coord values are ints or
-    # strings; relative_uncertainty[variable] still works in both cases via
-    # xarray's getitem.
-    for var_idx, variable in enumerate(variables):
-        relative_data = relative_uncertainty[variable]
+    for var_idx in range(ds.sizes["variable"]):
+        relative_data = relative_uncertainty.isel(variable=var_idx)
         option["extend"] = "both"
         relative_min, relative_max = finite_min_max(
             relative_data,
@@ -209,7 +198,7 @@ def make_Three_Cornered_Hat(file, method_name, data_sources, main_nml, statistic
             option,
         )
 
-        uncertainty_data = uncertainty[variable]
+        uncertainty_data = uncertainty.isel(variable=var_idx)
         option["extend"] = "both"
         uncertainty_min, uncertainty_max = finite_min_max(
             uncertainty_data,

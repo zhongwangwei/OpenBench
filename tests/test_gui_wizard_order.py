@@ -1,4 +1,8 @@
-from openbench.gui.controller import WizardController
+from tests.conftest import require_qt_widgets
+
+require_qt_widgets()
+
+from openbench.gui.controller import WizardController  # noqa: E402
 
 
 def test_gui_wizard_selects_evaluation_variables_before_ref_and_sim_data():

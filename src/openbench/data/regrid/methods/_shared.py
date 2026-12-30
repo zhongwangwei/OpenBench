@@ -8,14 +8,20 @@ import numpy as np
 import pandas as pd
 import xarray as xr
 
+from ..utils import longitude_intervals, to_intervalindex
 
-def construct_intervals(coord: np.ndarray) -> pd.IntervalIndex:
-    """Create pandas.intervals with given coordinates."""
-    step_size = np.median(np.diff(coord, n=1))
-    breaks = np.append(coord, coord[-1] + step_size) - step_size / 2
 
-    # Note: closed="both" triggers an `NotImplementedError`
-    return pd.IntervalIndex.from_breaks(breaks, closed="left")
+def construct_intervals(coord: np.ndarray, source: np.ndarray, *, longitude: bool = False) -> pd.IntervalIndex:
+    """Use the source spacing when a single target centre cannot define a width."""
+    axis = coord if coord.size > 1 else source
+    if axis.size == 1:
+        # With two singleton axes only an exact centre match can be covered.
+        return pd.IntervalIndex.from_breaks([coord[0], np.nextafter(float(coord[0]), np.inf)], closed="left")
+    if coord.size > 1:
+        intervals = longitude_intervals(coord) if longitude else to_intervalindex(coord.astype(float, copy=False))
+        return intervals.set_closed("left")
+    half_width = np.median(np.diff(axis)) / 2
+    return pd.IntervalIndex.from_breaks([coord[0] - half_width, coord[0] + half_width], closed="left")
 
 
 @overload
@@ -23,7 +29,7 @@ def restore_properties(
     result: xr.DataArray,
     original_data: xr.DataArray | xr.Dataset,
     target_ds: xr.Dataset,
-    coords: list[Hashable],
+    axis_index: dict[Hashable, np.ndarray],
     fill_value: Any,
 ) -> xr.DataArray: ...
 
@@ -33,7 +39,7 @@ def restore_properties(
     result: xr.Dataset,
     original_data: xr.DataArray | xr.Dataset,
     target_ds: xr.Dataset,
-    coords: list[Hashable],
+    axis_index: dict[Hashable, np.ndarray],
     fill_value: Any,
 ) -> xr.Dataset: ...
 
@@ -42,19 +48,20 @@ def restore_properties(
     result: xr.DataArray | xr.Dataset,
     original_data: xr.DataArray | xr.Dataset,
     target_ds: xr.Dataset,
-    coords: list[Hashable],
+    axis_index: dict[Hashable, np.ndarray],
     fill_value: Any,
 ) -> xr.DataArray | xr.Dataset:
     """Restore coord names, copy values and attributes of target, & add NaN padding."""
     result.attrs = original_data.attrs
 
-    result = result.rename({f"{coord}_bins": coord for coord in coords})
-    for coord in coords:
+    result = result.rename({f"{coord}_bins": coord for coord in axis_index})
+    for coord, index in axis_index.items():
         result[coord] = target_ds[coord]
         result[coord].attrs = target_ds[coord].attrs
 
-        # Replace zeros outside of original data grid with NaNs
+        # Wrapped regional longitudes can leave a gap between the minimum and maximum.
         covered = (target_ds[coord] <= original_data[coord].max()) & (target_ds[coord] >= original_data[coord].min())
+        covered = covered & (np.bincount(index[index >= 0], minlength=target_ds.sizes[coord]) > 0)
         if (~covered).any():
             if fill_value is None:
                 if np.issubdtype(result.dtype, np.integer):
@@ -68,38 +75,3 @@ def restore_properties(
                 result = result.where(covered, fill_value)
 
     return result.transpose(*original_data.dims)
-
-
-@overload
-def reduce_data_to_new_domain(
-    data: xr.DataArray,
-    target_ds: xr.Dataset,
-    coords: list[Hashable],
-) -> xr.DataArray: ...
-
-
-@overload
-def reduce_data_to_new_domain(
-    data: xr.Dataset,
-    target_ds: xr.Dataset,
-    coords: list[Hashable],
-) -> xr.Dataset: ...
-
-
-def reduce_data_to_new_domain(
-    data: xr.DataArray | xr.Dataset,
-    target_ds: xr.Dataset,
-    coords: list[Hashable],
-) -> xr.DataArray | xr.Dataset:
-    """Slice the input data to bounds of the target dataset, to reduce computations."""
-    for coord in coords:
-        coord_res = np.median(np.diff(target_ds[coord].to_numpy(), 1))
-        data = data.sel(
-            {
-                coord: slice(
-                    target_ds[coord].min().to_numpy() - coord_res,
-                    target_ds[coord].max().to_numpy() + coord_res,
-                )
-            }
-        )
-    return data

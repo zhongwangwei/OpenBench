@@ -9,14 +9,19 @@ def stat_False_Discovery_Rate(self, *variables):
     Perform optimized False Discovery Rate (FDR) analysis on multiple xarray datasets.
 
     Args:
-        *variables: Variable number of xarray DataArrays to compare
+        *variables: DataArrays or single-variable Datasets to compare
         alpha (float): FDR control level, default is 0.05
 
     Returns:
         xarray.Dataset: Dataset containing p-values, FDR results, and metadata
     """
 
-    # , alpha = 0.05
+    if len(variables) < 2:
+        raise ValueError("FDR requires at least two inputs")
+    if any(isinstance(v, xr.Dataset) and len(v.data_vars) != 1 for v in variables):
+        raise ValueError("Each FDR Dataset must contain exactly one data variable")
+    variables = tuple(next(iter(v.data_vars.values())) if isinstance(v, xr.Dataset) else v for v in variables)
+
     def vectorized_ttest(a, b):
         a, b = xr.align(a, b, join="inner")
         valid = np.isfinite(a) & np.isfinite(b)

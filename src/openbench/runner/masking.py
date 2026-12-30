@@ -61,12 +61,15 @@ def _sim_finite_on_ref_dims(sim_aligned, ref_dims):
 def _mask_intersection(reference, finite, var_name):
     """Reuse a bounded boolean mask for both time selection and output."""
     if "time" in finite.dims:
+        # Distributed reads can retain NetCDF handles past ExitStack.close(),
+        # preventing replacement of the reference file on Windows.
+        scheduler = "synchronous" if os.name == "nt" else None
         # Computing just the validity flags keeps the source fields lazy.
         if finite.chunks is not None and finite.nbytes <= _MASK_CACHE_BYTES:
-            finite = finite.copy(data=finite.data.compute())
+            finite = finite.copy(data=finite.data.compute(scheduler=scheduler))
         spatial = [dim for dim in finite.dims if dim != "time"]
         valid = finite.any(dim=spatial) if spatial else finite
-        keep = valid.values
+        keep = valid.data.compute(scheduler=scheduler) if valid.chunks is not None else valid.values
         if not keep.any():
             raise ValueError(f"Unified mask: no overlapping finite timestamps for {var_name}")
         if not keep.all():

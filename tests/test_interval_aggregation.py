@@ -210,8 +210,16 @@ def test_running_precipitation_rate_needs_previous_snapshot(seed):
     assert result.attrs["units"] == "mm hr-1"
 
 
-@pytest.mark.parametrize("position,unit", [("auto", "mm"), ("end", "mm hr-1"), ("center", "mm")])
-def test_subdaily_files_close_each_month_and_keep_previous_total(tmp_path, monkeypatch, position, unit):
+@pytest.mark.parametrize(
+    "position,unit,window",
+    [
+        ("auto", "mm", None),
+        ("end", "mm hr-1", None),
+        ("center", "mm", None),
+        ("center", "mm", ["2000-02-01", "2000-02-05"]),
+    ],
+)
+def test_subdaily_files_close_each_month_and_keep_previous_total(tmp_path, monkeypatch, position, unit, window):
     from xarray.backends.netCDF4_ import NetCDF4ArrayWrapper
 
     from openbench.data import _processing_yearly as yearly
@@ -222,6 +230,7 @@ def test_subdaily_files_close_each_month_and_keep_previous_total(tmp_path, monke
     proc.sim_source, proc.case_model, proc.item = "case", "WRF", "Precipitation"
     proc.sim_data_type = proc.ref_data_type = "grid"
     proc.sim_time_position, proc.case_accumulated = position, "run"
+    proc.date_range = window
     proc.sim_varname, proc.sim_varunit = ["q"], unit
     proc.sim_data_groupby, proc.compare_tim_res, proc.time_alignment = "day", "1ME", "strict"
     proc.coordinate_map = {}
@@ -267,10 +276,12 @@ def test_subdaily_files_close_each_month_and_keep_previous_total(tmp_path, monke
     monkeypatch.setattr(NetCDF4ArrayWrapper, "_getitem", read)
     proc.preprocess_non_yearly_files(str(tmp_path), 2000, 2000, "6h", unit, ["q"], str(tmp_path), "", "q_", "sim")
     assert not open_sources
-    if position != "end":  # In-memory reduction can share the read with the next month's seed.
+    if position != "end" and not window:  # In-memory reduction can share the read with the next month's seed.
         assert sum(reads) == len(edge)
     amounts = data.assign_coords(time=edge).diff("time")
     amounts = amounts.where(amounts >= 0)
+    if window:
+        amounts = amounts.sel(time=slice(*window))
     expected = (
         amounts.resample(time="1ME").sum(min_count=1) if unit == "mm" else (amounts / 6).resample(time="1ME").mean()
     )
@@ -280,7 +291,7 @@ def test_subdaily_files_close_each_month_and_keep_previous_total(tmp_path, monke
     assert [p.name for p in (tmp_path / "scratch").iterdir()] == ["sim_q_2000.nc"]
 
 
-@pytest.mark.parametrize("defect", ["gap", "duplicate", "misfiled"])
+@pytest.mark.parametrize("defect", ["gap", "duplicate", "misfiled", "partial_window", "empty_window"])
 def test_monthly_windows_fall_back_to_whole_year_time_validation(tmp_path, monkeypatch, defect):
     from openbench.data import _processing_yearly as yearly
 
@@ -296,6 +307,8 @@ def test_monthly_windows_fall_back_to_whole_year_time_validation(tmp_path, monke
     scratch = tmp_path / "scratch"
     scratch.mkdir()
     stamps = pd.date_range("2001-01-01", periods=365 * 4, freq="6h")
+    if defect == "partial_window":
+        proc.item, proc.sim_varunit, proc.case_accumulated = "Precipitation", "mm", "run"
     for month in range(1, 13):
         times = stamps[stamps.month == month]
         if month == 4 and defect == "gap":
@@ -303,11 +316,22 @@ def test_monthly_windows_fall_back_to_whole_year_time_validation(tmp_path, monke
         if month == 4 and defect == "duplicate":
             times = times.delete(1).insert(1, times[0])
         label = {4: 5, 5: 4}.get(month, month) if defect == "misfiled" else month
-        xr.DataArray(times.month.astype(float), coords={"time": times}, name="q").to_netcdf(
+        values = stamps.get_indexer(times).astype(float) if defect == "partial_window" else times.month.astype(float)
+        xr.DataArray(values, coords={"time": times}, name="q", attrs={"units": proc.sim_varunit}).to_netcdf(
             tmp_path / f"q_2001-{label:02}.nc"
         )
-    args = (str(tmp_path), 2001, 2001, "6h", "W m-2", ["q"], str(tmp_path), "", "q_", "sim")
-    if defect != "misfiled":
+    args = (str(tmp_path), 2001, 2001, "6h", proc.sim_varunit, ["q"], str(tmp_path), "", "q_", "sim")
+    if defect == "empty_window":
+        proc.date_range = ["2001-03-01 00:00", "2001-03-01 02:00"]
+        assert proc.preprocess_non_yearly_files(*args) == "empty"
+        assert not list(scratch.iterdir())
+    elif defect == "partial_window":
+        proc.date_range = ["2001-03-01", "2001-04-10"]
+        proc.preprocess_non_yearly_files(*args)
+        with xr.open_dataset(scratch / "sim_q_2001.nc") as out:
+            # The first increment in March needs the final total from February.
+            np.testing.assert_array_equal(out.q, [31 * 4, 10 * 4])
+    elif defect != "misfiled":
         with pytest.raises(ValueError, match="complete|duplicate"):
             proc.preprocess_non_yearly_files(*args)
         assert not list(scratch.iterdir())

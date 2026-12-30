@@ -6,6 +6,13 @@ import numpy as np
 import xarray as xr
 
 
+def finite_ensemble_mean(data: xr.DataArray, dim: str) -> xr.DataArray:
+    """Avoid copying dense ensembles when skipna already handles every missing value."""
+    if data.chunks is not None or data.dtype.kind != "f" or np.isinf(data.data).any():
+        data = data.where(np.isfinite(data))
+    return data.mean(dim=dim, skipna=True)
+
+
 def paired_blocks(sim, obs, kernel, *, dim="time", minimum=2, outputs=1, **kwargs):
     """Apply dense row kernels to finite pairs, preserving their original order.
 
@@ -120,7 +127,12 @@ def omega(sim, obs, *, p, phase, scaling):
         spectrum = np.fft.rfft(obs)
         peak = np.argmax(np.abs(spectrum[:, 2:]), axis=1) + 2
         index = (np.arange(len(peak)), peak)
-        angle = np.angle(np.fft.rfft(sim)[index]) - np.angle(spectrum[index])
+        sim_peak, obs_peak = np.fft.rfft(sim)[index], spectrum[index]
+        # A phase is undefined when a coefficient is within FFT roundoff of zero.
+        obs_noise = 8 * np.finfo(obs_peak.real.dtype).eps * np.abs(obs).sum(axis=1)
+        sim_noise = 8 * np.finfo(sim_peak.real.dtype).eps * np.abs(sim).sum(axis=1)
+        resolved = (np.abs(obs_peak) > obs_noise) & (np.abs(sim_peak) > sim_noise)
+        angle = np.where(resolved, np.angle(sim_peak) - np.angle(obs_peak), 0.0)
         result = result * np.cos(((angle + np.pi) % (2 * np.pi) - np.pi) / scaling)
     return np.where(mean != 0, result, np.nan)
 

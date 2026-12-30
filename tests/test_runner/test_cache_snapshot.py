@@ -7,6 +7,8 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
 
+import pytest
+
 from openbench.runner import cache, hashing, local
 
 
@@ -141,8 +143,6 @@ def test_one_inventory_per_task_plan_preserves_filters_and_refreshes(tmp_path, m
 
 
 def test_explicit_subdirectory_prefix_can_resolve_linked_inputs(tmp_path):
-    import pytest
-
     root, linked = tmp_path / "root", tmp_path / "external"
     root.mkdir()
     linked.mkdir()
@@ -183,3 +183,140 @@ def test_netcdf_inventory_preserves_mixed_case_extensions(tmp_path):
     for name in [*names, "outflw2012.bin"]:
         (tmp_path / name).touch()
     assert sorted(p.name for p in hashing.InputSnapshot().netcdf_files(tmp_path)) == names
+
+
+def test_grid_snapshot_skips_distant_years_but_keeps_boundary_and_uncertain_inputs(tmp_path, monkeypatch):
+    names = [
+        "Rn_199001.nc",
+        "Rn_200312.nc",
+        "Rn_200406.nc",
+        "Rn_200501.nc",
+        "Rn_2010.nc",
+        "Rn_zenodo_1996.nc",
+        "Rn_zenodo_2004.nc",
+        "Rn_1990-2010.nc",
+    ]
+    for name in names:
+        (tmp_path / name).write_bytes(b"data")
+    section = dict(
+        X_dir=str(tmp_path), X_prefix="Rn_", X_data_type="grid", X_data_groupby="Month", X_prefix_fallback=["_zenodo_"]
+    )
+    seen = []
+    monkeypatch.setattr(hashing, "file_sample_sha256", lambda p: seen.append(p.name))
+    snap = hashing.InputSnapshot(years=(2004, 2004))
+    actual = hashing.input_file_signature(section, "X", snapshot=snap)
+    expected = {"Rn_200312.nc", "Rn_200406.nc", "Rn_200501.nc", "Rn_zenodo_2004.nc", "Rn_1990-2010.nc"}
+    assert set(seen) == expected
+    assert {Path(x["path"]).name for x in actual["files"]} == expected
+    for override in (dict(X_data_groupby="Single"), dict(X_data_type="stn"), dict(X_compute="ds['Rn'] * 2")):
+        unbounded = hashing.input_file_signature({**section, **override}, "X", snapshot=snap)
+        assert len(unbounded["files"]) == len(names)
+
+
+@pytest.mark.parametrize("layout", ["ambiguous_date", "linked_year", "variable_decoy", "alternate_prefix"])
+def test_grid_signature_tracks_files_selected_by_preprocessing(tmp_path, layout):
+    from openbench.data.file_lookup import select_data_files
+
+    root = tmp_path / "sim"
+    root.mkdir()
+    fallback = []
+    field = root / "et_200101.nc"
+    if layout == "ambiguous_date":
+        fallback = ["_20"]
+        field = root / "et_20200101.nc"
+    elif layout == "linked_year":
+        target = tmp_path / "data"
+        target.mkdir()
+        try:
+            (root / "2001").symlink_to(target, target_is_directory=True)
+            (target / "back").symlink_to(root, target_is_directory=True)
+        except OSError:
+            pytest.skip("Directory symlink unavailable")
+        field = target / field.name
+    else:
+        (root / "et_2001_E_others.nc").touch()
+        if layout == "alternate_prefix":
+            fallback = ["-v2_"]
+            field = root / "et-v2_200101.nc"
+    field.write_bytes(b"first")
+    chosen, _ = select_data_files(
+        str(root), "et_", "", 2001, prefix_fallback=fallback, data_groupby="Month", candidate_varnames=["E"]
+    )
+    assert [Path(name).resolve() for name in chosen] == [field.resolve()]
+    section = dict(
+        X_dir=str(root),
+        X_prefix="et_",
+        X_prefix_fallback=fallback,
+        X_varname="E",
+        X_data_type="grid",
+        X_data_groupby="Month",
+    )
+
+    def signature():
+        return hashing.input_file_signature(section, "X", snapshot=hashing.InputSnapshot(years=(2001, 2001)))
+
+    before = signature()
+    field.write_bytes(b"other")
+    assert signature() != before
+    assert str(field.resolve()) in {f["path"] for f in before["files"]}
+
+
+@pytest.mark.parametrize("filename", ["et.nc", "et-v2.nc4"])
+def test_single_signature_uses_exact_file_despite_variable_named_backup(tmp_path, filename):
+    field = tmp_path / filename
+    backup = tmp_path / "et_E_backup.nc"
+    field.write_bytes(b"first")
+    backup.touch()
+    section = dict(
+        X_dir=str(tmp_path),
+        X_prefix="et",
+        X_prefix_fallback=["-v2"],
+        X_data_type="grid",
+        X_data_groupby="Single",
+        X_varname="E",
+    )
+    before = hashing.input_file_signature(section, "X")
+    backup.write_bytes(b"unrelated")
+    assert hashing.input_file_signature(section, "X") == before
+    field.write_bytes(b"other")
+    assert hashing.input_file_signature(section, "X") != before
+
+
+@pytest.mark.parametrize("group,filename", [("Year", "et_2001.nc"), ("Year", "raw_2001.nc"), ("Single", "raw.nc")])
+def test_compute_signature_tracks_named_and_independently_named_inputs(tmp_path, group, filename):
+    from openbench.data.file_lookup import select_data_files
+
+    field = tmp_path / filename
+    field.write_bytes(b"first")
+    (tmp_path / "et_2001_E_old.nc").touch()
+    section = dict(X_dir=str(tmp_path), X_prefix="et_", X_data_type="grid", X_data_groupby=group, X_varname="E")
+    selected, _ = select_data_files(
+        str(tmp_path),
+        "et_",
+        "",
+        None if group == "Single" else 2001,
+        data_groupby=group,
+        candidate_varnames=["E", "raw"],
+        dependencies=["raw"],
+        read_names=lambda path: frozenset(["raw"]) if Path(path) == field else frozenset(),
+    )
+    assert [Path(p) for p in selected] == [field]
+
+    def signature():
+        snapshot = hashing.InputSnapshot(years=(2001, 2001))
+        # A non-computed item in the same task plan must not narrow this selection.
+        hashing.input_file_signature(section, "X", snapshot=snapshot)
+        return hashing.input_file_signature({**section, "X_compute": "ds['raw'] * 2"}, "X", snapshot=snapshot)
+
+    before = signature()
+    field.write_bytes(b"other")
+    assert signature() != before
+
+
+def test_compute_dependency_candidates_include_neighbour_years_only(tmp_path):
+    for year in range(1999, 2004):
+        (tmp_path / f"raw_{year}.nc").touch()
+    section = dict(X_dir=str(tmp_path), X_prefix="et_", X_data_type="grid", X_data_groupby="Year", X_compute="ds.raw")
+    snapshot = hashing.InputSnapshot(years=(2001, 2001))
+    result = hashing.input_file_signature(section, "X", snapshot=snapshot)
+    assert {Path(entry["path"]).name for entry in result["files"]} == {"raw_2000.nc", "raw_2001.nc", "raw_2002.nc"}

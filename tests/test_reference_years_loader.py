@@ -6,6 +6,7 @@ import pytest
 import yaml
 
 from openbench.config.loader import ConfigError, load_config
+from tests.conftest import require_qt_widgets
 
 
 @pytest.fixture
@@ -52,7 +53,7 @@ def test_simulation_years_remain_unsupported(tmp_path, raw_config):
 
 
 def test_gui_export_loads_variable_years(tmp_path):
-    pytest.importorskip("PySide6")
+    require_qt_widgets()
     from openbench.gui.config_manager import ConfigManager
 
     raw = {

@@ -7,11 +7,97 @@
 | OpenBench_LakeArea_Monthly_full.nc | OpenBench_LakeArea_Monthly | Lake_Water_Area |
 | OpenBench_LakeLevel_Daily_full.nc | OpenBench_LakeLevel_Daily | Lake_Water_Level |
 | OpenBench_Sensible_Heat_Native_full.nc | OpenBench_Sensible_Heat_Native | Sensible_Heat |
-| OpenBench_Sensible_Heat_Hourly_full.nc | OpenBench_Sensible_Heat_Hourly_FLUX 或 OpenBench_Sensible_Heat_Hourly_Urban_PLUMBER | Sensible_Heat |
+| OpenBench_Sensible_Heat_Hourly_full.nc | OpenBench_Sensible_Heat_Hourly_FLUX | Sensible_Heat |
 
 四个土壤水分文件使用 Surface_Soil_Moisture.nc 或 Root_Zone_Soil_Moisture.nc。其来源名补齐 OpenBench_ 和 Daily，浅层产品另标 CEMADEN、ISMN 或 SONTE。
 
 旧版按来源和频率分组的配置会按评估变量映射到对应文件。旧版分站文件继续使用 CSV。自行指定的其他来源和文件名不变。
+
+## 按需下载
+
+已有项目在 reference 下设置 zenodo: auto。OpenBench 优先读取本地文件，缺少时按所选来源下载合并 NetCDF 并校验，无需另配 CSV。可用来源包括三套 Urban-PLUMBER、两套 PLUMBER2、两个频率的 Streamflow Lite、USGS_PR_Hourly 和 Transpiration_GLEAM_hybird。
+
+## ResOpsUS 水库日数据
+
+[CoLM 水库示例](colm-resopsus.yaml)中的三个来源共用一个本地文件，可单选或合选。请将 OpenBench_ResOpsUS_Daily_full.nc 放在参考根目录下的 Station/Anth/Dam/ResOpsUS。已有的同名 _dist.nc 精简版仍可本地使用。
+
+| 来源 | 变量 | 有效水库数 | 首末有效日期 |
+|---|---|---:|---|
+| OpenBench_ResOpsUS_Inflow_Daily | Dam_Inflow（m³/s） | 315 | 1884-01-01 至 2021-03-15 |
+| OpenBench_ResOpsUS_Outflow_Daily | Dam_Outflow（m³/s） | 518 | 1869-01-01 至 2021-03-14 |
+| OpenBench_ResOpsUS_Storage_Daily | Dam_Water_Storage（m³） | 625 | 1900-01-01 至 2021-01-31 |
+
+文件共收录 662 座水库。表中日期取各水库的并集，2021 年仅覆盖部分日期。保留 [ResOpsUS v2](https://doi.org/10.5281/zenodo.6612040) 的原始日期，正午只用于标记日期。各机构的日界和时区未知。数据保留负入流，剔除负出流和负蓄水量，不填补缺测。
+
+使用原生水库编号时，示例将匹配状态为 matched 的 resops_grand_id 对应到模拟文件的 resv_GRAND_ID。upstream_area 取自 [GRanD v1.3](https://www.globaldamwatch.org/grand/) 的汇水面积 CATCH_SKM，单位为 km²。[CaMa-Flood](https://global-hydrodynamics.github.io/CaMa-Flood/) 的匹配字段记录 3、6、15 角分河网的格点坐标、上游面积及分配误差，分别有 651、618、496 座水库具备匹配坐标。使用这些辅助字段时请分别引用相应来源。
+
+## Urban-PLUMBER 城市通量塔
+
+[OpenBench 下载记录](https://doi.org/10.5281/zenodo.25779406)将三个频率分别存放。同一频率选择多个变量只下载一个 NetCDF。新项目只列出三个频率。旧 YAML 中的 UrbanFlux_30min、UrbanFlux_Hourly、UrbanFlux_Daily 和 35 个分变量来源继续读取原文件。切换到新版时请在 reference 段使用新名称。
+
+~~~yaml
+reference:
+  zenodo: auto
+  Sensible_Heat: Urban-PLUMBER_Hourly
+  Latent_Heat: Urban-PLUMBER_Hourly
+~~~
+
+| 来源名 | UTC 标签年份 | 站号 / 物理塔 | 时标 | 可选变量数 |
+|---|---|---:|---|---:|
+| Urban-PLUMBER_30min | 2003–2020 | 17 / 16 | 半小时中点 | 12 |
+| Urban-PLUMBER_Hourly | 2002–2020 | 21 / 20 | 小时中点 | 13 |
+| Urban-PLUMBER_Daily | 2002–2020 | 21 / 20 | 当日零点 | 13 |
+
+两个 Minneapolis 站号对应同一塔的不同风向扇区。各站时段不同，半小时数据保留了原始空档。聚合时要求至少 80% 的预期样本通过质控。手动安装时，在 Station/Anth/Urban/UrbanFlux 下的 30min、hourly 或 daily 目录放入与来源同名的 .nc 文件。同名 CSV 用于查看站点范围，评估直接读取文件内的站号和坐标。
+
+感热读取 H。Latent_Heat 和 Urban_Latent_Heat_Flux 均读取 LE，汇总时避免重复计权。其余映射包括上下行短波和长波、降水、气压、比湿、气温和风速。半小时降雪没有有效观测，小时与日降雪只有 JP-Yoyogi 有效。日上行短波仅 FI-Kumpula 有效。WindDir 和 Qtau 保留在文件中，当前没有对应的标准评估项。
+
+数据基于 [Urban-PLUMBER v1](https://doi.org/10.5281/zenodo.7104984) 的清洗观测制作，按 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) 提供。使用时请引用 [Lipson 等的数据论文](https://doi.org/10.5194/essd-14-5157-2022)和所用站点的文献，并说明筛选和聚合步骤。
+
+## 历史站点蒸腾观测
+
+Canopy_Transpiration 选择 Transpiration_GLEAM_hybird 时，读取 [Koppa 等研究](https://doi.org/10.5281/zenodo.5886608)使用的 SAPFLUXNET 观测。GLEAM_Hybird 是历史目录名。文件中的 et 表示蒸腾，按树冠投影面积归一化。与按地面面积输出的模式比较前请确认面积基准。原始单位和日界尚未核实，注册表暂按 mm day-1 解释。
+
+[1.0.1](https://doi.org/10.5281/zenodo.25778660) 在[原版](https://doi.org/10.5281/zenodo.25777717)基础上增加自动下载清单，观测文件相同。日期标签覆盖 2003–2019 年，90 站中 87 站有有效值，2019 年全缺测。手动安装时，将 gleam_history_T_daily.nc 放到 Station/Water/Transpiration/GLEAM_History/records/。
+
+## PLUMBER2 通量塔
+
+FLUXNET_PLUMBER2 提供 1992–2018 年 170 个站点的小时通量。PLUMBER2S 是其中 90 个站点的 1996–2017 年子集。两者的原始观测有重叠，汇总时不要重复计权。每套数据只需一个合并 NetCDF，按变量选取有有效记录的站点。向导仍使用原来源名。
+
+| 评估变量 | 文件字段 | 170 站版有效站数 | 90 站版有效站数 |
+|---|---|---:|---:|
+| Latent_Heat | Qle_cor | 168 | 90 |
+| Sensible_Heat | Qh_cor | 168 | 90 |
+| Ground_Heat | Qg | 142 | 89 |
+| Net_Radiation | Rnet | 168 | 90 |
+| Surface_Upward_SW_Radiation | SWup | 102 | 59 |
+| Surface_Upward_LW_Radiation | LWup | 23 | 7 |
+| Gross_Primary_Productivity | GPP | 170 | 90 |
+| Net_Ecosystem_Exchange | NEE | 170 | 90 |
+
+有效站数按全时段至少一个有限值统计。前六项使用 W m⁻²，后两项使用 µmol CO₂ m⁻² s⁻¹。170 站版中有 27 站未提供能量闭合订正字段，整站使用 Qle 和 Qh。已有订正字段的站点保留其中的缺测值。可按 Qle_cor_source 和 Qh_cor_source 区分来源。
+
+原始半小时或小时观测按固定时差对齐至 UTC，取小时内可用样本的平均值，时标为小时起点。逐小时研究请检查 offset_method 和 offset_review，部分时差由短波辐射及经度估计。原始极值保留。数据来源见 [PLUMBER2 v1.0](https://doi.org/10.25914/5fdb0902607e1) 和 [数据说明](https://doi.org/10.5194/essd-14-449-2022)。
+
+手动安装时，将 OpenBench_FLUXNET_PLUMBER2_Hourly_full.nc 放到 Station/Composite/FLUXNET_PLUMBER2/，或将 OpenBench_PLUMBER2S_Hourly_full.nc 放到 Station/Composite/PLUMBER2S/。两套数据均无需 CSV。复用旧版分站目录时，可用 openbench ref scan --rescan 重新注册，并核对旧站点表的路径和时段。
+
+## 径流和合并站点文件
+
+| 来源名 | 适用范围 |
+|---|---|
+| OpenBench_Streamflow_Hourly、OpenBench_Streamflow_Daily、OpenBench_Streamflow_Monthly | 本地合并径流，按小时、日或月选择 |
+| OpenBench_Streamflow_Lite_Daily、OpenBench_Streamflow_Lite_Monthly | 可按需下载的 GRDC/WMO 子集，v2 含 HII |
+| USGS_PR_Hourly | 波多黎各 75 站，2011–2012 年 UTC 整点瞬时流量，可按需下载 |
+
+[WRF-Hydro 示例](wrf-hydro-usgs-pr.yaml)按站号匹配，示例河网能匹配 73 站。USGS_PR_Hourly.nc 位于 Station/Water/StreamFlow/Hourly/，可与完整版共存。自动下载只提供观测，模拟文件和 RouteLink 需另备。
+
+17 个旧版独立径流来源已退出内置目录和自动扫描规则。合并版、Lite 与原来源的站点范围可能不同。复现实验时，请用原文件自行注册原来源，并核对站号和时段。
+
+内置的 Urban-PLUMBER、Yuan2011、Rodai2025、GLAST、G-REALM、ReaLSAT 和两份日蒸腾旧产品使用各自登记的完整文件名，无需预先生成 CSV。湖泊文件按 lake 维度上的 lake_id 选择记录。不要把记录行号当成湖泊编号。扫描同时发现新产品和已知旧文件时，会列出跳过的旧路径。仅有旧文件或目录中还有其他用户文件时，仍允许常规发现。
+
+FLUXNET-CH4_Monthly 读取 79 站文件中的 FCH4，保留独立站点表。OpenBench_Wetland_Methane_Emission_Monthly 读取另一份 43 站的湿地派生产品。两者的站点范围、来源和质量单位均不同。
+
+OpenBench_FLUX_Daily 与 Daily_Benchmark 有不同的变量集合。日合成文件提供潜热、净生态系统交换、降水、气压、相对湿度、净辐射、下行短波、气温、风速和蒸散发。
 
 ## 新建评估时选择数据源
 

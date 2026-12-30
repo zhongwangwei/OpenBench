@@ -1,9 +1,9 @@
 import base64
 import os
 
-import pytest
+from tests.conftest import require_qt_widgets
 
-pytest.importorskip("PySide6")
+require_qt_widgets()
 
 from openbench.gui.remote_runner import RemoteRunner, build_remote_run_command  # noqa: E402
 

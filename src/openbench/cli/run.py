@@ -462,6 +462,11 @@ def _resolve_references_for_run(cfg):
         emit_reference_resolution_error("Reference resolution errors:\n  - " + "\n  - ".join(lines))
         raise SystemExit(1)
 
+    from openbench.data.path_guidance import station_product_notice
+
+    for r in resolved:
+        if notice := station_product_notice(getattr(r, "ref_ds", None), getattr(r, "var_map", None)):
+            click.secho(notice, fg="yellow", err=True)
     return resolved
 
 

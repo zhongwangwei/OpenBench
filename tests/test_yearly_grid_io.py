@@ -56,6 +56,47 @@ def test_serial_regrid_needs_no_scratch_header_probe(tmp_path, workers, years, m
     assert count == 1
 
 
+def test_unexpected_empty_year_without_date_range_is_an_error(tmp_path):
+    proc = _processor(tmp_path)
+    with pytest.raises(ValueError, match="No grid samples.*2001"):
+        proc.remap_and_combine_data({"datasource": "sim", "skipped_years": {2001}})
+
+
+@pytest.mark.parametrize("groupby", ["year", "month", "single", "day"])
+def test_monthly_grid_ignores_empty_final_year_and_stale_scratch(tmp_path, groupby):
+    (tmp_path / "scratch").mkdir()
+    (tmp_path / "data").mkdir()
+    proc = _processor(tmp_path)
+    proc.get_optimal_cores = lambda size: 1
+    proc.date_range = ["2001-06-01", "2002-01-01 00:00:00"]
+    times = pd.date_range("2001-01-01", periods=24, freq="MS") + pd.Timedelta(days=14)
+    ds = xr.Dataset(
+        {"q": (("time", "lat", "lon"), np.ones((24, 2, 2), dtype="f4"))},
+        coords={"time": times, "lat": [0.5, 1.5], "lon": [0.5, 1.5]},
+    )
+    if groupby == "single":
+        ds.to_netcdf(tmp_path / "data_.nc")
+    else:
+        for year in (2001, 2002):
+            ds.sel(time=str(year)).to_netcdf(tmp_path / f"data_{year}.nc")
+    (tmp_path / "scratch" / "sim_data_2002.nc").write_bytes(b"stale")
+    params = dict(
+        data_dir=str(tmp_path),
+        datasource="sim",
+        prefix="data_",
+        suffix="",
+        varname=["q"],
+        varunit="W m-2",
+        tim_res=proc.compare_tim_res,
+        data_groupby=groupby,
+        syear=2001,
+        eyear=2002,
+    )
+    proc.process_grid_data(params)
+    with xr.open_dataset(proc.get_output_filename(params)) as result:
+        assert result.indexes["time"].equals(pd.date_range("2001-06-30", periods=7, freq=proc.compare_tim_res))
+
+
 def test_only_matching_annual_grid_skips_intermediate_write(tmp_path, monkeypatch):
     (tmp_path / "scratch").mkdir()
     (tmp_path / "data").mkdir()

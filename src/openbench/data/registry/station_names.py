@@ -7,6 +7,8 @@ from pathlib import PureWindowsPath
 
 from openbench.util.names import canonical_variable_name, normalize_name
 
+from .schema import StationMatchingConfig
+
 logger = logging.getLogger(__name__)
 
 # Frozen aliases for configurations saved before references were keyed by file.
@@ -187,15 +189,97 @@ def canonical_station_name(name: str, variable: str | None = None) -> str:
     return name
 
 
+def group_products(group: str) -> tuple[str, ...]:
+    return tuple(dict.fromkeys(_GROUPS[group].values()))
+
+
+URBAN_PRODUCTS = {
+    f"Urban-PLUMBER_{label}": {
+        f"UrbanFlux_{label}": f"OpenBench_UrbanFlux_{label}",
+        **{
+            old: old.removesuffix("_Urban_PLUMBER") + "_full"
+            for old in group_products(f"Urban_PLUMBER_{label.lower()}")
+        },
+    }
+    for label in ("30min", "Hourly", "Daily")
+}
+
+
+_RESOPS_FIELDS = {
+    "OpenBench_ResOpsUS_Inflow_Daily": "Dam_Inflow",
+    "OpenBench_ResOpsUS_Outflow_Daily": "Dam_Outflow",
+    "OpenBench_ResOpsUS_Storage_Daily": "Dam_Water_Storage",
+}
+
+
+def station_distribution_filename(ref_ds, mapping) -> str | None:
+    """A downloadable station reference must read exactly one published file."""
+    match = getattr(ref_ds, "station_matching", None)
+    name = getattr(ref_ds, "name", None)
+    filename = getattr(match, "dataset_file", None)
+    if match is None and name in {"FLUXNET_PLUMBER2", "PLUMBER2S"}:
+        filename = f"OpenBench_{name}_Hourly_full.nc"
+    elif match is None and name in URBAN_PRODUCTS:
+        filename = f"{name}.nc"
+    elif name == "Transpiration_GLEAM_hybird":
+        if match is not None or getattr(mapping, "varname", None) != "et":
+            return None
+        filename = "gleam_history_T_daily.nc"
+    elif name in _RESOPS_FIELDS:
+        field = _RESOPS_FIELDS[name]
+        expected = StationMatchingConfig(
+            dataset_file="OpenBench_ResOpsUS_Daily_full.nc",
+            station_id_var="station_id",
+            area_var="upstream_area",
+            discharge_var=field,
+        )
+        if match != expected or getattr(mapping, "varname", None) != field:
+            return None
+    elif name == "USGS_PR_Hourly":
+        expected = StationMatchingConfig(method="direct", dataset_file="USGS_PR_Hourly.nc", area_var="")
+        if match != expected or getattr(mapping, "varname", None) != "discharge":
+            return None
+    elif not isinstance(filename, str) or not filename.endswith("_dist.nc") or "/" in filename or "\\" in filename:
+        return None
+    if (
+        getattr(ref_ds, "data_type", None) == "stn"
+        and mapping is not None
+        and not (
+            mapping.sub_dir
+            or mapping.prefix_fallback
+            or mapping.fulllist
+            or getattr(ref_ds, "fulllist", None)
+            or mapping.compute
+        )
+        and filename == f"{mapping.prefix}{mapping.suffix or ''}.nc"
+    ):
+        return filename
+    return None
+
+
+# Exact filenames for merged products distributed before the _full naming convention.
+_LEGACY_MERGED_STEMS = {
+    *URBAN_PRODUCTS,
+    "gleam_history_T_daily",
+    "OpenBench_LAI_8day_Yuan2011",
+    "OpenBench_LAI_monthly_Yuan2011",
+    "OpenBench_LAKE_daily_GLAST_LakeSurfaceWaterTemperature",
+    "OpenBench_LAKE_mixed_G-REALM_LakeLevel",
+    "OpenBench_LAKE_monthly_ReaLSAT_LakeArea",
+    "OpenBench_NPP_Rodai2025",
+    "OpenBench_Transpiration_Benchmark_Daily",
+    "OpenBench_Transpiration_Daily_redist",
+    "OpenBench_UrbanFlux_30min",
+    "OpenBench_UrbanFlux_Daily",
+    "OpenBench_UrbanFlux_Hourly",
+}
+
+
 def is_station_product(name: str, prefix: str | None = None) -> bool:
     """A standard merged reference, including products registered by the user."""
     return f"{name}_full.csv" in _LEGACY_CSV or bool(
-        prefix and prefix.startswith("OpenBench_") and prefix.endswith("_full")
+        prefix and (prefix in _LEGACY_MERGED_STEMS or (prefix.startswith("OpenBench_") and prefix.endswith("_full")))
     )
-
-
-def group_products(group: str) -> tuple[str, ...]:
-    return tuple(dict.fromkeys(_GROUPS[group].values()))
 
 
 def _without_generated_list(name, mapping):

@@ -3,7 +3,9 @@ from types import SimpleNamespace
 
 import pytest
 
-pytest.importorskip("PySide6")
+from tests.conftest import require_qt_widgets
+
+require_qt_widgets()
 
 from openbench.gui.controller import WizardController  # noqa: E402
 from openbench.remote.storage import LocalStorage, RemoteStorage  # noqa: E402

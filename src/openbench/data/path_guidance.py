@@ -13,7 +13,7 @@ from openbench.config.zenodo import _catalog_grid_matches, missing_catalog_input
 from openbench.data.coordinates import NC_SUFFIXES, is_metadata_name
 from openbench.data.file_lookup import prefix_candidates, single_file_paths, year_file_paths, year_matches
 from openbench.data.registry.schema import reference_years
-from openbench.data.registry.station_names import group_products, is_station_product
+from openbench.data.registry.station_names import group_products, is_station_product, station_distribution_filename
 from openbench.util.exceptions import DataProcessingError
 from openbench.util.names import canonical_variable_name, get_mapping_value_case_insensitive
 
@@ -28,9 +28,6 @@ _STATION_REPLACEMENTS = {
     "Transpiration_SAPFLUXNET_Daily": group_products("SAPFLUXNET_daily"),
     "OpenBench_FLUX_30min": group_products("FLUX_30min"),
     "OpenBench_FLUX_Hourly": group_products("FLUX_hourly"),
-    "UrbanFlux_30min": group_products("Urban_PLUMBER_30min"),
-    "UrbanFlux_Hourly": group_products("Urban_PLUMBER_hourly"),
-    "UrbanFlux_Daily": group_products("Urban_PLUMBER_daily"),
 }
 
 
@@ -49,8 +46,27 @@ def preferred_station_sources(refs, is_local):
     return refs
 
 
+def station_product_notice(ref, mapping):
+    if (
+        getattr(ref, "name", None) == "Transpiration_GLEAM_hybird"
+        and getattr(mapping, "prefix", None) == "gleam_history_T_daily"
+        and mapping.varname == "et"
+    ):
+        return (
+            "Transpiration_GLEAM_hybird uses SAPFLUXNET observations normalized by projected crown area. "
+            "Check area compatibility with the model. Units (assumed mm day-1) and day boundary are unverified."
+        )
+    return None
+
+
 def station_product_files(ref, mapping, root, directory):
     """Return the merged observation file plus an optional user-supplied selection."""
+    if getattr(ref, "station_matching", None):
+        from openbench.data.station_matcher import resolve_station_dataset
+
+        if filename := station_distribution_filename(ref, mapping):
+            return (resolve_station_dataset(root, filename) or Path(root) / filename,)
+        return ()
     if (
         not mapping
         or not getattr(mapping, "prefix", "")
@@ -81,6 +97,11 @@ def station_product_status(path, ref, mapping, years, *, deep=False):
         return "Missing variable"
     if field not in header.timed:
         return "Invalid file"
+    if station_distribution_filename(ref, mapping):
+        match = getattr(ref, "station_matching", None)
+        required = (match.station_id_var, match.lon_var, match.lat_var) if match else ("station_id", "lon", "lat")
+        if any(name.lower() not in header.fields for name in required):
+            return "Invalid file"
     if not years or not header.years:
         return "Unknown"
     position = variable_position(
@@ -197,20 +218,42 @@ def reference_availability(ref_ds, var_map, years: tuple[int, int], options, cac
         return "No overlapping years" if getattr(ref_ds, "data_type", None) == "stn" else "Unavailable"
     if getattr(ref_ds, "data_type", None) == "stn":
         dataset_file = getattr(getattr(ref_ds, "station_matching", None), "dataset_file", None)
+        distribution = station_distribution_filename(ref_ds, var_map)
         if dataset_file:
             from openbench.data.station_matcher import resolve_station_dataset
 
-            return "Local" if resolve_station_dataset(root, dataset_file) else "Unavailable"
-        files = station_product_files(ref_ds, var_map, root, directory)
-        if files:
+            if path := resolve_station_dataset(root, dataset_file):
+                return station_product_status(path, ref_ds, var_map, years) if distribution else "Local"
+        else:
+            files = station_product_files(ref_ds, var_map, root, directory)
+            if not files:
+                return "Unknown" if Path(directory).is_dir() else "Unavailable"
             if UNRESOLVED_ENV_RE.search(str(files[0])):
                 return "Unknown"
-            if not all(p.is_file() for p in files):
-                return "Unavailable"
-            return station_product_status(files[-1], ref_ds, var_map, years)
-        return "Unknown" if Path(directory).is_dir() else "Unavailable"
+            if all(p.is_file() for p in files):
+                return station_product_status(files[-1], ref_ds, var_map, years)
+        if isinstance(pinned, ZenodoFile):
+            supported = distribution == pinned.filename and str(ref_ds.data_groupby).lower() == "single"
+        if supported and missing_catalog_inputs(ref_ds, var_map, root, directory, options or {}, requested):
+            return "Zenodo"
+        return "Unavailable"
     if getattr(var_map, "compute", None):
-        return "Unknown" if Path(directory).is_dir() else "Unavailable"
+        from openbench.data.compute import compute_dependency_names, compute_inputs_known
+
+        # A composite may also contain layers used only by a registered formula.
+        # Preview filenames only. The field check belongs to openbench check.
+        inputs = compute_dependency_names(var_map.compute)
+        fields = (getattr(ref_ds, "variables", None) or {}).values()
+        layout = (var_map.sub_dir, var_map.prefix, var_map.suffix)
+        same_file = [f for f in fields if (f.sub_dir, f.prefix, f.suffix) == layout]
+        native = {f.varname for f in same_file if not f.compute and isinstance(f.varname, str)}
+        composite = var_map.prefix and len(same_file) == len(fields) and var_map in same_file
+        if not (
+            inputs
+            and compute_inputs_known(var_map.compute)
+            and (native.issuperset(inputs) or (composite and not native.isdisjoint(inputs)))
+        ):
+            return "Unknown" if Path(directory).is_dir() else "Unavailable"
     grouping = str(getattr(ref_ds, "data_groupby", "")).lower()
     if grouping == "single":
         prefixes = prefix_candidates(var_map.prefix or "", var_map.prefix_fallback)

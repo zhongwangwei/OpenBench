@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import glob
 import logging
 import os
 from pathlib import Path
@@ -17,21 +16,10 @@ from openbench.data.field_metadata import FieldMetadata
 from openbench.util.converttype import Convert_Type
 from openbench.util.netcdf import write_netcdf_atomic as _write_netcdf_atomic
 
-from openbench.util._nc_paths import open_nc_dataset, open_nc_mfdataset
-
-try:
-    from openbench.util.dataset_loader import cached_glob, write_mfdataset_atomic as write_mfdataset_chunked_atomic
-except ImportError:  # pragma: no cover - mirrors processing.py fallback
-    cached_glob = lambda pattern, **kwargs: sorted(glob.glob(pattern))
-
-    def write_mfdataset_chunked_atomic(paths, output_path, *, sortby=None, compression=None, **kwargs):
-        with open_nc_mfdataset(xr.open_mfdataset, paths, **kwargs) as ds:
-            if sortby is not None:
-                ds = ds.sortby(sortby)
-            _write_netcdf_atomic(ds, output_path, compression=compression)
+from openbench.util._nc_paths import open_nc_dataset
 
 
-REGRID_ALGORITHM_VERSION = "2026-12-21.regrid-v8-curvilinear"
+REGRID_ALGORITHM_VERSION = "2026-12-30.regrid-v13-precision"
 REGRID_BACKENDS = {
     "openbench_conservative",
     "cdo_remapcon",
@@ -54,6 +42,10 @@ def _sorted_axis_bounds(values: np.ndarray, *, spherical_latitude: bool) -> tupl
     values = np.asarray(values, dtype=float)
     if values.ndim != 1 or values.size < 2:
         raise ValueError("Grid-cell areas require at least two one-dimensional coordinates per axis")
+    if not spherical_latitude:
+        from openbench.data.regrid.utils import continuous_longitudes
+
+        values = continuous_longitudes(values)
 
     order = np.argsort(values)
     sorted_values = values[order]
@@ -88,11 +80,20 @@ def _axis_coverage_fraction(source: np.ndarray, target: np.ndarray, *, spherical
     """Fraction of each target cell (along one axis) inside the source footprint."""
     _, src_bounds = _sorted_axis_bounds(source, spherical_latitude=spherical_latitude)
     order, tgt_bounds = _sorted_axis_bounds(target, spherical_latitude=spherical_latitude)
-    src_lo, src_hi = _axis_measure(src_bounds[[0, -1]], spherical_latitude=spherical_latitude)
-    tgt = _axis_measure(tgt_bounds, spherical_latitude=spherical_latitude)
-    lo, hi = tgt[:-1], tgt[1:]
+    offsets: tuple[float, ...] = (0.0,)
+    if spherical_latitude:
+        src_lo, src_hi = _axis_measure(src_bounds[[0, -1]], spherical_latitude=True)
+        tgt_bounds = _axis_measure(tgt_bounds, spherical_latitude=True)
+    else:
+        # The same regional footprint may overlap both ends of the target longitude axis.
+        src_lo, src_hi = src_bounds[[0, -1]]
+        offset = 360.0 * round((tgt_bounds[0] - src_lo) / 360.0)
+        offsets = (offset - 360.0, offset, offset + 360.0)
+    lo, hi = tgt_bounds[:-1], tgt_bounds[1:]
     width = hi - lo
-    overlap = np.clip(np.minimum(hi, src_hi) - np.maximum(lo, src_lo), 0.0, None)
+    overlap = np.zeros_like(width)
+    for shift in offsets:
+        overlap += np.maximum(0.0, np.minimum(hi, src_hi + shift) - np.maximum(lo, src_lo + shift))
     sorted_fraction = np.divide(overlap, width, out=np.zeros_like(width), where=width > 0)
     sorted_fraction = np.clip(sorted_fraction, 0.0, 1.0)
 
@@ -246,7 +247,8 @@ class GridRegridMixin:
             raise ValueError("Cannot remap station coordinates as grid cells")
         # Header classification ignores time. Moving grids must be resolved before remapping.
         if geometry == "unknown" or any(
-            axis not in data.coords or any(dim.lower() == "time" for dim in data[axis].dims) for axis in ("lat", "lon")
+            axis not in data.coords or any(str(dim).lower() == "time" for dim in data[axis].dims)
+            for axis in ("lat", "lon")
         ):
             raise ValueError("Expected fixed latitude and longitude coordinates with matching grid geometry")
 
@@ -306,6 +308,7 @@ class GridRegridMixin:
                 raise ValueError("Curvilinear grid-cell totals require source cell areas and conservative weights")
             if backend in {"basic_interpolation", "openbench_conservative"}:
                 from openbench.data.regrid.regrid_wgs84 import convert_to_wgs84_scipy
+                from openbench.data.regrid.utils import call_on_dataset
 
                 if backend == "openbench_conservative":
                     logging.warning(
@@ -313,7 +316,7 @@ class GridRegridMixin:
                     )
                 casedir = getattr(self, "casedir", None)
                 cache_dir = Path(casedir) / "scratch" / "curvilinear_weights" if casedir else None
-                result = convert_to_wgs84_scipy(data, target=new_grid, cache_dir=cache_dir)
+                result = call_on_dataset(convert_to_wgs84_scipy, data, target=new_grid, cache_dir=cache_dir)
                 return self._mark_regrid_backend(result, "basic_interpolation")
         source_grid = data
         if extensive_grid_cells:
@@ -362,13 +365,17 @@ class GridRegridMixin:
 
     def remap_basic_interpolation(self, data: xr.Dataset, new_grid: xr.Dataset) -> xr.Dataset:
         """Explicit non-conservative interpolation backend for opt-in use."""
-        return data.interp(lat=new_grid["lat"], lon=new_grid["lon"], method="linear")
+        import openbench.data.regrid  # noqa: F401  # register the xarray accessor
+
+        return data.regrid.linear(new_grid)
 
     def remap_xesmf(self, data: xr.Dataset, new_grid: xr.Dataset) -> xr.Dataset:
         import xesmf as xe
 
+        from openbench.data.regrid.utils import continuous_longitude_source
         from openbench.data.regrid.xesmf_cache import cached_regridder, default_weight_cache_dir
 
+        data = continuous_longitude_source(data)
         regridder = cached_regridder(
             xe,
             data,
@@ -383,20 +390,10 @@ class GridRegridMixin:
         import subprocess
         import tempfile
 
-        data_prepared = data.copy()
+        from openbench.data.coordinates import with_cdo_grid_attrs
+        from openbench.data.regrid.utils import continuous_longitude_source
 
-        if "lon" in data_prepared.coords:
-            if "standard_name" not in data_prepared["lon"].attrs:
-                data_prepared["lon"].attrs["standard_name"] = "longitude"
-            if "units" not in data_prepared["lon"].attrs:
-                data_prepared["lon"].attrs["units"] = "degrees_east"
-
-        if "lat" in data_prepared.coords:
-            if "standard_name" not in data_prepared["lat"].attrs:
-                data_prepared["lat"].attrs["standard_name"] = "latitude"
-            if "units" not in data_prepared["lat"].attrs:
-                data_prepared["lat"].attrs["units"] = "degrees_north"
-
+        data = continuous_longitude_source(data)
         temp_input_name = None
         temp_output_name = None
         temp_grid_name = None
@@ -416,7 +413,7 @@ class GridRegridMixin:
 
             # Save data to NetCDF with NETCDF4_CLASSIC format for CDO compatibility
             _write_netcdf_atomic(
-                data_prepared,
+                with_cdo_grid_attrs(data),
                 temp_input_name,
                 compression=False,
                 format="NETCDF4_CLASSIC",

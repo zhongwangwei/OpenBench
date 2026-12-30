@@ -281,7 +281,7 @@ def test_check_reports_years_read_from_several_branch_folders(tmp_path):
     )
 
     assert data_dir == str(tmp_path)
-    assert len(errors) == 1 and "2001" in errors[0] and "2002" not in errors[0]
+    assert len(errors) == 1 and "files for 2001 exist" in errors[0]
     assert "0p25/, 0p5/" in errors[0] and "sub_dir" in errors[0]
     assert not warnings
 
@@ -369,7 +369,7 @@ def test_years_read_through_compute_inputs_are_not_reported_missing(tmp_path):
     )
 
     assert not errors
-    assert len(warnings) == 1 and "for 2002" in warnings[0] and "2001" not in warnings[0]
+    assert len(warnings) == 1 and "for 2002 (prefix" in warnings[0]
     assert "no files holding all compute inputs (rain, snow)" in warnings[0]
 
 

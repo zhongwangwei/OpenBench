@@ -14,7 +14,7 @@ from concurrent.futures import ProcessPoolExecutor  # noqa: F401 - compatibility
 from pathlib import Path
 from typing import Any
 
-from openbench.config.schema import OpenBenchConfig
+from openbench.config.schema import OpenBenchConfig, evaluation_years
 from openbench.data._station_match_cache import station_match_session
 from openbench.runner import cache_state as _runner_cache_state
 from openbench.runner import config_preflight as _runner_config_preflight
@@ -169,7 +169,9 @@ def _build_evaluation_tasks(
 ) -> list[dict[str, Any]]:
     """Compatibility wrapper for task planning."""
     _runner_hashing.clear_hashing_caches()
-    snapshot = _runner_hashing.InputSnapshot()
+    project = getattr(cfg, "project", None)
+    years = evaluation_years(project) if project is not None and getattr(project, "years", None) else None
+    snapshot = _runner_hashing.InputSnapshot(years=years)
 
     def cached_input_signature(section: dict[str, Any], source: str) -> dict[str, Any]:
         return _runner_hashing.input_file_signature(section, source, snapshot=snapshot)

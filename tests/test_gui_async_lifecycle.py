@@ -1,8 +1,9 @@
 import pytest
 
+from tests.conftest import require_qt_widgets
 from tests.gui_fakes import FakeButton  # noqa: E402
 
-pytest.importorskip("PySide6")
+require_qt_widgets()
 
 from openbench.gui.controller import WizardController  # noqa: E402
 from openbench.gui.main_window import MainWindow  # noqa: E402

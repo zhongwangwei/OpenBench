@@ -90,7 +90,6 @@ def test_ordinary_colm_does_not_show_routing(tmp_path, capsys):
 
 @pytest.mark.parametrize("remote", [False, True])
 def test_gui_routing_preview_and_yaml(tmp_path, request, monkeypatch, remote):
-    pytest.importorskip("PySide6")
     request.getfixturevalue("qapp")
     import yaml
 
@@ -173,7 +172,6 @@ def test_two_native_streams_require_a_choice(tmp_path):
 
 
 def test_gui_can_leave_station_target_unset(request):
-    pytest.importorskip("PySide6")
     request.getfixturevalue("qapp")
     import yaml
 

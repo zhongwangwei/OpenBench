@@ -95,3 +95,29 @@ def test_final_midnight_is_required_exactly_once(tmp_path, mesh, problem):
         assert next(blocks)[0][0].month == month
     with pytest.raises(ValueError, match="2002-01-01 00:00"):
         next(blocks)
+
+
+@pytest.mark.parametrize("target,step,first", [("Day", 24, 24), ("6Hour", 6, 12)])
+def test_shifted_partial_snapshots_keep_local_target_boundaries(tmp_path, mesh, target, step, first):
+    from openbench.data.mpas import _year_bounds
+
+    shift = timedelta(hours=8)
+    path = _file(tmp_path, range(65))
+    info = dict(first_time=_START, last_time=_START + timedelta(hours=64))
+    bounds = _year_bounds(info, 2001, SimpleNamespace(), target, shift=shift)
+    assert bounds == (_START + timedelta(hours=first), _START + timedelta(days=3))
+    blocks = list(
+        atm.iter_cells(
+            [path],
+            mesh,
+            2001,
+            "Hour",
+            [_TEMP],
+            target_res=target,
+            bounds=bounds,
+            source_bounds=tuple(edge - shift for edge in bounds),
+        )
+    )
+    midpoints = np.arange(first, 72, step) + step / 2
+    assert blocks[0][0] == [_START + timedelta(hours=h) for h in midpoints]
+    np.testing.assert_allclose(blocks[0][1][_TEMP][:, 0], (midpoints - 8) * 4)

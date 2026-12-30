@@ -307,6 +307,7 @@ def test_unified_mask_keeps_chunked_data_lazy_until_writer(tmp_path, monkeypatch
     from dask.base import is_dask_collection
 
     import openbench.runner.masking as masking_module
+    from openbench.util._nc_paths import NETCDF_IO_LOCK
 
     ref_path = tmp_path / "data" / "GPP_ref_RefA_ref.nc"
     sim_path = tmp_path / "data" / "GPP_sim_SimA_sim.nc"
@@ -366,7 +367,7 @@ def test_unified_mask_keeps_chunked_data_lazy_until_writer(tmp_path, monkeypatch
     )
 
     assert observed["lazy"] is True
-    assert open_calls == [{"chunks": "auto", "decode_timedelta": False}] * 2
+    assert open_calls == [{"chunks": "auto", "decode_timedelta": False, "lock": NETCDF_IO_LOCK}] * 2
     assert ref_path.read_bytes() == b"masked"
     assert observed["values"].shape == (1, 1, 1)
     assert observed["values"][0, 0, 0] == 1.0

@@ -8,7 +8,7 @@ import pytest
 import xarray as xr
 
 from openbench.config.loader import ConfigError, _validated_variables_mapping
-from openbench.data._processing_transforms import ProcessingTransformMixin, deaccumulate
+from openbench.data._processing_transforms import ProcessingTransformMixin, deaccumulate, running_amounts
 from openbench.data.registry.manager import RegistryManager
 
 
@@ -37,6 +37,41 @@ def test_year_mode_leaves_a_year_that_starts_after_january_missing():
     np.testing.assert_allclose(amounts.values[1:], [0.0, 0.0])
 
 
+@pytest.mark.parametrize("calendar", ["standard", "noleap"])
+@pytest.mark.parametrize("freq", ["6h", "1D"])
+def test_year_total_requires_the_first_native_interval_at_reset(freq, calendar):
+    proc = ProcessingTransformMixin()
+    proc.sim_source, proc.case_accumulated, proc.sim_tim_res = "case", "year", freq
+    dates = xr.date_range("2001-01-01", periods=3, freq=freq, calendar=calendar, use_cftime=calendar != "standard")
+    # Centre labels are still in the first interval, even if December ends with a gap.
+    half = pd.Timedelta(freq) / 2
+    times = [dates[0] - 3 * half, *(t + half for t in dates)]
+    totals = xr.DataArray([100.0, 1.0, 3.0, 6.0], coords={"time": times})
+    amounts = proc._deaccumulate_if_configured(totals, "sim")
+    np.testing.assert_allclose(amounts, [np.nan, 1, 2, 3])
+
+    missing = totals.drop_isel(time=1)
+    np.testing.assert_allclose(proc._deaccumulate_if_configured(missing, "sim"), [np.nan, np.nan, 3])
+    assert np.isnan(proc._deaccumulate_if_configured(missing[1:2], "sim").item())
+
+
+@pytest.mark.parametrize(
+    "freq,label,expected",
+    [
+        ("6h", "2001-01-01 06:00", np.nan),
+        ("1ME", "2001-01-31 12:00", 3),
+        ("3ME", "2001-03-31 12:00", 3),
+        ("3ME", "2001-04-01 00:00", np.nan),
+        ("1YE", "2001-12-31 12:00", 3),
+    ],
+)
+def test_year_total_uses_the_declared_grid_interval(freq, label, expected):
+    proc = ProcessingTransformMixin()
+    proc.sim_source, proc.case_accumulated = "case", "year"
+    totals = xr.DataArray([3.0], coords={"time": [pd.Timestamp(label)]})
+    np.testing.assert_allclose(proc._deaccumulate_if_configured(totals, "sim", tim_res=freq), [expected])
+
+
 def test_run_mode_differences_steps_and_drops_resets():
     time = pd.date_range("2004-06-01", periods=6, freq="h")
     rain = xr.Dataset({"pr": ("time", [10.0, 10.5, 12.0, 0.1, 0.6, 0.6])}, coords={"time": time})
@@ -44,6 +79,22 @@ def test_run_mode_differences_steps_and_drops_resets():
     amounts = deaccumulate(rain, "run")["pr"].values
 
     np.testing.assert_allclose(amounts, [np.nan, 0.5, 1.5, np.nan, 0.5, 0.0])
+
+
+@pytest.mark.parametrize("mode", ["day", "run"])
+@pytest.mark.parametrize("unit,limit", [("mm hr-1", 1e-10), ("m hr-1", 1e-13), ("kg m-2", 1e-10)])
+def test_precipitation_roundoff_is_zero_before_rate_conversion(mode, unit, limit):
+    times = pd.date_range("2004-06-01 06:00", periods=2, freq="6h")
+    totals = xr.DataArray(
+        [[limit, 2 * limit, 1, np.nan, 0], [0, 0, 0, 2, 6]],
+        dims=("time", "x"),
+        coords={"time": times},
+    )
+    result = running_amounts(totals, "Precipitation", "6h", unit, mode=mode)
+    expected = 1 if unit.endswith("hr-1") else 6
+    np.testing.assert_array_equal(result.isel(time=1), [0, np.nan, np.nan, np.nan, expected])
+    other = running_amounts(totals, "Total_Runoff", "6h", unit, mode=mode)
+    assert np.isnan(other[1, 0])
 
 
 def test_unknown_accumulation_mode_is_rejected():

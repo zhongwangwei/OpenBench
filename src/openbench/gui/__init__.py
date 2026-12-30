@@ -10,7 +10,7 @@ from importlib import import_module
 def _check_gui_deps():
     """Check that GUI dependencies are available."""
     missing = []
-    for module in ("PySide6", "psutil", "paramiko", "cryptography"):
+    for module in ("PySide6.QtWidgets", "psutil"):
         try:
             import_module(module)
         except (ImportError, OSError):

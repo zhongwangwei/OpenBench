@@ -5,6 +5,8 @@ SSH Manager for remote server connections.
 Handles SSH connections, file transfers, and remote command execution.
 """
 
+from __future__ import annotations
+
 import os
 import posixpath
 import re
@@ -15,9 +17,16 @@ import time
 from pathlib import Path
 from typing import Optional, Tuple, List, Callable, Generator
 
-import paramiko
-from paramiko import SSHClient, SSHException
-from paramiko.hostkeys import HostKeys
+# Local GUI pages also use the pure path helpers in this module.
+try:
+    import paramiko
+    from paramiko import MissingHostKeyPolicy, SSHClient, SSHException
+    from paramiko.hostkeys import HostKeys
+except ModuleNotFoundError as exc:
+    if exc.name not in {"paramiko", "cryptography"}:
+        raise
+    paramiko = None
+    MissingHostKeyPolicy = object
 
 logger = logging.getLogger(__name__)
 
@@ -107,13 +116,28 @@ class SSHConnectionError(Exception):
     pass
 
 
+def _command_io(operation, *args, **kwargs):
+    """Translate transport failures without catching errors from caller hooks."""
+    try:
+        return operation(*args, **kwargs)
+    except (SSHException, EOFError, OSError) as exc:
+        raise SSHConnectionError(f"Command execution failed: {exc}") from exc
+
+
 class HostKeyVerificationError(Exception):
     """Host key verification failed."""
 
     pass
 
 
-class InteractiveHostKeyPolicy(paramiko.MissingHostKeyPolicy):
+def _require_ssh():
+    if paramiko is None:
+        raise SSHConnectionError(
+            "Remote connections require paramiko and cryptography. Install with: pip install 'colm-openbench[remote]'"
+        )
+
+
+class InteractiveHostKeyPolicy(MissingHostKeyPolicy):
     """Host key policy that prompts user for unknown hosts.
 
     This policy:
@@ -137,6 +161,7 @@ class InteractiveHostKeyPolicy(paramiko.MissingHostKeyPolicy):
                             If None and host is unknown, raises HostKeyVerificationError.
             auto_add: If True, automatically add unknown hosts (less secure, for testing)
         """
+        _require_ssh()
         self._known_hosts_path = known_hosts_path or self._get_default_known_hosts_path()
         self._confirm_callback = confirm_callback
         self._auto_add = auto_add
@@ -370,6 +395,8 @@ class SSHManager:
     ) -> None:
         """Connect to SSH server.
 
+        With no explicit credentials, try the SSH agent and default keys.
+
         Args:
             host_string: Host in format [user@]host[:port]
             password: Password for authentication
@@ -379,13 +406,14 @@ class SSHManager:
         Raises:
             SSHConnectionError: If connection fails
         """
+        _require_ssh()
         user, host, port = self._parse_host_string(host_string)
-        self._jump_required = False
-        self._home_dir_cache.clear()
-
-        if user is None:
+        if not user or not user.strip():
             raise SSHConnectionError("Username is required (format: user@host)")
+        if not host.strip():
+            raise SSHConnectionError("Hostname is required (format: user@host)")
 
+        self._home_dir_cache.clear()
         if self._jump_client is not None or self._jump_channel is not None or self._jump_sftp is not None:
             self.disconnect_jump()
 
@@ -400,6 +428,7 @@ class SSHManager:
         policy = InteractiveHostKeyPolicy(confirm_callback=self._host_key_callback, auto_add=self._auto_add_host_keys)
         self._client.set_missing_host_key_policy(policy)
 
+        discover_keys = password is None and key_file is None and passphrase is None
         try:
             self._client.connect(
                 hostname=host,
@@ -409,13 +438,15 @@ class SSHManager:
                 key_filename=key_file,
                 passphrase=passphrase,
                 timeout=self._timeout,
-                allow_agent=False,
-                look_for_keys=False,
+                allow_agent=discover_keys,
+                look_for_keys=discover_keys,
             )
             self._host = host
             self._user = user
             self._port = port
             self._compute_host = ""
+            # Only a successful reconnect can replace a required compute target.
+            self._jump_required = False
         except SSHException as e:
             self._safe_close_client()
             raise SSHConnectionError(f"SSH connection failed: {e}") from e
@@ -479,10 +510,12 @@ class SSHManager:
         Returns:
             True if connected and responsive
         """
-        if not self.is_connected:
-            return False
+        with self._state_lock:
+            client = self._client
+            if client is None or not self.is_connected:
+                return False
         try:
-            stdin, stdout, stderr = self._client.exec_command("echo ok", timeout=5)
+            stdin, stdout, stderr = client.exec_command("echo ok", timeout=5)
             stdout.read()
             stderr.read()
             return stdout.channel.recv_exit_status() == 0
@@ -534,17 +567,18 @@ class SSHManager:
         Raises:
             SSHConnectionError: If connection fails
         """
-        if not self.is_connected:
-            raise SSHConnectionError("Must connect to main server first")
-
-        self._jump_required = True
-
-        if self._jump_client is not None or self._jump_channel is not None or self._jump_sftp is not None:
+        with self._state_lock:
+            client = self._client
+            if client is None or not self.is_connected:
+                raise SSHConnectionError("Must connect to main server first")
+            self._jump_required = True
             self.disconnect_jump()
 
         try:
             # Open channel to node through main server
-            transport = self._client.get_transport()
+            transport = client.get_transport()
+            if transport is None:
+                raise SSHConnectionError("Main server disconnected")
             dest_addr = (main_host, 22)
             local_addr = ("127.0.0.1", 0)
             self._jump_channel = transport.open_channel("direct-tcpip", dest_addr, local_addr)
@@ -557,7 +591,7 @@ class SSHManager:
             )
             self._jump_client.set_missing_host_key_policy(policy)
 
-            if main_password:
+            if main_password is not None:
                 # Password authentication for compute node
                 self._jump_client.connect(
                     hostname=self._jump_known_host_name(main_host),
@@ -568,7 +602,7 @@ class SSHManager:
                     allow_agent=False,
                     look_for_keys=False,
                 )
-            elif main_key_file:
+            elif main_key_file is not None:
                 # SSH key authentication for compute node
                 self._jump_client.connect(
                     hostname=self._jump_known_host_name(main_host),
@@ -664,7 +698,7 @@ class SSHManager:
         """
         if self.is_jump_connected:
             return self._jump_client
-        if self._jump_required:
+        if self._jump_required or not self.is_connected:
             return None
         return self._client
 
@@ -716,11 +750,21 @@ class SSHManager:
         total_timeout = timeout or self._timeout
         start = time.monotonic()
         try:
-            stdin, stdout, stderr = client.exec_command(command, timeout=total_timeout)
+            try:
+                stdin, stdout, stderr = _command_io(client.exec_command, command, timeout=total_timeout)
+            except AttributeError as exc:
+                # Paramiko can dereference a cleared transport after a concurrent disconnect.
+                if self.get_active_client() is client:
+                    raise
+                raise SSHConnectionError("Not connected to server") from exc
             channel = stdout.channel
             out_chunks: list[bytes] = []
             err_chunks: list[bytes] = []
-            while not channel.exit_status_ready() or channel.recv_ready() or channel.recv_stderr_ready():
+            while (
+                not _command_io(channel.exit_status_ready)
+                or _command_io(channel.recv_ready)
+                or _command_io(channel.recv_stderr_ready)
+            ):
                 if should_abort is not None and should_abort():
                     try:
                         channel.close()
@@ -733,24 +777,22 @@ class SSHManager:
                     except Exception:
                         pass
                     raise SSHConnectionError(f"execute exceeded total_timeout={total_timeout}s; aborting")
-                if channel.recv_ready():
-                    out_chunks.append(channel.recv(65536))
-                if channel.recv_stderr_ready():
-                    err_chunks.append(channel.recv_stderr(65536))
-                if not channel.recv_ready() and not channel.recv_stderr_ready():
+                if _command_io(channel.recv_ready):
+                    out_chunks.append(_command_io(channel.recv, 65536))
+                if _command_io(channel.recv_stderr_ready):
+                    err_chunks.append(_command_io(channel.recv_stderr, 65536))
+                if not _command_io(channel.recv_ready) and not _command_io(channel.recv_stderr_ready):
                     time.sleep(0.01)
-            while channel.recv_ready():
-                out_chunks.append(channel.recv(65536))
-            while channel.recv_stderr_ready():
-                err_chunks.append(channel.recv_stderr(65536))
-            exit_code = channel.recv_exit_status()
+            while _command_io(channel.recv_ready):
+                out_chunks.append(_command_io(channel.recv, 65536))
+            while _command_io(channel.recv_stderr_ready):
+                err_chunks.append(_command_io(channel.recv_stderr, 65536))
+            exit_code = _command_io(channel.recv_exit_status)
             return (
                 b"".join(out_chunks).decode("utf-8", errors="replace"),
                 b"".join(err_chunks).decode("utf-8", errors="replace"),
                 exit_code,
             )
-        except SSHException as e:
-            raise SSHConnectionError(f"Command execution failed: {e}")
         finally:
             for stream_name in ("stdin", "stdout", "stderr"):
                 stream = locals().get(stream_name)
@@ -797,8 +839,13 @@ class SSHManager:
             client = self.get_active_client()
             if client is None:
                 raise SSHConnectionError("Not connected to server")
-            transport = client.get_transport()
-            channel = transport.open_session()
+            transport = _command_io(client.get_transport)
+            if transport is None:
+                raise SSHConnectionError("Not connected to server")
+            try:
+                channel = transport.open_session()
+            except (SSHException, EOFError, OSError) as exc:
+                raise SSHConnectionError(f"Failed to open SSH session: {exc}") from exc
         # Channel I/O runs outside the state lock so concurrent operations
         # on the same SSHManager (e.g. a stop-button kill from another
         # thread) can still open their own session.
@@ -824,13 +871,17 @@ class SSHManager:
 
         start = time.monotonic()
         try:
-            channel.exec_command(command)
+            _command_io(channel.exec_command, command)
 
             # Make channel non-blocking for reading
-            channel.setblocking(0)
+            _command_io(channel.setblocking, 0)
 
             # Read output in real-time from both stdout and stderr
-            while not channel.exit_status_ready() or channel.recv_ready() or channel.recv_stderr_ready():
+            while (
+                not _command_io(channel.exit_status_ready)
+                or _command_io(channel.recv_ready)
+                or _command_io(channel.recv_stderr_ready)
+            ):
                 if should_abort is not None and should_abort():
                     try:
                         channel.close()
@@ -860,16 +911,18 @@ class SSHManager:
                     time.sleep(0.1)
 
                 got_data = False
-                if channel.recv_ready():
+                if _command_io(channel.recv_ready):
                     got_data = True
-                    for line in _complete_lines("stdout", stdout_decoder.decode(channel.recv(65536))):
+                    for line in _complete_lines("stdout", stdout_decoder.decode(_command_io(channel.recv, 65536))):
                         if callback:
                             callback(line)
                         yield line
 
-                if channel.recv_stderr_ready():
+                if _command_io(channel.recv_stderr_ready):
                     got_data = True
-                    for line in _complete_lines("stderr", stderr_decoder.decode(channel.recv_stderr(65536))):
+                    for line in _complete_lines(
+                        "stderr", stderr_decoder.decode(_command_io(channel.recv_stderr, 65536))
+                    ):
                         if callback:
                             callback(line)
                         yield line
@@ -880,14 +933,14 @@ class SSHManager:
                     on_idle()
 
             # Read any remaining data after exit
-            while channel.recv_ready():
-                for line in _complete_lines("stdout", stdout_decoder.decode(channel.recv(65536))):
+            while _command_io(channel.recv_ready):
+                for line in _complete_lines("stdout", stdout_decoder.decode(_command_io(channel.recv, 65536))):
                     if callback:
                         callback(line)
                     yield line
 
-            while channel.recv_stderr_ready():
-                for line in _complete_lines("stderr", stderr_decoder.decode(channel.recv_stderr(65536))):
+            while _command_io(channel.recv_stderr_ready):
+                for line in _complete_lines("stderr", stderr_decoder.decode(_command_io(channel.recv_stderr, 65536))):
                     if callback:
                         callback(line)
                     yield line
@@ -902,7 +955,7 @@ class SSHManager:
                         callback(tail)
                     yield tail
 
-            return channel.recv_exit_status()
+            return _command_io(channel.recv_exit_status)
         finally:
             try:
                 channel.close()
@@ -923,14 +976,18 @@ class SSHManager:
             if active_client is None:
                 raise SSHConnectionError("Not connected to server")
 
-            if active_client is self._jump_client:
-                if self._jump_sftp is None:
-                    self._jump_sftp = self._jump_client.open_sftp()
-                return self._jump_sftp
-
-            if self._sftp is None:
-                self._sftp = self._client.open_sftp()
-        return self._sftp
+            jump = active_client is self._jump_client
+            sftp = self._jump_sftp if jump else self._sftp
+            if sftp is None:
+                try:
+                    sftp = active_client.open_sftp()
+                except (SSHException, EOFError, OSError) as exc:
+                    raise SSHConnectionError(f"Failed to open SFTP session: {exc}") from exc
+                if jump:
+                    self._jump_sftp = sftp
+                else:
+                    self._sftp = sftp
+            return sftp
 
     def open_sftp(self) -> paramiko.SFTPClient:
         """Return a thread-safe proxy for the cached SFTP client.
@@ -1129,7 +1186,7 @@ class SSHManager:
             List of (env_name, env_path) tuples
         """
         self._last_detection_errors = []
-        envs = []
+        envs: list[tuple[str, str]] = []
         home = self._get_home_dir()
         home_glob = shlex.quote(home.rstrip("/") or "/")
 

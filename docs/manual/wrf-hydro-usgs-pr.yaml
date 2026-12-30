@@ -11,6 +11,7 @@ project:
 evaluation:
   variables: [Streamflow]
 reference:
+  zenodo: auto
   Streamflow: USGS_PR_Hourly
 simulation:
   NWM:

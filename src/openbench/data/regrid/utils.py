@@ -226,6 +226,14 @@ def common_coords(
     return list(coords)
 
 
+@overload
+def call_on_dataset(func: Callable[..., xr.Dataset], obj: xr.DataArray, *args: Any, **kwargs: Any) -> xr.DataArray: ...
+
+
+@overload
+def call_on_dataset(func: Callable[..., xr.Dataset], obj: xr.Dataset, *args: Any, **kwargs: Any) -> xr.Dataset: ...
+
+
 def call_on_dataset(
     func: Callable[..., xr.Dataset],
     obj: xr.DataArray | xr.Dataset,
@@ -234,19 +242,21 @@ def call_on_dataset(
 ) -> xr.DataArray | xr.Dataset:
     """Use to call a function that expects a Dataset on either a Dataset or
     DataArray, round-tripping to a temporary dataset."""
-    placeholder_name = "_UNNAMED_ARRAY"
     if isinstance(obj, xr.DataArray):
-        tmp_name = obj.name if obj.name is not None else placeholder_name
+        tmp_name = obj.name
+        if tmp_name is None or tmp_name in obj.coords:
+            tmp_name = "_UNNAMED_ARRAY"
+            while tmp_name in obj.coords:
+                tmp_name += "_"
         ds = obj.to_dataset(name=tmp_name)
     else:
         ds = obj
 
     result = func(ds, *args, **kwargs)
 
-    if isinstance(obj, xr.DataArray) and isinstance(result, xr.Dataset):
-        msg = "Trying to convert Dataset with more than one data variable to DataArray"
-        if len(result.data_vars) > 1:
-            raise TypeError(msg)
+    if isinstance(obj, xr.DataArray):
+        if len(result.data_vars) != 1:
+            raise TypeError("Expected exactly one data variable when converting a Dataset back to a DataArray")
         return next(iter(result.data_vars.values())).rename(obj.name)
 
     return result
@@ -257,6 +267,7 @@ def format_for_regrid(
     obj: xr.Dataset,
     target: xr.Dataset,
     stats: bool = False,
+    cell_bounds: bool = False,
 ) -> xr.Dataset: ...
 
 
@@ -265,6 +276,7 @@ def format_for_regrid(
     obj: xr.DataArray,
     target: xr.Dataset,
     stats: bool = False,
+    cell_bounds: bool = False,
 ) -> xr.DataArray: ...
 
 
@@ -284,13 +296,11 @@ def format_for_regrid(
     # Special-cased coordinates with accepted names and formatting function
     coord_handlers: dict[str, CoordHandler] = {
         "lat": {"names": ["lat", "latitude"], "func": partial(format_lat, cell_bounds=cell_bounds)},
-        "lon": {"names": ["lon", "longitude"], "func": format_lon},
+        "lon": {
+            "names": ["lon", "longitude"],
+            "func": partial(format_lon, interpolate=not (stats or cell_bounds)),
+        },
     }
-
-    # Latitude padding adds a duplicate value which will undesirably
-    # alter statistical aggregations
-    if stats:
-        coord_handlers.pop("lat")
 
     # Identify coordinates that need to be formatted
     formatted_coords = {}
@@ -300,10 +310,14 @@ def format_for_regrid(
                 formatted_coords[coord_type] = str(coord)
 
     for coord_type, coord in formatted_coords.items():
+        if coord not in target.coords:
+            continue
         # Make sure formatted coords are sorted
         obj = ensure_monotonic(obj, coord)
         target = ensure_monotonic(target, coord)
-        obj = coord_handlers[coord_type]["func"](obj, target, formatted_coords)
+        # Statistical reductions need sorted latitudes, but padding would add votes.
+        if not (stats and coord_type == "lat"):
+            obj = coord_handlers[coord_type]["func"](obj, target, formatted_coords)
         # Coerce back to a single chunk if that's what was passed
         if len(orig_chunksizes.get(coord, [])) == 1:
             obj = obj.chunk({coord: -1})
@@ -394,8 +408,70 @@ def format_lat(
     return obj
 
 
+def continuous_longitudes(values: np.ndarray) -> np.ndarray:
+    """Put the cut in the largest circular gap, preserving coordinate order."""
+    values = np.asarray(values)
+    if values.size < 2:
+        return values
+    axis = np.sort(values.astype(float))
+    steps = np.diff(axis)
+    gap = steps.argmax()
+    # A global grid has no preferred cut. Allow for stored float32 centres.
+    if steps[gap] <= max(360 - np.ptp(axis), np.median(steps) if len(steps) > 1 else 0) + 1e-4:
+        return values
+    return np.where(values <= axis[gap], values + 360.0, values)
+
+
+def continuous_longitude_source(obj, lon_coord=None):
+    """Unwrap a split rectilinear longitude axis without moving other grids."""
+    if lon_coord is None:
+        lon_coord = "lon" if "lon" in obj.coords else "longitude"
+    if lon_coord not in obj.coords or obj[lon_coord].dims != (lon_coord,):
+        return obj
+    values = obj[lon_coord].values
+    axis = continuous_longitudes(values)
+    if axis is values:
+        return obj
+    return ensure_monotonic(update_coord(obj, lon_coord, axis), lon_coord)
+
+
+def longitude_intervals(coords: np.ndarray) -> pd.IntervalIndex:
+    """Infer true cell edges before returning them to the source longitude frame."""
+    axis = continuous_longitudes(coords)
+    if axis is coords:
+        return to_intervalindex(coords)
+    order = np.argsort(axis)
+    bounds = to_intervalindex(axis[order])
+    offsets = axis - coords
+    inverse = np.argsort(order)
+    return pd.IntervalIndex.from_arrays(
+        bounds.left.to_numpy()[inverse] - offsets, bounds.right.to_numpy()[inverse] - offsets
+    )
+
+
+def align_longitude_target(data, target):
+    """Query each target on the same continuous arc as the source."""
+    for name in ("lon", "longitude"):
+        if name not in target.coords or name not in data.coords or not data[name].size:
+            continue
+        values = target[name].values
+        axis = data[name].values
+        if np.ptp(axis) >= 360:
+            shifted = continuous_longitudes(values)
+        else:
+            centre = (float(axis[0]) + float(axis[-1])) / 2
+            shifted = values - 360 * np.floor((values - centre + 180) / 360)
+        if not np.array_equal(shifted, values):
+            return update_coord(target, name, shifted), {name: target[name]}
+    return target, {}
+
+
 def format_lon(
-    obj: xr.DataArray | xr.Dataset, target: xr.Dataset, formatted_coords: dict[str, str]
+    obj: xr.DataArray | xr.Dataset,
+    target: xr.Dataset,
+    formatted_coords: dict[str, str],
+    *,
+    interpolate: bool = True,
 ) -> xr.DataArray | xr.Dataset:
     """Format the longitude coordinate by shifting the source grid to line up with
     the target anywhere in the range of -360 to 360, and then add a single wraparound
@@ -409,29 +485,35 @@ def format_lon(
     """
     lon_coord = formatted_coords["lon"]
 
-    # Find a wrap point outside of the left and right bounds of the target
-    # This ensures we have coverage on the target and handles global > regional
-    source_vals = obj.coords[lon_coord].values
-    target_vals = target.coords[lon_coord].values
-    wrap_point = (target_vals[-1] + target_vals[0] + 360) / 2
-    source_vals = np.where(source_vals < wrap_point - 360, source_vals + 360, source_vals)
-    source_vals = np.where(source_vals > wrap_point, source_vals - 360, source_vals)
-    obj = update_coord(obj, lon_coord, source_vals)
-
-    obj = ensure_monotonic(obj, lon_coord)
-
-    # Only pad if domain is global in lon
-    source_lon = obj.coords[lon_coord]
-    target_lon = target.coords[lon_coord]
-    if obj.sizes.get(lon_coord, 0) < 2 or target.sizes.get(lon_coord, 0) < 2:
+    obj = continuous_longitude_source(obj, lon_coord)
+    source_lon = obj[lon_coord].values
+    target_lon = np.sort(continuous_longitudes(target[lon_coord].values))
+    if source_lon.size < 2 or not target_lon.size:
         return obj
-    dx_s = source_lon.diff(lon_coord).max().values.item()
-    dx_t = target_lon.diff(lon_coord).max().values.item()
-    is_global_lon = source_lon.max().values - source_lon.min().values >= 360 - dx_s
 
-    if is_global_lon:
-        left_pad = (source_lon.values[0] - target_lon.values[0] + dx_t / 2) / dx_s
-        right_pad = (target_lon.values[-1] - source_lon.values[-1] + dx_t / 2) / dx_s
+    steps = np.diff(source_lon)
+    dx_s = np.median(steps)
+    gap = 360 - np.ptp(source_lon)
+    if gap > dx_s + 1e-4:
+        # The largest gap is now at the seam. Only point interpolation can
+        # bridge one absent column on an otherwise regular, >=99% complete grid.
+        if not (
+            interpolate
+            and source_lon.size >= 99
+            and abs(gap - 2 * dx_s) <= 1e-4
+            and np.allclose(steps, dx_s, rtol=0, atol=1e-4)
+        ):
+            return obj
+
+    # Only a global grid can supply periodic neighbours at the target seam.
+    centre = (target_lon[0] + target_lon[-1]) / 2
+    source_vals = source_lon - 360 * np.floor((source_lon - centre + 180) / 360)
+    obj = ensure_monotonic(update_coord(obj, lon_coord, source_vals), lon_coord)
+    source_lon = obj[lon_coord].values
+    dx_t = np.max(np.diff(target_lon)) if target_lon.size > 1 else dx_s
+    if source_lon.size > 1:
+        left_pad = (source_lon[0] - target_lon[0] + dx_t / 2) / dx_s
+        right_pad = (target_lon[-1] - source_lon[-1] + dx_t / 2) / dx_s
         left_pad = int(np.ceil(np.max([left_pad, 0])))
         right_pad = int(np.ceil(np.max([right_pad, 0])))
         obj = obj.pad({lon_coord: (left_pad, right_pad)}, mode="wrap", keep_attrs=True)
@@ -440,9 +522,9 @@ def format_lon(
         # coordinate vector, so copy before assigning wraparound edge values.
         lon_vals = obj.coords[lon_coord].values.copy()
         if left_pad:
-            lon_vals[:left_pad] = source_lon.values[-left_pad:] - 360
+            lon_vals[:left_pad] = source_lon[-left_pad:] - 360
         if right_pad:
-            lon_vals[-right_pad:] = source_lon.values[:right_pad] + 360
+            lon_vals[-right_pad:] = source_lon[:right_pad] + 360
         obj = update_coord(obj, lon_coord, lon_vals)
         obj = ensure_monotonic(obj, lon_coord)
 

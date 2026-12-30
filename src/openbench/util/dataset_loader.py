@@ -313,14 +313,16 @@ def open_dataset(
     return _open_dataset_with_fallback(path, chunks=chunks, **kwargs)
 
 
-def _merged_native_time_chunks(ds: xr.Dataset, *, max_bytes: Optional[int] = None) -> Dict[str, int]:
+def _merged_native_time_chunks(
+    ds: xr.Dataset, *, max_bytes: Optional[int] = None, regional: bool = False
+) -> Dict[str, int]:
     """Merge small native time chunks into larger Dask blocks.
 
     Reference files are commonly stored one time step per chunk (ERA5-Land,
     GLEAM). Using those chunks directly yields one Dask task per step, and that
     per-task overhead dominated yearly resampling. Time blocks are whole
-    multiples of the native time chunk and every other dimension keeps its
-    native size, so each stored chunk is still decompressed exactly once.
+    multiples of the native time chunk. Regional reads also group narrow
+    spatial stripes along stored chunk boundaries before budgeting time.
     Returns ``{}`` (plain native chunks) when the layout is ambiguous or
     already coarse enough. Callers setting a smaller byte limit should use
     automatic chunking if the native layout cannot fit.
@@ -338,14 +340,17 @@ def _merged_native_time_chunks(ds: xr.Dataset, *, max_bytes: Optional[int] = Non
             continue
         var_chunks = dict(zip(var.dims, (int(size) for size in chunksizes)))
         for dim, size in var_chunks.items():
+            if regional and dim in {"lat", "lon"}:
+                # Limit spatial fan-out to 16 x 16 tasks per time block.
+                size *= max(1, math.ceil(ds.sizes[dim] / (16 * size)))
             if native.setdefault(dim, size) != size:
                 return {}
         if time_dim not in var.dims:
             continue
         var_step_bytes = var.dtype.itemsize
-        for dim, size in var_chunks.items():
+        for dim in var_chunks:
             if dim != time_dim:
-                var_step_bytes *= size
+                var_step_bytes *= native[dim]
         step_bytes = max(step_bytes, var_step_bytes)
 
     native_time = native.get(time_dim)

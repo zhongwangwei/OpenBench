@@ -111,3 +111,93 @@ def test_matching_grid_accounts_for_all_workers_before_loading(tmp_path, monkeyp
     assert proc._prepare_matching_year(field, "sim", 2001, 16, monthly=True) is not None
     monkeypatch.setattr(_system_resources, "_cgroup_available_memory", lambda: 128 * 1024**2)
     assert proc._prepare_matching_year(field, "sim", 2001, 16, monthly=True) is None
+
+
+@pytest.mark.parametrize("descending", [False, True])
+def test_regional_scratch_keeps_remap_halo_and_matches_full_grid(tmp_path, monkeypatch, descending):
+    proc = _processor(tmp_path)
+    proc.maxyear = 2001
+    (tmp_path / "scratch").mkdir()
+    (tmp_path / "data").mkdir()
+    lat = np.arange(-4, 4) + 0.5
+    values = np.arange(12 * 8 * 8, dtype="f4").reshape(12, 8, 8)
+    values[1, 3:5, 0] = np.nan
+    grid = xr.Dataset(
+        {"q": (("time", "lat", "lon"), values)},
+        coords={
+            "time": pd.date_range("2001", periods=12, freq="MS") + pd.Timedelta(days=14),
+            "lat": lat[::-1] if descending else lat,
+            "lon": np.mod(lat, 360),
+        },
+    )
+    grid.to_netcdf(tmp_path / "data_2001.nc")
+    params = dict(
+        data_dir=str(tmp_path),
+        datasource="sim",
+        prefix="data_",
+        suffix="",
+        varname=["q"],
+        varunit="W m-2",
+        tim_res=proc.compare_tim_res,
+        data_groupby="year",
+    )
+    shapes = []
+    write = yearly._write_netcdf_atomic
+
+    def record(data, path, **kwargs):
+        shapes.append((data.sizes["lat"], data.sizes["lon"]))
+        write(data, path, **kwargs)
+
+    monkeypatch.setattr(yearly, "_write_netcdf_atomic", record)
+    monkeypatch.setattr(proc, "_prepare_matching_year", lambda *a, **kw: None)
+    # Keep the original full-domain preprocessing for the control run.
+    with monkeypatch.context() as patch:
+        patch.setattr(yearly, "regional_grid", lambda *_: False)
+        proc.process_grid_data(params.copy())
+    with xr.open_dataset(proc.get_output_filename(params)) as result:
+        expected = result.load()
+    proc.process_grid_data(params.copy())
+    with xr.open_dataset(proc.get_output_filename(params)) as result:
+        xr.testing.assert_identical(result, expected)
+    assert shapes == [(8, 8), (4, 4)]
+
+
+@pytest.mark.parametrize(
+    "backend,lat,lon,region,res",
+    [
+        ("basic_interpolation", np.arange(-8.75, 20, 2.5), np.arange(-8.75, 20, 2.5), (0, 10, 0, 10), 1),
+        ("openbench_conservative", np.arange(-9.5, 20, 4), np.arange(-9.5, 20, 4), (0, 10, 0, 10), 1),
+        ("basic_interpolation", np.arange(-4.5, 5), np.arange(0.5, 360), (-2, 2, 176, 180), 0.5),
+        ("openbench_conservative", np.arange(-4.5, 5), np.arange(-179, 181), (-2, 2, -180, -176), 0.5),
+        ("basic_interpolation", np.arange(89.5, 75, -1), np.arange(-179.5, 180), (86, 90, -90, -86), 0.5),
+    ],
+)
+def test_regional_preprocessing_matches_uncropped_remap(tmp_path, backend, lat, lon, region, res):
+    proc = _processor(tmp_path)
+    proc.maxyear = 2001
+    proc.min_lat, proc.max_lat, proc.min_lon, proc.max_lon = region
+    proc.compare_grid_res, proc.regrid_backend = res, backend
+    proc.sim_tim_res = proc.compare_tim_res
+    (tmp_path / "data").mkdir()
+    (tmp_path / "scratch").mkdir()
+    values = np.add.outer(np.arange(len(lat)), np.arange(len(lon))).astype("f4")
+    grid = xr.Dataset(
+        {"q": (("time", "lat", "lon"), np.broadcast_to(values, (12, *values.shape)))},
+        coords={"time": pd.date_range("2001", periods=12, freq="MS") + pd.Timedelta(days=14), "lat": lat, "lon": lon},
+    )
+    grid.to_netcdf(tmp_path / "data_2001.nc")
+    expected = proc.remap_data(proc.check_coordinate(grid)).q
+    params = dict(
+        data_dir=str(tmp_path),
+        datasource="sim",
+        prefix="data_",
+        suffix="",
+        varname=["q"],
+        varunit="W m-2",
+        tim_res=proc.sim_tim_res,
+        data_groupby="year",
+    )
+    proc.process_grid_data(params)
+    with xr.open_dataset(proc.get_output_filename(params)) as result:
+        assert np.isfinite(expected).all()
+        np.testing.assert_allclose(result.q, expected, rtol=1e-6)

@@ -3,12 +3,14 @@
 import pytest
 import yaml
 
-pytest.importorskip("PySide6")
+from tests.conftest import require_qt_widgets
 
-from openbench.gui.config_manager import ConfigManager
-from openbench.gui.controller import WizardController
-from openbench.gui.pages.page_ref_data import PageRefData
-from openbench.gui.pages.page_sim_data import PageSimData, _scan_coverage
+require_qt_widgets()
+
+from openbench.gui.config_manager import ConfigManager  # noqa: E402
+from openbench.gui.controller import WizardController  # noqa: E402
+from openbench.gui.pages.page_ref_data import PageRefData  # noqa: E402
+from openbench.gui.pages.page_sim_data import PageSimData, _scan_coverage  # noqa: E402
 
 
 @pytest.mark.parametrize("position", ["end", "auto"])

@@ -22,6 +22,55 @@ SOURCES = {
 }
 
 
+def _write_plumber_product(folder, fields):
+    folder.mkdir(parents=True, exist_ok=True)
+    xr.Dataset(
+        {field: (("station", "time"), [[1.0, 2.0]]) for field in fields},
+        coords={
+            "station_id": ("station", ["AT-Neu"]),
+            "lat": ("station", [47.12]),
+            "lon": ("station", [11.32]),
+            "time": pd.date_range("2005-01-01", periods=2, freq="h"),
+        },
+    ).to_netcdf(folder / f"OpenBench_{folder.name}_Hourly_full.nc")
+
+
+@pytest.mark.parametrize("name", ["FLUXNET_PLUMBER2", "PLUMBER2S"])
+def test_plumber_hourly_catalog_and_scan_share_all_observation_fields(name, tmp_path, monkeypatch):
+    monkeypatch.setenv("OPENBENCH_REF_ROOT", str(tmp_path))
+    registry = manager.RegistryManager(user_dir=tmp_path / "registry")
+    ref = registry.get_reference(name)
+    fields = {
+        "Latent_Heat": "Qle_cor",
+        "Sensible_Heat": "Qh_cor",
+        "Ground_Heat": "Qg",
+        "Net_Radiation": "Rnet",
+        "Surface_Upward_SW_Radiation": "SWup",
+        "Surface_Upward_LW_Radiation": "LWup",
+        "Gross_Primary_Productivity": "GPP",
+        "Net_Ecosystem_Exchange": "NEE",
+    }
+    folder = tmp_path / "Station" / "Composite" / name
+    stem = f"OpenBench_{name}_Hourly_full"
+    assert Path(ref.root_dir) == folder
+    assert not ref.fulllist and ref.tim_res == "Hour"
+    assert {k: v.varname for k, v in ref.variables.items()} == fields
+    for mapping in ref.variables.values():
+        assert mapping.prefix == stem and not mapping.fallbacks
+        assert mapping.varunit == ("mumolCO2 m-2 s-1" if mapping.varname in {"GPP", "NEE"} else "W m-2")
+
+    _write_plumber_product(folder, fields.values())
+    (group,) = scanner.scan_reference_directory(tmp_path)
+    variant = group.variants["Station"]
+    assert variant.registry_name == name and set(variant.variables) == fields.keys()
+    catalog = tmp_path / "out.yaml"
+    scanner.register_scanned_dataset(variant, catalog_path=catalog)
+    result = manager._build_reference(yaml.safe_load(catalog.read_text())[name])
+    assert not result.fulllist
+    assert {k: v.varname for k, v in result.variables.items()} == fields
+    assert all(m.prefix == stem and not m.fallbacks for m in result.variables.values())
+
+
 def test_flux_products_use_their_own_dataset_prefix(tmp_path, monkeypatch):
     from openbench.data.path_guidance import station_product_files
 
@@ -31,8 +80,104 @@ def test_flux_products_use_their_own_dataset_prefix(tmp_path, monkeypatch):
         ref = registry.get_reference("OpenBench_FLUX_" + period)
         root = Path(ref.root_dir)
         expected = root / f"OpenBench_FLUX_{period.lower()}_full.nc"
-        for variable in ("Sensible_Heat", "Latent_Heat"):
-            assert station_product_files(ref, ref.variables[variable], root, root) == (expected,)
+        for mapping in ref.variables.values():
+            assert station_product_files(ref, mapping, root, root) == (expected,)
+
+
+@pytest.mark.parametrize("name", ["FLUXNET_PLUMBER2", "PLUMBER2S"])
+@pytest.mark.parametrize("edited", [False, True])
+def test_old_plumber_station_files_can_still_register_with_csv(name, edited, tmp_path, monkeypatch):
+    monkeypatch.setenv("OPENBENCH_REF_ROOT", str(tmp_path))
+    folder = tmp_path / "Station" / "Composite" / name / "dataset"
+    folder.mkdir(parents=True)
+    xr.Dataset(
+        {"Qle": ("time", [1.0, 2.0]), "Qh": ("time", [3.0, 4.0])},
+        coords={"lat": 47.12, "lon": 11.32, "time": pd.date_range("2005-01-01", periods=2, freq="h")},
+    ).to_netcdf(folder / "AT-Neu_2005_2005.nc")
+    (group,) = scanner.scan_reference_directory(tmp_path)
+    scanner.register_scanned_datasets_batch([group.variants["Station"]])
+    ref = manager.RegistryManager().get_reference(name)
+    assert Path(ref.root_dir) == folder and Path(ref.fulllist).is_file()
+    assert all(not m.prefix for m in ref.variables.values())
+    assert [v.varname for v in ref.variables["Latent_Heat"].fallbacks] == ["Qle"]
+    assert [v.varname for v in ref.variables["Sensible_Heat"].fallbacks] == ["Qh"]
+
+    old_csv = Path(ref.fulllist)
+    if edited:
+        old_csv.write_text("ID,SYEAR,EYEAR,LON,LAT,DIR\n")
+    _write_plumber_product(folder.parent, [m.varname for m in ref.variables.values()])
+    (group,) = scanner.scan_reference_directory(tmp_path)
+    scanner.register_scanned_datasets_batch([group.variants["Station"]])
+    merged = manager.RegistryManager().get_reference(name)
+    assert old_csv.is_file()
+    if edited:
+        assert Path(merged.fulllist) == old_csv
+    else:
+        assert not merged.fulllist
+    assert all(m.prefix == f"OpenBench_{name}_Hourly_full" and not m.fallbacks for m in merged.variables.values())
+
+
+def test_bundled_direct_station_files_match_scan_and_runtime(tmp_path, monkeypatch):
+    from openbench.data.path_guidance import station_product_files
+
+    monkeypatch.setenv("OPENBENCH_REF_ROOT", str(tmp_path))
+    registry = manager.RegistryManager(user_dir=tmp_path / "registry")
+    for ref in registry.list_references():
+        if ref.data_type != "stn" or ref.station_matching or ref.fulllist:
+            continue
+        profile = scanner.get_reference_profile(ref.name)
+        scan = profile["scan"]
+        if scan["layout"] != "station_direct" or not isinstance(scan.get("file_glob"), str):
+            continue
+        root = Path(ref.root_dir)
+        for mapping in ref.variables.values():
+            assert station_product_files(ref, mapping, root, root) == (root / scan["file_glob"],), ref.name
+
+
+def test_daily_flux_has_its_own_field_set(tmp_path):
+    registry = manager.RegistryManager(user_dir=tmp_path / "registry")
+    expected = {"LE", "NEE", "Precip", "Psurf", "RH", "Rn", "SWdown", "Tair", "Wind", "ET"}
+    daily = registry.get_reference("OpenBench_FLUX_Daily")
+    assert {m.varname for m in daily.variables.values()} == expected
+    assert {m["varname"] for m in scanner.get_reference_profile(daily.name)["variables"].values()} == expected
+    assert "Sensible_Heat" in registry.get_reference("OpenBench_FLUX_Daily_Benchmark").variables
+
+
+def test_lake_station_file_preview_index_and_extraction(tmp_path, monkeypatch):
+    from openbench.data.merged_station_index import merged_station_list
+    from openbench.data.path_guidance import station_product_status
+
+    monkeypatch.setenv("OPENBENCH_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("OPENBENCH_REF_ROOT", str(tmp_path))
+    ref = manager.RegistryManager(user_dir=tmp_path / "registry").get_reference("GLAST_LakeSurfaceWaterTemperature")
+    mapping = ref.variables["Lake_Surface_Water_Temperature"]
+    root = Path(ref.root_dir)
+    root.mkdir(parents=True)
+    path = root / "OpenBench_LAKE_daily_GLAST_LakeSurfaceWaterTemperature.nc"
+    ds = xr.Dataset(
+        {
+            mapping.varname: (("lake", "time"), [[float("nan"), float("nan")], [280.0, 281.0]]),
+            "lake_id": ("lake", ["101", "205"]),
+            "longitude": ("lake", [32.0, 36.0]),
+            "latitude": ("lake", [-2.0, -3.0]),
+        },
+        coords={"time": pd.date_range("2001-01-01", periods=2)},
+    )
+    ds.to_netcdf(path)
+    assert station_product_status(path, ref, mapping, [2001, 2001]) == "Local"
+    frame = merged_station_list(path, mapping.varname)
+    assert frame.ID.tolist() == ["205"]
+    handler = StationDatasetProcessing.__new__(StationDatasetProcessing)
+    handler.ref_varname = mapping.varname
+    assert handler._merged_station_dim_for_configured_variable(ds, "ref") == "lake"
+    assert handler._merged_station_index(ds, "lake", "205") == 1
+    groups = scanner.scan_reference_directory(tmp_path, max_workers=1)
+    scanned = next(group for group in groups if group.base_name == ref.name).variants["Station"]
+    catalog = tmp_path / "out.yaml"
+    scanner.register_scanned_dataset(scanned, catalog_path=catalog)
+    entry = yaml.safe_load(catalog.read_text())[ref.name]
+    assert entry["data_type"] == "stn" and not entry.get("fulllist")
+    assert entry["variables"]["Lake_Surface_Water_Temperature"]["prefix"] == path.stem
 
 
 def test_variable_can_override_a_shared_station_file_prefix():
@@ -270,6 +415,9 @@ def test_resopsus_shared_file_scan_and_preflight_detect_storage(tmp_path, monkey
     path = directory / "OpenBench_ResOpsUS_Daily_full.nc"
     dataset = xr.Dataset(
         {
+            "station_id": ("station", ["1"]),
+            "lon": ("station", [-96.0]),
+            "lat": ("station", [38.0]),
             "Dam_Inflow": (("station", "time"), [[1.0]]),
             "Dam_Outflow": (("station", "time"), [[2.0]]),
         },
@@ -320,19 +468,29 @@ def test_resopsus_shared_file_scan_and_preflight_detect_storage(tmp_path, monkey
 @pytest.mark.parametrize("suffix", ["full", "dist"])
 def test_resopsus_storage_only_uses_available_shared_fields(tmp_path, monkeypatch, suffix):
     from openbench.cli.check import reference_data_findings
+    from openbench.data.path_guidance import station_product_files
 
     root = tmp_path / "Reference"
     monkeypatch.setenv("OPENBENCH_REF_ROOT", str(root))
     directory = root / "Station/Anth/Dam/ResOpsUS"
     directory.mkdir(parents=True)
     path = directory / f"OpenBench_ResOpsUS_Daily_{suffix}.nc"
-    dataset = xr.Dataset({"Dam_Water_Storage": (("station", "time"), [[3e6]], {"units": "m3"})})
+    dataset = xr.Dataset(
+        {"Dam_Water_Storage": (("station", "time"), [[3e6]], {"units": "m3"})},
+        coords={
+            "station_id": ("station", ["1"]),
+            "lon": ("station", [-96.0]),
+            "lat": ("station", [38.0]),
+            "time": pd.date_range("2001-01-01", periods=1),
+        },
+    )
     dataset.to_netcdf(path)
     variants = [v.registry_name for group in scanner.scan_reference_directory(root) for v in group.variants.values()]
     assert variants == ["OpenBench_ResOpsUS_Storage_Daily"]
     registry = manager.RegistryManager(user_dir=tmp_path / "registry")
     ref = registry.get_reference(variants[0])
     storage = ref.variables["Dam_Water_Storage"]
+    assert station_product_files(ref, storage, directory, directory) == (path,)
     assert not reference_data_findings(ref, storage, str(directory), str(directory))[0]
 
     dataset["Dam_Water_Storage"].attrs["units"] = "million cubic meters"
@@ -400,6 +558,10 @@ def test_resopsus_storage_matches_independently_and_preserves_station_ids(tmp_pa
             min_lat=-90,
             max_lat=90,
         )
+        # A rescan infers the shared file stem even when the matcher owns the selection.
+        info.ref_prefix = path.stem
+        info.ref_data_type = "stn"
+        assert not info._uses_merged_reference()
         info._get_custom_filter()(info)
         station_list = read_station_csv(info.ref_fulllist)
         assert station_list["ID"].tolist() == ids
@@ -425,7 +587,10 @@ def test_new_reference_catalog_excludes_unqualified_records_and_runoff(tmp_path)
     references = [reference for reference in registry.list_references() if is_station_product(reference.name)]
     assert set(SOURCES.values()) <= {ref.name for ref in references}
     assert "OpenBench_Snowfall_30min" not in {ref.name for ref in references}
-    filenames = [next(iter(ref.variables.values())).prefix for ref in references]
+    # Persistent file names still disambiguate sources used by earlier projects.
+    filenames = [
+        next(iter(ref.variables.values())).prefix for ref in registry.all_references() if is_station_product(ref.name)
+    ]
     forbidden_sources = ("GLEAM_History", "NPP_Rodal2025", "GLAST")
     forbidden_variables = {
         "Streamflow",
@@ -542,3 +707,45 @@ def test_validate_station_products_checks_compute_dependencies(tmp_path):
         scanner.validate_station_products(desc, scanned=False)
     scanner.validate_station_products(desc, scanned=True)
     assert list(desc["variables"]) == ["Net_Radiation"]
+
+
+def test_station_scan_preserves_distinct_methane_sources_and_custom_files(tmp_path):
+    station = tmp_path / "Station"
+    folder = station / "Bio/Methane/FLUXNET-CH4_Monthly"
+    folder.mkdir(parents=True)
+    (folder / "FLUXNET-CH4_Monthly.nc").touch()
+    old = station / "Bio/CH4_FluxnetANN"
+    old.mkdir()
+    (old / "FCH4_F_ANN_monthly_wetland_tier1.nc").touch()
+
+    def names():
+        return {g.base_name for g in scanner.scan_reference_directory(station)}
+
+    assert names() == {"FLUXNET-CH4_Monthly", "CH4_FluxnetANN"}
+    (folder / "OpenBench_Wetland_Methane_Emission_Monthly_full.nc").touch()
+    assert names() == {"FLUXNET-CH4_Monthly", "OpenBench_Wetland_Methane_Emission_Monthly"}
+    (old / "custom.nc").touch()
+    assert "CH4_FluxnetANN" in names()
+
+
+def test_station_archive_filter_is_path_specific(tmp_path):
+    station = tmp_path / "Station"
+    wtd = station / "Water/Water_Table_Depth"
+    for subdir in ["OpenBench_WTD_Daily", "Other"]:
+        (wtd / subdir).mkdir(parents=True)
+        (wtd / subdir / "OpenBench_WTD_Daily_full.nc").touch()
+    current = wtd / "USGS/daily"
+    current.mkdir(parents=True)
+    (current / "OpenBench_Water_Table_Depth_Daily_full.nc").touch()
+    assert {g.base_name for g in scanner.scan_reference_directory(station)} == {
+        "OpenBench_Water_Table_Depth_Daily",
+        "Other",
+    }
+
+
+def test_only_hourly_and_daily_urban_profiles_offer_snowfall(tmp_path):
+    registry = manager.RegistryManager(user_dir=tmp_path / "registry")
+    for period in ("30min", "Hourly", "Daily"):
+        name = f"UrbanFlux_{period}"
+        for variables in (registry.get_reference(name).variables, scanner.get_reference_profile(name)["variables"]):
+            assert ("Snowfall" in variables) == (period != "30min")

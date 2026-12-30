@@ -137,6 +137,10 @@ STN_DIM_NAMES: frozenset[str] = frozenset(
 )
 
 
+# Lake records use a feature axis. Keep generic simulation grid inference unchanged.
+MERGED_STATION_DIM_NAMES = STN_DIM_NAMES | {"lake"}
+
+
 def valid_station_location(lon: float | None, lat: float | None) -> bool:
     """Accept signed and unsigned longitudes, excluding finite sentinels such as -9999."""
     return lon is not None and lat is not None and -360 <= lon <= 360 and -90 <= lat <= 90
@@ -160,10 +164,131 @@ def find_lon_name(names) -> str | None:
     return None
 
 
+def with_cdo_grid_attrs(data):
+    """Let CDO identify geographic axes without modifying the caller's coordinates."""
+    prepared = data.copy(deep=False)
+    for name, standard, units in (("lon", "longitude", "degrees_east"), ("lat", "latitude", "degrees_north")):
+        if name in prepared.coords:
+            attrs = prepared.coords[name].attrs
+            attrs.setdefault("standard_name", standard)
+            attrs.setdefault("units", units)
+    return prepared
+
+
 # Raw extension strings for use in regex and os.path patterns.
 NC_SUFFIXES: tuple[str, ...] = (".nc", ".nc4", ".NC", ".NC4")
 NC_EXTENSIONS: tuple[str, ...] = tuple(f"*{suffix}" for suffix in NC_SUFFIXES)
 GRIB_SUFFIXES: tuple[str, ...] = (".grib", ".grib2", ".grb", ".grb2")
+
+
+_PROJECTION_AXES = {"projection_y_coordinate": "lat", "projection_x_coordinate": "lon"}
+
+
+def _spatial_standard_name(coord):
+    return str(coord.attrs.get("standard_name", "")).strip().lower()
+
+
+def spatial_axis(coord):
+    """Resolve geographic CF metadata before conventional dimension names."""
+    standard = _spatial_standard_name(coord)
+    if standard in ("latitude", "longitude"):
+        return COORDINATE_MAP[standard]
+    if standard in _PROJECTION_AXES:
+        return _PROJECTION_AXES[standard]
+    return COORDINATE_MAP.get(coord.name, coord.name)
+
+
+def is_spatial_index(coord):
+    """Distinguish model indices and projected axes from geographic labels."""
+    standard = _spatial_standard_name(coord)
+    if standard in ("latitude", "longitude"):
+        return False
+    return standard in _PROJECTION_AXES or str(coord.name).lower() in {"x", "y", "south_north", "west_east"}
+
+
+def physical_spatial_coord(data, axis):
+    """Prefer geographic labels over model indices and projected coordinates."""
+    candidates = [c for c in data.coords.values() if spatial_axis(c) == axis]
+    geographic = [c for c in candidates if not is_spatial_index(c)]
+    if geographic:
+        candidates = geographic
+    elif any(
+        str(c.name).lower() not in {"x", "y"} or _spatial_standard_name(c) in _PROJECTION_AXES for c in candidates
+    ):
+        # Legacy files may store degrees on bare x/y, unlike WRF indices or projected axes.
+        raise ValueError(f"Missing geographic {axis} coordinate for grid indices or projected axes")
+    aux = [c for c in candidates if c.name not in data.dims]
+    if aux:
+        if any(not c.variable.equals(aux[0].variable) for c in aux[1:]):
+            raise ValueError(f"Ambiguous spatial coordinates for {axis}")
+        return aux[0]
+    return candidates[0] if candidates else None
+
+
+def coordinate_roundoff(values):
+    """Per-label uncertainty in degrees, before any longitude wrapping or dtype conversion."""
+    import numpy as np
+
+    values = np.asarray(values)
+    # Allow for accumulated float64 error on regularly stepped grids. Add half
+    # a storage unit per label, rather than scaling by the largest grid value.
+    if values.dtype.kind == "f":
+        half_ulp = 0.5 * np.abs(np.spacing(values).astype(np.float64))
+        per_label = 5e-11 + half_ulp
+        if values.dtype.itemsize >= 8 and values.ndim == 1 and values.size > 1:
+            finite = values[np.isfinite(values)]
+            if finite.size > 1:
+                max_abs = float(np.max(np.abs(finite)))
+                drift = min(1e-7, float(values.size) * float(np.spacing(max_abs)))
+                return np.maximum(per_label, drift + half_ulp)
+        return per_label
+    return np.full(values.shape, 5e-11)
+
+
+def snap_spatial_coords(s, o, *, dims: tuple[str, ...] = ("lat", "lon")):
+    """Snap equivalent 1-D spatial coordinate labels of ``s`` onto ``o`` within roundoff."""
+    import numpy as np
+
+    for d in dims:
+        if d not in s.dims or d not in o.dims or d not in s.coords or d not in o.coords:
+            continue
+        s_coord = s.coords[d]
+        o_coord = o.coords[d]
+        if s_coord.dtype.kind not in "fiu" or o_coord.dtype.kind not in "fiu":
+            continue
+        s_vals = np.asarray(s_coord.values, dtype=np.float64)
+        o_vals = np.asarray(o_coord.values, dtype=np.float64)
+        if not (s_vals.size and o_vals.size):
+            continue
+        if s_coord.dtype == o_coord.dtype and s_vals.shape == o_vals.shape and np.array_equal(s_vals, o_vals):
+            continue
+        o_order = np.argsort(o_vals)
+        o_sorted = o_vals[o_order]
+        idx = np.searchsorted(o_sorted, s_vals)
+        hi = np.clip(idx, 0, o_sorted.size - 1)
+        lo = np.clip(idx - 1, 0, o_sorted.size - 1)
+        d_hi = np.abs(o_sorted[hi] - s_vals)
+        d_lo = np.abs(o_sorted[lo] - s_vals)
+        use_lo = d_lo <= d_hi
+        nearest = o_order[np.where(use_lo, lo, hi)]
+        best_dist = np.minimum(d_lo, d_hi)
+        tol = coordinate_roundoff(s_coord.values) + coordinate_roundoff(o_coord.values)[nearest]
+        # Avoid collapsing nearby but distinct grid cells onto the same label.
+        for gaps in (np.diff(o_sorted), np.diff(np.sort(s_vals))):
+            tol = np.minimum(tol, 0.25 * np.min(gaps[gaps > 0], initial=np.inf))
+        snap = np.isfinite(best_dist) & (best_dist <= tol)
+        if snap.any():
+            if snap.all():
+                s = s.assign_coords({d: o_coord.values[nearest]})
+            else:
+                new_vals = np.where(snap, o_vals[nearest], s_vals)
+                if o_coord.dtype.kind == "f" and s_coord.dtype.kind == "f":
+                    common = np.result_type(o_coord.dtype, s_coord.dtype)
+                    if o_coord.dtype != common:
+                        o = o.assign_coords({d: o_coord.values.astype(common)})
+                    new_vals = new_vals.astype(common)
+                s = s.assign_coords({d: new_vals})
+    return s, o
 
 
 def is_grib_name(name: str) -> bool:
@@ -654,7 +779,7 @@ def normalize_horizontal(data):
         for key in ("valid", *MESH_IDS[location], MESH_BOUNDARY.get(location)):
             if key and key in data.coords and data[key].ndim > 1 and lat.dims[0] in data[key].dims:
                 raise ValueError(f"Changing {location} {key} across time is unsupported on a fixed grid")
-        coords = {}
+        coords: dict[str, tuple] = {}
         boundary = MESH_BOUNDARY.get(location)
         if boundary and boundary in data.coords and data[boundary].dims == lat.dims:
             # MPAS marks interior points with zero. A separate valid mask can only exclude more points.
@@ -882,6 +1007,9 @@ def normalize_ecmwf_cds_coords(ds, *, drop_scalar_number: bool = True):
     existing = set(out.dims) | set(out.coords)
     if "valid_time" in existing and "time" not in existing:
         out = out.rename({"valid_time": "time"})
+        # A renamed valid time must not be mistaken for a scalar GRIB initialization.
+        if "time" in out.coords:
+            out["time"].attrs.setdefault("standard_name", "time")
         changed = True
 
     if "expver" in out.dims:

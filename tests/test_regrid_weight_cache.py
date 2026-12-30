@@ -393,6 +393,36 @@ def test_interpolation_pole_padding_still_adds_pole_values():
     np.testing.assert_allclose(padded["lat"].values[[0, -1]], [-90.0, 90.0])
 
 
+@pytest.mark.parametrize("axis", ["lat", "lon"])
+@pytest.mark.parametrize("method", ["linear", "nearest", "cubic", "conservative"])
+def test_single_axis_regrid_preserves_other_descending_axis(axis, method):
+    import xarray as xr
+
+    import openbench.data.regrid  # noqa: F401  register accessor
+
+    coords = xr.Dataset(coords={"lat": [4, 3, 2, 1, 0], "lon": [4, 3, 2, 1, 0]})
+    source = 10.0 * coords.lat + coords.lon
+    target = xr.Dataset(coords={axis: np.arange(3.25, 0.5, -0.5)})
+    result = getattr(source.regrid, method)(target)
+
+    # Each half-width target cell is entirely inside its nearest source cell.
+    grid = coords.assign_coords({axis: target[axis]})
+    expected = 10.0 * grid.lat + grid.lon
+    if method in ("nearest", "conservative"):
+        expected = source.sel({axis: target[axis]}, method="nearest").assign_coords({axis: target[axis]})
+    xr.testing.assert_allclose(result, expected)
+
+
+def test_single_axis_conservative_still_requires_cell_bounds_for_single_target():
+    import xarray as xr
+
+    import openbench.data.regrid  # noqa: F401  register accessor
+
+    source = _global_cells(30.0)
+    with pytest.raises(ValueError, match="explicit cell bounds"):
+        source.regrid.conservative(xr.Dataset(coords={"lon": [0.0]}))
+
+
 def test_conservative_regrid_preserves_single_identical_cell():
     import xarray as xr
 
@@ -444,6 +474,13 @@ def test_weight_disk_cache_rejects_missing_schema_version(tmp_path, monkeypatch)
     assert conservative._load_weights_from_disk(key) is None
 
 
+def _cached_source(weights):
+    if weights is None:
+        return None
+    assert weights.S.item() == 1.0
+    return weights.encoding["source"]
+
+
 def test_xesmf_weight_cache_reuses_existing_file(tmp_path, monkeypatch):
     import xarray as xr
 
@@ -453,14 +490,14 @@ def test_xesmf_weight_cache_reuses_existing_file(tmp_path, monkeypatch):
     calls = []
 
     class FakeRegridder:
-        def __init__(self, _source, _target, method, *, periodic=False, weights=None):
-            calls.append({"method": method, "periodic": periodic, "weights": weights})
+        def __init__(self, _source, _target, method, *, unmapped_to_nan, periodic=False, weights=None):
+            assert unmapped_to_nan is True
+            calls.append({"method": method, "periodic": periodic, "weights": _cached_source(weights)})
             self.weights = weights
 
         def to_netcdf(self, filename):
             assert self.weights is None
-            with open(filename, "wb") as handle:
-                handle.write(b"weights")
+            xr.Dataset({"S": ("n_s", [1.0])}).to_netcdf(filename)
 
     xe = type("FakeXe", (), {"Regridder": FakeRegridder})
     source = xr.Dataset(coords={"lat": [0.0, 1.0], "lon": [10.0, 11.0]})
@@ -497,6 +534,9 @@ def test_xesmf_weight_cache_key_includes_mask_bounds_method_and_versions(tmp_pat
     target = xr.Dataset(coords={"lat": [0.0, 1.0], "lon": [10.0, 11.0]})
 
     base = xesmf_cache._cache_path(source, target, "conservative", cache_dir=tmp_path, periodic=False)
+    with monkeypatch.context() as old:
+        old.setattr(xesmf_cache, "XESMF_WEIGHT_SCHEMA_VERSION", 1)
+        assert xesmf_cache._cache_path(source, target, "conservative", cache_dir=tmp_path, periodic=False) != base
     mask = source["mask"].to_numpy().copy()
     mask[0, 0] = 0
     changed_mask = source.assign(mask=(source["mask"].dims, mask))
@@ -532,6 +572,27 @@ def test_xesmf_weight_cache_key_recognizes_cf_units(tmp_path, monkeypatch):
     ) != xesmf_cache._cache_path(changed, source, "conservative", cache_dir=tmp_path, periodic=False)
 
 
+def test_xesmf_keeps_real_zeros_and_partial_coverage_on_cache_hit(tmp_path, monkeypatch):
+    import xarray as xr
+
+    from openbench.data._processing_grid_regrid import GridRegridMixin
+
+    pytest.importorskip("xesmf")
+    monkeypatch.setenv("OPENBENCH_XESMF_WEIGHT_CACHE_DIR", str(tmp_path))
+    values = np.full((11, 11), 10.0)
+    values[:, :2] = 0
+    source = xr.Dataset(
+        {"q": (("lat", "lon"), values)},
+        coords={"lat": np.arange(20.0, 31.0), "lon": np.arange(90.0, 101.0)},
+    )
+    target = xr.Dataset(coords={"lat": [20.5, 22.5, 24.5], "lon": np.arange(88.5, 104.0, 2)})
+    # The 100.5° cell is only half covered. Renormalizing its weights would give 10.
+    expected = [np.nan, 0, 10, 10, 10, 10, 5, np.nan]
+    for _ in range(2):
+        result = GridRegridMixin().remap_xesmf(source, target)
+        np.testing.assert_allclose(result.q.isel(lat=0), expected, atol=1e-12)
+
+
 def test_processing_xesmf_uses_case_weight_cache(tmp_path, monkeypatch):
     import sys
     import types
@@ -545,13 +606,13 @@ def test_processing_xesmf_uses_case_weight_cache(tmp_path, monkeypatch):
     calls = []
 
     class FakeRegridder:
-        def __init__(self, _source, _target, _method, *, periodic=False, weights=None):
-            calls.append((periodic, weights))
+        def __init__(self, _source, _target, _method, *, unmapped_to_nan, periodic=False, weights=None):
+            assert unmapped_to_nan is True
+            calls.append((periodic, _cached_source(weights)))
             self.weights = weights
 
         def to_netcdf(self, filename):
-            with open(filename, "wb") as handle:
-                handle.write(b"weights")
+            xr.Dataset({"S": ("n_s", [1.0])}).to_netcdf(filename)
 
         def __call__(self, data):
             return data
@@ -596,14 +657,14 @@ def test_convert_to_wgs84_xesmf_accepts_explicit_cache_dir(tmp_path, monkeypatch
     calls = []
 
     class FakeRegridder:
-        def __init__(self, _source, target_grid, _method, *, periodic=False, weights=None):
-            calls.append((periodic, weights))
+        def __init__(self, _source, target_grid, _method, *, unmapped_to_nan, periodic=False, weights=None):
+            assert unmapped_to_nan is True
+            calls.append((periodic, _cached_source(weights)))
             self.target_grid = target_grid
             self.weights = weights
 
         def to_netcdf(self, filename):
-            with open(filename, "wb") as handle:
-                handle.write(b"weights")
+            xr.Dataset({"S": ("n_s", [1.0])}).to_netcdf(filename)
 
         def __call__(self, _data):
             return xr.DataArray(
@@ -669,26 +730,25 @@ def test_statistics_xesmf_uses_output_dir_weight_cache(tmp_path, monkeypatch):
 
     import xarray as xr
 
-    from openbench.core.statistics.Mod_Statistics import BasicProcessing, Convert_Type
+    from openbench.core.statistics.Mod_Statistics import BasicProcessing
     from openbench.data.regrid import xesmf_cache
 
     monkeypatch.setattr(xesmf_cache, "_versions", lambda: {"xesmf": "test", "ESMF": "test", "esmpy": None})
     calls = []
 
     class FakeRegridder:
-        def __init__(self, _source, _target, _method, *, periodic=False, weights=None):
-            calls.append((periodic, weights))
+        def __init__(self, _source, _target, _method, *, unmapped_to_nan, periodic=False, weights=None):
+            assert unmapped_to_nan is True
+            calls.append((periodic, _cached_source(weights)))
             self.weights = weights
 
         def to_netcdf(self, filename):
-            with open(filename, "wb") as handle:
-                handle.write(b"weights")
+            xr.Dataset({"S": ("n_s", [1.0])}).to_netcdf(filename)
 
         def __call__(self, data):
             return data
 
     monkeypatch.setitem(sys.modules, "xesmf", types.SimpleNamespace(Regridder=FakeRegridder))
-    monkeypatch.setattr(Convert_Type, "convert_nc", staticmethod(lambda value: value))
     processor = object.__new__(BasicProcessing)
     processor.output_dir = str(tmp_path / "out")
     data = xr.Dataset(
@@ -697,8 +757,14 @@ def test_statistics_xesmf_uses_output_dir_weight_cache(tmp_path, monkeypatch):
     )
     target = xr.Dataset(coords={"lat": [0.0, 1.0], "lon": [10.0, 11.0]})
 
-    BasicProcessing.remap_xesmf(processor, data, target)
-    BasicProcessing.remap_xesmf(processor, data, target)
+    data["other"] = data.value + 5
+    result = processor.remap_xesmf(data, target)
+    assert set(result.data_vars) == {"value", "other"}
+    assert result.other.dtype == np.float32
+    xr.testing.assert_allclose(result, data)
+    field = processor.remap_xesmf(data.value, target)
+    assert field.dtype == np.float32
+    xr.testing.assert_allclose(field, data.value)
 
     files = list((tmp_path / "out" / "xesmf_weights").glob("xesmf-weights-*.nc"))
     assert len(files) == 1

@@ -135,6 +135,56 @@ def test_point_midpoint_matches_nearest_xarray_selection():
     assert points.q.item() == ds.q.sel(lat=0.5, lon=1.5, method="nearest").item()
 
 
+@pytest.mark.parametrize("backend", ["dense", "sparse", "dask"])
+@pytest.mark.parametrize("skipna", [True, False])
+def test_conservative_float32_rounds_only_after_accumulation(monkeypatch, backend, skipna):
+    # Small temperature differences can be lost in a float32 weighted sum.
+    source = xr.DataArray(
+        np.random.default_rng(42).uniform(265, 305, (3, 9, 11)).astype("f4"),
+        coords={
+            "time": np.arange(3),
+            "lat": np.arange(9, dtype="f4") * 0.935 + 26,
+            "lon": np.arange(11) * 0.9375 + 101,
+        },
+        dims=("time", "lat", "lon"),
+    )
+    source[1, 2, 3] = np.nan
+    target = xr.Dataset(coords={"lat": [27, 29, 31, 33], "lon": [103, 105, 107, 109]})
+    precise = source.astype("f8").assign_coords(lat=source.lat.astype("f8"))
+    expected = precise.regrid.conservative(target, skipna=skipna).astype("f4")
+    monkeypatch.setattr(conservative, "_SPARSE_WEIGHT_ELEMENTS", 1 if backend == "sparse" else 10**6)
+    if backend == "dask":
+        source = source.chunk({"lat": 3, "lon": 4})
+    result = source.regrid.conservative(target, skipna=skipna)
+    assert result.dtype == np.float32
+    assert (result.chunks is not None) == (backend == "dask")
+    np.testing.assert_array_equal(result.values, expected.values)
+
+
+@pytest.mark.parametrize("sparse", [True, False])
+def test_eager_float32_batches_preserve_partial_coverage_and_time(monkeypatch, sparse):
+    source = xr.DataArray(
+        np.arange(80, dtype="f4").reshape(4, 5, 4),
+        dims=("lat", "time", "lon"),
+        coords={"lat": np.arange(4), "time": np.arange(5), "lon": np.arange(4)},
+    )
+    source[0, 0, 0] = np.nan
+    target = xr.Dataset(coords={"lat": [0.5, 2.5], "lon": [0.5, 2.5]})
+    expected = source.regrid.conservative(target)
+    monkeypatch.setattr(conservative, "_MAX_EAGER_VALUES", 32)
+    monkeypatch.setattr(conservative, "_SPARSE_WEIGHT_ELEMENTS", 1 if sparse else 10**6)
+    sizes = []
+    original = conservative._coverage_mask
+
+    def record(da, dims):
+        sizes.append(da.sizes["time"])
+        return original(da, dims)
+
+    monkeypatch.setattr(conservative, "_coverage_mask", record)
+    xr.testing.assert_identical(source.regrid.conservative(target), expected)
+    assert sizes == [2, 2, 1]
+
+
 @pytest.mark.parametrize("backend", ["sparse", "dense", "dask"])
 def test_strict_coverage_accepts_fully_valid_float32_cells(monkeypatch, backend):
     monkeypatch.setattr(conservative, "_SPARSE_WEIGHT_ELEMENTS", 1 if backend == "sparse" else 10**6)

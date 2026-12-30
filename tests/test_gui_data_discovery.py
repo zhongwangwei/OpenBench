@@ -1,9 +1,13 @@
-from PySide6.QtCore import Qt
+from tests.conftest import require_qt_widgets
 
-from openbench.data.registry.scanner import DatasetGroup, ScannedDataset
-from openbench.data.registry.schema import ReferenceDataset
-from openbench.gui.dialogs.data_discovery import DataDiscoveryDialog, ResolutionPickerDialog
-from openbench.gui.localization import CHINESE, LanguageManager
+require_qt_widgets()
+
+from PySide6.QtCore import Qt  # noqa: E402
+
+from openbench.data.registry.scanner import DatasetGroup, ScannedDataset  # noqa: E402
+from openbench.data.registry.schema import ReferenceDataset  # noqa: E402
+from openbench.gui.dialogs.data_discovery import DataDiscoveryDialog, ResolutionPickerDialog  # noqa: E402
+from openbench.gui.localization import CHINESE, LanguageManager  # noqa: E402
 
 
 def test_resolution_picker_accepts_registry_reference_dataset(qapp):

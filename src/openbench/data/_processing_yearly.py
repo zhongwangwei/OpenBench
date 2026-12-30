@@ -3,24 +3,94 @@
 from __future__ import annotations
 
 from contextlib import ExitStack
+from datetime import timedelta
 import gc
 import logging
 import os
 import sys
 import time
-from typing import Callable, List
+from typing import Callable, List, Literal
 
 import xarray as xr
 from joblib import Parallel, delayed
 
 from openbench.data._station_pool import preprocessing_parallel
+from openbench.data.time_position import hourly_midpoints, project_time_shift
 
-from openbench.data._processing_transforms import _adjacent_steps, running_amounts
-from openbench.data._processing_utils import performance_monitor
+from openbench.data._processing_transforms import (
+    _adjacent_steps,
+    _calendar_bounds,
+    _first_of_day_mask,
+    effective_date_bounds,
+    running_amounts,
+)
+from openbench.data._processing_utils import performance_monitor, regional_grid
 from openbench.util.netcdf import write_netcdf_atomic as _write_netcdf_atomic
 
 _REDUCED_YEAR_MEMORY = 64 * 1024**2
 _NATIVE_BATCH_FILES = 64
+
+# A worker either finished the remap, wrote scratch for the next pass, or had no samples.
+YearResult = int | None | Literal["empty"]
+
+
+def _grid_window(year, window, starts, step):
+    """Use the same project window for borrowing, differencing and selection."""
+    first, last = effective_date_bounds(year, year, window, monthly=step[1] == "ME")
+    if first is None or last is None:
+        return None, None
+    return _calendar_bounds(starts, first, last, monthly=step[1] == "ME")
+
+
+def _timezone_edge_years(year, window, times, starts, step, shift, position, data=None):
+    """Probe only neighbors that can supply a missing interval in the project window."""
+    first, last = _grid_window(year, window, starts, step)
+    if first is None or last is None or first > last:
+        return
+    n, unit = step
+    stride = timedelta(hours=n) if unit == "h" else timedelta(days=n)
+    zone = timedelta(hours=shift)
+    samples = hourly_midpoints(starts, step, position, data)
+    # Writers can group by the raw label or by the represented interval.
+    first_shift = max(zone, zone + (samples[0] - min(times[0], starts[0])))
+    last_shift = min(zone, zone + (samples[-1] - times[-1]))
+    # An aligned midnight start has its first midpoint inside January.
+    first_sample = first + (samples[0] + zone - first) % stride
+    if (first_sample - first_shift).year < year and samples[0] + zone - stride >= first:
+        yield year - 1
+    if (last - last_shift).year > year and samples[-1] + zone + stride <= last:
+        yield year + 1
+
+
+def _running_predecessor(previous, current, starts, step):
+    """Validate both clocks before differencing totals from separate files."""
+    index = current.indexes["time"]
+    times = previous.indexes.get("time")
+    if not isinstance(times, type(index)) or not times.is_unique or not times.is_monotonic_increasing:
+        return None
+    if getattr(times, "calendar", None) != getattr(index, "calendar", None):
+        raise ValueError("Running total calendars differ across the year boundary")
+    if not len(times) or not _adjacent_steps(times[-1:].append(index[:1]), step)[0]:
+        return None
+    if previous.attrs.get("units") != current.attrs.get("units"):
+        raise ValueError("Running total units differ across the year boundary")
+    if "_ob_interval_start" in previous.coords:
+        prev_start = previous["_ob_interval_start"].to_index()[-1:]
+        if not _adjacent_steps(prev_start.append(starts[:1]), step)[0]:
+            return None
+    return previous.isel(time=slice(-1, None))
+
+
+def _cross_year_bins(processor) -> bool:
+    """Can a comparison bin or its label cross a year boundary?"""
+    from openbench.data.time_utils import _parse_time_res
+
+    count, unit = _parse_time_res(getattr(processor, "compare_tim_res", None)) or (0, "")
+    if getattr(processor, "minyear", None) == getattr(processor, "maxyear", None):
+        return unit == "W" or (unit == "ME" and count > 1)
+    if unit == "h":
+        return count > 0 and 24 % count != 0
+    return unit == "W" or count > 1
 
 
 def _spill_block(block, path, stack):
@@ -50,6 +120,7 @@ class YearlyPreprocessingMixin:
     get_optimal_cores: Callable[[float], int]
     create_target_grid: Callable[[], xr.Dataset]
     _is_climatology_mode: Callable[[], bool]
+    _clip_grid_region: Callable
     _accumulation_mode: Callable[[str], str]
     _deaccumulate_if_configured: Callable
     _find_data_files: Callable
@@ -66,15 +137,20 @@ class YearlyPreprocessingMixin:
     @performance_monitor
     def split_year(
         self, ds: xr.Dataset, casedir: str, suffix: str, prefix: str, use_syear: int, use_eyear: int, datasource: str
-    ) -> None:
-        def save_year(casedir: str, suffix: str, prefix: str, ds: xr.Dataset, year: int) -> None:
+    ) -> set[int]:
+        def save_year(casedir: str, suffix: str, prefix: str, ds: xr.Dataset, year: int) -> int | None:
             ds_year = None
             try:
                 ds_year = ds.sel(time=slice(str(year), str(year)))
-                ds_year.attrs = {}
+                if ds_year.sizes["time"] == 0:
+                    return year
+                # DataArray attributes include the units that choose sum versus mean.
+                if isinstance(ds_year, xr.Dataset):
+                    ds_year.attrs = {}
                 output_file = os.path.join(casedir, "scratch", f"{datasource}_{prefix or ''}{year}{suffix or ''}.nc")
                 _write_netcdf_atomic(ds_year, output_file, compression=None)
                 logging.debug(f"Saved {output_file}")
+                return None
             finally:
                 # Clean up memory
                 if ds_year is not None and hasattr(ds_year, "close"):
@@ -91,32 +167,155 @@ class YearlyPreprocessingMixin:
             optimal_cores = min(self.get_optimal_cores(dataset_size_gb), self.num_cores, len(years))
             logging.debug(f"Using {optimal_cores} cores for splitting years")
 
-            preprocessing_parallel(_processing_attr("Parallel", Parallel), optimal_cores)(
+            skipped = preprocessing_parallel(_processing_attr("Parallel", Parallel), optimal_cores)(
                 _processing_attr("delayed", delayed)(save_year)(casedir, suffix, prefix, ds, year) for year in years
             )
+            return {year for year in skipped if year is not None}
         finally:
             if hasattr(ds, "close"):
                 ds.close()
             gc.collect()
 
-    def _include_year_end(self, ds, year, dirx, prefix, suffix, varname, datasource, tim_res, *, yearly):
+    def _position_year(self, data, files, native_year, datasource, tim_res, *, last_year=None):
+        """Keep the native index for differencing, and use the represented interval for year selection."""
+        from openbench.data.time_position import apply_time_position, get_time_position
+
+        source = getattr(self, f"{datasource}_source", datasource)
+        model = getattr(self, f"{source}_model", source) if datasource == "sim" else None
+
+        if "_ob_interval_start" in data.coords:
+            return data
+        labels = apply_time_position(
+            data,
+            position=get_time_position(self, datasource, data, tim_res),
+            tim_res=tim_res,
+            source_files=files,
+            model=model,
+            item=self.item,
+            native_name=getattr(data, "name", ""),
+            years=(native_year, last_year or native_year),
+        )
+        return data.assign_coords(_ob_interval_start=("time", labels.time.values))
+
+    def _include_timezone_edge(
+        self, ds, year, other, dirx, prefix, suffix, varname, datasource, tim_res, yearly, shift
+    ):
+        """Position files independently, then borrow only the samples shifted into the requested year."""
+        from openbench.data.time_position import get_time_position
+        from openbench.data.time_utils import _parse_time_res
+
+        paths = self._find_data_files(dirx, prefix, other, suffix, datasource, varname=varname)
+        if not paths:
+            return ds
+        step = _parse_time_res(tim_res)
+
+        def sample_times(field):
+            position = get_time_position(self, datasource, field, tim_res)
+            return hourly_midpoints(field["_ob_interval_start"].to_index(), step, position, field)
+
+        groups = reversed(paths) if other < year else paths
+        if yearly and len(paths) > 1:
+            groups = [paths]
+        need_seed = other < year and self._accumulation_mode(datasource) in {"run", "day", "year"}
+        pieces = [ds]
+        seen = ds.indexes["time"]
+        for files in groups:
+            extra, handle = self.select_var(
+                other, other, tim_res, files, varname, datasource, load=False, return_source=True
+            )
+            try:
+                extra = self._position_year(extra, files, other, datasource, tim_res)
+                local = sample_times(extra) + timedelta(hours=shift)
+                # Adjacent shards can repeat a boundary label. Only crossing the
+                # project year ends the search, including for the raw predecessor.
+                overlap = extra.indexes["time"].isin(seen)
+                if overlap.all():
+                    continue
+                if overlap.any():
+                    extra = extra.isel(time=~overlap)
+                    local = local[~overlap]
+                keep = local.year == year
+                if not keep.any():
+                    # The first borrowed total can be the only record in its file.
+                    if need_seed and len(pieces) > 1 and len(local) and local[-1].year < year:
+                        first = pieces[-1]
+                        starts = first["_ob_interval_start"].to_index()
+                        seed = _running_predecessor(extra, first, starts, step)
+                        if seed is not None:
+                            pieces.append(seed.load())
+                    break
+                start, stop = keep.nonzero()[0][[0, -1]]
+                # Running totals also need the preceding raw sample.
+                if need_seed:
+                    if extra.attrs.get("units") != ds.attrs.get("units"):
+                        raise ValueError("Running total units differ across the year boundary")
+                    start = max(0, start - 1)
+                pieces.append(extra.isel(time=slice(start, stop + 1)).load())
+                if not keep.all():
+                    break
+                seen = seen.append(pieces[-1].indexes["time"])
+            finally:
+                handle.close()
+        if len(pieces) == 1:
+            return ds
+        # Adjacent files need not both carry explicit CF midpoints.
+        if any("_ob_interval_midpoint" in part.coords for part in pieces):
+            for i, part in enumerate(pieces):
+                if "_ob_interval_midpoint" not in part.coords:
+                    pieces[i] = part.assign_coords(_ob_interval_midpoint=("time", sample_times(part)))
+        return xr.concat(pieces, dim="time", join="exact").sortby("time")
+
+    def _include_year_end(self, ds, year, dirx, prefix, suffix, varname, datasource, tim_res, *, yearly, files=None):
         """Some writers open the next file before writing the last interval of December."""
         from openbench.data.time_position import _boundary, get_time_position
         from openbench.data.time_utils import _parse_time_res
 
         times = ds.indexes.get("time")
-        if times is None or not len(times) or not hasattr(times[0], "year") or times[-1].year != year:
+        if times is None or not len(times) or not hasattr(times[0], "year"):
             return ds
+        shift = project_time_shift(self, datasource, tim_res, data=ds)
         bounded = "_ob_interval_start" in ds.coords
+        position = get_time_position(self, datasource, ds, tim_res)
+        step = _parse_time_res(tim_res)
+        # Auto can resolve to a model-specific end label even without CF bounds.
+        # Use the actual correction rather than assuming a full native step.
+        window = getattr(self, "date_range", None)
+        auto_model = position == "auto" and not bounded and datasource == "sim"
+        # An hourly interval can straddle New Year even without a timezone shift.
+        hourly = step and step[1] == "h" and (bounded or position in {"start", "end"})
+        if not shift and not hourly and times[-1].year != year:
+            return ds
+        if (
+            step
+            and step[1] in {"h", "D"}
+            and (shift or auto_model or hourly or (window and (bounded or position == "end")))
+        ):
+            current = self._position_year(ds, files, year, datasource, tim_res)
+            starts = current["_ob_interval_start"].to_index()
+            if not shift and not hourly and starts.equals(times):
+                return ds
+            for other in _timezone_edge_years(year, window, times, starts, step, shift, position, current):
+                current = self._include_timezone_edge(
+                    current, year, other, dirx, prefix, suffix, varname, datasource, tim_res, yearly, shift
+                )
+            return current
         if bounded:
             # A run may start in January yet store December's final interval in the next file.
             if ds["_ob_interval_start"].values[-1] == times[-1]:
                 return ds
-        elif get_time_position(self, datasource, ds, tim_res) != "end":
+        elif auto_model and step and step[1] in {"ME", "YE"}:
+            # An end-labelled calendar period can close in the next file.
+            current = self._position_year(ds, files, year, datasource, tim_res)
+            if current["_ob_interval_start"].to_index()[-1] >= times[-1]:
+                return ds
+        elif position != "end":
             return ds
-        step = _parse_time_res(tim_res)
         if not step or step[0] <= 0 or not _boundary(times[-1], *step):
             return ds
+        if window and step[1] == "ME":
+            _, last = effective_date_bounds(year, year, window, monthly=True)
+            if last is None or last.month < 13 - step[0]:
+                return ds
         paths = self._find_data_files(dirx, prefix, year + 1, suffix, datasource, varname=varname)
         if not paths:
             return ds
@@ -137,6 +336,8 @@ class YearlyPreprocessingMixin:
             ):
                 return ds
             last = extra.isel(time=slice(0, 1)).load()
+            if "_ob_interval_midpoint" not in ds.coords:
+                last = last.drop_vars("_ob_interval_midpoint", errors="ignore")
             return xr.concat([ds, last], dim="time", join="exact")
         finally:
             source.close()
@@ -251,17 +452,17 @@ class YearlyPreprocessingMixin:
         suffix: str,
         prefix: str,
         datasource: str,
-    ) -> None:
+    ) -> set[int] | YearResult:
         if groupby == "single":
-            self.preprocess_single_file(
+            return self.preprocess_single_file(
                 dirx, syear, eyear, tim_res, varunit, varname, casedir, suffix, prefix, datasource
             )
         elif groupby != "year":
-            self.preprocess_non_yearly_files(
+            return self.preprocess_non_yearly_files(
                 dirx, syear, eyear, tim_res, varunit, varname, casedir, suffix, prefix, datasource
             )
         else:
-            self.preprocess_yearly_files(
+            return self.preprocess_yearly_files(
                 dirx, syear, eyear, tim_res, varunit, varname, casedir, suffix, prefix, datasource
             )
 
@@ -278,7 +479,7 @@ class YearlyPreprocessingMixin:
         suffix: str,
         prefix: str,
         datasource: str,
-    ) -> None:
+    ) -> set[int]:
         logging.debug("The dataset groupby is Single --> split it to Year")
         varfile = self._find_single_file(dirx, prefix, suffix, datasource, varname=varname)
         source_ds = None
@@ -299,7 +500,7 @@ class YearlyPreprocessingMixin:
                 ds, datasource, None, syear, eyear, tim_res, current_varunit, varfile, single=True
             )
             ds, varunit = self.process_units(ds, current_varunit, datasource)
-            self.split_year(ds, casedir, suffix, prefix, self.minyear, self.maxyear, datasource)
+            return self.split_year(ds, casedir, suffix, prefix, self.minyear, self.maxyear, datasource)
         finally:
             if source_ds is not None:
                 source_ds.close()
@@ -336,8 +537,15 @@ class YearlyPreprocessingMixin:
             or not index.is_monotonic_increasing
             or not index.is_unique
             or getattr(self, f"{datasource}_data_type", "") == "stn"
-            or self._accumulation_mode(datasource) not in {"run", "day"}
         ):
+            return None
+        mode = self._accumulation_mode(datasource)
+        if mode not in {"run", "day", "year"}:
+            return None
+        if mode == "day" and step[1] == "h" and _first_of_day_mask(index[:1], pd.Timedelta(*step))[0]:
+            return None
+        shift = project_time_shift(self, datasource, tim_res, data=ds)
+        if mode == "year" and shift <= 0:
             return None
         edge = index[0].replace(year=year, month=1, day=1, hour=0, minute=0, second=0, microsecond=0)
         if "_ob_interval_start" in ds.coords:
@@ -353,11 +561,32 @@ class YearlyPreprocessingMixin:
                 model=getattr(self, f"{source}_model", source) if datasource == "sim" else None,
                 item=self.item,
                 native_name=ds.name,
+                cell_methods=ds.attrs.get("cell_methods", ""),
             )
-        # An in-file predecessor is already available before year clipping.
         starts = type(index)(labels)
-        if not starts.is_monotonic_increasing or not edge <= starts[0] < _step(edge, *step):
+        # Only a December interval shifted into the project year can need
+        # an earlier total. January starts a new accumulation on the source clock.
+        if mode == "year" and starts[0].year != year - 1:
             return None
+        position = get_time_position(self, datasource, ds, tim_res)
+        first = hourly_midpoints(starts[:1], step, position, ds)[0] + pd.Timedelta(hours=shift)
+        if not starts.is_monotonic_increasing or first.year != year:
+            return None
+        # The first local sample can need a raw total outside the output window.
+        next_step = _step(edge, *step)
+        if not any(edge <= stamp < next_step for stamp in (first, starts[0], index[0])):
+            return None
+        window = getattr(self, "date_range", None)
+        if window:
+            start, end = _grid_window(year, window, starts, step)
+            if start is None or end is None or start > end:
+                return None
+            if step[1] == "h" or position == "instant":
+                if not start <= first <= end:
+                    return None
+            # Calendar totals represent the whole first period, even with an interior label.
+            elif start >= next_step or end < edge:
+                return None
         paths = self._find_data_files(dirx, prefix, year - 1, suffix, datasource, varname=varname)
         if not paths:
             return None
@@ -366,20 +595,13 @@ class YearlyPreprocessingMixin:
             year - 1, year - 1, tim_res, files, varname, datasource, load=False, return_source=True
         )
         try:
-            times = previous.indexes.get("time")
-            if not isinstance(times, type(index)) or not times.is_unique or not times.is_monotonic_increasing:
+            if mode == "year":
+                previous = self._position_year(previous, files, year - 1, datasource, tim_res)
+            endpoint = _running_predecessor(previous, ds, starts, step)
+            if endpoint is None:
                 return None
-            if getattr(times, "calendar", None) != getattr(index, "calendar", None):
-                raise ValueError("Running total calendars differ across the year boundary")
-            if not len(times) or not _adjacent_steps(times[-1:].append(index[:1]), step)[0]:
-                return None
-            if previous.attrs.get("units") != ds.attrs.get("units"):
-                raise ValueError("Running total units differ across the year boundary")
-            if "_ob_interval_start" in previous.coords:
-                prev_start = previous["_ob_interval_start"].to_index()[-1:]
-                if not _adjacent_steps(prev_start.append(starts[:1]), step)[0]:
-                    return None
-            endpoint = previous.isel(time=slice(-1, None)).drop_vars("_ob_interval_start", errors="ignore")
+            if mode != "year":
+                endpoint = endpoint.drop_vars(["_ob_interval_start", "_ob_interval_midpoint"], errors="ignore")
             return self.check_coordinate(endpoint).load()
         finally:
             source.close()
@@ -395,24 +617,53 @@ class YearlyPreprocessingMixin:
             if seed is not None:
                 seed = self.check_time(seed, syear - 1, syear - 1, tim_res)
             ds = running_amounts(ds, self.item, tim_res, unit, seed=seed, mode=accumulation)
+        elif accumulation:
+            # The reset belongs to the represented source year. Difference
+            # before project-time clipping or filling a partial output window.
+            ds = self._position_year(ds, files, syear, datasource, tim_res, last_year=eyear)
+            if seed is not None:
+                if set(seed.dims) != set(ds.dims):
+                    raise ValueError("Running total dimensions differ across the year boundary")
+                attrs = ds.attrs
+                ds = xr.concat([seed, ds], dim="time", join="exact")
+                ds.attrs = attrs
+            ds = self.check_time(ds.assign_coords(time=ds["_ob_interval_start"].values), syear, eyear, tim_res)
+            ds = self._deaccumulate_if_configured(ds, datasource, tim_res=tim_res)
+            if seed is not None:
+                ds = ds.isel(time=slice(1, None))
         if verified_labels is None:
-            ds = self.check_dataset_time_integrity(ds, syear, eyear, tim_res, datasource, source_files=files)
+            ds = self.check_dataset_time_integrity(
+                ds, syear, eyear, tim_res, datasource, source_files=files, single=single
+            )
         else:
             ds = ds.assign_coords(time=verified_labels)
         if single:
-            ds = self.select_timerange(ds, self.minyear, self.maxyear)
-        return (
-            self._deaccumulate_if_configured(ds, datasource)
-            if accumulation and accumulation not in {"run", "day"}
-            else ds
-        )
+            ds = self.select_timerange(ds, self.minyear, self.maxyear, tim_res, datasource)
+        # Keep the full grid until the seed and timestamps have been aligned.
+        if regional_grid(self, datasource) and all(
+            axis in ds.indexes and ds[axis].dims == (axis,) for axis in ("lat", "lon")
+        ):
+            # The remapper uses float32 coordinates. Defer ambiguous edges to it.
+            if all(ds[axis].equals(ds[axis].astype("float32")) for axis in ("lat", "lon")):
+                clipped = self._clip_grid_region(ds)
+                if min(clipped.sizes["lat"], clipped.sizes["lon"]) >= 2:
+                    return clipped
+        return ds
 
     def _resample_grid_before_scratch(self, ds, datasource, tim_res):
         if getattr(self, f"{datasource}_data_type", "grid") != "stn" and not self._is_climatology_mode():
             source_rank = self._frequency_rank(tim_res)
             target_rank = self._frequency_rank(self.compare_tim_res)
-            if source_rank is not None and target_rank is not None and source_rank < target_rank:
-                return self._resample_to_compare_resolution(ds, f"{datasource} yearly grid data")
+            if (
+                source_rank is not None
+                and target_rank is not None
+                and source_rank < target_rank
+                and not _cross_year_bins(self)
+            ):
+                # After clipping, avoid a separate backend read or Dask reduction per time bin.
+                if ds.nbytes <= _REDUCED_YEAR_MEMORY and regional_grid(self, datasource):
+                    ds = ds.load(scheduler="synchronous")
+                return self._resample_to_compare_resolution(ds, f"{datasource} yearly grid data", tim_res)
         return ds
 
     def _reduce_months(self, files, year, tim_res, varname, datasource, unit, dirx, prefix, suffix, stack, casedir):
@@ -425,6 +676,8 @@ class YearlyPreprocessingMixin:
         from openbench.data.time_position import get_time_position, position_labels
         from openbench.data.time_utils import _parse_time_res
 
+        if project_time_shift(self, datasource, tim_res):
+            return None
         batches = monthly_files(files, year)
         if not batches:
             return None
@@ -450,7 +703,7 @@ class YearlyPreprocessingMixin:
                     or "_ob_interval_start" in data.coords
                 ):
                     return None
-                if not blocks:
+                if start.month == 1:
                     # Infer auto from the entire file period, never from a partial month.
                     offset = index[0] - start
                     position = get_time_position(self, datasource, data, tim_res)
@@ -467,9 +720,12 @@ class YearlyPreprocessingMixin:
                         model=getattr(self, f"{source}_model", source) if datasource == "sim" else None,
                         item=self.item,
                         native_name=data.name,
+                        cell_methods=data.attrs.get("cell_methods", ""),
                     )
-                    if not (pd.DatetimeIndex(labels).floor(step) == expected).all():
+                    samples = hourly_midpoints(pd.DatetimeIndex(labels), (hours, "h"), position)
+                    if not (samples.floor(step) == expected).all():
                         return None
+                    phase = samples[0] - start
                     unit = getattr(self, f"{datasource}_varunit", unit)
                     previous = self._run_seed(
                         data, year, dirx, prefix, suffix, varname, datasource, tim_res, yearly=False, labels=labels
@@ -478,12 +734,19 @@ class YearlyPreprocessingMixin:
                 if not (index == starts + offset).all() or getattr(self, f"{datasource}_varunit", unit) != unit:
                     return None
                 data = self.check_time(data, year, year, tim_res)
-                labels = index if position == "instant" else starts + step / 2
+                labels = starts + phase
                 amounts = self._aligned_grid_amounts(
                     data, datasource, previous, year, year, tim_res, unit, batch, verified_labels=labels
                 )
                 previous = data.isel(time=slice(-1, None)) if accumulated and start.month < 12 else None
                 converted, _ = self.process_units(amounts, unit, datasource)
+                if getattr(self, "date_range", None):
+                    converted = self.select_timerange(converted, year, year, tim_res)
+                    if converted.sizes["time"] == 0:
+                        # The next month's first increment still needs this month's final total.
+                        if previous is not None:
+                            previous.load(scheduler="synchronous")
+                        continue
                 block = self._resample_grid_before_scratch(converted, datasource, tim_res)
                 if not blocks and block.nbytes * 12 > _REDUCED_YEAR_MEMORY:
                     spill = stack.enter_context(tempfile.TemporaryDirectory(dir=os.path.join(casedir, "scratch")))
@@ -499,7 +762,7 @@ class YearlyPreprocessingMixin:
                 else:
                     block.load(scheduler="synchronous")
                 blocks.append(block)
-        return xr.concat(blocks, dim="time", join="exact")
+        return xr.concat(blocks, dim="time", join="exact") if blocks else converted
 
     @performance_monitor
     def preprocess_non_yearly_files(
@@ -517,7 +780,7 @@ class YearlyPreprocessingMixin:
         *,
         prepare_remap: Callable | None = None,
         regrid_workers: int = 1,
-    ) -> int | None:
+    ) -> YearResult:
         logging.debug("The dataset groupby is not Year --> combine it to Year")
         # Keep source handles and Windows path aliases valid through the lazy
         # scratch write. xarray can evict and reopen files within its file cache.
@@ -545,7 +808,9 @@ class YearlyPreprocessingMixin:
             if ds is None:
                 sources.close()  # Discard any speculative month shards before the whole-year fallback.
                 ds = self._combine_files(source_files, syear, tim_res, varname, datasource, sources)
-                ds = self._include_year_end(ds, syear, dirx, prefix, suffix, varname, datasource, tim_res, yearly=False)
+                ds = self._include_year_end(
+                    ds, syear, dirx, prefix, suffix, varname, datasource, tim_res, yearly=False, files=source_files
+                )
                 ds = self.check_coordinate(ds)
                 current_varunit = getattr(self, f"{datasource}_varunit", varunit)
                 seed = self._run_seed(
@@ -555,9 +820,11 @@ class YearlyPreprocessingMixin:
                     ds, datasource, seed, syear, eyear, tim_res, current_varunit, source_files
                 )
                 ds, varunit = self.process_units(ds, current_varunit, datasource)
-                ds = self.select_timerange(ds, syear, eyear)
-                if early:
+                ds = self.select_timerange(ds, syear, eyear, tim_res, datasource)
+                if early and ds.sizes.get("time") != 0:
                     ds = self._resample_grid_before_scratch(ds, datasource, tim_res)
+            if ds.sizes.get("time") == 0:
+                return "empty"
             if prepare_remap is not None:
                 finish = prepare_remap(ds, datasource, syear, regrid_workers)
                 if finish is not None:
@@ -588,7 +855,7 @@ class YearlyPreprocessingMixin:
         *,
         prepare_remap: Callable | None = None,
         regrid_workers: int = 1,
-    ) -> int | None:
+    ) -> YearResult:
         total_start = time.perf_counter()
         # Use fallback-aware file search (supports prefix_fallback for CaMa etc.)
         found_files = self._find_data_files(dirx, prefix, syear, suffix, datasource, varname=varname)
@@ -609,7 +876,9 @@ class YearlyPreprocessingMixin:
                 load=False,
                 return_source=True,
             )
-            ds = self._include_year_end(ds, syear, dirx, prefix, suffix, varname, datasource, tim_res, yearly=True)
+            ds = self._include_year_end(
+                ds, syear, dirx, prefix, suffix, varname, datasource, tim_res, yearly=True, files=found_files
+            )
             ds = self.check_coordinate(ds)
             current_varunit = getattr(self, f"{datasource}_varunit", varunit)
             seed = self._run_seed(
@@ -617,7 +886,9 @@ class YearlyPreprocessingMixin:
             )
             ds = self._aligned_grid_amounts(ds, datasource, seed, syear, eyear, tim_res, current_varunit, found_files)
             ds, varunit = self.process_units(ds, current_varunit, datasource)
-            ds = self.select_timerange(ds, syear, eyear)
+            ds = self.select_timerange(ds, syear, eyear, tim_res, datasource)
+            if ds.sizes.get("time") == 0:
+                return "empty"
             read_seconds = time.perf_counter() - total_start
             resample_start = time.perf_counter()
             ds = self._resample_grid_before_scratch(ds, datasource, tim_res)

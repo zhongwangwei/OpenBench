@@ -1,6 +1,6 @@
-import pytest
+from tests.conftest import require_qt_widgets
 
-pytest.importorskip("PySide6")
+require_qt_widgets()
 
 from openbench.gui.runner import EvaluationRunner, RunnerStatus  # noqa: E402
 

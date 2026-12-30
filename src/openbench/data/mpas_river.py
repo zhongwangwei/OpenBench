@@ -99,7 +99,7 @@ def _river_clock(ds, path, source_res, position):
     return position_labels(time, source_res, position=position, source_files=path), None
 
 
-def _samples(files, start_year, end_year, read_values, source_res, position):
+def _samples(files, start_year, end_year, read_values, source_res, position, shift):
     has_windows = None
     grid = None
     for path in files:
@@ -112,7 +112,16 @@ def _samples(files, start_year, end_year, read_values, source_res, position):
             ):
                 raise ValueError(f"UnitCat requires spatial coordinates and decoded Gregorian time in {path}")
             time, ends = _river_clock(ds, path, source_res, position)
-            selected = np.flatnonzero((time.year >= start_year) & (time.year <= end_year))
+            if shift:
+                time = time + shift
+                if ends is not None:
+                    ends = ends + shift
+            # Keep a window straddling the first local midnight for interval validation.
+            in_range = (time.year >= start_year) & (time.year <= end_year)
+            if ends is not None and shift:
+                edge = pd.Timestamp(start_year, 1, 1)
+                in_range |= (time < edge) & (ends > edge)
+            selected = np.flatnonzero(in_range)
             if not selected.size:
                 continue
             windows = ends is not None
@@ -151,10 +160,11 @@ def _samples(files, start_year, end_year, read_values, source_res, position):
                 yield time[i], ends[i] if windows else None, values, grid
 
 
-def _aggregate(records, year, bounds, output=None, *, subyear_bounds=None):
+def _aggregate(records, year, bounds, output=None, *, subyear_bounds=None, freq="MS"):
     dates = []
     previous_end = bounds[0]
     index = -1
+    offset_bins = freq != "MS" and bounds[0] != bounds[0].floor(freq)
     if output is not None:
         sums = np.zeros(output.shape[1:])
         weights = np.zeros_like(sums)
@@ -176,10 +186,17 @@ def _aggregate(records, year, bounds, output=None, *, subyear_bounds=None):
             else:
                 if end <= bounds[0] or stamp >= bounds[-1]:
                     continue
+                # Clipping may shorten a source window, but cannot split it across target periods.
+                if offset_bins or stamp < bounds[0] or end > bounds[-1]:
+                    edge = stamp.normalize() + pd.offsets.MonthBegin() if freq == "MS" else stamp.floor(freq) + freq
+                    if end > edge:
+                        raise ValueError(f"UnitCat window [{stamp}, {end}) crosses a target boundary at {edge}")
                 eff_start = max(stamp, bounds[0])
                 eff_end = min(end, bounds[-1])
         else:
             eff_start, eff_end = stamp, end
+        if eff_start < bounds[0]:
+            raise ValueError(f"UnitCat window [{stamp}, {end}) crosses a target boundary at {bounds[0]}")
         if eff_start >= bounds[index + 1]:
             flush()
             index += 1
@@ -192,7 +209,10 @@ def _aggregate(records, year, bounds, output=None, *, subyear_bounds=None):
             if not eff_start < eff_end or previous_end != eff_start:
                 raise ValueError(f"UnitCat incomplete or overlapping history window at {stamp}")
             if eff_start < bounds[index] or eff_end > bounds[index + 1]:
-                raise ValueError(f"UnitCat window crosses a target interval at {stamp}, cannot upsample")
+                raise ValueError(
+                    f"UnitCat window [{stamp}, {end}) crosses a target interval "
+                    f"[{bounds[index]}, {bounds[index + 1]}), cannot upsample"
+                )
             previous_end = eff_end
             weight = (eff_end - eff_start).total_seconds()
         if output is not None:
@@ -223,7 +243,7 @@ def _month_bounds_covering(start, end) -> pd.DatetimeIndex:
     return pd.DatetimeIndex(edges)
 
 
-def _write_year(path, records, year, bounds, grid, *, subyear_bounds=None):
+def _write_year(path, records, year, bounds, grid, *, subyear_bounds=None, freq="MS"):
     # Stream one target interval at a time rather than holding 8,784 grids in memory.
     with netcdf_write_path(path) as safe, Dataset(safe, "w") as ds:
         lat, lon = grid
@@ -249,7 +269,7 @@ def _write_year(path, records, year, bounds, grid, *, subyear_bounds=None):
         write_time_bounds(ds, slice(None), np.column_stack((seconds[:-1], seconds[1:])))
         discharge = ds.createVariable("f_discharge", "f8", ("time", "lat", "lon"), fill_value=np.nan)
         discharge.units = "m3 s-1"
-        _aggregate(records, year, bounds, discharge, subyear_bounds=subyear_bounds)
+        _aggregate(records, year, bounds, discharge, subyear_bounds=subyear_bounds, freq=freq)
 
 
 def prepare_river(
@@ -262,6 +282,7 @@ def prepare_river(
     source_res: str | None = None,
     time_position: str = "auto",
     bounds_by_year: dict | None = None,
+    shift=None,
 ) -> float:
     """Average whole UnitCat windows, preserving the native discharge mask.
 
@@ -274,8 +295,10 @@ def prepare_river(
         raise ValueError(f"Unsupported UnitCat target cadence: {tim_res}")
     freq = "MS" if tim_res == "Month" else pd.Timedelta(hours=_HOURS[tim_res])
     expected = start_year
-    with closing(_samples(files, start_year, end_year, destination is not None, source_res, time_position)) as samples:
-        for year, records in groupby(samples, key=lambda row: row[0].year):
+    with closing(
+        _samples(files, start_year, end_year, destination is not None, source_res, time_position, shift)
+    ) as samples:
+        for year, records in groupby(samples, key=lambda row: max(start_year, row[0].year)):
             if year != expected:
                 raise ValueError(f"UnitCat missing or unordered year {expected}")
             first = next(records)
@@ -303,13 +326,21 @@ def prepare_river(
                     bounds = pd.date_range(sub_bounds[0], sub_bounds[1], freq=freq)
             else:
                 bounds = pd.date_range(f"{year}-01-01", f"{year + 1}-01-01", freq=freq)
+            if len(bounds) < 2:
+                raise ValueError(f"UnitCat window {sub_bounds} contains no complete {tim_res} interval")
             if destination is None:
-                _aggregate(records, year, bounds, subyear_bounds=sub_bounds)
+                _aggregate(records, year, bounds, subyear_bounds=sub_bounds, freq=freq)
             else:
                 write_file_atomic(
                     destination / f"riverlake_{year}.nc",
                     partial(
-                        _write_year, records=records, year=year, bounds=bounds, grid=grid, subyear_bounds=sub_bounds
+                        _write_year,
+                        records=records,
+                        year=year,
+                        bounds=bounds,
+                        grid=grid,
+                        subyear_bounds=sub_bounds,
+                        freq=freq,
                     ),
                 )
             expected += 1

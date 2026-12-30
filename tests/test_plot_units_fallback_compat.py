@@ -6,7 +6,6 @@ import pytest
 import xarray as xr
 
 from openbench.data import unit
-from openbench.data.registry.manager import RegistryManager
 from openbench.data.unit import UnitProcessing
 
 
@@ -22,8 +21,7 @@ class _StationProcessor:
         compare_tim_res = "Hour"
 
         def __init__(self):
-            mapping = RegistryManager().get_reference("FLUXNET_PLUMBER2").variables["Latent_Heat"]
-            self.FLUXNET_PLUMBER2_fallbacks = [fb.to_dict() for fb in mapping.fallbacks]
+            self.FLUXNET_PLUMBER2_fallbacks = [{"varname": "Qle", "varunit": "W m-2"}]
             self.units_seen = []
 
         def _is_climatology_mode(self):
@@ -49,18 +47,6 @@ class _StationProcessor:
 def _station_ds(**variables):
     time = pd.date_range("2000-01-01", periods=2, freq="h")
     return xr.Dataset({name: ("time", values) for name, values in variables.items()}, coords={"time": time})
-
-
-def test_fluxnet_plumber2_catalog_has_raw_heat_fallbacks():
-    ref = RegistryManager().get_reference("FLUXNET_PLUMBER2")
-
-    latent = ref.variables["Latent_Heat"]
-    sensible = ref.variables["Sensible_Heat"]
-
-    assert latent.varname == "Qle_cor"
-    assert [fb.varname for fb in latent.fallbacks] == ["Qle"]
-    assert sensible.varname == "Qh_cor"
-    assert [fb.varname for fb in sensible.fallbacks] == ["Qh"]
 
 
 def test_fluxnet_plumber2_primary_wins_over_raw_fallback():
@@ -91,7 +77,7 @@ def executed_computes(monkeypatch):
 
 
 def test_fluxnet_plumber2_raw_fallback_is_used_when_corrected_missing(executed_computes):
-    # FLUXNET_PLUMBER2 has no compute for Latent_Heat: the catalog fallback is the value.
+    # FLUXNET_PLUMBER2 has no compute for Latent_Heat: the per-station fallback is the value.
     proc = _StationProcessor.Processor()
     ds = _station_ds(Qle=[4.0, 5.0])
 

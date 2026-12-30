@@ -25,7 +25,7 @@ import platform
 import posixpath
 import re
 import shlex
-from typing import Optional, Dict, Any, List
+from typing import Optional, Dict, Any, List, TypedDict
 
 
 def _has_exact_stdout_line(stdout: str, sentinel: str) -> bool:
@@ -85,11 +85,19 @@ from openbench.config.schema import DEFAULT_NUM_CORES
 from openbench.gui.remote_python import conda_env_from_python_path
 from openbench.gui.widgets._task_worker import CallableWorker
 from openbench.remote.ssh import SSHManager, SSHConnectionError
-from openbench.remote.credentials import CredentialManager, CredentialStorageError
+
+try:
+    from openbench.remote.credentials import CredentialManager as _CredentialManager, CredentialStorageError
+
+    CredentialManager: Optional[type[_CredentialManager]] = _CredentialManager
+except ModuleNotFoundError as exc:
+    if exc.name not in {"cryptography", "cryptography.fernet"}:
+        raise
+    CredentialManager = None
 
 logger = logging.getLogger(__name__)
 
-_DETACHED_TASK_WORKERS = []
+_DETACHED_TASK_WORKERS: list[CallableWorker | SshExecuteWorker] = []
 _CREDENTIAL_LOAD_FAILED = object()
 
 
@@ -123,7 +131,7 @@ def parse_ssh_config() -> List[Dict[str, str]]:
 
         try:
             with open(config_path, "r", encoding="utf-8") as f:
-                current_hosts = []
+                current_hosts: list[dict[str, str]] = []
 
                 for line in f:
                     line = line.strip()
@@ -243,6 +251,13 @@ class _InstallProgressDialog(QDialog):
             super().closeEvent(event)
         else:
             event.ignore()
+
+
+class _RemoteEntry(TypedDict):
+    name: str
+    is_dir: bool
+    is_exec: bool
+    is_link: bool
 
 
 class RemoteFileBrowser(QWidget):
@@ -387,7 +402,7 @@ class RemoteFileBrowser(QWidget):
             # commands won't find it. The 9th column is where the name
             # begins in `ls -la`, so re-split with maxsplit=8 to preserve
             # the original spacing in the filename portion.
-            entries = []
+            entries: list[_RemoteEntry] = []
             for line in ls_text.split("\n")[1:]:  # Skip total line
                 if not line.strip():
                     continue
@@ -613,13 +628,17 @@ class RemoteConfigWidget(QWidget):
         """
         super().__init__(parent)
         self._ssh_manager: Optional[SSHManager] = None
-        self._credential_manager = CredentialManager()
+        self._credential_manager = CredentialManager() if CredentialManager is not None else None
         self._conda_create_worker = None
         self._conda_create_dialog = None
         self._install_worker = None
         self._confirmed_node_config = None
         self._confirmed_server_config = None
         self._confirmed_project_path = None
+        self._pending_config_change = False
+        self._requested_cores = DEFAULT_NUM_CORES
+        self._remote_cpu_count = None
+        self._login_cpu_count = None
         self._openbench_source_path = ""
         self.prepare_target_change = None
         self._setup_ui()
@@ -673,11 +692,11 @@ class RemoteConfigWidget(QWidget):
         self.radio_password = QRadioButton("Password")
         self.radio_password.setChecked(True)
         self.radio_key = QRadioButton("SSH Key")
-        self.auth_group.addButton(self.radio_password)
-        self.auth_group.addButton(self.radio_key)
-        self.radio_password.toggled.connect(self._on_auth_type_changed)
-        auth_layout.addWidget(self.radio_password)
-        auth_layout.addWidget(self.radio_key)
+        self.radio_agent = QRadioButton("SSH Agent / Default Keys")
+        for button in (self.radio_password, self.radio_key, self.radio_agent):
+            self.auth_group.addButton(button)
+            button.toggled.connect(self._on_auth_type_changed)
+            auth_layout.addWidget(button)
         auth_layout.addStretch()
         server_layout.addRow("Auth:", auth_layout)
 
@@ -816,7 +835,7 @@ class RemoteConfigWidget(QWidget):
         self.num_cores_spin.setValue(DEFAULT_NUM_CORES)
         self.num_cores_spin.setMinimumWidth(80)
         self.num_cores_spin.setToolTip("Number of CPU cores to use for parallel processing")
-        self.num_cores_spin.valueChanged.connect(self._on_config_changed)
+        self.num_cores_spin.valueChanged.connect(self._on_core_count_changed)
         cores_layout.addWidget(self.num_cores_spin)
         self.cpu_available_label = QLabel("(Available: Connect to detect)")
         cores_layout.addWidget(self.cpu_available_label)
@@ -969,18 +988,23 @@ class RemoteConfigWidget(QWidget):
 
         self._on_config_changed()
 
-    def _on_auth_type_changed(self, checked: bool):
-        """Handle auth type radio button change.
-
-        Args:
-            checked: Whether password radio is checked
-        """
+    def _server_auth_type(self) -> str:
         if self.radio_password.isChecked():
-            self.password_row_widget.show()
-            self.key_row_widget.hide()
-        else:
-            self.password_row_widget.hide()
-            self.key_row_widget.show()
+            return "password"
+        return "key" if self.radio_key.isChecked() else "agent"
+
+    def _set_server_auth(self, auth_type: str):
+        self.radio_password.setChecked(auth_type not in {"key", "agent"})
+        self.radio_key.setChecked(auth_type == "key")
+        self.radio_agent.setChecked(auth_type == "agent")
+        self.password_row_widget.setVisible(self.radio_password.isChecked())
+        self.key_row_widget.setVisible(self.radio_key.isChecked())
+
+    def _on_auth_type_changed(self, checked: bool):
+        if not checked:
+            return
+        self.password_row_widget.setVisible(self.radio_password.isChecked())
+        self.key_row_widget.setVisible(self.radio_key.isChecked())
         self._on_config_changed()
 
     def _on_node_auth_changed(self, checked: bool):
@@ -1010,7 +1034,7 @@ class RemoteConfigWidget(QWidget):
     def _current_server_config(self):
         return (
             self.host_input.text().strip(),
-            "password" if self.radio_password.isChecked() else "key",
+            self._server_auth_type(),
             self.password_input.text() if self.radio_password.isChecked() else "",
             self.key_input.text().strip() if self.radio_key.isChecked() else "",
         )
@@ -1025,6 +1049,8 @@ class RemoteConfigWidget(QWidget):
         self._confirmed_server_config = None
         self._confirmed_node_config = None
         self._confirmed_project_path = None
+        self._login_cpu_count = None
+        self._set_remote_cpu_count(None)
         self.status_label.setText("Not connected")
         self.status_label.setStyleSheet("color: #999;")
         self.btn_test.setEnabled(True)
@@ -1036,18 +1062,17 @@ class RemoteConfigWidget(QWidget):
             self.btn_disconnect_node.setEnabled(False)
         self.connection_status_changed.emit(False)
 
-    def has_active_setup_flow(self) -> bool:
+    def has_active_setup_flow(self, *, include_handshake: bool = True) -> bool:
+        if include_handshake and getattr(self, "_handshake_active", False):
+            return True
         return any(
             getattr(self, name, None) is not None for name in ("_conda_create_worker", "_install_worker")
-        ) or any(
-            getattr(self, name, False)
-            for name in ("_handshake_active", "_conda_create_flow_active", "_install_flow_active")
-        )
+        ) or any(getattr(self, name, False) for name in ("_conda_create_flow_active", "_install_flow_active"))
 
-    def _prepare_target_change(self) -> bool:
+    def _prepare_target_change(self, *, for_handshake: bool = False) -> bool:
         if getattr(self, "_target_change_preapproved", False):
             return True
-        if self.has_active_setup_flow():
+        if self.has_active_setup_flow(include_handshake=not for_handshake):
             return False
         callback = getattr(self, "prepare_target_change", None)
         return bool(callback()) if callable(callback) else True
@@ -1060,16 +1085,13 @@ class RemoteConfigWidget(QWidget):
         self._restoring_confirmed_config = True
         blockers = [
             QSignalBlocker(widget)
-            for widget in (self.host_input, self.radio_password, self.radio_key, self.password_input, self.key_input)
+            for widget in (self.host_input, *self.auth_group.buttons(), self.password_input, self.key_input)
         ]
         try:
             self.host_input.setText(host)
-            self.radio_password.setChecked(auth_type == "password")
-            self.radio_key.setChecked(auth_type == "key")
+            self._set_server_auth(auth_type)
             self.password_input.setText(password)
             self.key_input.setText(key_file)
-            self.password_row_widget.setVisible(auth_type == "password")
-            self.key_row_widget.setVisible(auth_type == "key")
         finally:
             blockers.clear()
             self._restoring_confirmed_config = False
@@ -1161,9 +1183,12 @@ class RemoteConfigWidget(QWidget):
 
     def _confirm_node_connection(self):
         """Connect to compute node via SSH."""
+        import shiboken6
+
         if getattr(self, "_handshake_active", False):
             return  # the main-server handshake is mid-auth; don't race it
-        if not self._ssh_manager or not self._ssh_manager.is_connected:
+        manager = self._ssh_manager
+        if not manager or not manager.is_connected:
             QMessageBox.warning(self, "Error", "Please connect to the main server first using the Confirm button above")
             return
 
@@ -1205,75 +1230,65 @@ class RemoteConfigWidget(QWidget):
             if (
                 getattr(self, "_confirmed_node_config", None) is not None
                 and self._current_node_config() != self._confirmed_node_config
-                and not self._prepare_target_change()
+                and not self._prepare_target_change(for_handshake=True)
             ):
                 self._restore_confirmed_node_config()
                 return
 
             # Connect to compute node through jump (handshake off the GUI
             # thread; host-key prompt marshals back to it)
-            manager = self._ssh_manager
+            if not self._check_handshake_owner(manager):
+                return
             call_responsive(
                 lambda: manager.connect_with_jump(
                     main_host=node_name, main_password=node_password, main_key_file=node_key_file
                 )
             )
-            get_home = getattr(manager, "_get_home_dir", None)
-            if callable(get_home):
-                call_responsive(get_home)
+            if not self._finish_handshake(manager, server_config, node_config, project_path):
+                return
 
-            if (
-                self._ssh_manager is not manager
-                or self._current_server_config() != server_config
-                or self._current_node_config() != node_config
-                or self.openbench_input.text().strip() != project_path
-            ):
-                try:
-                    manager.disconnect()
-                except Exception as exc:
-                    logger.warning("Error disconnecting stale compute-node handshake: %s", exc)
-                raise SSHConnectionError("Connection settings changed while SSH was connecting; please connect again.")
-
-            if self._ssh_manager.is_jump_connected:
-                self.node_status_label.setText(f"✓ Connected to {node_name}")
-                self.node_status_label.setStyleSheet("color: green; font-weight: bold;")
-                self._confirmed_node_config = node_config
-                self.btn_confirm_node.setEnabled(False)
-                self.btn_disconnect_node.setEnabled(True)
-                self._update_remote_cpu_count()
-                self.connection_status_changed.emit(True)
-            else:
-                self.node_status_label.setText("✗ Connection failed")
-                self.node_status_label.setStyleSheet("color: red;")
-                self.btn_confirm_node.setEnabled(True)
+            self.node_status_label.setText(f"✓ Connected to {node_name}")
+            self.node_status_label.setStyleSheet("color: green; font-weight: bold;")
+            self._confirmed_node_config = node_config
+            self.btn_confirm_node.setEnabled(False)
+            self.btn_disconnect_node.setEnabled(True)
+            self.connection_status_changed.emit(True)
 
         except Exception as e:
-            import shiboken6
-
-            if not shiboken6.isValid(self):
-                return  # widget destroyed while the handshake event loop ran
-            if self._ssh_manager and not self._ssh_manager.is_connected:
-                self.status_label.setText("Not connected")
-                self.status_label.setStyleSheet("color: #999;")
-                self.btn_test.setEnabled(True)
-                self.btn_disconnect.setEnabled(False)
-                self.connection_status_changed.emit(False)
+            if not self._check_handshake_owner(manager):
+                return
+            if not manager.is_connected or isinstance(e, SSHConnectionError):
+                self._invalidate_server_connection()
             self.node_status_label.setText(f"✗ {str(e)[:50]}")
             self.node_status_label.setStyleSheet("color: red;")
             self.btn_confirm_node.setEnabled(True)
             QMessageBox.warning(self, "Connection Failed", str(e))
         finally:
-            if self._ssh_manager is None or not getattr(self._ssh_manager, "is_jump_connected", False):
+            if shiboken6.isValid(self) and self._ssh_manager is manager and not manager.is_jump_connected:
                 self.btn_confirm_node.setEnabled(True)
-            self._handshake_active = False
+            self._end_handshake()
+
+    def _end_handshake(self):
+        import shiboken6
+
+        self._handshake_active = False
+        if self._pending_config_change:
+            self._pending_config_change = False
+            if shiboken6.isValid(self):
+                self.config_changed.emit()
 
     def _on_config_changed(self):
         """Handle any configuration change."""
         if getattr(self, "_restoring_confirmed_config", False):
             return
+        if getattr(self, "_handshake_active", False) and (
+            self._confirmed_server_config is None or self._confirmed_node_config is None
+        ):
+            # Save edits together without switching the active SSH target mid-handshake.
+            self._pending_config_change = True
+            return
         if (
-            not getattr(self, "_handshake_active", False)
-            and getattr(self, "_confirmed_server_config", None) is not None
+            getattr(self, "_confirmed_server_config", None) is not None
             and self._current_server_config() != self._confirmed_server_config
         ):
             if not self._prepare_target_change():
@@ -1310,6 +1325,7 @@ class RemoteConfigWidget(QWidget):
                 except Exception as exc:
                     logger.warning("Error disconnecting stale compute node target: %s", exc)
             self._confirmed_node_config = () if using_main_target else None
+            self._set_remote_cpu_count(self._login_cpu_count if using_main_target else None)
             self.node_status_label.setText("Not connected")
             self.node_status_label.setStyleSheet("color: #999;")
             self.btn_confirm_node.setEnabled(True)
@@ -1325,6 +1341,7 @@ class RemoteConfigWidget(QWidget):
             if callable(select_main_target):
                 select_main_target()
                 self._confirmed_node_config = ()
+                self._set_remote_cpu_count(self._login_cpu_count)
                 self.connection_status_changed.emit(True)
         self.config_changed.emit()
 
@@ -1439,28 +1456,82 @@ if spec is not None:
         self._infer_conda_from_python(text)
         self._on_config_changed()
 
-    def _update_remote_cpu_count(self):
-        """Query remote server for CPU count and update label."""
-        if not self._has_connected_target():
-            return
+    def _check_handshake_owner(self, manager):
+        """A nested event loop may have retired the connection or its widget."""
+        import shiboken6
 
-        try:
-            # Query CPU count on remote server (Linux: nproc, macOS: sysctl)
-            stdout, stderr, exit_code = execute_responsive(
-                self._ssh_manager, "nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null", timeout=10
-            )
-            if exit_code == 0 and stdout.strip():
-                cpu_count = None
-                for line in stdout.splitlines():
-                    value = line.strip()
-                    if value.isdigit():
-                        cpu_count = int(value)
-                if cpu_count is None:
-                    raise ValueError(f"No numeric CPU count in remote output: {stdout!r}")
-                self.cpu_available_label.setText(f"(Available on remote: {cpu_count})")
-                self.num_cores_spin.setRange(1, max(128, cpu_count))
-        except Exception:
+        if shiboken6.isValid(self) and self._ssh_manager is manager:
+            return True
+        if manager is not None:
+            try:
+                manager.disconnect()
+            except Exception as exc:
+                logger.warning("Error disconnecting abandoned SSH target: %s", exc)
+        return False
+
+    def _finish_handshake(self, manager, server_config, node_config, project_path, *, before_jump=False):
+        """Probe the connected host, publishing only the final target."""
+        if not self._check_handshake_owner(manager):
+            return False
+        get_home = getattr(manager, "_get_home_dir", None)
+        if callable(get_home):
+            call_responsive(get_home)
+            if not self._check_handshake_owner(manager):
+                return False
+        cpu_count = self._query_remote_cpu_count(manager)
+        if not self._check_handshake_owner(manager):
+            return False
+        if (
+            self._current_server_config() != server_config
+            or self._current_node_config() != node_config
+            or self.openbench_input.text().strip() != project_path
+        ):
+            raise SSHConnectionError("Connection settings changed while SSH was connecting; please connect again.")
+        if not manager.is_connected or (
+            node_config and not before_jump and not getattr(manager, "is_jump_connected", True)
+        ):
+            raise SSHConnectionError("SSH connection lost while connecting.")
+        if before_jump or not node_config:
+            self._login_cpu_count = cpu_count
+        if before_jump:
+            return True
+        self._set_remote_cpu_count(cpu_count)
+        if not cpu_count:
             self.cpu_available_label.setText("(Available: Could not detect)")
+        # The runtime page already saves the current profile on connection success.
+        self._pending_config_change = False
+        return True
+
+    def _on_core_count_changed(self, count):
+        self._requested_cores = count
+        self._on_config_changed()
+
+    def _set_remote_cpu_count(self, count):
+        self._remote_cpu_count = count
+        self.cpu_available_label.setText(
+            f"(Available on remote: {count})" if count else "(Available: Connect to detect)"
+        )
+        self._apply_core_limit()
+
+    def _apply_core_limit(self):
+        # A smaller login host must not rewrite the preferred compute-node count.
+        with QSignalBlocker(self.num_cores_spin):
+            self.num_cores_spin.setMaximum(self._remote_cpu_count or max(128, self._requested_cores))
+            self.num_cores_spin.setValue(self._requested_cores)
+
+    @staticmethod
+    def _query_remote_cpu_count(manager):
+        try:
+            stdout, _, exit_code = execute_responsive(
+                manager, "nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null", timeout=10
+            )
+            if exit_code == 0:
+                for line in reversed(stdout.splitlines()):
+                    if line.strip().isdigit():
+                        return int(line.strip())
+        except Exception as exc:
+            logger.debug("Remote CPU detection failed: %s", exc)
+        return None
 
     def _browse_key(self):
         """Open file dialog to browse for SSH key file."""
@@ -1538,9 +1609,10 @@ if spec is not None:
         self.btn_test.setEnabled(False)
 
         self._handshake_active = True
+        manager = None
         try:
-            self._ssh_manager = SSHManager(host_key_callback=self._confirm_host_key)
-            manager = self._ssh_manager
+            manager = SSHManager(host_key_callback=self._confirm_host_key)
+            self._ssh_manager = manager
 
             # Connect based on auth type. The handshake runs on a worker
             # thread (UI stays responsive); the host-key prompt marshals
@@ -1548,16 +1620,15 @@ if spec is not None:
             if self.radio_password.isChecked():
                 password = self.password_input.text()
                 call_responsive(lambda: manager.connect(host, password=password))
-            else:
+            elif self.radio_key.isChecked():
                 key_file = os.path.expanduser(self.key_input.text().strip())
                 call_responsive(lambda: manager.connect(host, key_file=key_file))
+            else:
+                call_responsive(lambda: manager.connect(host))
 
-            get_home = getattr(manager, "_get_home_dir", None)
-            if callable(get_home):
-                call_responsive(get_home)
-
-            # Test jump connection if enabled
             if node:
+                if not self._finish_handshake(manager, server_config, node_config, project_path, before_jump=True):
+                    return
                 call_responsive(
                     lambda: manager.connect_with_jump(
                         main_host=node,
@@ -1565,19 +1636,9 @@ if spec is not None:
                         main_key_file=node_key_file,
                     )
                 )
-                if callable(get_home):
-                    call_responsive(get_home)
 
-            import shiboken6
-
-            if not shiboken6.isValid(self):
-                return  # widget destroyed while the handshake event loop ran
-            if (
-                self._current_server_config() != server_config
-                or self._current_node_config() != node_config
-                or self.openbench_input.text().strip() != project_path
-            ):
-                raise SSHConnectionError("Connection settings changed while SSH was connecting; please connect again.")
+            if not self._finish_handshake(manager, server_config, node_config, project_path):
+                return
 
             self._confirmed_server_config = server_config
             self._confirmed_node_config = node_config
@@ -1585,81 +1646,43 @@ if spec is not None:
 
             self.status_label.setText("Connected")
             self.status_label.setStyleSheet("color: #27ae60;")  # Green
-            self.connection_status_changed.emit(True)
-
             self.btn_test.setEnabled(False)
             self.btn_disconnect.setEnabled(True)
 
-            # Detect remote CPU count
-            self._update_remote_cpu_count()
+            self.connection_status_changed.emit(True)
+            if not self._check_handshake_owner(manager):
+                return  # A storage-switch callback can reject the connection.
 
             # Save credentials if requested
-            if self.cb_save_password.isChecked():
+            if self.radio_password.isChecked() and self.cb_save_password.isChecked():
                 self._save_current_credentials()
+            elif self.radio_key.isChecked():
+                self._update_saved_login_key(host, server_config[3])
 
-            QMessageBox.information(self, "Success", "Connection successful!")
+            if self._check_handshake_owner(manager):
+                QMessageBox.information(self, "Success", "Connection successful!")
 
-        except SSHConnectionError as e:
-            import shiboken6
-
-            if not shiboken6.isValid(self):
-                return
-            if self._ssh_manager:
-                try:
-                    self._ssh_manager.disconnect()
-                except Exception as exc:
-                    logger.warning("Error disconnecting after failed SSH handshake: %s", exc)
-                self._ssh_manager = None
-            self.status_label.setText("Connection failed")
-            self.status_label.setStyleSheet("color: #e74c3c;")  # Red
-            self.connection_status_changed.emit(False)
-            self.btn_test.setEnabled(True)
-            self.btn_disconnect.setEnabled(False)
-            QMessageBox.critical(self, "Connection Failed", str(e))
         except Exception as e:
-            import shiboken6
-
-            if not shiboken6.isValid(self):
+            if not self._check_handshake_owner(manager):
                 return
-            if self._ssh_manager:
-                try:
-                    self._ssh_manager.disconnect()
-                except Exception as exc:
-                    logger.warning("Error disconnecting after failed SSH handshake: %s", exc)
-                self._ssh_manager = None
-            self.status_label.setText("Error")
+            self._invalidate_server_connection()
+            if isinstance(e, SSHConnectionError):
+                self.status_label.setText("Connection failed")
+                title, message = "Connection Failed", str(e)
+            else:
+                self.status_label.setText("Error")
+                title, message = "Error", f"Unexpected error: {e}"
             self.status_label.setStyleSheet("color: #e74c3c;")  # Red
-            self.connection_status_changed.emit(False)
-            self.btn_test.setEnabled(True)
-            self.btn_disconnect.setEnabled(False)
-            QMessageBox.critical(self, "Error", f"Unexpected error: {e}")
+            QMessageBox.critical(self, title, message)
         finally:
-            self._handshake_active = False
+            self._end_handshake()
 
     def _disconnect_server(self):
         """Disconnect from SSH server."""
         if getattr(self, "_confirmed_server_config", None) is not None and not self._prepare_target_change():
             return
 
-        # First disconnect compute node if connected
-        self._disconnect_node(silent=True)
-
-        if self._ssh_manager:
-            try:
-                self._ssh_manager.disconnect()
-            except Exception as e:
-                logger.warning(f"Error during disconnect: {e}")
-            self._ssh_manager = None
-
-        self._confirmed_node_config = None
-        self._confirmed_server_config = None
-        self._confirmed_project_path = None
-
-        self.status_label.setText("Not connected")
-        self.status_label.setStyleSheet("color: #999;")
-        self.btn_test.setEnabled(True)
-        self.btn_disconnect.setEnabled(False)
-        self.connection_status_changed.emit(False)
+        self.disconnect()
 
     def _disconnect_node(self, silent: bool = False):
         """Disconnect from compute node.
@@ -1692,6 +1715,8 @@ if spec is not None:
             self.node_group.setChecked(False)
             del blocker
         self._confirmed_node_config = () if using_main_target else None
+        if not silent:
+            self._set_remote_cpu_count(self._login_cpu_count if using_main_target else None)
 
         self.node_status_label.setText("Not connected")
         self.node_status_label.setStyleSheet("color: #999;")
@@ -1703,13 +1728,34 @@ if spec is not None:
         if not silent:
             logger.info("Disconnected from compute node")
 
+    def _update_saved_login_key(self, host, key_file):
+        # Replace only an existing login record. The hidden Save checkbox
+        # must never authorize persistence of a newly typed node password.
+        saved = self._get_saved_credential(host)
+        if not saved or saved is _CREDENTIAL_LOAD_FAILED:
+            return
+        if saved.get("auth_type") == "key" and saved.get("key_file") == key_file:
+            return
+        self._store_credentials(
+            host,
+            auth_type="key",
+            key_file=key_file,
+            jump_node=saved.get("jump_node"),
+            jump_auth=saved.get("jump_auth") or "none",
+            node_password=saved.get("node_password"),
+            node_key_file=saved.get("node_key_file"),
+        )
+
     def _save_current_credentials(self):
         """Save current credentials using CredentialManager."""
+        if self._credential_manager is None:
+            QMessageBox.warning(self, "Credential Save Failed", "Install colm-openbench[remote] to save credentials.")
+            return
         host = self.host_input.text().strip()
         if not host:
             return
 
-        auth_type = "password" if self.radio_password.isChecked() else "key"
+        auth_type = self._server_auth_type()
         password = self.password_input.text() if self.radio_password.isChecked() else None
         key_file = self.key_input.text().strip() if self.radio_key.isChecked() else None
         jump_node = self.node_input.text().strip() if self.node_group.isChecked() else None
@@ -1717,20 +1763,22 @@ if spec is not None:
         node_password = self.node_password_input.text() if jump_auth == "password" else None
         node_key_file = self.node_key_input.text().strip() if jump_auth == "key" else None
 
+        kwargs = {
+            "auth_type": auth_type,
+            "password": password,
+            "key_file": key_file,
+            "jump_node": jump_node,
+            "jump_auth": jump_auth,
+        }
+        if node_key_file:
+            kwargs["node_key_file"] = node_key_file
+        if node_password:
+            kwargs["node_password"] = node_password
+        self._store_credentials(host, **kwargs)
+
+    def _store_credentials(self, host, **kwargs):
         try:
-            kwargs = {
-                "host": host,
-                "auth_type": auth_type,
-                "password": password,
-                "key_file": key_file,
-                "jump_node": jump_node,
-                "jump_auth": jump_auth,
-            }
-            if node_key_file:
-                kwargs["node_key_file"] = node_key_file
-            if node_password:
-                kwargs["node_password"] = node_password
-            self._credential_manager.save_credential(**kwargs)
+            self._credential_manager.save_credential(host=host, **kwargs)
         except CredentialStorageError as exc:
             QMessageBox.warning(self, "Credential Save Failed", str(exc))
             return
@@ -2428,13 +2476,13 @@ if spec is not None:
 
         return {
             "host": self.host_input.text().strip(),
-            "auth_type": "password" if self.radio_password.isChecked() else "key",
-            "key_file": self.key_input.text().strip(),
+            "auth_type": self._server_auth_type(),
+            "key_file": self.key_input.text().strip() if self.radio_key.isChecked() else "",
             "use_jump": self.node_group.isChecked(),
             "jump_node": self.node_input.text().strip(),
             "jump_auth": self._node_auth_type() if self.node_group.isChecked() else "none",
             "node_key_file": self.node_key_input.text().strip() if self.node_group.isChecked() else "",
-            "num_cores": self.num_cores_spin.value(),
+            "num_cores": self._requested_cores,
             "python_path": self.python_combo.currentText().strip(),
             "conda_env": conda_env,
             "openbench_path": self.openbench_input.text().strip(),
@@ -2443,7 +2491,7 @@ if spec is not None:
         }
 
     def _get_saved_credential(self, host: str):
-        if not host:
+        if not host or self._credential_manager is None:
             return None
         try:
             return self._credential_manager.get_credential(host)
@@ -2458,7 +2506,7 @@ if spec is not None:
             config: Configuration dictionary
         """
         host = config.get("host", "")
-        auth_type = "key" if config.get("auth_type") == "key" else "password"
+        auth_type = config.get("auth_type", "password")
         key_file = config.get("key_file", "")
         password = ""
         save_password = False
@@ -2470,16 +2518,25 @@ if spec is not None:
 
         cred = self._get_saved_credential(host)
         if cred is not _CREDENTIAL_LOAD_FAILED and cred:
-            auth_type = "key" if cred.get("auth_type") == "key" else "password"
-            password = cred.get("password") or ""
-            save_password = bool(password)
-            key_file = cred.get("key_file") or key_file
-            if cred.get("jump_node"):
+            if auth_type != "agent":
+                auth_type = cred.get("auth_type", "password")
+                password = cred.get("password") or ""
+                save_password = bool(password)
+                key_file = key_file or cred.get("key_file") or ""
+            if cred.get("jump_node") and not any(
+                key in config for key in ("use_jump", "jump_node", "jump_auth", "node_key_file")
+            ):
                 use_jump = True
                 jump_node = cred["jump_node"]
                 jump_auth = cred.get("jump_auth") or "none"
-                node_password = cred.get("node_password") or ""
-                node_key_file = cred.get("node_key_file") or node_key_file
+            if use_jump and jump_node and jump_node == cred.get("jump_node") and jump_auth == cred.get("jump_auth"):
+                if jump_auth == "password":
+                    node_password = cred.get("node_password") or ""
+                elif jump_auth == "key" and not node_key_file:
+                    node_key_file = cred.get("node_key_file") or ""
+
+        if auth_type not in ("key", "agent"):
+            auth_type = "password"
 
         def final_server_config():
             return (
@@ -2525,8 +2582,7 @@ if spec is not None:
             for widget in (
                 self,
                 self.host_input,
-                self.radio_password,
-                self.radio_key,
+                *self.auth_group.buttons(),
                 self.password_input,
                 self.cb_save_password,
                 self.key_input,
@@ -2547,14 +2603,16 @@ if spec is not None:
         self._restoring_confirmed_config = True
 
         try:
+            # Interpreter and environment choices belong to the previous host or node.
+            if host != self.host_input.text().strip() or final_node_config() != self._current_node_config():
+                self.python_combo.clear()
+                self.conda_combo.clear()
+                self.conda_combo.addItem("(Not using conda environment)")
             self.host_input.setText(host)
-            self.radio_key.setChecked(auth_type == "key")
-            self.radio_password.setChecked(auth_type != "key")
+            self._set_server_auth(auth_type)
             self.password_input.setText(password)
             self.cb_save_password.setChecked(save_password)
             self.key_input.setText(key_file)
-            self.password_row_widget.setVisible(self.radio_password.isChecked())
-            self.key_row_widget.setVisible(self.radio_key.isChecked())
 
             self.node_group.setChecked(use_jump)
             self.node_input.setText(jump_node)
@@ -2566,23 +2624,25 @@ if spec is not None:
             self.node_password_input.setVisible(self.radio_node_password.isChecked())
             self.node_key_widget.setVisible(self.radio_node_key.isChecked())
 
-            self.num_cores_spin.setValue(config.get("num_cores", DEFAULT_NUM_CORES))
+            cores = config.get("num_cores")
+            self._requested_cores = cores if type(cores) is int and 0 < cores <= 2**31 - 1 else DEFAULT_NUM_CORES
+            self._apply_core_limit()
 
-            python_path = config.get("python_path", "")
-            if python_path:
-                idx = self.python_combo.findText(python_path)
-                if idx >= 0:
-                    self.python_combo.setCurrentIndex(idx)
-                else:
-                    self.python_combo.setCurrentText(python_path)
+            python_path = config.get("python_path") or ""
+            idx = self.python_combo.findText(python_path)
+            self.python_combo.setCurrentIndex(idx)
+            if idx < 0:
+                self.python_combo.setEditText(python_path)
 
             conda_env = config.get("conda_env", "")
-            if conda_env:
-                idx = self.conda_combo.findText(conda_env)
-                if idx >= 0:
-                    self.conda_combo.setCurrentIndex(idx)
-            else:
-                self.conda_combo.setCurrentIndex(0)
+            idx = self.conda_combo.findText(conda_env) if conda_env else 0
+            if idx < 0:
+                # Saved profiles load before remote environment discovery.
+                info = conda_env_from_python_path(python_path)
+                env_path = python_path.removesuffix("/bin/python") if info and info[0] == conda_env else None
+                self.conda_combo.addItem(conda_env, env_path)
+                idx = self.conda_combo.count() - 1
+            self.conda_combo.setCurrentIndex(idx)
 
             self.openbench_input.setText(config.get("openbench_path") or "~/OpenBench")
             self._set_openbench_probe_paths(
@@ -2621,10 +2681,7 @@ if spec is not None:
         self.cb_save_password.setChecked(False)
         self.node_password_input.clear()
 
-        self.radio_key.setChecked(cred.get("auth_type") == "key")
-        self.radio_password.setChecked(cred.get("auth_type") != "key")
-        self.password_row_widget.setVisible(self.radio_password.isChecked())
-        self.key_row_widget.setVisible(self.radio_key.isChecked())
+        self._set_server_auth(cred.get("auth_type", "password"))
 
         if cred.get("password"):
             self.password_input.setText(cred["password"])
@@ -2647,29 +2704,13 @@ if spec is not None:
 
     def disconnect(self):
         """Disconnect from remote server."""
-        # First disconnect compute node if connected
         self._disconnect_node(silent=True)
-
-        if self._ssh_manager:
-            try:
-                self._ssh_manager.disconnect()
-            except Exception:
-                pass
-            self._ssh_manager = None
-
-        self._confirmed_node_config = None
-        self._confirmed_server_config = None
-        self._confirmed_project_path = None
-
-        self.status_label.setText("Not connected")
-        self.status_label.setStyleSheet("color: #999;")
-        self.btn_test.setEnabled(True)
-        self.btn_disconnect.setEnabled(False)
-        self.connection_status_changed.emit(False)
+        self._invalidate_server_connection()
 
     def clear_credentials(self):
         """Clear all saved credentials."""
-        self._credential_manager.clear_all()
+        if self._credential_manager is not None:
+            self._credential_manager.clear_all()
         self.password_input.clear()
         self.cb_save_password.setChecked(False)
 
@@ -2687,7 +2728,8 @@ if spec is not None:
         self.node_key_input.clear()
         self.radio_node_none.setChecked(True)
 
-        self.num_cores_spin.setValue(DEFAULT_NUM_CORES)
+        self._requested_cores = DEFAULT_NUM_CORES
+        self._apply_core_limit()
         self.conda_combo.clear()
         self.conda_combo.addItem("(Not using conda environment)")
         self.conda_combo.setCurrentIndex(0)

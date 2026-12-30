@@ -1,9 +1,9 @@
 import math
+import os
 from openbench.visualization._rc_isolation import with_isolated_rc  # noqa: E402
 from openbench.visualization._figure_io import save_figure
 
 import cartopy.crs as ccrs
-import cartopy.feature as cfeature
 import matplotlib
 import matplotlib.pyplot as plt
 import numpy as np
@@ -11,18 +11,24 @@ import xarray as xr
 from matplotlib import colors, rcParams
 
 from openbench.util.converttype import Convert_Type
-from openbench.visualization._geo_axes import add_rivers, configure_geo_axis
+from openbench.visualization._geo_axes import add_map_features, configure_geo_axis
 
 from openbench.util._nc_paths import open_nc_dataset
 
 
-def get_index(vmin, vmax, colormap):
+def _color_limits(vmin, vmax):
     if not np.isfinite(vmin) or not np.isfinite(vmax):
         raise ValueError(f"Non-finite colorbar limits: vmin={vmin}, vmax={vmax}")
     if vmax < vmin:
         vmin, vmax = vmax, vmin
     if vmax == vmin:
         vmin, vmax = float(vmin) - 0.5, float(vmax) + 0.5
+
+    return vmin, vmax
+
+
+def get_index(vmin, vmax, colormap):
+    vmin, vmax = _color_limits(vmin, vmax)
 
     def get_ticks(vmin, vmax):
         span = vmax - vmin
@@ -54,11 +60,10 @@ def get_index(vmin, vmax, colormap):
     ticks = matplotlib.ticker.MultipleLocator(base=colorbar_ticks)
     mticks = ticks.tick_values(vmin=vmin, vmax=vmax)
     decimals = max(2, -math.floor(math.log10(colorbar_ticks)) + 1)
-    tol = 1e-12 * max(1.0, abs(float(vmin)), abs(float(vmax)))
     rounded: list[float] = []
     for tick in mticks:
         val = round(float(tick), decimals)
-        if vmin - tol <= val <= vmax + tol and (not rounded or val > rounded[-1]):
+        if vmin <= val <= vmax and (not rounded or val > rounded[-1]):
             rounded.append(val)
     mticks = rounded
 
@@ -69,7 +74,7 @@ def get_index(vmin, vmax, colormap):
     elif len(bnd) > cmap.N:
         bnd = np.linspace(vmin, vmax, min(21, cmap.N))
     if len(mticks) < 2 or len(mticks) > 15:
-        mticks = [round(float(t), decimals) for t in np.linspace(vmin, vmax, 6)]
+        mticks = [float(t) for t in np.linspace(vmin, vmax, 6)]
     norm = colors.BoundaryNorm(bnd, cmap.N)
     return mticks, norm, bnd
 
@@ -86,8 +91,9 @@ def make_Hellinger_Distance(file, method_name, data_sources, main_nml, option):
     ilon = ds.lon.values
     lon, lat = np.meshgrid(ilon, ilat)
 
-    option["vmin"], option["vmax"] = 1, 3
-    if not option["extend"]:
+    if not option.get("vmin_max_on"):
+        option["vmin"], option["vmax"] = 0, 1
+    if not option.get("extend"):
         option["extend"] = "neither"
     if not option["cmap"]:
         option["cmap"] = "coolwarm"
@@ -123,15 +129,10 @@ def make_Hellinger_Distance(file, method_name, data_sources, main_nml, option):
     if option["show_method"] == "interpolate":
         cs = ax.contourf(lon, lat, data, levels=bnd, cmap=option["cmap"], norm=norm, extend=option["extend"])
     else:
-        cs = ax.imshow(
-            data, cmap=option["cmap"], vmin=option["vmin"], vmax=option["vmax"], extent=extent, origin=origin
-        )
+        vmin, vmax = _color_limits(option["vmin"], option["vmax"])
+        cs = ax.imshow(data, cmap=option["cmap"], vmin=vmin, vmax=vmax, extent=extent, origin=origin)
 
-    coastline = cfeature.NaturalEarthFeature("physical", "coastline", "50m", edgecolor="0.6", facecolor="none")
-    ax.add_feature(cfeature.LAND, facecolor="0.9")
-    ax.add_feature(coastline, linewidth=0.6)
-    ax.add_feature(cfeature.LAKES, alpha=1, facecolor="white", edgecolor="white")
-    add_rivers(ax, option)
+    add_map_features(ax, option, coastline="50m")
     configure_geo_axis(
         ax,
         option,
@@ -142,8 +143,8 @@ def make_Hellinger_Distance(file, method_name, data_sources, main_nml, option):
     ax.set_adjustable("datalim")
     ax.set_aspect("equal", adjustable="box")
 
-    if option["title"] is None:
-        option["title"] = "Correlation Results"
+    if not option["title"]:
+        option["title"] = "Hellinger Distance"
     ax.set_xlabel(option["xticklabel"], fontsize=option["xtick"] + 1, labelpad=20)
     ax.set_ylabel(option["yticklabel"], fontsize=option["ytick"] + 1, labelpad=40)
     ax.set_title(option["title"], fontsize=option["title_size"])
@@ -173,5 +174,6 @@ def make_Hellinger_Distance(file, method_name, data_sources, main_nml, option):
     )
     cb.solids.set_edgecolor("face")
 
-    save_figure(fig, f"{file}.{option['saving_format']}", format=f"{option['saving_format']}", dpi=option["dpi"])
+    stem = os.path.splitext(file)[0]
+    save_figure(fig, f"{stem}.{option['saving_format']}", format=f"{option['saving_format']}", dpi=option["dpi"])
     plt.close(fig)

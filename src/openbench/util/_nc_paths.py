@@ -10,10 +10,29 @@ import os
 import shutil
 import sys
 import tempfile
+import threading
 from contextlib import ExitStack, contextmanager
+from functools import partial
 from pathlib import Path
 
 _WINDOWS = os.name == "nt"
+
+
+class _NetCDFLock:
+    """One reentrant lock per process, including deserialized Dask tasks."""
+
+    # A synchronous write may read chunks from another open NetCDF file.
+    _lock = threading.RLock()
+    acquire = _lock.acquire
+    release = _lock.release
+    __enter__ = _lock.__enter__
+    __exit__ = _lock.__exit__
+
+    def __reduce__(self):
+        return "NETCDF_IO_LOCK"
+
+
+NETCDF_IO_LOCK = _NetCDFLock()
 
 
 def _mounted_drive(letter: str) -> bool:
@@ -134,11 +153,13 @@ def _read_path(path):
 def netcdf_write_path(path):
     """Stage an ANSI-safe file, then hand it to the same-directory atomic writer."""
     if not _needs_alias(path):
-        yield path
+        with NETCDF_IO_LOCK:
+            yield path
         return
     with _staging_folder(Path(path).absolute()) as folder:
         staged = folder / "output.tmp"
-        yield staged
+        with NETCDF_IO_LOCK:
+            yield staged
         try:
             os.replace(staged, path)
         except OSError as error:
@@ -161,7 +182,7 @@ def netcdf_write_path(path):
 
 @contextmanager
 def open_nc_header(opener, path, *args, **kwargs):
-    with _read_path(path) as safe, opener(safe, *args, **kwargs) as nc:
+    with _read_path(path) as safe, NETCDF_IO_LOCK, opener(safe, *args, **kwargs) as nc:
         yield nc
 
 
@@ -174,24 +195,92 @@ def _keep_aliases(dataset, stack):
     return dataset
 
 
+def _locked_close(close):
+    # Older xarray file managers do not inherit the backend lock on close.
+    with NETCDF_IO_LOCK:
+        close()
+
+
+def _share_manager_lock(close) -> None:
+    """Share NETCDF_IO_LOCK with xarray's file manager, including GC __del__."""
+    manager = getattr(getattr(close, "__self__", None), "_manager", None)
+    if manager is not None and hasattr(manager, "_lock"):
+        manager._lock = NETCDF_IO_LOCK
+        if hasattr(manager, "_use_default_lock"):
+            manager._use_default_lock = False
+
+
+def _set_backend_lock(kwargs):
+    # Keep lazy slices, reopens and closes under the same lock as native writes.
+    if kwargs.get("engine") in (None, "netcdf4", "h5netcdf", "scipy") and "lock" not in (
+        kwargs.get("backend_kwargs") or {}
+    ):
+        kwargs.setdefault("lock", NETCDF_IO_LOCK)
+
+
 def open_nc_dataset(opener, path, *args, **kwargs):
-    from xarray import open_dataset
+    """Open a lazy file with the same lock as OpenBench writers.
+
+    Threaded callers must use this helper or guard direct, synchronous
+    NetCDF operations with NETCDF_IO_LOCK. External xarray calls do not
+    automatically participate in this lock.
+    """
+    from xarray import open_dataarray, open_dataset
 
     # A physical field measured in days or hours must stay numeric through
     # preprocessing, evaluation and comparison. CF dates still decode normally.
     if opener is open_dataset:
         kwargs.setdefault("decode_timedelta", False)
-    if not _needs_alias(path):
-        return opener(path, *args, **kwargs)
+    if opener is open_dataset or opener is open_dataarray:
+        _set_backend_lock(kwargs)
     with ExitStack() as stack:
-        safe = stack.enter_context(_read_path(path))
-        return _keep_aliases(opener(safe, *args, **kwargs), stack)
+        alias = _needs_alias(path)
+        if alias:
+            path = stack.enter_context(_read_path(path))
+        with NETCDF_IO_LOCK:
+            dataset = opener(path, *args, **kwargs)
+        close = getattr(dataset, "_close", None)
+        if close is not None:
+            backend_lock = (kwargs.get("backend_kwargs") or {}).get("lock", kwargs.get("lock", NETCDF_IO_LOCK))
+            if backend_lock is NETCDF_IO_LOCK:
+                _share_manager_lock(close)
+            dataset.set_close(partial(_locked_close, close))
+        return _keep_aliases(dataset, stack) if alias else dataset
+
+
+def netcdf_backend(engine: str | None = None):
+    """Return an xarray reader sharing the process lock with OpenBench writers.
+
+    Pass as engine=netcdf_backend() to open_dataset, open_dataarray or
+    open_mfdataset. A named engine can select a specific NetCDF backend.
+    """
+    from xarray.backends import BackendEntrypoint, plugins
+
+    if engine not in (None, "netcdf4", "scipy", "h5netcdf"):
+        raise ValueError(f"Unsupported NetCDF engine: {engine}")
+
+    # Lock each metadata read. Holding the lock across the combine would
+    # deadlock when xarray compares coordinates on other Dask threads.
+    class LockedBackend(BackendEntrypoint):
+        open_dataset_parameters = plugins.get_backend(engine or "netcdf4").open_dataset_parameters
+
+        def open_dataset(self, filename_or_obj, **kwargs):
+            lock = kwargs.pop("lock", None)
+            if lock is not None and lock is not NETCDF_IO_LOCK:
+                raise ValueError("The OpenBench NetCDF backend requires its shared lock")
+            backend = plugins.get_backend(engine or plugins.guess_engine(filename_or_obj))
+            return open_nc_dataset(backend.open_dataset, filename_or_obj, lock=NETCDF_IO_LOCK, **kwargs)
+
+    return LockedBackend
 
 
 def open_nc_mfdataset(opener, paths, *args, **kwargs):
     from xarray import open_mfdataset
 
     if opener is open_mfdataset:
+        _set_backend_lock(kwargs)
+        if kwargs.get("lock") is NETCDF_IO_LOCK:
+            kwargs["engine"] = netcdf_backend(kwargs.get("engine"))
         kwargs.setdefault("decode_timedelta", False)
     if not _WINDOWS:
         return opener(paths, *args, **kwargs)

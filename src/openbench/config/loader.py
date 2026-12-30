@@ -8,6 +8,7 @@ Public API:
 from __future__ import annotations
 
 import logging
+import math
 import os
 import re
 import threading
@@ -628,6 +629,8 @@ def _validated_variables_mapping(raw: Any, path: str, *, reference: bool = False
             {"years", "vertical_datum"} if reference else {"stream", "station_mapping"}
         )
         _reject_unknown_keys(override, allowed, f"{path}.{var_name}")
+        if "timezone" in override:
+            _validated_optional_number(override["timezone"], f"{path}.{var_name}.timezone")
         if "station_mapping" in override:
             spec = override["station_mapping"]
             key = f"{path}.{var_name}.station_mapping"
@@ -652,8 +655,6 @@ def _validated_variables_mapping(raw: Any, path: str, *, reference: bool = False
         if accumulated is not None and str(accumulated).strip().lower() not in ("year", "day", "run"):
             raise ConfigError(f"{path}.{var_name}.accumulated must be 'year', 'day', or 'run', got {accumulated!r}")
         if "pressure_level" in override and override["pressure_level"] is not None:
-            import math
-
             pl = override["pressure_level"]
             if (
                 isinstance(pl, bool)
@@ -769,6 +770,8 @@ def _validated_optional_number(raw: Any, path: str) -> float | int | None:
         return None
     if not isinstance(raw, (int, float)) or isinstance(raw, bool):
         raise ConfigError(f"{path} must be a number")
+    if not math.isfinite(raw):
+        raise ConfigError(f"{path} must be finite")
     return raw
 
 
@@ -971,7 +974,7 @@ def _build_config(raw: dict[str, Any]) -> OpenBenchConfig:
     )
 
 
-def _validated_date_range(raw: Any, path: str) -> tuple[list[str], Any, Any]:
+def _validated_date_range(raw: Any, path: str, *, timezone=0) -> tuple[list[str], Any, Any]:
     """Validate an ISO [start, end] date/datetime range and return normalized strings and timestamps."""
     import pandas as pd
 
@@ -994,16 +997,21 @@ def _validated_date_range(raw: Any, path: str) -> tuple[list[str], Any, Any]:
     if pd.isna(start_ts) or pd.isna(end_ts):
         raise ConfigError(f"{path} must contain valid ISO dates, not NaT: {raw!r}")
     if start_ts.tzinfo is not None:
-        start_ts = start_ts.tz_convert("UTC").tz_localize(None)
+        start_ts = start_ts.tz_convert("UTC").tz_localize(None) + pd.Timedelta(hours=timezone)
+        if timezone:
+            start_str = start_ts.isoformat()
     if end_ts.tzinfo is not None:
-        end_ts = end_ts.tz_convert("UTC").tz_localize(None)
-    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", end_str):
-        end_check = end_ts + pd.Timedelta(days=1) - pd.Timedelta(microseconds=1)
-    else:
-        end_check = end_ts
-    if start_ts > end_check:
+        end_ts = end_ts.tz_convert("UTC").tz_localize(None) + pd.Timedelta(hours=timezone)
+        if timezone:
+            end_str = end_ts.isoformat()
+    # Both the init wizard and loader derive years from the effective project window.
+    from openbench.data._processing_transforms import effective_date_bounds
+
+    labels = [start_str, end_str]
+    start, end = effective_date_bounds(start_ts.year, end_ts.year, labels)
+    if start is None or end is None:
         raise ConfigError(f"{path} start ({start_str}) must be <= end ({end_str})")
-    return [start_str, end_str], start_ts, end_ts
+    return labels, start, end
 
 
 def _build_project(raw: dict[str, Any]) -> ProjectConfig:
@@ -1018,22 +1026,22 @@ def _build_project(raw: dict[str, Any]) -> ProjectConfig:
     if not is_simple_project_name(name):
         raise ConfigError("project.name must be a simple directory name, not a path.")
 
-    date_range: list[str] | None = None
-    dr_start = dr_end = None
-    if raw.get("date_range") is not None:
-        date_range, dr_start, dr_end = _validated_date_range(raw["date_range"], "project.date_range")
-
-    if "years" in raw and raw["years"] is not None:
-        years = raw["years"]
+    timezone = _validated_optional_number(raw.get("timezone"), "project.timezone")
+    years = raw.get("years")
+    if years is not None:
         _validate_years(years, "project.years")
-        if dr_start is not None and dr_end is not None:
-            if dr_start.year < years[0] or dr_end.year > years[1]:
-                raise ConfigError(
-                    f"project.date_range ({date_range[0]}..{date_range[1]}) falls outside project.years ({years})"
-                )
-    elif dr_start is not None and dr_end is not None:
-        years = [int(dr_start.year), int(dr_end.year)]
-    else:
+    date_range: list[str] | None = None
+    if raw.get("date_range") is not None:
+        date_range, dr_start, dr_end = _validated_date_range(
+            raw["date_range"], "project.date_range", timezone=timezone or 0
+        )
+        if years is None:
+            years = [int(dr_start.year), int(dr_end.year)]
+        elif dr_start.year < years[0] or dr_end.year > years[1]:
+            raise ConfigError(
+                f"project.date_range ({date_range[0]}..{date_range[1]}) falls outside project.years ({years})"
+            )
+    if years is None:
         raise ConfigError("Missing required field: project.years")
 
     time_alignment = raw.get("time_alignment", "intersection")
@@ -1080,8 +1088,6 @@ def _build_project(raw: dict[str, Any]) -> ProjectConfig:
         min_year_threshold = min_year_raw
     forecast_threshold = raw.get("forecast_threshold")
     if forecast_threshold is not None:
-        import math
-
         if isinstance(forecast_threshold, list):
             if not forecast_threshold:
                 raise ConfigError("project.forecast_threshold list must not be empty")
@@ -1136,7 +1142,7 @@ def _build_project(raw: dict[str, Any]) -> ProjectConfig:
         fss_window=fss_window,
         tim_res=_validated_optional_tim_res(raw.get("tim_res"), "project.tim_res"),
         grid_res=_validated_optional_positive_number(raw.get("grid_res"), "project.grid_res"),
-        timezone=_validated_optional_number(raw.get("timezone"), "project.timezone"),
+        timezone=timezone,
         weight=_validated_optional_choice(raw.get("weight"), "project.weight", VALID_PROJECT_WEIGHTS),
         # Runtime
         num_cores=num_cores,
@@ -1247,6 +1253,8 @@ def _validate_reference_overrides(raw: Any) -> dict[str, dict[str, Any]]:
             _validated_required_string(override["root_dir"], f"reference.overrides.{source}.root_dir")
         if override.get("years") is not None:
             _validate_years(override["years"], f"reference.overrides.{source}.years")
+        if "timezone" in override:
+            _validated_optional_number(override["timezone"], f"reference.overrides.{source}.timezone")
         variables = override.get("variables")
         result[safe_source] = dict(override)
         if "time_position" in override:
@@ -1521,7 +1529,7 @@ def _build_reference(raw: Any, evaluation_lookup: dict[str, str]) -> ReferenceCo
 
 
 def _is_nonneg_number(value: Any) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 0
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value >= 0
 
 
 def _normalize_hour(value: int | float) -> int | float:
@@ -1532,8 +1540,6 @@ def _normalize_hour(value: int | float) -> int | float:
 
 
 def _expand_lead_hours_range(spec: dict[str, Any], path: str) -> list[int | float]:
-    import math
-
     _reject_unknown_keys(spec, {"start", "end", "step"}, path)
     for key in ("start", "end", "step"):
         if key not in spec:
@@ -1550,8 +1556,6 @@ def _expand_lead_hours_range(spec: dict[str, Any], path: str) -> list[int | floa
 
 
 def _expand_lead_windows_mapping(spec: dict[str, Any], path: str) -> list[list[int | float]]:
-    import math
-
     if "edges" in spec:
         _reject_unknown_keys(spec, {"edges"}, path)
         edges = spec["edges"]

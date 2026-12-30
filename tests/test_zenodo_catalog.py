@@ -43,8 +43,13 @@ def test_all_catalog_bindings_have_compatible_registry_layouts():
         assert not _strict_provenance_errors(name, ref._provenance)
         for variable, options in dataset.variables.items():
             source = options.get("manifest_dataset", name)
-            original = catalog[source].variables[variable]
-            if source != name:
+            if source not in catalog:
+                # One published station file supplies three distinct registry entries.
+                assert ref.data_type == "stn"
+                assert ref.station_matching.dataset_file == source + "_full.nc"
+                assert ref.station_matching.discharge_var == variable
+            elif source != name:
+                original = catalog[source].variables[variable]
                 assert _concepts(options) == _concepts(original)
                 assert "manifest_dataset" not in original
                 for key in ("annual_cache", "annual_prefix"):

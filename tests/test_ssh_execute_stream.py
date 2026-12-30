@@ -6,6 +6,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests.conftest import require_qt_widgets
+
 pytest.importorskip("paramiko")
 
 from openbench.remote.ssh import SSHManager  # noqa: E402
@@ -184,7 +186,7 @@ def test_execute_stream_should_abort_stops_silent_command():
 
 
 def test_ssh_execute_worker_passes_interruption_probe_to_stream():
-    pytest.importorskip("PySide6")
+    require_qt_widgets()
     from openbench.gui.widgets._ssh_worker import SshExecuteWorker
 
     captured = {}

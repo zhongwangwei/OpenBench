@@ -3,14 +3,16 @@
 import pytest
 import yaml
 
-pytest.importorskip("PySide6")
-from PySide6.QtWidgets import QDialogButtonBox
+from tests.conftest import require_qt_widgets
 
-from openbench.config.loader import _build_simulation
-from openbench.gui.config_manager import ConfigManager
-from openbench.gui.controller import WizardController
-from openbench.gui.pages import page_sim_data
-from openbench.gui.widgets.variable_editor import VariableEditorDialog
+require_qt_widgets()
+from PySide6.QtWidgets import QDialogButtonBox  # noqa: E402
+
+from openbench.config.loader import _build_simulation  # noqa: E402
+from openbench.gui.config_manager import ConfigManager  # noqa: E402
+from openbench.gui.controller import WizardController  # noqa: E402
+from openbench.gui.pages import page_sim_data  # noqa: E402
+from openbench.gui.widgets.variable_editor import VariableEditorDialog  # noqa: E402
 
 
 @pytest.mark.parametrize("path", ["../测站.csv", "/data/ids.csv", r"C:\Data\ids.csv"])

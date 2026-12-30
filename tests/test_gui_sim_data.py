@@ -4,8 +4,12 @@ from types import SimpleNamespace
 
 import pytest
 
-from openbench.gui.pages import page_sim_data
-from tests.gui_fakes import FakeLineEdit as _Text
+from tests.conftest import require_qt_widgets
+
+require_qt_widgets()
+
+from openbench.gui.pages import page_sim_data  # noqa: E402
+from tests.gui_fakes import FakeLineEdit as _Text  # noqa: E402
 
 
 def test_gui_sim_scan_helpers_find_nc4_history_dir(tmp_path: Path):

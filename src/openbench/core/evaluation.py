@@ -1,4 +1,5 @@
 import gc
+import json
 import logging
 import os
 from pathlib import Path
@@ -8,9 +9,11 @@ import pandas as pd
 import xarray as xr
 from joblib import Parallel, delayed
 
+from openbench.core._metric_blocks import finite_ensemble_mean
 from openbench.core._overall_diagnostics import NAMES, optional_diagnostics, prepare_diagnostics, write_diagnostics
 from openbench.data._station_match_cache import remember_station_field, station_field_key
 from openbench.data._system_resources import effective_cpu_count, get_system_resources
+from openbench.data.coordinates import snap_spatial_coords
 from openbench.data.station_missing import StationDataUnavailable, requested_station_field
 from openbench.data.time_utils import align_station_times, normalize_station_time
 
@@ -114,8 +117,80 @@ _THRESHOLD_METRICS = frozenset({"POD", "FAR", "CSI", "ETS", "HSS", "FBI", "Brier
 
 
 def _threshold_tag(thr: float) -> str:
-    text = f"{float(thr):g}".replace("-", "m").replace(".", "p")
-    return f"_thr{text}"
+    # Keep short legacy names when they identify the threshold exactly.
+    value = float(thr)
+    text = f"{value:g}"
+    if float(text) != value:
+        text = repr(value)
+    return "_thr" + text.replace("-", "m").replace(".", "p")
+
+
+def _forecast_options(value, default):
+    """Match the primary metric's defaults for absent or empty options, preserving zero."""
+    if isinstance(value, (list, tuple)):
+        return value or (default,)
+    return (default if value is None else value,)
+
+
+def _same_acc_grid(clim: xr.DataArray, target: xr.DataArray) -> bool:
+    """Only skip reindexing for identical axes without duplicate or overlapping seam cells."""
+    for axis in ("lat", "lon"):
+        if any(axis not in a.coords or a[axis].dims != (axis,) for a in (clim, target)):
+            return False
+        labels = clim[axis].values
+        if not labels.size or not np.array_equal(labels, target[axis].values) or not np.isfinite(labels).all():
+            return False
+        if axis == "lat":
+            if not clim.get_index(axis).is_unique:
+                return False
+        else:
+            lon = np.sort(labels.astype(np.float64) % 360.0)
+            if np.any(np.diff(lon, append=lon[0] + 360.0) <= 1e-6):
+                return False
+    return True
+
+
+def _acc_spatial_axes(clim: xr.DataArray) -> xr.DataArray:
+    """Resolve geographic coordinates before comparing or interpolating grid labels."""
+    from openbench.data.coordinates import COORDINATE_MAP, is_spatial_index, physical_spatial_coord
+
+    lat = physical_spatial_coord(clim, "lat")
+    lon = physical_spatial_coord(clim, "lon")
+    if lat is not None and lon is not None and lat.ndim == 1 and lat.dims == lon.dims:
+        raise ValueError(
+            "ACC requires a rectilinear grid. Regrid shared latitude and longitude cells before evaluation."
+        )
+
+    for canonical, physical in (("lat", lat), ("lon", lon)):
+        dim = next((d for d in clim.dims if isinstance(d, str) and COORDINATE_MAP.get(d, d) == canonical), None)
+        aux = physical.name if physical is not None and physical.name not in clim.dims else None
+        if aux is not None and dim in clim.coords and not is_spatial_index(clim[dim]):
+            # Explicit geographic labels can accompany zero/one-based positional indices.
+            labels = clim[dim].values
+            if (
+                not labels.size
+                or labels[0] not in (0, 1)
+                or not np.array_equal(labels, np.arange(labels.size) + labels[0])
+            ):
+                aux = None
+        if aux is not None:
+            coord = clim[aux]
+            if coord.ndim == 2 and dim is not None and coord.size:
+                values = coord.transpose(dim, ...).values
+                if np.array_equal(values, np.broadcast_to(values[:, :1], values.shape), equal_nan=True):
+                    clim = clim.assign_coords({aux: (dim, values[:, 0], coord.attrs)})
+            if clim[aux].ndim == 1:
+                src_dim = clim[aux].dims[0]
+                if src_dim in clim.dims:
+                    clim = clim.swap_dims({src_dim: aux}).drop_vars([src_dim], errors="ignore")
+                    dim = aux
+            else:
+                raise ValueError(f"ACC requires a rectilinear grid. Regrid curvilinear {aux} before evaluation.")
+        if dim is not None and dim != canonical:
+            if canonical in clim.coords and canonical not in clim.dims:
+                clim = clim.drop_vars(canonical)
+            clim = clim.rename({dim: canonical})
+    return clim
 
 
 def _load_climatology_for_acc(
@@ -126,64 +201,167 @@ def _load_climatology_for_acc(
     preferred_vars: tuple[str | None, ...] = (),
 ) -> xr.DataArray:
     """Load and align a climatology field onto ``target``'s time and grid for WMO ACC."""
-    from openbench.data.coordinates import COORDINATE_MAP, normalize_ecmwf_cds_coords
+    from openbench.data.coordinates import coordinate_roundoff, normalize_ecmwf_cds_coords
     from openbench.util.names import select_data_array
 
     with open_nc_dataset(xr.open_dataset, path) as ds:
         ds = normalize_ecmwf_cds_coords(ds)
         clim = select_data_array(ds, item, getattr(target, "name", None), *preferred_vars)
-        clim = Convert_Type.convert_nc(clim).load()
+        clim = _acc_spatial_axes(clim)
+        if _same_acc_grid(clim, target):
+            clim = clim.assign_coords(lat=target["lat"].variable, lon=target["lon"].variable)
+            # Subset short runs before loading. For long runs read each date once
+            # before expanding the climatology over multiple years in memory.
+            periods = next((clim.sizes[d] for d in ("month", "dayofyear", "time") if d in clim.dims), 0)
+            if target.sizes.get("time", 0) > periods:
+                clim = Convert_Type.convert_nc(clim, preserve_coords=True).load()
+                return _select_acc_dates(clim, target)
+            clim = _select_acc_dates(clim, target)
+            return Convert_Type.convert_nc(clim, preserve_coords=True).load()
+        # Keep source coordinate precision, including fine grids near 360°.
+        clim = Convert_Type.convert_nc(clim, preserve_coords=True).load()
 
-    rename_map = {}
-    for alias, canonical in COORDINATE_MAP.items():
-        if canonical not in ("lat", "lon"):
-            continue
-        if canonical in clim.coords or canonical in clim.dims or canonical in rename_map.values():
-            continue
-        if alias in clim.coords or alias in clim.dims:
-            rename_map[alias] = canonical
-    if rename_map:
-        clim = clim.rename(rename_map)
+    def coordinate_tolerance(source_roundoff, dest, min_spacing):
+        tolerance = source_roundoff + coordinate_roundoff(dest)
+        return np.minimum(tolerance, 0.25 * min_spacing)
 
     if "lon" in target.coords and "lon" in clim.coords:
-        clim_lon = np.asarray(clim["lon"].values, dtype=np.float64)
-        tgt_lon = np.asarray(target["lon"].values, dtype=np.float64)
-        if clim_lon.size and tgt_lon.size:
-            if float(np.nanmax(clim_lon)) > 180.0 and float(np.nanmin(tgt_lon)) < 0.0:
-                norm_lon = ((clim_lon + 180.0) % 360.0) - 180.0
-                clim = clim.assign_coords(lon=norm_lon).sortby("lon")
-            elif float(np.nanmin(clim_lon)) < 0.0 and float(np.nanmax(tgt_lon)) > 180.0:
-                norm_lon = clim_lon % 360.0
-                clim = clim.assign_coords(lon=norm_lon).sortby("lon")
-            sorted_lon = np.asarray(clim["lon"].values, dtype=np.float64)
+        clim_lon_raw = clim["lon"].values
+        if clim_lon_raw.size and target["lon"].size:
+            norm_lon = np.asarray(clim_lon_raw, dtype=np.float64) % 360.0
+            norm_lon = np.where(norm_lon >= 360.0 - 1e-9, 0.0, norm_lon)
+            order = np.argsort(norm_lon, kind="stable")
+            sorted_lon = norm_lon[order]
             if sorted_lon.size > 1:
                 keep_idx = [0]
                 for i in range(1, sorted_lon.size):
                     if abs(sorted_lon[i] - sorted_lon[keep_idx[-1]]) > 1e-6:
                         keep_idx.append(i)
-                if len(keep_idx) != sorted_lon.size:
-                    clim = clim.isel(lon=keep_idx)
+                if len(keep_idx) > 1 and abs((sorted_lon[keep_idx[-1]] - sorted_lon[keep_idx[0]]) - 360.0) <= 1e-6:
+                    keep_idx.pop()
+                order = order[keep_idx]
+            clim_lon_raw = clim_lon_raw[order]
+            clim = clim.isel(lon=order).assign_coords(lon=norm_lon[order])
 
     if "lat" in target.coords and "lon" in target.coords and "lat" in clim.coords and "lon" in clim.coords:
-        if (
-            clim.sizes.get("lat") == target.sizes.get("lat")
-            and clim.sizes.get("lon") == target.sizes.get("lon")
-            and np.allclose(clim["lat"].values, target["lat"].values, atol=1e-5)
-            and np.allclose(clim["lon"].values, target["lon"].values, atol=1e-5)
-        ):
-            clim = clim.assign_coords(lat=target["lat"].values, lon=target["lon"].values)
+        if not clim.get_index("lat").is_unique:
+            clim = clim.drop_duplicates("lat", keep="first")
+        clim_lat = np.asarray(clim["lat"].values, dtype=np.float64)
+        tgt_lat = np.asarray(target["lat"].values, dtype=np.float64)
+        lon_vals = np.asarray(clim["lon"].values, dtype=np.float64)
+        tgt_lon = np.asarray(target["lon"].values, dtype=np.float64)
+        lon_n = lon_vals.size
+        if lon_n >= 2:
+            linear_gaps = np.diff(lon_vals)
+            wrap_gap = float(lon_vals[0] + 360.0 - lon_vals[-1])
+            circ_gaps = np.append(linear_gaps, wrap_gap)
+            med_step = float(np.median(circ_gaps))
+            max_gap_idx = int(np.argmax(circ_gaps))
+            max_gap = float(circ_gaps[max_gap_idx])
+            min_pos_spacing = np.min(circ_gaps[circ_gaps > 0.0], initial=np.inf)
+            is_global = (lon_n == 2 and abs(wrap_gap - float(linear_gaps[0])) <= 1.0) or (
+                lon_n >= 3 and med_step > 0.0 and max_gap <= 1.5 * med_step + 1e-6
+            )
         else:
-            lon_vals = np.asarray(clim["lon"].values, dtype=np.float64)
-            if lon_vals.size >= 2:
-                diffs = np.diff(lon_vals)
-                step = float(np.median(diffs))
-                span = float(lon_vals[-1] - lon_vals[0])
-                if step > 0.0 and span + step >= 360.0 - max(1.0, 0.5 * step):
-                    left = clim.isel(lon=slice(-1, None)).assign_coords(lon=[lon_vals[-1] - 360.0])
-                    right = clim.isel(lon=slice(0, 1)).assign_coords(lon=[lon_vals[0] + 360.0])
-                    clim = xr.concat([left, clim, right], dim="lon")
-            clim = clim.interp(lat=target["lat"], lon=target["lon"])
+            max_gap_idx = 0
+            min_pos_spacing = np.inf
+            is_global = False
 
+        # Align lat then lon, preserving per-point exact matches on both axes so
+        # adjacent NaNs never bleed onto valid grid cells during partial interp.
+        if clim_lat.size >= 1 and tgt_lat.size >= 1:
+            lat_order = np.argsort(clim_lat)
+            lat_sorted = clim_lat[lat_order]
+            pos = np.searchsorted(lat_sorted, tgt_lat)
+            cand_hi = np.clip(pos, 0, lat_sorted.size - 1)
+            cand_lo = np.clip(pos - 1, 0, lat_sorted.size - 1)
+            dist_hi = np.abs(lat_sorted[cand_hi] - tgt_lat)
+            dist_lo = np.abs(lat_sorted[cand_lo] - tgt_lat)
+            use_lo = dist_lo <= dist_hi
+            best_sorted = np.where(use_lo, cand_lo, cand_hi)
+            best_dist = np.where(use_lo, dist_lo, dist_hi)
+            lat_gaps = np.diff(lat_sorted)
+            lat_spacing = np.min(lat_gaps[lat_gaps > 0.0], initial=np.inf)
+            lat_atol = coordinate_tolerance(
+                coordinate_roundoff(clim["lat"].values)[lat_order[best_sorted]], target["lat"].values, lat_spacing
+            )
+            lat_hit = np.isfinite(best_dist) & (best_dist <= lat_atol)
+            if lat_hit.all():
+                clim = clim.isel(lat=lat_order[best_sorted]).assign_coords(lat=target["lat"].values)
+            elif clim_lat.size < 2:
+                direct_lat = clim.isel(lat=lat_order[best_sorted]).assign_coords(lat=target["lat"].values)
+                nan_lat = xr.full_like(direct_lat, np.nan, dtype=np.result_type(direct_lat.dtype, np.float32))
+                if lat_hit.any():
+                    hit_mask = xr.DataArray(lat_hit, dims="lat", coords={"lat": target["lat"].values})
+                    clim = xr.where(hit_mask, direct_lat, nan_lat).transpose(*direct_lat.dims)
+                else:
+                    clim = nan_lat
+            else:
+                interp_lat = clim.interp(lat=target["lat"])
+                if lat_hit.any():
+                    direct_lat = clim.isel(lat=lat_order[best_sorted]).assign_coords(lat=target["lat"].values)
+                    hit_mask = xr.DataArray(lat_hit, dims="lat", coords={"lat": target["lat"].values})
+                    clim = xr.where(hit_mask, direct_lat, interp_lat).transpose(*interp_lat.dims)
+                else:
+                    clim = interp_lat
+
+        tgt_mod = tgt_lon % 360.0
+        tgt_mod = np.where(tgt_mod >= 360.0 - 1e-9, 0.0, tgt_mod)
+        if lon_n >= 1 and tgt_lon.size >= 1:
+            pos = np.searchsorted(lon_vals, tgt_mod)
+            cand_hi = pos % lon_n
+            cand_lo = (pos - 1) % lon_n
+            dist_hi = np.abs(((lon_vals[cand_hi] - tgt_mod + 180.0) % 360.0) - 180.0)
+            dist_lo = np.abs(((lon_vals[cand_lo] - tgt_mod + 180.0) % 360.0) - 180.0)
+            use_lo = dist_lo <= dist_hi
+            best_idx = np.where(use_lo, cand_lo, cand_hi)
+            best_dist = np.where(use_lo, dist_lo, dist_hi)
+            lon_atol = coordinate_tolerance(
+                coordinate_roundoff(clim_lon_raw)[best_idx], target["lon"].values, min_pos_spacing
+            )
+            lon_hit = np.isfinite(best_dist) & (best_dist <= lon_atol)
+            if lon_hit.all():
+                clim = clim.isel(lon=best_idx).assign_coords(lon=target["lon"].values)
+            elif lon_n < 2:
+                direct_lon = clim.isel(lon=best_idx).assign_coords(lon=target["lon"].values)
+                nan_lon = xr.full_like(direct_lon, np.nan, dtype=np.result_type(direct_lon.dtype, np.float32))
+                if lon_hit.any():
+                    hit_mask = xr.DataArray(lon_hit, dims="lon", coords={"lon": target["lon"].values})
+                    clim = xr.where(hit_mask, direct_lon, nan_lon).transpose(*direct_lon.dims)
+                else:
+                    clim = nan_lon
+            else:
+                direct_lon = clim.isel(lon=best_idx).assign_coords(lon=target["lon"].values) if lon_hit.any() else None
+                if lon_n >= 2 and not is_global:
+                    start_idx = (max_gap_idx + 1) % lon_n
+                    if start_idx != 0:
+                        order = np.roll(np.arange(lon_n), -start_idx)
+                        clim = clim.isel(lon=order)
+                        lon_vals = np.asarray(clim["lon"].values, dtype=np.float64)
+                    branch_start = float(lon_vals[0])
+                    unwrapped = branch_start + ((lon_vals - branch_start) % 360.0)
+                    tgt_mapped = branch_start + ((tgt_lon - branch_start) % 360.0)
+                else:
+                    unwrapped = lon_vals
+                    tgt_mapped = tgt_mod
+
+                clim = clim.assign_coords(lon=unwrapped)
+                if is_global and unwrapped.size >= 2:
+                    left = clim.isel(lon=slice(-1, None)).assign_coords(lon=[unwrapped[-1] - 360.0])
+                    right = clim.isel(lon=slice(0, 1)).assign_coords(lon=[unwrapped[0] + 360.0])
+                    clim = xr.concat([left, clim, right], dim="lon")
+                lon_query = xr.DataArray(tgt_mapped, dims="lon", coords={"lon": target["lon"].values})
+                interp_lon = clim.interp(lon=lon_query).assign_coords(lon=target["lon"].values)
+                if direct_lon is not None:
+                    hit_mask = xr.DataArray(lon_hit, dims="lon", coords={"lon": target["lon"].values})
+                    clim = xr.where(hit_mask, direct_lon, interp_lon).transpose(*interp_lon.dims)
+                else:
+                    clim = interp_lon
+
+    return _select_acc_dates(clim, target)
+
+
+def _select_acc_dates(clim: xr.DataArray, target: xr.DataArray) -> xr.DataArray:
     if "month" in clim.dims and "time" in target.coords:
         return clim.sel(month=target["time"].dt.month).drop_vars("month", errors="ignore")
     if "dayofyear" in clim.dims and "time" in target.coords:
@@ -194,10 +372,12 @@ def _load_climatology_for_acc(
     if "time" not in clim.dims or "time" not in target.coords:
         return clim
     n_clim = int(clim.sizes["time"])
-    if n_clim == 12:
+    if not hasattr(clim["time"], "dt"):
+        return clim
+    if n_clim == 12 and np.array_equal(np.sort(clim["time"].dt.month.values), np.arange(1, 13)):
         clim_month = clim.assign_coords(time=clim["time"].dt.month).rename({"time": "month"})
         return clim_month.sel(month=target["time"].dt.month).drop_vars("month", errors="ignore")
-    if n_clim in (365, 366):
+    if n_clim in (365, 366) and np.array_equal(np.sort(clim["time"].dt.dayofyear.values), np.arange(1, n_clim + 1)):
         clim_doy = clim.assign_coords(time=clim["time"].dt.dayofyear).rename({"time": "dayofyear"})
         doy = target["time"].dt.dayofyear
         if n_clim == 365:
@@ -341,6 +521,8 @@ class _TaskMetrics(metrics, scores):
     """Share read-only inputs and composite calculations only inside one evaluation."""
 
     metrics: list[str]
+    scores: list[str]
+    _prepared_pair: tuple[xr.DataArray, xr.DataArray] | None
 
     def _validate_inputs(self, s, o):
         pair = getattr(self, "_prepared_pair", None)
@@ -354,7 +536,7 @@ class _TaskMetrics(metrics, scores):
         return {name: getattr(self, name)(s, o) for name in ("cp", "Persistence_SS") if name in self.metrics}
 
     def _shared_metrics(self, s, o):
-        shared = {}
+        shared: dict[str, xr.DataArray] = {}
         names = _mfm_shared_metric_names(self.metrics)
         if names:
             components = self._MFM_shared_components(s, o)
@@ -375,12 +557,10 @@ class Evaluation_grid(_TaskMetrics):
         if not hasattr(self, metric):
             logging.error("No such metric: %s; skipping", metric)
             return None
-        if shared_metrics is not None and metric in shared_metrics:
-            self._save_metric_array(metric, shared_metrics[metric])
-        elif metric in _ENSEMBLE_METRICS and getattr(self, "_ensemble_sim", None) is not None:
-            self.process_metric(metric, self._ensemble_sim, self._ensemble_obs)
-        else:
-            self.process_metric(metric, s, o)
+        if metric in _ENSEMBLE_METRICS and getattr(self, "_ensemble_sim", None) is not None:
+            s, o = self._ensemble_sim, self._ensemble_obs
+        prepared = shared_metrics[metric] if shared_metrics is not None and metric in shared_metrics else None
+        self.process_metric(metric, s, o, prepared=prepared)
         return metric
 
     def __init__(self, info, fig_nml):
@@ -495,46 +675,47 @@ class Evaluation_grid(_TaskMetrics):
             logging.info("Saved spatial inundation CSI to %s", path)
 
     def _save_extra_threshold_window_metrics(self, metric, s, o, vkey=""):
-        raw_thr = getattr(self, "forecast_threshold", None)
-        thresholds = (
-            [float(v) for v in raw_thr]
-            if isinstance(raw_thr, (list, tuple)) and raw_thr
-            else ([float(raw_thr)] if raw_thr is not None else [0.1])
-        )
-        if metric in _THRESHOLD_METRICS and len(thresholds) > 1:
-            for thr in thresholds[1:]:
-                pb_extra = getattr(self, metric)(s, o, threshold=thr)
-                self._save_metric_array(
-                    metric,
-                    _grid_output_array(pb_extra, o, metric, sim=s),
-                    f"{vkey}{_threshold_tag(thr)}",
-                )
-        elif metric == "FSS":
-            raw_win = getattr(self, "fss_window", None)
-            windows = (
-                [int(v) for v in raw_win]
-                if isinstance(raw_win, (list, tuple)) and raw_win
-                else ([int(raw_win)] if raw_win is not None else [3])
-            )
-            if len(thresholds) > 1 or len(windows) > 1:
-                primary = (thresholds[0], windows[0])
-                for thr in thresholds:
-                    for win in windows:
-                        if (thr, win) == primary:
-                            continue
-                        pb_extra = self.FSS(s, o, threshold=thr, window=win)
-                        self._save_metric_array(
-                            metric,
-                            _grid_output_array(pb_extra, o, metric, sim=s),
-                            f"{vkey}{_threshold_tag(thr)}_w{win}",
-                        )
+        """Write secondary fields first so the primary records only completed variants."""
+        thresholds = [float(v) for v in _forecast_options(getattr(self, "forecast_threshold", None), 0.1)]
+        windows: list[int | None] = [None]
+        if metric == "FSS":
+            windows = [int(v) for v in _forecast_options(getattr(self, "fss_window", None), 3)]
+        units = o.attrs.get("units") or s.attrs.get("units")
+        primary: dict[str, float | str] = {"forecast_threshold": thresholds[0]}
+        if windows[0] is not None:
+            primary["fss_window"] = windows[0]
+        if units:
+            primary["threshold_units"] = units
+        variants = []
+        for thr in thresholds:
+            for win in windows:
+                if (thr, win) == (thresholds[0], windows[0]):
+                    continue
+                suffix = _threshold_tag(thr)
+                attrs = dict(primary, forecast_threshold=thr)
+                if win is not None:
+                    suffix += f"_w{win}"
+                    attrs["fss_window"] = win
+                    value = self.FSS(s, o, threshold=thr, window=win)
+                else:
+                    value = getattr(self, metric)(s, o, threshold=thr)
+                field = _grid_output_array(value, o, metric, sim=s)
+                field.attrs.update(attrs)
+                self._save_metric_array(metric, field, vkey + suffix)
+                variants.append(suffix)
+        primary["forecast_variants"] = json.dumps(variants)
+        return primary
 
-    def process_metric(self, metric, s, o, vkey=""):
-        pb = getattr(self, metric)(s, o)
-        self._save_metric_array(metric, _grid_output_array(pb, o, metric, sim=s), vkey)
+    def process_metric(self, metric, s, o, vkey="", *, prepared=None):
+        if prepared is None:
+            prepared = _grid_output_array(getattr(self, metric)(s, o), o, metric, sim=s)
+        if metric in _THRESHOLD_METRICS or metric == "FSS":
+            prepared = prepared.assign_attrs(self._save_extra_threshold_window_metrics(metric, s, o, vkey))
+        # Preserve the two-argument writer contract for unsuffixed batch results.
+        suffix = (vkey,) if vkey else ()
+        self._save_metric_array(metric, prepared, *suffix)
         if metric == "Inundation_CSI":
-            self._save_inundation_spatial_csi(s, o, vkey)
-        self._save_extra_threshold_window_metrics(metric, s, o, vkey)
+            self._save_inundation_spatial_csi(s, o, *suffix)
 
     def _prepare_shared_metrics(self, s, o):
         shared = self._shared_metrics(s, o)
@@ -568,14 +749,6 @@ class Evaluation_grid(_TaskMetrics):
             (ready,) = dask.compute(fields, num_workers=workers)
             for name in batch:
                 self._calculate_metric(s, o, name, ready)
-                if name == "Inundation_CSI" and name in ready:
-                    self._save_inundation_spatial_csi(s, o)
-                if name in ready and (name in _THRESHOLD_METRICS or name == "FSS"):
-                    if name in _ENSEMBLE_METRICS and getattr(self, "_ensemble_sim", None) is not None:
-                        s_extra, o_extra = self._ensemble_sim, self._ensemble_obs
-                    else:
-                        s_extra, o_extra = s, o
-                    self._save_extra_threshold_window_metrics(name, s_extra, o_extra)
 
     def _process_scores(self, s, o):
         shared = {}
@@ -662,8 +835,9 @@ class Evaluation_grid(_TaskMetrics):
                 validate_time_pair(s, o, require_dates=True)
             if "Inundation_CSI" in self.metrics:
                 validate_inundation_grid(s, o)
-            o = Convert_Type.convert_nc(o)
-            s = Convert_Type.convert_nc(s)
+            o = Convert_Type.convert_nc(o, preserve_coords=True)
+            s = Convert_Type.convert_nc(s, preserve_coords=True)
+            s, o = snap_spatial_coords(s, o)
 
             if _HAS_CLIMATOLOGY:
                 original_metrics = self.metrics.copy() if hasattr(self.metrics, "copy") else list(self.metrics)
@@ -696,8 +870,9 @@ class Evaluation_grid(_TaskMetrics):
 
                     o = select_data_array(o_clim, self.ref_varname, self.item)
                     s = select_data_array(s_clim, self.sim_varname, self.item)
-                    o = Convert_Type.convert_nc(o)
-                    s = Convert_Type.convert_nc(s)
+                    o = Convert_Type.convert_nc(o, preserve_coords=True)
+                    s = Convert_Type.convert_nc(s, preserve_coords=True)
+                    s, o = snap_spatial_coords(s, o)
 
                     supported_set = set(supported_evaluations)
                     skipped_metrics = set(original_metrics) - supported_set
@@ -739,7 +914,7 @@ class Evaluation_grid(_TaskMetrics):
             if ens_dim is not None:
                 self._ensemble_sim = s
                 self._ensemble_obs = o
-                s = s.mean(dim=ens_dim, skipna=True)
+                s = finite_ensemble_mean(s, ens_dim)
                 logging.info(
                     "Detected ensemble dimension %r (size=%d); routing %s to ensemble members and deterministic metrics to ensemble mean",
                     ens_dim,
@@ -826,6 +1001,9 @@ class Evaluation_grid(_TaskMetrics):
 
 
 class Evaluation_stn(_TaskMetrics):
+    sim_varname: str | list[str]
+    ref_varname: str | list[str]
+
     def __init__(self, info, fig_nml):
         self.name = "Evaluation_point"
         self.version = "0.1"

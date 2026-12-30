@@ -3,7 +3,9 @@ import os
 
 import pytest
 
-from openbench.remote.credentials import CredentialManager, CredentialStorageError
+pytest.importorskip("cryptography")
+
+from openbench.remote.credentials import CredentialManager, CredentialStorageError  # noqa: E402
 
 
 def _manager(tmp_path, monkeypatch):

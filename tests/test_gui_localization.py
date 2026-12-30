@@ -1,5 +1,9 @@
-from openbench.config.user_settings import load_user_settings, save_user_settings
-from openbench.gui.localization import CHINESE, ENGLISH, LanguageManager, translate_text
+from tests.conftest import require_qt_widgets
+
+require_qt_widgets()
+
+from openbench.config.user_settings import load_user_settings, save_user_settings  # noqa: E402
+from openbench.gui.localization import CHINESE, ENGLISH, LanguageManager, translate_text  # noqa: E402
 
 
 def test_language_switch_is_reversible_and_persistent(qapp, tmp_path):

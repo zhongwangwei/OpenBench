@@ -99,6 +99,61 @@ def test_valid_pair_check_accepts_at_least_one_shared_finite_value():
     assert _has_any_valid_pair(sim, ref) is True
 
 
+def test_forecast_preflight_reuses_verified_pair_only_within_one_check(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from openbench.runner import preflight
+
+    (tmp_path / "metrics").mkdir()
+    (tmp_path / "data").mkdir()
+    grid = xr.DataArray([1.0, 2.0], coords={"time": [1, 2]}, dims="time")
+    grid.rename("RMSE").to_netcdf(tmp_path / "metrics/Precipitation_ref_R_sim_S_RMSE.nc")
+    ref = tmp_path / "data/Precipitation_ref_R_obs.nc"
+    sim = tmp_path / "data/Precipitation_sim_S_pred.nc"
+    grid.rename("obs").to_netcdf(ref)
+    members = grid.expand_dims(member=[1, 2]).rename("pred")
+    members.to_netcdf(sim)
+    task = dict(
+        var_name="Precipitation",
+        sim_source="S",
+        ref_source="R",
+        metric_vars=["RMSE"],
+        bindings=SimpleNamespace(
+            cfg=SimpleNamespace(comparison=SimpleNamespace(enabled=True, items=["Rank_Histogram"])),
+            namelists=SimpleNamespace(
+                simulation={"Precipitation": {"S_varname": "pred"}},
+                reference={"Precipitation": {"R_varname": "obs"}},
+            ),
+        ),
+    )
+    opened = []
+    original = preflight.open_nc_dataset
+
+    def counted(opener, path, *args, **kwargs):
+        opened.append(path)
+        return original(opener, path, *args, **kwargs)
+
+    monkeypatch.setattr(preflight, "open_nc_dataset", counted)
+    assert not preflight.validate_comparison_only_inputs(tmp_path, [task])
+    assert opened.count(sim) <= 2 and opened.count(ref) == 1
+    # A new request must see a changed file and retain the missing-output diagnostic.
+    xr.full_like(members, np.nan).to_netcdf(sim)
+    errors = preflight.validate_comparison_only_inputs(tmp_path, [task])
+    assert errors[0]["missing_outputs"] == [str(sim)]
+
+
+def test_ensemble_mean_ignores_infinities_without_changing_inputs_or_forcing_dask():
+    from openbench.core._comparison_forecast import _deterministic
+
+    raw = xr.DataArray([[2.0, np.nan, np.inf], [4.0, -np.inf, 3.0]], dims=("member", "time"))
+    for data in (raw, raw.chunk({"member": 1})):
+        result = _deterministic(data)
+        if data.chunks:
+            assert result.chunks
+        np.testing.assert_allclose(result.values, [3.0, np.nan, 3.0])
+        assert np.isinf(data.values).sum() == 2
+
+
 def test_evaluation_no_longer_materializes_masks_with_values_copy():
     source = Path("src/openbench/core/evaluation.py").read_text(encoding="utf-8")
 
@@ -343,7 +398,7 @@ def test_write_mfdataset_atomic_batches_large_file_lists(tmp_path, monkeypatch):
 def test_write_mfdataset_atomic_default_path_uses_single_open(monkeypatch, tmp_path):
     import openbench.util.dataset_loader as loader
 
-    calls = []
+    calls: list[tuple[list[str], dict] | tuple[str, str]] = []
 
     class FakeDataset:
         def __enter__(self):
@@ -429,7 +484,7 @@ def test_mfdataset_resource_plan_respects_explicit_batch_size(monkeypatch):
 def test_write_mfdataset_atomic_auto_batches_when_plan_requires_it(monkeypatch, tmp_path):
     import openbench.util.dataset_loader as loader
 
-    calls = []
+    calls: list[tuple[str, list[str] | str, dict]] = []
 
     class FakeDataset:
         def __enter__(self):
@@ -471,7 +526,7 @@ def test_write_mfdataset_atomic_auto_batches_when_plan_requires_it(monkeypatch, 
 def test_write_mfdataset_atomic_does_not_compress_batch_shards_when_env_enabled(monkeypatch, tmp_path):
     import openbench.util.dataset_loader as loader
 
-    calls = []
+    calls: list[tuple[str, list[str] | str, dict]] = []
 
     class FakeDataset:
         def __enter__(self):
@@ -521,9 +576,13 @@ def test_write_mfdataset_atomic_env_zero_disables_auto_batch(monkeypatch, tmp_pa
         def __exit__(self, *_args):
             return None
 
+    def fake_open(paths, **kwargs):
+        calls.append(list(paths))
+        return FakeDataset()
+
     monkeypatch.setenv("OPENBENCH_MFDATASET_BATCH_SIZE", "0")
     monkeypatch.setenv("OPENBENCH_MFDATASET_AUTO_BATCH_MIN_FILES", "3")
-    monkeypatch.setattr(loader, "open_mfdataset", lambda paths, **kwargs: calls.append(list(paths)) or FakeDataset())
+    monkeypatch.setattr(loader, "open_mfdataset", fake_open)
     monkeypatch.setattr(loader, "write_netcdf_atomic", lambda _ds, _path: None)
 
     loader.write_mfdataset_atomic(["a.nc"] * 5, tmp_path / "combined.nc")
@@ -534,7 +593,7 @@ def test_write_mfdataset_atomic_env_zero_disables_auto_batch(monkeypatch, tmp_pa
 def test_write_mfdataset_zarr_auto_batches_when_plan_requires_it(monkeypatch, tmp_path):
     import openbench.util.dataset_loader as loader
 
-    calls = []
+    calls: list[tuple[str, list[str] | str, dict]] = []
 
     class FakeDataset:
         def __enter__(self):

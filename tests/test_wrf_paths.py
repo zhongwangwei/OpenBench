@@ -75,6 +75,12 @@ def test_filter_files_by_date_range_prunes_hourly_and_monthly_safely():
     ]
     assert filter_files_by_date_range(hourly, ["2012-02-01", "2012-02-05"]) == hourly[1:5]
 
+    daily = [f"/d/q_2012-01-{day:02d}.nc" for day in range(1, 32)]
+    window = ["2012-01-16", "2012-01-18"]
+    assert filter_files_by_date_range(daily, window, data_groupby="Day") == daily[14:19]
+    chunks = [daily[15], daily[0], daily[7], daily[23]]
+    assert filter_files_by_date_range(chunks, window, data_groupby="Day") == [daily[15], daily[7]]
+
     monthly = [f"/d/sim_{month:02d}.nc" for month in range(1, 13)]  # no year token: kept unchanged
     assert filter_files_by_date_range(monthly, ["2012-06-01", "2012-06-30"]) == monthly
 

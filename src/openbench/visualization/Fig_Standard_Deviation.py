@@ -5,7 +5,6 @@ from openbench.visualization._rc_isolation import with_isolated_rc  # noqa: E402
 from openbench.visualization._figure_io import save_figure
 
 import cartopy.crs as ccrs
-import cartopy.feature as cfeature
 import matplotlib
 import matplotlib.pyplot as plt
 import numpy as np
@@ -15,7 +14,7 @@ from matplotlib import rcParams
 from openbench.util.converttype import Convert_Type
 
 from .Fig_toolbox import get_index, tick_length
-from ._geo_axes import add_rivers, configure_geo_axis
+from ._geo_axes import add_map_features, configure_geo_axis
 from ._validation import finite_min_max
 
 from openbench.util._nc_paths import open_nc_dataset
@@ -78,11 +77,7 @@ def make_Standard_Deviation(file, method_name, data_sources, main_nml, option):
         spine.set_linewidth(option["line_width"])
 
     # cs = ax.imshow(data, cmap=cmap, vmin=option['vmin'], vmax=option['vmax'], extent=extent, origin='lower')
-    coastline = cfeature.NaturalEarthFeature("physical", "coastline", "110m", edgecolor="0.6", facecolor="none")
-    ax.add_feature(cfeature.LAND, facecolor="0.9")
-    ax.add_feature(coastline, linewidth=0.6)
-    ax.add_feature(cfeature.LAKES, alpha=1, facecolor="white", edgecolor="white")
-    add_rivers(ax, option)
+    add_map_features(ax, option)
     configure_geo_axis(
         ax,
         option,

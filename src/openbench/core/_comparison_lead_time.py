@@ -16,6 +16,8 @@ from openbench.core._comparison_helpers import (
     _station_evaluation_frame,
     _write_csv_atomic,
 )
+from openbench.core.registry import result_unit_kind
+from openbench.data.unit import UnitProcessing
 from openbench.util._nc_paths import open_nc_dataset
 from openbench.util.converttype import Convert_Type
 from openbench.util.names import select_data_array
@@ -67,12 +69,15 @@ def _grid_metric_mean(
     metric: str,
     *,
     mass_weight_cache: dict[str, xr.DataArray] | None = None,
+    result_attrs: dict | None = None,
 ) -> float:
     path = os.path.join(casedir, "metrics", f"{item}_ref_{ref_source}_sim_{sim_source}_{metric}.nc")
     with open_nc_dataset(xr.open_dataset, path) as ds_file:
         ds = Convert_Type.convert_nc(ds_file.load())
     weight = getattr(handler, "weight", "none").lower()
     da = ds[metric]
+    if result_attrs is not None:
+        result_attrs.update(da.attrs)
     if weight == "area" and "lat" in da.coords:
         weights = np.cos(np.deg2rad(da.lat))
         return float(da.weighted(weights).mean(skipna=True).values)
@@ -90,6 +95,18 @@ def _grid_metric_mean(
         normalized_weights = combined_weights / combined_weights.sum()
         return float(da.weighted(normalized_weights.fillna(0)).mean(skipna=True).values)
     return float(da.mean(skipna=True).values)
+
+
+def _lead_unit(metric, grid_unit, ref_unit, item):
+    kind = result_unit_kind(metric)
+    if kind not in {"input", "squared"}:
+        return kind if kind in {"%", "d"} else ""
+    if grid_unit:
+        return grid_unit
+    if not ref_unit or str(ref_unit).strip().lower() in {"unknown", "none", "unitless", "-", "1"}:
+        return ""
+    unit = UnitProcessing.display_unit(ref_unit, item)
+    return f"({unit})^2" if kind == "squared" else unit
 
 
 def _comparison_callable(name: str):
@@ -121,12 +138,14 @@ class LeadTimeSkillComparisonMixin:
                 for ref_source in ref_sources:
                     ref_data_type = ref_nml[evaluation_item][f"{ref_source}_data_type"]
                     ref_varname = ref_nml[evaluation_item][f"{ref_source}_varname"]
+                    ref_unit = ref_nml[evaluation_item].get(f"{ref_source}_varunit")
                     mass_weight_cache: dict[str, xr.DataArray] = {}
                     rows = []
                     for sim_source, (base_model, lead_h, lead_label) in lead_sources:
                         sim_data_type = sim_nml[evaluation_item][f"{sim_source}_data_type"]
                         is_stn = ref_data_type == "stn" or sim_data_type == "stn"
                         for kind, name in targets:
+                            attrs: dict = {}
                             try:
                                 if is_stn:
                                     try:
@@ -170,6 +189,7 @@ class LeadTimeSkillComparisonMixin:
                                         ref_varname,
                                         name,
                                         mass_weight_cache=mass_weight_cache,
+                                        result_attrs=attrs,
                                     )
                             except (FileNotFoundError, KeyError, OSError):
                                 val = np.nan
@@ -182,6 +202,7 @@ class LeadTimeSkillComparisonMixin:
                                     "Metric": name,
                                     "Kind": kind,
                                     "Value": val,
+                                    "Unit": _lead_unit(name, attrs.get("units"), ref_unit, evaluation_item),
                                 }
                             )
                     if not rows:

@@ -1,0 +1,114 @@
+"""Offline station downloads must match the exact file read by station matching."""
+
+from dataclasses import replace
+from hashlib import sha256
+from io import BytesIO
+from pathlib import Path
+from types import SimpleNamespace
+
+import click
+import numpy as np
+import pytest
+import xarray as xr
+import yaml
+
+from openbench.cli.check import reference_data_findings
+from openbench.cli.init_cmd import _validate_selected_reference_data
+from openbench.config import load_config
+from openbench.config.loader import load_zenodo_catalog
+from openbench.config.zenodo import download_configured_references, prepare_zenodo, supports_catalog_download
+from openbench.data import zenodo, zenodo_latest
+from openbench.data.path_guidance import reference_availability, reference_statuses
+from openbench.data.registry.manager import get_registry
+from openbench.util.exceptions import DataProcessingError
+from tests.zenodo_samples import netcdf_bytes
+
+
+def _observations():
+    ds = xr.Dataset(
+        {"discharge": (("station", "time"), [[0.0, 5.0]]), "lat": ("station", [10.0]), "lon": ("station", [20.0])},
+        coords={"station": [1], "time": np.array(["2004-01-01", "2005-01-01"], dtype="datetime64[ns]")},
+    )
+    return bytes(ds.to_netcdf(engine="scipy"))
+
+
+def test_lite_rejects_time_only_file(tmp_path, monkeypatch):
+    monkeypatch.setenv("OPENBENCH_REF_ROOT", str(tmp_path))
+    ref = get_registry().get_reference("OpenBench_Streamflow_Lite_Daily")
+    mapping = ref.variables["Streamflow"]
+    path = Path(ref.root_dir) / ref.station_matching.dataset_file
+    path.parent.mkdir(parents=True)
+    path.write_bytes(netcdf_bytes(2004, 2005))
+    assert reference_availability(ref, mapping, (2004, 2005), None, {}) == "Missing variable"
+    with pytest.raises(click.ClickException, match="Missing variable"):
+        _validate_selected_reference_data({"Streamflow": ref}, (2004, 2005))
+    errors, _, _ = reference_data_findings(
+        ref, mapping, ref.root_dir, ref.root_dir, mode="deep", project_years=(2004, 2005)
+    )
+    assert errors and "discharge" in errors[0]
+
+
+@pytest.mark.parametrize("period", ["Daily", "Monthly"])
+def test_lite_only_downloads_selected_station_file(tmp_path, monkeypatch, period):
+    root = tmp_path / "Reference"
+    monkeypatch.setenv("OPENBENCH_REF_ROOT", str(root))
+    name = f"OpenBench_Streamflow_Lite_{period}"
+    ref = get_registry().get_reference(name)
+    mapping = ref.variables["Streamflow"]
+    catalog = load_zenodo_catalog()
+    options = catalog[name].variables["Streamflow"]
+    target = Path(ref.root_dir) / ref.station_matching.dataset_file
+    assert root in target.parents
+    target.parent.mkdir(parents=True)
+    target.with_suffix(".nc4").write_bytes(b"unrelated")
+    assert not supports_catalog_download(ref, replace(mapping, sub_dir="other"), options)
+    assert not supports_catalog_download(ref, replace(mapping, prefix="other"), options)
+    assert not supports_catalog_download(replace(ref, station_matching=None), mapping, options)
+    assert reference_availability(ref, mapping, (2004, 2005), options, {}) == "Zenodo"
+    assert _validate_selected_reference_data({"Streamflow": ref}, (2004, 2005), catalog=catalog)
+
+    config = tmp_path / "project.yaml"
+    project = yaml.safe_load((Path(__file__).parent / "test_config/fixtures/minimal.yaml").read_text())
+    project["project"].update(years=[2004, 2005], output_dir=str(tmp_path / "out"))
+    project["evaluation"]["variables"] = ["Streamflow"]
+    project["reference"] = {"Streamflow": name, "zenodo": "auto"}
+    config.write_text(yaml.safe_dump(project), encoding="utf-8")
+    payload = _observations()
+    pin = {"record_id": 25737586, "filename": target.name, "size": len(payload), "sha256": sha256(payload).hexdigest()}
+    assert (
+        reference_statuses(get_registry(), ["Streamflow"], (2004, 2005), zenodo={name: pin})["Streamflow"][name]
+        == "Zenodo"
+    )
+    pin["filename"] = "unrelated.nc"
+    assert (
+        reference_statuses(get_registry(), ["Streamflow"], (2004, 2005), zenodo={name: pin})["Streamflow"][name]
+        == "Unavailable"
+    )
+    datasets = {}
+    for step in ("Daily", "Monthly"):
+        file = dict(
+            filename=f"OpenBench_Streamflow_{step}_dist.nc",
+            coverage=[2004, 2005],
+            size=len(payload),
+            sha256=sha256(payload).hexdigest(),
+        )
+        datasets[f"OpenBench_Streamflow_Lite_{step}"] = {"files": {"Streamflow": file}}
+
+    def resolve(doi):
+        assert doi == "10.5281/zenodo.25737585"
+        return 25737586, {"datasets": datasets}
+
+    monkeypatch.setattr(zenodo_latest, "resolve_zenodo_manifest", resolve)
+    monkeypatch.setattr(zenodo, "build_opener", lambda *_: SimpleNamespace(open=lambda *a, **kw: BytesIO(payload)))
+    selected = datasets[name]["files"]["Streamflow"]
+    selected["filename"] = target.with_suffix(".nc4").name
+    with pytest.raises(DataProcessingError, match="does not match"):
+        download_configured_references(prepare_zenodo(load_config(config)))
+    selected["filename"] = target.name
+    download_configured_references(prepare_zenodo(load_config(config)))
+    assert list(root.rglob("*.nc")) == [target]
+    assert target.read_bytes() == payload
+    assert reference_availability(ref, mapping, (2004, 2005), options, {}) == "Local"
+    assert reference_availability(ref, mapping, (1999, 2000), options, {}) == "No overlapping years"
+    monkeypatch.setattr(zenodo_latest, "resolve_zenodo_manifest", lambda *_: pytest.fail("already local"))
+    download_configured_references(prepare_zenodo(load_config(config)))

@@ -32,6 +32,7 @@ import yaml
 from openbench.data.file_lookup import annual_cache_prefix, prefix_candidates
 from openbench.data.registry._tim_res import _TIM_RES_RANK, _tim_res_rank  # noqa: F401 (re-exported)
 from openbench.data.registry.station_names import (
+    URBAN_PRODUCTS,
     canonical_station_name,
     canonical_station_overlays,
     is_station_product,
@@ -1010,8 +1011,16 @@ def _matching_nc_files(directory: Path, pattern: str | list[str] | tuple[str, ..
     patterns = list(dict.fromkeys(expanded))
 
     if all("/" not in pat and "**" not in pat and "\\" not in pat for pat in patterns):
-        folded = [(pat, pat.casefold()) for pat in patterns]
         names = _directory_contents(directory)[1]
+        # Merged station readers open this literal NetCDF, never a sibling .nc4.
+        if (
+            isinstance(pattern, str)
+            and pattern.endswith(".nc")
+            and is_station_product("", pattern[:-3])
+            and pattern in names
+        ):
+            return [directory / pattern]
+        folded = [(pat, pat.casefold()) for pat in patterns]
         # Match both native and case-folded globs, including negated character classes.
         matches = (
             name
@@ -1096,6 +1105,9 @@ def _scan_station_profile_layout(
         if required not in (variable_names(str(path)) or ()):
             return None, {dataset_root}
         files = [path]
+    elif scan.get("exact_file"):
+        filename = scan["file_glob"]
+        files = [nc_dir / filename] if filename in _directory_contents(nc_dir)[1] else []
     else:
         files = _matching_nc_files(nc_dir, scan.get("file_glob"))
     if not files:
@@ -1110,7 +1122,7 @@ def _scan_station_profile_layout(
             fields = station_header(files[0]).timed
         except (OSError, RuntimeError, ValueError, OverflowError):
             # Keep unreadable products visible so registration can report the error.
-            fields = ()
+            fields = frozenset()
         if fields:
             available = {}
             for vn, mapping in profile["variables"].items():
@@ -1558,6 +1570,41 @@ def _scan_ignore_profile(ref_root: Path, profile_name: str, scan: dict) -> tuple
     return None, {ignored_root}
 
 
+def _prefer_urban_composites(ref_root: Path, groups: dict[str, DatasetGroup]) -> None:
+    """Hide only bundled files covered by the new composite at the same cadence."""
+    from openbench.data.station_header_cache import station_header
+
+    for name, products in URBAN_PRODUCTS.items():
+        if name not in groups or "Station" not in groups[name].variants:
+            continue
+        merged = groups[name].variants["Station"]
+        label = name.removeprefix("Urban-PLUMBER_")
+        folder = ref_root / "Station/Anth/Urban/UrbanFlux" / label.lower()
+        if merged.root_dir != _portable_root_dir(folder):
+            continue
+        try:
+            header = station_header(folder / f"{name}.nc")
+        except (OSError, RuntimeError, ValueError, OverflowError):
+            continue
+        if not {"station_id", "lat", "lon"} <= header.fields or not header.timed:
+            continue
+        # An unreadable or unrelated file stays visible for diagnostics but cannot supersede working data.
+        mappings = (get_reference_profile(name) or {}).get("variables", {})
+        available = {key for key, value in mappings.items() if value.get("varname", "").lower() in header.timed}
+        for old, stem in products.items():
+            if old not in groups or "Station" not in groups[old].variants:
+                continue
+            station = groups[old].variants["Station"]
+            if station.root_dir != merged.root_dir or not station.variables.keys() <= available:
+                continue
+            expected = f"{stem}.nc" if old.startswith("UrbanFlux_") else [f"{stem}.nc"]
+            if not station.file_globs or any(pattern != expected for pattern in station.file_globs.values()):
+                continue
+            del groups[old].variants["Station"]
+            if not groups[old].variants:
+                del groups[old]
+
+
 def _scan_profile_layouts(
     ref_root: Path,
     on_skip=None,
@@ -1580,6 +1627,15 @@ def _scan_profile_layouts(
 
         if layout in {"station_direct", "station_shared_files"}:
             scanned, consumed = _scan_station_profile_layout(ref_root, profile_name, profile, scan)
+            legacy = scan.get("legacy_station")
+            if legacy and scanned is None:
+                scanned, consumed = _scan_station_profile_layout(
+                    ref_root, profile_name, profile, {"layout": layout, **legacy}
+                )
+            elif legacy:
+                old_root = _profile_root(ref_root, legacy["root_sub_dir"], profile_name)
+                if old_root is not None:
+                    consumed.add(old_root)
         elif layout == "grid_composite_children":
             scanned, consumed = _scan_grid_composite_children_profile(ref_root, profile_name, profile, scan)
         elif layout == "grid_composite_files":
@@ -1625,6 +1681,7 @@ def _scan_profile_layouts(
                 ),
             )
 
+    _prefer_urban_composites(ref_root, groups)
     return groups, consumed_dirs
 
 
@@ -1888,6 +1945,31 @@ def _discover_reference_directory(ref_root: Path, on_progress, on_skip, max_work
     if selected_scope != "grid" and stn_dir.exists():
         if on_progress:
             on_progress("Scanning Station/...")
+        # Do not turn known older files into sources named after folders such as "Daily".
+        # Only suppress generic discovery if the corresponding profile was actually found.
+        legacy_files: dict[Path, set[str]] = {}
+        for name, profile, scan in _profile_scan_specs():
+            if _profile_dataset_name(name, profile) not in groups:
+                continue
+            for relative in scan.get("legacy_files") or ():
+                path = stn_dir / relative
+                legacy_files.setdefault(path.parent, set()).add(path.name)
+
+        def legacy_only(directory: Path) -> bool:
+            known = legacy_files.get(directory)
+            if not known or not known.issuperset(_directory_contents(directory)[1]):
+                return False
+            _notify_skip(
+                on_skip,
+                _scan_skip(
+                    ref_root,
+                    directory,
+                    "legacy_station_files",
+                    "A current station product was found. Register older files explicitly if needed.",
+                ),
+            )
+            return True
+
         for category_dir in _iter_dirs(stn_dir):
             cat_name = category_dir.name
             category = _category_label(cat_name)
@@ -1900,6 +1982,8 @@ def _discover_reference_directory(ref_root: Path, on_progress, on_skip, max_work
 
                 direct_nc_count = _count_nc(var_dir)
                 if direct_nc_count > 0:
+                    if legacy_only(var_dir):
+                        continue
                     dataset_name = var_name
                     if dataset_name not in groups:
                         groups[dataset_name] = DatasetGroup(base_name=dataset_name)
@@ -1970,7 +2054,7 @@ def _discover_reference_directory(ref_root: Path, on_progress, on_skip, max_work
                             )
                         continue
 
-                    if _is_profile_consumed(nc_dir, consumed_dirs):
+                    if _is_profile_consumed(nc_dir, consumed_dirs) or legacy_only(nc_dir):
                         continue
 
                     # Composite layout: dataset_dir is literally named "dataset"
@@ -2174,7 +2258,7 @@ def validate_station_products(descriptor: dict, *, scanned=False):
     if descriptor.get("data_type") != "stn" or descriptor.get("station_matching"):
         return
     root = _expand_path(descriptor["root_dir"])
-    products = {}
+    products: dict[Path, dict[str, dict]] = {}
     for name, mapping in descriptor["variables"].items():
         prefix = mapping.get("prefix", descriptor.get("prefix", ""))
         if not prefix or not is_station_product("", prefix):
@@ -2360,6 +2444,29 @@ def register_scanned_datasets_batch(
 _USER_DESCRIPTOR_UNSET = object()
 
 
+def _export_composite(scanned: ScannedDataset) -> tuple[ScannedDataset, dict | None]:
+    """Use the bundled layout for a fresh standalone export of a known composite."""
+    from copy import copy
+
+    from openbench.data.registry.overlay_audit import _bundled_catalog
+
+    bundled = _bundled_catalog("references").get(scanned.registry_name)
+    if not bundled or get_reference_profile(scanned.registry_name):
+        return scanned, None
+    layout = bundled.get("root_dir", "").removeprefix("${OPENBENCH_REF_ROOT}/")
+    if "/Composite/" not in layout or not Path(scanned.root_dir).match(layout):
+        return scanned, None
+    info = scanned.nc_inspections.get(scanned.name)
+    if info is None and not scanned.detected_data_groupby:
+        # Pass the same sampled headers to registration, including the identity checks.
+        info = _inspect_nc_file(_expand_path(scanned.root_dir), file_glob=scanned.file_globs.get(scanned.name))
+        scanned = copy(scanned)
+        scanned.nc_inspections = {scanned.name: info}
+    if info and any(_pattern_matches_scanned_file(var, info) for var in bundled["variables"].values()):
+        return scanned, bundled
+    return scanned, None
+
+
 def _register_to_dict(
     scanned,
     catalog: dict,
@@ -2396,15 +2503,13 @@ def _register_to_dict(
 
     # Stage 1: base descriptor
     descriptor = _build_base_descriptor(scanned, prov)
+    placeholder = scanned.data_type == "grid" and scanned.variables == {scanned.name: ""}
+    if placeholder and existing_descriptor is None:
+        scanned, existing_descriptor = _export_composite(scanned)
     registered = (existing_descriptor or {}).get("variables") or {}
     # Composite directory names stand in for all bindings, even when one binding
     # happens to be an alias of the directory name.
-    composite = (
-        scanned.data_type == "grid"
-        and scanned.variables == {scanned.name: ""}
-        and registered
-        and set(registered) != {canonical_variable_name(scanned.name)}
-    )
+    composite = placeholder and registered and set(registered) != {canonical_variable_name(scanned.name)}
 
     # Stage 2: build variable entries
     variables = _build_variables(
@@ -2424,7 +2529,28 @@ def _register_to_dict(
         variables = {name: _public_existing_var_fields(v) for name, v in registered.items() if v}
         if existing_descriptor and existing_descriptor.get("data_groupby"):
             descriptor["data_groupby"] = existing_descriptor["data_groupby"]
+        if existing_descriptor and existing_descriptor.get("tim_res") and prov.get("tim_res") == "default":
+            descriptor["tim_res"] = existing_descriptor["tim_res"]
+            prov["tim_res"] = "existing"
     variables = _apply_profile_overrides(scanned, descriptor, variables, prov, existing_descriptor)
+
+    # The old per-site list addresses files in a different tree. Never carry it
+    # (or its subdirectory) into the merged product on a later rescan.
+    if scanned.data_type == "stn":
+        profile = get_reference_profile(scanned.registry_name) or {}
+        scan = profile.get("scan") or {}
+        legacy = scan.get("legacy_station")
+        if legacy:
+            if not scanned.file_globs:
+                descriptor["fulllist"] = (existing_descriptor or {}).get("fulllist") or legacy["fulllist"]
+            elif existing_descriptor and _expand_path(existing_descriptor.get("fulllist") or "") == _expand_path(
+                legacy["fulllist"]
+            ):
+                existing_descriptor = {**existing_descriptor, "fulllist": None}
+            for vn, sub_dir in scanned.variables.items():
+                if vn in variables:
+                    variables[vn]["sub_dir"] = sub_dir
+                    variables[vn]["prefix"] = Path(scanned.file_globs[vn]).stem if scanned.file_globs else ""
 
     # Stage 5: finalize (grid_res, provenance, fulllist)
     position = getattr(scanned, "time_position", None) or (existing_descriptor or {}).get("time_position")
@@ -3139,6 +3265,7 @@ def _apply_profile_overrides(
 
         if profile_vars:
             scanned_matches_profile = any(vn in profile_vars for vn in variables)
+            per_station = (profile.get("scan") or {}).get("per_station_fallbacks") or {}
 
             if scanned_matches_profile:
                 # Standard dataset: merge descriptor-relevant variable fields
@@ -3162,6 +3289,14 @@ def _apply_profile_overrides(
                             vn,
                             overwrite_existing=vn not in existing_vars,
                         )
+                        if per_station and variables[vn].get("prefix") == "":
+                            # A previous per-site scan explicitly cleared the bundled stem.
+                            pattern = scanned.file_globs.get(vn)
+                            if isinstance(pattern, str) and is_station_product("", Path(pattern).stem):
+                                variables[vn]["prefix"] = Path(pattern).stem
+                                raw = {"varname": per_station.get(vn), "varunit": pv.get("varunit")}
+                                if variables[vn].get("fallbacks") == [raw]:
+                                    variables[vn].pop("fallbacks")
                     else:
                         existing_var = existing_vars.get(vn)
                         if isinstance(existing_var, dict):
@@ -3192,6 +3327,12 @@ def _apply_profile_overrides(
                     else:
                         entry = {"varname": vn, "varunit": ""}
                         _merge_profile_var_fields(entry, pv, vn)
+                    if per_station:
+                        # Legacy dataset/*.nc collections use the CSV paths, not the merged product stem.
+                        entry["prefix"] = ""
+                        fallback = per_station.get(vn)
+                        if fallback:
+                            entry.setdefault("fallbacks", [{"varname": fallback, "varunit": entry["varunit"]}])
                     variables[vn] = entry
     else:
         # No profile found — warn for datasets with no variable mapping
@@ -3268,6 +3409,15 @@ def _finalize_descriptor(
             # A generic remote list can include stations belonging to other files.
             # Keep only a pre-existing, explicitly configured subset.
             if existing_descriptor and existing_descriptor.get("fulllist"):
+                recorded = (existing_descriptor.get("_provenance") or {}).get("fulllist_sha256")
+                path = _expand_path(existing_descriptor["fulllist"])
+                if (
+                    recorded
+                    and station_list_dir
+                    and path == station_list_dir / f"{scanned.registry_name}.csv"
+                    and _list_digest(path) in (None, recorded)
+                ):
+                    return
                 descriptor["fulllist"] = existing_descriptor["fulllist"]
             return
 
@@ -3617,6 +3767,10 @@ def detect_open_data_type(nc, *, xarray: bool = False) -> str:
 
     if STN_DIM_NAMES & set(dims.keys()):
         return "stn"
+    if "lake" in dims and "lake_id" in variables:
+        ids = nc.variables[variables["lake_id"]]
+        if tuple(ids.dims if xarray else ids.dimensions) == ("lake",):
+            return "stn"
 
     if scan_geometry(nc, xarray=xarray):
         return "grid"
@@ -3735,13 +3889,13 @@ def _inspect_nc_file(
     if len(nc_files) == 1:
         result["sample_stem"] = fname
     if len(nc_files) == 1 and result.get("detected_data_type") == "stn" and is_station_product("", fname):
-        from openbench.data.coordinates import STN_DIM_NAMES
+        from openbench.data.coordinates import MERGED_STATION_DIM_NAMES
 
         # A year can be part of a product name, not a time partition.
         fields = [
             var
             for var in result.get("all_data_vars", [])
-            if "time" in var["dims"] and STN_DIM_NAMES.intersection(dim.lower() for dim in var["dims"])
+            if "time" in var["dims"] and MERGED_STATION_DIM_NAMES.intersection(dim.lower() for dim in var["dims"])
         ]
         if fields:
             result.update(
@@ -4212,8 +4366,9 @@ def _station_year_bounds(axis, variables, *, position="auto", tim_res=None) -> t
         fields = names.intersection(variables)
         if fields:
             import xarray as xr
-            from openbench.data.station_scanner import station_clock, _dataset_year_range
+            from openbench.data.station_scanner import _dataset_year_range, station_clock, station_clock_kinds
 
+            kinds = station_clock_kinds(axis, variables)
             metadata = xr.Dataset(coords={"time": ("time", raw, {"units": units, "calendar": calendar})})
             if getattr(axis, "bounds", None):
                 metadata.time.attrs["bounds"] = axis.bounds
@@ -4223,7 +4378,7 @@ def _station_year_bounds(axis, variables, *, position="auto", tim_res=None) -> t
                 dims = tuple("time" if d == axis.name else d for d in dims)
                 attrs = {k: getattr(var, k) for k in ("units", "calendar") if hasattr(var, k)}
                 metadata[name] = (dims, var.values if hasattr(var, "dims") else var[:], attrs)
-            return _dataset_year_range(station_clock(xr.decode_cf(metadata, decode_timedelta=False)))
+            return _dataset_year_range(station_clock(xr.decode_cf(metadata, decode_timedelta=False), kinds=kinds))
     values = np.ma.masked_invalid(raw, copy=False)
     if not values.count():
         return "", ""

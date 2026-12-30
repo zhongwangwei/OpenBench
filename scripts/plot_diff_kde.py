@@ -13,6 +13,7 @@ import numpy as np
 import xarray as xr
 
 from openbench.config.adapter import build_fig_nml
+from openbench.util.netcdf import netcdf_backend
 from openbench.visualization import make_scenarios_comparison_Kernel_Density_Estimate
 
 LOG = logging.getLogger("plot_diff_kde")
@@ -77,7 +78,7 @@ def read_diff_values(path: Path, metadata: DiffMetadata) -> np.ndarray:
     """Load and validate the finite, equally weighted samples for one diff file."""
     if not path.is_file():
         raise FileNotFoundError(f"Diff_Plot NetCDF does not exist: {path}")
-    with xr.open_dataset(path) as ds:
+    with xr.open_dataset(path, engine=netcdf_backend()) as ds:
         _validate_metadata(ds, metadata, path)
         values = np.asarray(ds[metadata.variable].values).reshape(-1)
 

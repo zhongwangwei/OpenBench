@@ -27,6 +27,7 @@ from jinja2 import Environment, select_autoescape
 from openbench.core.registry import IMPLEMENTED_METRIC_NAMES, IMPLEMENTED_SCORE_NAMES
 from openbench.util.file_clone import try_clonefile, try_reflink
 from openbench.util.filenames import filename_component, join_filename_components
+from openbench.util.groupby_table import read_groupby_table
 
 from openbench.util._nc_paths import open_nc_dataset
 
@@ -923,11 +924,11 @@ class ReportGenerator:
                         "description": self._get_groupby_description(groupby_name),
                     }
 
-            elif csv_files:
+            if csv_files:
                 stats_data = []
                 for csv_file in csv_files:
                     try:
-                        df = pd.read_csv(csv_file, sep=None, engine="python")
+                        df = read_groupby_table(csv_file)
                         stats_data.append(
                             {
                                 "file": os.path.basename(csv_file),
@@ -960,6 +961,22 @@ class ReportGenerator:
 
     def _generate_groupby_summary(self, df: pd.DataFrame) -> Dict[str, Any]:
         """Generate summary statistics for groupby dataframe"""
+        if df.index.name in {"metric", "score", "FullName"}:
+            # Different statistics have different units. Preserve the reported
+            # values for each class rather than averaging down a class column.
+            groups = [name for name in df.columns if name != "Overall"]
+            counts = df.attrs["n_valid"]
+            by_statistic = df.attrs.get("n_valid_by_statistic", {})
+            rows = {}
+            for group, series in df.apply(pd.to_numeric, errors="coerce").items():
+                rows[group] = [
+                    (None if pd.isna(value) else value, by_statistic.get(stat, counts).get(group))
+                    for stat, value in series.items()
+                ]
+            return {"groups": groups, "group_count": len(groups), "statistics": df.index.tolist(), "rows": rows}
+
+        # Legacy tables have group names in the first column.
+        df = df.reset_index()
         summary = {}
 
         # Identify numeric columns for statistics
@@ -1807,6 +1824,22 @@ class ReportGenerator:
     </style>
 </head>
 <body>
+    {% macro groupby_table(summary) %}
+    <div style="overflow-x: auto">
+        <table>
+            <thead><tr><th>Group</th>{% for stat in summary.statistics %}<th>{{ stat }}</th>{% endfor %}</tr></thead>
+            <tbody>
+            {% for group, cells in summary.rows.items() %}
+                <tr><td>{{ group }}</td>
+                {% for value, count in cells %}
+                    <td>{{ "N/A" if value is none else "%.3f"|format(value) }}{% if count is not none %} (n={{ "%.0f"|format(count) }}){% endif %}</td>
+                {% endfor %}
+                </tr>
+            {% endfor %}
+            </tbody>
+        </table>
+    </div>
+    {% endmacro %}
     <div class="header">
         <h1>{{ metadata.title }}</h1>
         <div class="metadata">
@@ -2031,7 +2064,9 @@ class ReportGenerator:
             {% if item_data.statistics.IGBP_groupby.statistics %}
                 {% for stat_data in item_data.statistics.IGBP_groupby.statistics %}
                 <h4>{{ stat_data.file|replace('_', ' ')|replace('.csv', '') }}</h4>
-                {% if stat_data.summary.groups %}
+                {% if stat_data.summary.rows %}
+                {{ groupby_table(stat_data.summary) }}
+                {% elif stat_data.summary.groups %}
                 <p><strong>Groups analyzed:</strong> {{ ', '.join(stat_data.summary.groups) }} ({{ stat_data.summary.group_count|default(stat_data.summary.groups|length) }} groups)</p>
                 <p><strong>Key Findings:</strong> The analysis reveals model performance variations across different land cover types, highlighting strengths and weaknesses in simulating specific ecosystems.</p>
                 {% if stat_data.summary.best_performing_groups %}
@@ -2073,7 +2108,9 @@ class ReportGenerator:
             {% if item_data.statistics.PFT_groupby.statistics %}
                 {% for stat_data in item_data.statistics.PFT_groupby.statistics %}
                 <h4>{{ stat_data.file|replace('_', ' ')|replace('.csv', '') }}</h4>
-                {% if stat_data.summary.groups %}
+                {% if stat_data.summary.rows %}
+                {{ groupby_table(stat_data.summary) }}
+                {% elif stat_data.summary.groups %}
                 <p><strong>Groups analyzed:</strong> {{ ', '.join(stat_data.summary.groups) }} ({{ stat_data.summary.group_count|default(stat_data.summary.groups|length) }} groups)</p>
                 <p><strong>Key Findings:</strong> PFT-based analysis reveals how well the model captures the distinct behaviors of different plant functional groups, particularly their responses to environmental conditions and resource availability.</p>
                 {% if stat_data.summary.best_performing_groups %}
@@ -2115,7 +2152,9 @@ class ReportGenerator:
             {% if item_data.statistics.Climate_zone_groupby.statistics %}
                 {% for stat_data in item_data.statistics.Climate_zone_groupby.statistics %}
                 <h4>{{ stat_data.file|replace('_', ' ')|replace('.csv', '') }}</h4>
-                {% if stat_data.summary.groups %}
+                {% if stat_data.summary.rows %}
+                {{ groupby_table(stat_data.summary) }}
+                {% elif stat_data.summary.groups %}
                 <p><strong>Groups analyzed:</strong> {{ ', '.join(stat_data.summary.groups) }} ({{ stat_data.summary.group_count|default(stat_data.summary.groups|length) }} groups)</p>
                 <p><strong>Key Findings:</strong> Climate zone analysis identifies systematic biases and performance patterns across different climatic conditions, helping to understand model strengths in specific climate regimes and areas requiring improvement.</p>
                 {% if stat_data.summary.best_performing_groups %}

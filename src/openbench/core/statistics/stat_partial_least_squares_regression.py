@@ -62,21 +62,30 @@ def stat_partial_least_squares_regression(self, *variables):
     if aligned[0].sizes.get("time", 0) == 0:
         raise ValueError("Partial Least Squares Regression inputs have no overlapping time coordinates")
     Y_aligned = aligned[0]
-    X_aligned = [x.transpose(*Y_aligned.dims) for x in aligned[1:]]
+    expected_dims = ("time", "lat", "lon")
+    if set(Y_aligned.dims) != set(expected_dims):
+        raise ValueError(f"Partial Least Squares Regression expects dimensions {expected_dims}, got {Y_aligned.dims}")
+    Y_aligned = Y_aligned.transpose(*expected_dims)
+    X_aligned = [x.transpose(*expected_dims) for x in aligned[1:]]
+    if "time" in Y_aligned.coords and Y_aligned.sizes.get("time", 0) > 1:
+        Y_aligned = Y_aligned.sortby("time")
+        X_aligned = [x.sortby("time") for x in X_aligned]
 
     Y_data = Y_aligned.values
     X_data = np.concatenate([x.values[np.newaxis, ...] for x in X_aligned], axis=0)
     X_data = np.moveaxis(X_data, 0, 1)  # Reshape to (time, n_variables, lat, lon)
-    split_preview = list(TimeSeriesSplit(n_splits=n_splits).split(np.arange(Y_data.shape[0])))
-    min_train_size = min(len(train_index) for train_index, _ in split_preview)
-    max_components = min(int(configured_max_components), X_data.shape[1], min_train_size)
+    # Validate global TimeSeriesSplit feasibility up front without capping
+    # max_components by unmasked training size.
+    list(TimeSeriesSplit(n_splits=n_splits).split(np.arange(Y_data.shape[0])))
+    max_components = min(int(configured_max_components), X_data.shape[1])
     if max_components < 1:
-        raise ValueError("Partial Least Squares Regression requires at least one predictor and CV training sample")
+        raise ValueError("Partial Least Squares Regression requires at least one predictor and component")
 
-    # Standardize per grid cell only AFTER applying the joint finite mask across
-    # Y and all predictors so excluded timestamps cannot contaminate column
-    # means, variances, R², p-values, or rescaled anomaly coefficients.
-    def _prepare_cell(lat, lon):
+    # Apply the joint finite mask across Y and all predictors per grid cell
+    # before computing any statistics or CV folds. Standardize inside each CV
+    # training fold (scale=True) to prevent validation-fold scaling leakage,
+    # and standardize on the full valid sample only for the final fit.
+    def _extract_valid_cell(lat, lon):
         x_raw = X_data[:, :, lat, lon]
         y_raw = Y_data[:, lat, lon]
         valid = np.isfinite(y_raw) & np.all(np.isfinite(x_raw), axis=1)
@@ -90,26 +99,26 @@ def stat_partial_least_squares_regression(self, *variables):
         y_std = float(y_v.std())
         if y_std == 0.0 or np.any(x_std == 0.0):
             return None
-        return (x_v - x_mean) / x_std, (y_v - y_mean) / y_std, x_std, y_std
+        return x_v, y_v, x_mean, x_std, y_mean, y_std
 
     def compute_best_components(lat, lon):
-        prepared = _prepare_cell(lat, lon)
-        if prepared is None:
+        extracted = _extract_valid_cell(lat, lon)
+        if extracted is None:
             return lat, lon, np.nan
-        x, y, _x_std, _y_std = prepared
-        if len(y) < n_splits + 2:
+        x_v, y_v, *_ = extracted
+        if len(y_v) < n_splits + 2:
             return lat, lon, np.nan
 
         tscv = TimeSeriesSplit(n_splits=n_splits)
-        min_local_train = min(len(tr) for tr, _ in tscv.split(x))
-        local_max = min(max_components, x.shape[1], min_local_train)
+        min_local_train = min(len(tr) for tr, _ in tscv.split(x_v))
+        local_max = min(max_components, x_v.shape[1], min_local_train)
         if local_max < 1:
             return lat, lon, np.nan
         best_score = -np.inf
         best_n_components = np.nan
         for n in range(1, local_max + 1):
-            pls = PLSRegression(n_components=n, scale=False, max_iter=500)
-            score = cross_val_score(pls, x, y, cv=tscv, error_score="raise")
+            pls = PLSRegression(n_components=n, scale=True, max_iter=500)
+            score = cross_val_score(pls, x_v, y_v, cv=tscv, error_score="raise")
             finite_score = score[np.isfinite(score)]
             if finite_score.size == 0:
                 continue
@@ -131,10 +140,12 @@ def stat_partial_least_squares_regression(self, *variables):
             np.nan,
             np.full(n_vars, np.nan),
         )
-        prepared = _prepare_cell(lat, lon)
-        if prepared is None:
+        extracted = _extract_valid_cell(lat, lon)
+        if extracted is None:
             return empty
-        x, y, x_std, y_std = prepared
+        x_v, y_v, x_mean, x_std, y_mean, y_std = extracted
+        x = (x_v - x_mean) / x_std
+        y = (y_v - y_mean) / y_std
         if n_components < 1 or len(y) <= n_components + 1:
             return empty
 

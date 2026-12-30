@@ -5,6 +5,7 @@ import xarray as xr
 import yaml
 
 from openbench.data.registry import scanner
+from tests.conftest import require_qt_widgets
 
 
 @pytest.fixture
@@ -101,7 +102,7 @@ def test_remote_new_merged_source_skips_station_list(tower, monkeypatch, tmp_pat
     import json
     from contextlib import redirect_stdout
 
-    pytest.importorskip("PySide6")
+    require_qt_widgets()
     from openbench.gui.pages import _scan_worker
 
     def execute(_, script, **kwargs):
@@ -145,7 +146,7 @@ def test_enriched_registration_checks_ids_on_publication_only(tower, tmp_path):
 
 
 def test_gui_enrichment_shares_inspection_but_not_selection(tower, monkeypatch):
-    pytest.importorskip("PySide6")
+    require_qt_widgets()
     from openbench.gui.pages import _scan_worker
 
     variant, _ = tower
@@ -172,7 +173,7 @@ def test_gui_reports_skipped_duplicate_product_on_publication(tower, tmp_path, m
     from contextlib import redirect_stdout
     from copy import deepcopy
 
-    pytest.importorskip("PySide6")
+    require_qt_widgets()
     from openbench.gui.pages import _scan_worker
 
     def execute(_, script, **kwargs):

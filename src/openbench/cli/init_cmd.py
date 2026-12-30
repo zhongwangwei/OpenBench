@@ -613,7 +613,12 @@ def _validate_selected_reference_data(
     from openbench.config.reference_coverage import probe_years
     from openbench.config.zenodo import missing_catalog_inputs, supports_catalog_download
     from openbench.data.file_lookup import netcdf_inventory
-    from openbench.data.path_guidance import reference_binding, station_product_files, station_product_status
+    from openbench.data.path_guidance import (
+        reference_binding,
+        station_product_files,
+        station_product_notice,
+        station_product_status,
+    )
     from openbench.util.exceptions import DataProcessingError
 
     errors: list[str] = []
@@ -623,18 +628,9 @@ def _validate_selected_reference_data(
     for variable, ref in _selected_reference_items(selected):
         name = getattr(ref, "name", "<unknown>")
         var_map, options = reference_binding(ref, variable, catalog)
+        if notice := station_product_notice(ref, var_map):
+            click.secho(notice, fg="yellow")
         root, directory = reference_data_dir(cfg, ref, var_map, None)
-        if directory and getattr(ref, "data_type", None) == "stn":
-            files = station_product_files(ref, var_map, root, directory)
-            if files:
-                missing = [p for p in files if not p.is_file()]
-                if missing:
-                    errors.extend(f"{variable} / {name}: Missing station input: {p}" for p in missing)
-                else:
-                    status = station_product_status(files[-1], ref, var_map, years)
-                    if status in ("Missing variable", "Invalid file", "No overlapping years"):
-                        errors.append(f"{variable} / {name}: {status} ({var_map.varname}) in {files[-1]}")
-                continue
         local_years = probe_years(list(years), reference_years(ref, var_map)) if years else []
         inventory = None
         if years and directory and getattr(ref, "data_type", None) != "stn" and not getattr(var_map, "compute", None):
@@ -661,9 +657,22 @@ def _validate_selected_reference_data(
                 local_years = [year for year in local_years if year not in missing_years]
                 if not local_years:
                     continue
+        if directory and getattr(ref, "data_type", None) == "stn":
+            files = station_product_files(ref, var_map, root, directory)
+            if files:
+                missing = [p for p in files if not p.is_file()]
+                if missing:
+                    errors.extend(f"{variable} / {name}: Missing station input: {p}" for p in missing)
+                else:
+                    status = station_product_status(files[-1], ref, var_map, years)
+                    if status in ("Missing variable", "Invalid file", "No overlapping years"):
+                        errors.append(f"{variable} / {name}: {status} ({var_map.varname}) in {files[-1]}")
+                continue
         # Field checks can open every station file or search all compute inputs.
         # Leave them to openbench check even when no project years were supplied.
-        ref_errors, warnings, _info = reference_data_findings(ref, var_map, root, directory, check_station_fields=False)
+        ref_errors, warnings, _info = reference_data_findings(
+            ref, var_map, root, directory, check_station_fields=False, project_years=years
+        )
         if (
             not ref_errors
             and not any("no NetCDF files" in message for message in warnings)
@@ -1995,6 +2004,8 @@ def _append_sequence_with_commented_options(
 
 
 def _reference_candidates_by_variable(all_refs: list) -> dict[str, list]:
+    from openbench.data.registry.manager import reference_choices
+
     candidates: dict[str, list] = {}
     seen: set[tuple[str, str]] = set()
     for ref in all_refs:
@@ -2007,7 +2018,7 @@ def _reference_candidates_by_variable(all_refs: list) -> dict[str, list]:
                 continue
             seen.add(key)
             candidates.setdefault(variable_key, []).append(ref)
-    return candidates
+    return {key: reference_choices(key, refs) for key, refs in candidates.items()}
 
 
 def _render_project_section(lines: list[str], project: dict) -> None:
@@ -2097,7 +2108,7 @@ def _render_reference_section(lines: list[str], reference: dict, all_refs: list,
     if reference.get("zenodo") == "auto":
         lines.append("  zenodo: auto")
     else:
-        lines.append("  # zenodo: auto  # Download missing supported grid data at run time")
+        lines.append("  # zenodo: auto  # Download missing supported reference data at run time")
     if reference.get("overrides"):
         _append_key_value(lines, "overrides", reference["overrides"], indent=2)
     lines.append("  # Variable -> reference dataset or list of datasets to evaluate separately.")
@@ -2252,7 +2263,7 @@ def _render_init_config_template(config: dict, *, all_refs: list, all_vars: list
 @click.option(
     "--download-missing",
     is_flag=True,
-    help="Enable Zenodo downloads for missing supported grid references at run time. Init stays offline.",
+    help="Enable Zenodo downloads for missing supported references at run time. Init stays offline.",
 )
 @click.option(
     "--no-ref-check",

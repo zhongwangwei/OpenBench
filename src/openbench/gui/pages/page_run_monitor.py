@@ -438,7 +438,9 @@ class PageRunMonitor(BasePage):
             )
             return None
 
-        # Create and return the RemoteRunner
+        # The profile keeps the preferred count. The runtime page caps it for the active target.
+        if general.get("num_cores"):
+            remote_config = {**remote_config, "num_cores": general["num_cores"]}
         # config_already_remote=True because page_preview already uploaded the config
         return RemoteRunner(config_path, ssh_manager, remote_config, self, config_already_remote=True)
 

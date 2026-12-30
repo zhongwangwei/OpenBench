@@ -9,7 +9,7 @@ import os
 from types import MappingProxyType
 
 from openbench.data._station_match_cache import file_stamp
-from openbench.data.coordinates import STN_DIM_NAMES
+from openbench.data.coordinates import MERGED_STATION_DIM_NAMES
 from openbench.data.time_coverage import endpoint_bounds, time_years
 from openbench.util._nc_paths import open_nc_header
 
@@ -39,7 +39,7 @@ def _read_station_header(path, stamp, deep):
         header = _probe(path)
         return dict(vars(header), cell_methods=dict(header.cell_methods))
 
-    data = cached_preview(path, stamp, "station", read)
+    data = cached_preview(path, (2, stamp), "station", read)
     data["cell_methods"] = MappingProxyType(data["cell_methods"])
     return StationHeader(**data)
 
@@ -57,7 +57,7 @@ def _probe(path):
             for name, field in nc.variables.items()
             if field.ndim == 2
             and "time" in field.dimensions
-            and any(d.lower() in STN_DIM_NAMES for d in field.dimensions)
+            and any(d.lower() in MERGED_STATION_DIM_NAMES for d in field.dimensions)
         )
         endpoints = []
         years = time_years(nc, deep=False, endpoints=endpoints)

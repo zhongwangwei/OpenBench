@@ -53,10 +53,33 @@ def require_qt_widgets():
     return value
 
 
+class _StubCredentialManager:
+    def __init__(self, *args, **kwargs):
+        pass
+
+    def save_credential(self, *args, **kwargs):
+        pass
+
+    def get_credential(self, *args, **kwargs):
+        return None
+
+    def clear_all(self, *args, **kwargs):
+        pass
+
+
+def _stub_remote_credential_manager(monkeypatch) -> None:
+    try:
+        import openbench.gui.widgets.remote_config as remote_config
+    except Exception:
+        return
+    monkeypatch.setattr(remote_config, "CredentialManager", _StubCredentialManager)
+
+
 @pytest.fixture
-def qapp():
+def qapp(monkeypatch):
     """Reuse QApplication, but do not leak widgets or event filters across tests."""
-    pytest.importorskip("PySide6")
+    require_qt_widgets()
+    _stub_remote_credential_manager(monkeypatch)
     from PySide6.QtCore import QCoreApplication, QEvent
     from PySide6.QtWidgets import QApplication
 
@@ -86,22 +109,6 @@ def _fast_credential_manager(monkeypatch, _isolated_user_config):
     writes a salt file in ~/.openbench_wizard on every __init__; tests that
     construct RemoteConfigWidget don't exercise credentials, so stub it.
     """
-    try:
-        import openbench.gui.widgets.remote_config as remote_config
-    except Exception:
+    if "openbench.gui.widgets.remote_config" not in sys.modules and "PySide6.QtWidgets" not in sys.modules:
         return
-
-    class _StubCredentialManager:
-        def __init__(self, *args, **kwargs):
-            pass
-
-        def save_credential(self, *args, **kwargs):
-            pass
-
-        def get_credential(self, *args, **kwargs):
-            return None
-
-        def clear_all(self, *args, **kwargs):
-            pass
-
-    monkeypatch.setattr(remote_config, "CredentialManager", _StubCredentialManager)
+    _stub_remote_credential_manager(monkeypatch)

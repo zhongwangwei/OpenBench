@@ -24,6 +24,37 @@ def test_versioned_model_definition_migrates_to_colm():
     assert _detect_model("./models/CoLM2024.nml") == _detect_model("./models/CoLM.yaml") == "CoLM"
 
 
+def test_migrate_nml_preserves_case_lookup_and_variable_overrides(tmp_path: Path):
+    main = tmp_path / "main.nml"
+    main.write_text(
+        "&general\n simulation_nml='sim.nml'\n/\n"
+        "&evaluation_items\n Precipitation=.true., Runoff=.false.\n/\n"
+        "&metrics\n RMSE=.true.\n/\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "sim.nml").write_text(
+        "&general\n Precipitation_sim_source='CaseA'\n/\n&def_nml\n casea='run.nml'\n/\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "run.nml").write_text(
+        "&general\n model_namelist='CoLM.nml', root_dir='/sim/MyRun'\n/\n"
+        "&Precipitation\n varname='PFIX', varunit='mm day-1'\n/\n",
+        encoding="utf-8",
+    )
+
+    output = tmp_path / "migrated.yaml"
+    result = CliRunner().invoke(cli, ["migrate", str(main), "-o", str(output)])
+    assert result.exit_code == 0, result.output
+    data = yaml.safe_load(output.read_text(encoding="utf-8"))
+    assert data["evaluation"]["variables"] == ["precipitation"]
+    assert data["metrics"] == ["rmse"]
+    assert data["simulation"]["CaseA"] == {
+        "model": "CoLM",
+        "root_dir": "/sim/MyRun",
+        "variables": {"precipitation": {"varname": "PFIX", "varunit": "mm day-1"}},
+    }
+
+
 def test_migrate_json_config():
     """Migrate old JSON config set to new YAML format."""
     with tempfile.NamedTemporaryFile(suffix=".yaml", delete=False, mode="w") as f:

@@ -1,6 +1,5 @@
 import ast
 import importlib
-import logging
 import subprocess
 import sys
 import warnings
@@ -35,18 +34,22 @@ def test_visualization_imports_do_not_install_global_runtime_warning_filters():
 
 
 def test_core_visualization_imports_do_not_override_dependency_logger_levels():
-    before = {name: logging.getLogger(name).level for name in ["xarray", "dask"]}
+    # Reloading evaluation in pytest invalidates the class identities used by station dispatch.
+    script = """
+import importlib
+import logging
 
-    for module_name in [
-        "openbench.core.scores",
-        "openbench.core.evaluation",
-        "openbench.core.comparison",
-        "openbench.visualization.Mod_Only_Drawing",
-    ]:
-        module = importlib.import_module(module_name)
-        importlib.reload(module)
-
-    assert {name: logging.getLogger(name).level for name in before} == before
+before = {name: logging.getLogger(name).level for name in ["xarray", "dask"]}
+for module_name in [
+    "openbench.core.scores",
+    "openbench.core.evaluation",
+    "openbench.core.comparison",
+    "openbench.visualization.Mod_Only_Drawing",
+]:
+    importlib.reload(importlib.import_module(module_name))
+assert {name: logging.getLogger(name).level for name in before} == before
+"""
+    subprocess.run([sys.executable, "-c", script], check=True)
 
 
 def test_visualization_import_does_not_override_caller_selected_backend():

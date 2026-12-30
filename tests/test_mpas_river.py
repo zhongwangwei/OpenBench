@@ -284,3 +284,103 @@ def test_custom_prefix_cama_outflw_is_recognized_and_normalized(tmp_path):
     with xr.open_dataset(tmp_path / "riverlake_2001.nc") as ds:
         assert "f_discharge" in ds
         np.testing.assert_allclose(ds.f_discharge.values, 5.0)
+
+
+def _shifted_river(tmp_path, shift, position, years, *, prefix="exp_hist_unitcat_"):
+    for year in years:
+        dates = pd.date_range(f"{year}-01-01", f"{year + 1}-01-01", inclusive="left", freq="6h")
+        path = _unitcat(tmp_path / f"{prefix}{year}.nc", dates)
+        if position == "auto" and "unitcat" in prefix:
+            with xr.open_dataset(path) as source:
+                ds = source.load()
+            ds["time_bounds"] = (("time", "nv"), np.column_stack([dates - pd.Timedelta(hours=6), dates]))
+            write_netcdf_atomic(ds, path)
+    case = {
+        "model": "MPAS_CoLM",
+        "root_dir": str(tmp_path),
+        "mpas": {"mesh_file": "unused.nc"},
+        "streams": {"riverlake": {"sub_dir": ".", "prefix": prefix, "time_position": position}},
+        "variables": {"Streamflow": {"stream": "riverlake"}},
+    }
+    project = SimpleNamespace(
+        timezone=shift, tim_res="Day", grid_res=None, years=[2001, 2001], output_dir=tmp_path / "out"
+    )
+    return _build_simulation({"case": case})["case"], project
+
+
+@pytest.mark.parametrize("shift", [2, 5.5])
+@pytest.mark.parametrize("kind,position", [("unitcat", "end"), ("cama", "auto")])
+def test_shifted_river_reads_next_january_end_label(tmp_path, shift, kind, position):
+    entry, project = _shifted_river(tmp_path, shift, position, [2000, 2001, 2002], prefix=f"exp_hist_{kind}_")
+    prepare_entry(entry, project, ["Streamflow"], mode="deep")
+    prepare_entry(entry, project, ["Streamflow"])
+    with xr.open_dataset(next(project.output_dir.rglob("riverlake_2001.nc"))) as ds:
+        assert ds.sizes["time"] == 365
+        np.testing.assert_allclose(ds.f_discharge.values[[0, -1], 0, 0], [1.25, 23.5])
+
+
+@pytest.mark.parametrize("shift,neighbor", [(8, 2000), (-2, 2002)])
+def test_shifted_quick_requires_main_river_year(tmp_path, shift, neighbor):
+    entry, project = _shifted_river(tmp_path, shift, "end", [neighbor])
+    with pytest.raises(ValueError, match="Incomplete UnitCat file coverage for 2001"):
+        prepare_entry(entry, project, ["Streamflow"], mode="quick")
+
+
+def test_shifted_river_keeps_cf_windows_whole(tmp_path):
+    entry, project = _shifted_river(tmp_path, 2, "auto", [2000, 2001, 2002])
+    for mode in ("deep", "run"):
+        with pytest.raises(ValueError, match=r"2000-12-31 20:00:00.*2001-01-01 02:00:00.*crosses"):
+            prepare_entry(entry, project, ["Streamflow"], mode=mode)
+    assert not list(project.output_dir.rglob("riverlake_2001.nc"))
+    project.timezone = 6
+    prepare_entry(entry, project, ["Streamflow"])
+    with xr.open_dataset(next(project.output_dir.rglob("riverlake_2001.nc"))) as ds:
+        np.testing.assert_allclose(ds.f_discharge.values[[0, -1], 0, 0], [1, 31])
+
+
+@pytest.mark.parametrize(
+    "shift,year,start,end,day",
+    [(8, 2000, "2001-01-01 00:00", "2001-01-01 08:00", 31), (-8, 2002, "2001-12-31 16:00", "2002-01-01 00:00", 1)],
+)
+def test_shifted_river_window_can_use_only_neighbor_year(tmp_path, shift, year, start, end, day):
+    entry, project = _shifted_river(tmp_path, shift, "start", [year])
+    _unitcat(
+        next(tmp_path.glob("*.nc")), pd.date_range(f"{year}-01-01", f"{year + 1}-01-01", freq="h", inclusive="left")
+    )
+    project.date_range = [start, end]
+    project.tim_res = "Hour"
+    for mode in ("quick", "deep", "run"):
+        prepare_entry(entry, project, ["Streamflow"], mode=mode)
+    with xr.open_dataset(next(project.output_dir.rglob("riverlake_2001.nc"))) as ds:
+        np.testing.assert_array_equal(ds.f_discharge.values[:, 0, 0], [day] * 8)
+
+
+def test_river_cannot_publish_an_empty_time_axis(tmp_path):
+    entry, project = _shifted_river(tmp_path, 0, "start", [2001])
+    project.date_range = ["2001-01-01 00:00", "2001-01-01 12:00"]
+    for mode in ("quick", "deep", "run"):
+        with pytest.raises(ValueError, match="complete.*Day"):
+            prepare_entry(entry, project, ["Streamflow"], mode=mode)
+    bounds = {2001: tuple(map(pd.Timestamp, project.date_range))}
+    with pytest.raises(ValueError, match="complete.*Day"):
+        prepare_river(list(tmp_path.glob("*.nc")), 2001, 2001, tmp_path, "Day", bounds_by_year=bounds)
+    assert not list(tmp_path.rglob("riverlake_2001.nc"))
+
+
+@pytest.mark.parametrize(
+    "position,shift,year,start,end",
+    [
+        ("auto", 6, 2001, "2001-01-01 00:00", "2001-01-01 06:00"),
+        ("end", 8, 2001, "2001-01-01 00:00", "2001-01-01 06:00"),
+        ("end", 2, 2002, "2001-12-31 18:00", "2002-01-01 00:00"),
+        ("end", 5.5, 2002, "2001-12-31 18:00", "2002-01-01 00:00"),
+    ],
+)
+def test_shifted_river_needs_only_the_midnight_end_label(tmp_path, position, shift, year, start, end):
+    entry, project = _shifted_river(tmp_path, shift, position, [year])
+    project.tim_res = "6Hour"
+    project.date_range = [start, end]
+    for mode in ("quick", "deep", "run"):
+        prepare_entry(entry, project, ["Streamflow"], mode=mode)
+    with xr.open_dataset(next(project.output_dir.rglob("riverlake_2001.nc"))) as ds:
+        np.testing.assert_array_equal(ds.f_discharge.values[:, 0, 0], [1])

@@ -9,6 +9,8 @@ import os
 from pathlib import Path
 from typing import Any, Callable
 
+from openbench.runner.preflight import _FORECAST_DATA_COMPARISONS
+
 logger = logging.getLogger(__name__)
 
 _DIFF_KDE = "Diff_Kernel_Density_Estimate"
@@ -73,11 +75,12 @@ def run_comparison(
             logger.warning("Skipping comparison phase: incomplete evaluation outputs")
             return preflight_errors
 
-        evaluation_items = filter_evaluation_items_with_outputs_fn(
-            output_dir,
-            list(context.evaluation_items),
-        )
-        if not evaluation_items:
+        # Forecast comparisons use the preflight-validated data files directly.
+        data_comparisons = frozenset() if redraw else _FORECAST_DATA_COMPARISONS.intersection(comparison_vars)
+        evaluation_items = list(context.evaluation_items)
+        if data_comparisons != set(comparison_vars):
+            evaluation_items = filter_evaluation_items_with_outputs_fn(output_dir, evaluation_items)
+        if not evaluation_items and not data_comparisons:
             logger.warning("No evaluation items with data files, skipping comparison phase")
             return phase_errors
 
@@ -101,6 +104,9 @@ def run_comparison(
                     )
                 )
             for cvar in _comparison_execution_order(comparison_vars):
+                items = list(context.evaluation_items) if cvar in data_comparisons else evaluation_items
+                if not items:
+                    continue
                 logger.info("Running %s comparison...", cvar)
                 if cvar in basic_methods:
                     method_name = "scenarios_Basic_comparison"
@@ -116,7 +122,7 @@ def run_comparison(
                             basedir,
                             namelists.simulation,
                             namelists.reference,
-                            evaluation_items,
+                            items,
                             score_vars,
                             metric_vars,
                             fig_opts,

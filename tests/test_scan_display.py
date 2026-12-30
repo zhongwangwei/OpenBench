@@ -5,6 +5,7 @@ import pytest
 
 from openbench.cli import init_cmd, sim
 from openbench.data.sim_scanner import SimulationCase, SimulationScanResult
+from tests.conftest import require_qt_widgets
 
 
 @pytest.fixture
@@ -47,7 +48,7 @@ def test_scan_report_and_wizard(case, capsys, monkeypatch):
 def test_gui_scan_summary_local_and_remote(case, monkeypatch):
     from openbench.data import sim_scanner
 
-    pytest.importorskip("PySide6")
+    require_qt_widgets()
     from openbench.gui.pages import page_sim_data as page
 
     files = ["hist_2001.nc", "hist_2003.nc", "mergetime.nc"]
@@ -75,7 +76,7 @@ def test_missing_periods_warn_only_when_intersecting_project(case, capsys):
 
 
 def test_station_materialization_retains_damage_reason(case):
-    pytest.importorskip("PySide6")
+    require_qt_widgets()
     from openbench.gui.pages import page_sim_data as page
 
     case.station_dropped_sites = ["Site1"]
@@ -85,7 +86,7 @@ def test_station_materialization_retains_damage_reason(case):
 
 @pytest.mark.parametrize("kind", ["measured", "sample"])
 def test_time_count_kind_translated(case, kind):
-    pytest.importorskip("PySide6")
+    require_qt_widgets()
     from openbench.gui.pages import page_sim_data as page
 
     case.time_count_kind = kind

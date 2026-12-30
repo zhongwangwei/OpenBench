@@ -27,6 +27,7 @@ from openbench.core._comparison_lead_time import LeadTimeSkillComparisonMixin, p
 from openbench.core.evaluation import Evaluation_grid
 from openbench.data.forecast import discover_forecast_runs, prepare_entry
 from openbench.data.sim_scanner import scan_simulation_roots
+from openbench.util.netcdf import netcdf_backend, write_netcdf_atomic
 
 ALL_SUITES = ("ecmwf", "cresm", "cwrf", "wrf", "icon", "mpas", "cama", "wrf-hydro")
 
@@ -101,7 +102,7 @@ def _smoke_ecmwf(sim_root: Path, work_dir: Path) -> None:
             nc_files = sorted(Path(prepared.root_dir).glob("*.nc"))
             if not nc_files:
                 continue
-            with xr.open_dataset(nc_files[0]) as ds:
+            with xr.open_dataset(nc_files[0], engine=netcdf_backend()) as ds:
                 da = ds[next(iter(ds.data_vars))].load()
             finite = int(np.isfinite(da.values).sum())
             print(f"  [ecmwf] {label}: shape={da.shape} finite={finite}")
@@ -113,8 +114,8 @@ def _smoke_ecmwf(sim_root: Path, work_dir: Path) -> None:
             ref_path = out_dir / "data" / f"{item}_ref_SmokeRef_{item}.nc"
             sim_path = out_dir / "data" / f"{item}_sim_{label}_{item}.nc"
             ref_path.parent.mkdir(parents=True, exist_ok=True)
-            obs_da.to_dataset(name=item).to_netcdf(ref_path)
-            da.to_dataset(name=item).to_netcdf(sim_path)
+            write_netcdf_atomic(obs_da.to_dataset(name=item), ref_path)
+            write_netcdf_atomic(da.to_dataset(name=item), sim_path)
             info = {
                 "item": item,
                 "ref_source": "SmokeRef",
@@ -186,7 +187,7 @@ def _smoke_ecmwf(sim_root: Path, work_dir: Path) -> None:
         nc_files = sorted(Path(prepared.root_dir).glob("*.nc"))
         if not nc_files:
             raise AssertionError("AIFS-ENS produced no cached NetCDF files")
-        with xr.open_dataset(nc_files[0]) as ds:
+        with xr.open_dataset(nc_files[0], engine=netcdf_backend()) as ds:
             ens_da = ds[next(iter(ds.data_vars))].load()
         if "member" not in ens_da.dims:
             raise AssertionError(f"Expected 'member' dim in AIFS-ENS output, got {ens_da.dims}")
@@ -196,8 +197,8 @@ def _smoke_ecmwf(sim_root: Path, work_dir: Path) -> None:
         ref_path = out_dir / "data" / f"{item}_ref_EnsObs_{item}.nc"
         sim_path = out_dir / "data" / f"{item}_sim_AIFS_ENS_{item}.nc"
         ref_path.parent.mkdir(parents=True, exist_ok=True)
-        obs_ens.to_dataset(name=item).to_netcdf(ref_path)
-        ens_da.to_dataset(name=item).to_netcdf(sim_path)
+        write_netcdf_atomic(obs_ens.to_dataset(name=item), ref_path)
+        write_netcdf_atomic(ens_da.to_dataset(name=item), sim_path)
         ens_metrics = ["CRPS", "Spread_Skill_Ratio", "Brier_Score", "RMSE"] + (
             ["BSS"] if int(ens_da.sizes.get("time", 0)) >= 2 else []
         )

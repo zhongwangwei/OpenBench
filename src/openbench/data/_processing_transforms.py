@@ -79,17 +79,37 @@ def _day_keys(time_coord):
     return shifted.dt.floor("D")
 
 
-def deaccumulate(data, mode: str):
+def _nonnegative_increment(amount, item, unit):
+    """Allow precipitation roundoff up to 1e-10 mm before converting amounts to rates."""
+    if str(item).casefold() == "precipitation":
+        key = str(unit).strip().lower()
+        if key in {"m", "m hr-1"}:
+            return amount.where(amount >= -1e-13).clip(min=0)
+        if key in {"mm", "mm hr-1", "mm h-1", "mm hour-1", "kg m-2", "kg/m2", "kg/m^2"}:
+            return amount.where(amount >= -1e-10).clip(min=0)
+    return amount.where(amount >= 0)
+
+
+def deaccumulate(
+    data,
+    mode: str,
+    *,
+    step_delta: pd.Timedelta | None = None,
+    year_step: tuple[int, str] | None = None,
+    item=None,
+    unit=None,
+):
     """Turn a running total into the amount added during each time step.
 
     ``mode="year"``: the total restarts on 1 January (e.g. CoLM ``f_sum_irrig``),
-    so the first step of a year keeps its value when it falls in January and is
-    missing otherwise. ``mode="day"``: the total restarts daily at 00:00 UTC
+    so only the first native interval can use its total directly. Without a
+    declared cadence, assume monthly labels. ``mode="day"``: the total restarts daily at 00:00 UTC
     (e.g. ERA5-Land hourly ``tp``/``ssrd``), so the first step of a day
     (e.g. 01:00 UTC) keeps its value while 00:00 UTC belongs to the prior day.
     ``mode="run"``: the total runs from the start of the simulation (e.g. WRF
     ``RAINNC`` or IFS ``tp``), so the first step is missing. A step that goes
-    negative, from a restart or a bucket reset, is set to missing.
+    negative, from a restart or a bucket reset, is set to missing. Tiny
+    precipitation roundoff is treated as zero.
     """
     if mode not in ACCUMULATION_MODES:
         raise ValueError(f"Unknown accumulation mode {mode!r}; expected one of {ACCUMULATION_MODES}")
@@ -97,7 +117,9 @@ def deaccumulate(data, mode: str):
         out = data.copy()
         for name in data.data_vars:
             if "time" in data[name].dims:
-                out[name] = deaccumulate(data[name], mode)
+                out[name] = deaccumulate(
+                    data[name], mode, step_delta=step_delta, year_step=year_step, item=item, unit=unit
+                )
         return out
 
     time = data["time"]
@@ -105,14 +127,31 @@ def deaccumulate(data, mode: str):
     if mode == "year":
         year = time.dt.year
         new_year = year != year.shift(time=1)
-        step = xr.where(new_year, data.where(time.dt.month == 1), step)
+        if year_step and time.size:
+            from openbench.data.time_position import _step
+
+            index = data.indexes["time"]
+            valid = np.zeros(time.size, dtype=bool)
+            if time.size > 1:
+                valid[1:] = _adjacent_steps(index, year_step)
+            # A gap across January 1 is harmless only for the first interval of the new year.
+            for i in np.flatnonzero(new_year.values):
+                stamp = index[i]
+                start = stamp.replace(month=1, day=1, hour=0, minute=0, second=0, microsecond=0)
+                valid[i] = stamp < _step(start, *year_step)
+            step = xr.where(new_year, data, step)
+            if not valid.all():
+                step = step.where(xr.DataArray(valid, dims="time"))
+        else:
+            step = xr.where(new_year, data.where(time.dt.month == 1), step)
     elif mode == "day":
-        delta = _infer_step_delta(time)
+        # A single sample or a gap cannot establish the native reset interval.
+        delta = step_delta if step_delta is not None else _infer_step_delta(time)
         day_key = _day_keys(time)
         new_day = day_key != day_key.shift(time=1)
         first_of_day = xr.DataArray(_first_of_day_mask(time, delta), dims=("time",), coords={"time": time})
         step = xr.where(new_day, data.where(first_of_day), step)
-    step = step.where(step >= 0)
+    step = _nonnegative_increment(step, item or data.name, unit or data.attrs.get("units"))
     step.name = data.name
     step.attrs = dict(data.attrs)
     return step.transpose(*data.dims)
@@ -147,15 +186,22 @@ def running_amounts(data, item, tim_res, unit, *, seed=None, raw_index=None, mod
         if set(seed.dims) != set(data.dims):
             raise ValueError("Running total dimensions differ across the year boundary")
         # Only the predecessor's value participates; preserve current-year metadata.
-        joined = xr.concat([seed, data.drop_vars("_ob_interval_start", errors="ignore")], dim="time", join="exact")
+        raw = data.drop_vars(["_ob_interval_start", "_ob_interval_midpoint"], errors="ignore")
+        joined = xr.concat([seed, raw], dim="time", join="exact")
         joined.attrs = dict(data.attrs)
-        amounts = deaccumulate(joined, mode).isel(time=slice(1, None)).assign_coords(time=data.time)
+        amounts = deaccumulate(joined, mode, step_delta=step_delta, item=item, unit=unit)
+        amounts = amounts.isel(time=slice(1, None)).assign_coords(time=data.time)
         valid = _adjacent_steps(joined.indexes["time"], step)
         if mode == "day":
             valid = valid | _first_of_day_mask(data.indexes["time"], step_delta)
     else:
-        amounts = deaccumulate(data, mode)
         index = data.indexes["time"] if raw_index is None else raw_index
+        if mode == "day" and raw_index is not None:
+            # Midnight resets follow the source clock, before interval and time zone shifts.
+            amounts = deaccumulate(data.assign_coords(time=index), mode, step_delta=step_delta, item=item, unit=unit)
+            amounts = amounts.assign_coords(time=data.time)
+        else:
+            amounts = deaccumulate(data, mode, step_delta=step_delta, item=item, unit=unit)
         valid = np.r_[False, _adjacent_steps(index, step)]
         if mode == "day":
             valid = valid | _first_of_day_mask(index, step_delta)
@@ -169,7 +215,9 @@ def _is_date_only_str(value: str) -> bool:
     return bool(re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(value).strip()))
 
 
-def effective_date_bounds(syear: int, eyear: int, date_range) -> tuple[pd.Timestamp | None, pd.Timestamp | None]:
+def effective_date_bounds(
+    syear: int, eyear: int, date_range, *, monthly: bool = False
+) -> tuple[pd.Timestamp | None, pd.Timestamp | None]:
     """Intersect [syear, eyear] calendar years with an optional project date_range."""
     year_start = pd.Timestamp(f"{int(syear):04d}-01-01 00:00:00")
     year_end = pd.Timestamp(f"{int(eyear):04d}-12-31 23:59:59.999999")
@@ -178,12 +226,18 @@ def effective_date_bounds(syear: int, eyear: int, date_range) -> tuple[pd.Timest
     raw_start, raw_end = str(date_range[0]).strip(), str(date_range[1]).strip()
     start_ts = pd.Timestamp(raw_start)
     end_ts = pd.Timestamp(raw_end)
-    if _is_date_only_str(raw_end):
-        end_ts = end_ts + pd.Timedelta(days=1) - pd.Timedelta(microseconds=1)
     if start_ts.tzinfo is not None:
         start_ts = start_ts.tz_convert("UTC").tz_localize(None)
     if end_ts.tzinfo is not None:
         end_ts = end_ts.tz_convert("UTC").tz_localize(None)
+    if _is_date_only_str(raw_end):
+        end_ts += pd.Timedelta(days=1) - pd.Timedelta(microseconds=1)
+    elif end_ts > start_ts and end_ts.day == 1 and end_ts == end_ts.normalize():
+        # Resolve exclusive boundaries before intersecting with individual years.
+        end_ts -= pd.Timedelta(microseconds=1)
+    if monthly:
+        start_ts = start_ts.normalize().replace(day=1)
+        end_ts = end_ts.normalize().replace(day=1) + pd.DateOffset(months=1) - pd.Timedelta(microseconds=1)
     eff_start = max(year_start, start_ts)
     eff_end = min(year_end, end_ts)
     if eff_start > eff_end:
@@ -191,44 +245,46 @@ def effective_date_bounds(syear: int, eyear: int, date_range) -> tuple[pd.Timest
     return eff_start, eff_end
 
 
+def _calendar_bounds(time_index, start_ts, end_ts, *, monthly=False):
+    """Use the native calendar when clipping a project window or locating its source years."""
+    if not isinstance(time_index, xr.CFTimeIndex) or not len(time_index):
+        return start_ts, end_ts
+    cf_cls = type(time_index[0])
+    if monthly:
+        # A full Gregorian February can end before the native month's last day.
+        following = end_ts.replace(day=1) + pd.DateOffset(months=1)
+        return cf_cls(start_ts.year, start_ts.month, 1), cf_cls(following.year, following.month, 1) - pd.Timedelta(
+            microseconds=1
+        )
+
+    def _to_cftime_bound(ts: pd.Timestamp, *, is_end: bool):
+        try:
+            return cf_cls(ts.year, ts.month, ts.day, ts.hour, ts.minute, ts.second, ts.microsecond)
+        except ValueError:
+            if is_end:
+                day = ts.day - 1
+                while day >= 1:
+                    try:
+                        return cf_cls(ts.year, ts.month, day, 23, 59, 59, 999999)
+                    except ValueError:
+                        day -= 1
+            else:
+                nxt = ts.replace(day=1) + pd.DateOffset(months=1)
+                return cf_cls(nxt.year, nxt.month, 1, 0, 0, 0, 0)
+            raise
+
+    return _to_cftime_bound(start_ts, is_end=False), _to_cftime_bound(end_ts, is_end=True)
+
+
 def monthly_date_bounds(syear: int, eyear: int, date_range) -> tuple[pd.Timestamp | None, pd.Timestamp | None]:
     """Expand ``date_range`` to full calendar months (respecting half-open midnight ends) and intersect with years."""
-    yr_start = pd.Timestamp(f"{int(syear):04d}-01-01 00:00:00")
-    yr_end = pd.Timestamp(f"{int(eyear):04d}-12-31 23:59:59.999999")
-    if not date_range or len(date_range) != 2:
-        return yr_start, yr_end
-    raw_start, raw_end = str(date_range[0]).strip(), str(date_range[1]).strip()
-    orig_start = pd.Timestamp(raw_start)
-    orig_end = pd.Timestamp(raw_end)
-    if orig_start.tzinfo is not None:
-        orig_start = orig_start.tz_convert("UTC").tz_localize(None)
-    if orig_end.tzinfo is not None:
-        orig_end = orig_end.tz_convert("UTC").tz_localize(None)
-    if _is_date_only_str(raw_end):
-        orig_end = orig_end + pd.Timedelta(days=1) - pd.Timedelta(microseconds=1)
-    elif (
-        orig_end > orig_start
-        and orig_end.day == 1
-        and orig_end.hour == 0
-        and orig_end.minute == 0
-        and orig_end.second == 0
-        and orig_end.microsecond == 0
-    ):
-        orig_end = orig_end - pd.Timedelta(microseconds=1)
-    month_start = orig_start.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
-    month_end = (
-        orig_end.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
-        + pd.DateOffset(months=1)
-        - pd.Timedelta(microseconds=1)
-    )
-    start_ts = max(yr_start, month_start)
-    end_ts = min(yr_end, month_end)
-    if start_ts > end_ts:
-        return None, None
-    return start_ts, end_ts
+    return effective_date_bounds(syear, eyear, date_range, monthly=True)
 
 
 class ProcessingTransformMixin:
+    sim_source: str
+    ref_source: str
+
     def _accumulation_mode(self, datasource: str) -> str:
         """Accumulation mode of the current item for a datasource ('' when the data are not running totals)."""
         # Config sections key per-variable fields by the source name (like fallbacks).
@@ -250,13 +306,24 @@ class ProcessingTransformMixin:
                         break
         return str(mode).strip().lower()
 
-    def _deaccumulate_if_configured(self, ds, datasource: str):
+    def _deaccumulate_if_configured(self, ds, datasource: str, *, tim_res=None):
         """Convert running totals to per-step amounts before resampling and unit conversion."""
         mode = self._accumulation_mode(datasource)
         if not mode:
             return ds
         logging.info("De-accumulating %s %s (accumulated: %s)", datasource, getattr(self, "item", ""), mode)
-        return deaccumulate(ds, mode)
+        step = None
+        if mode == "year":
+            from openbench.data.time_utils import _parse_time_res
+
+            step = _parse_time_res(tim_res or getattr(self, f"{datasource}_tim_res", None))
+        return deaccumulate(
+            ds,
+            mode,
+            year_step=step,
+            item=getattr(self, "item", None),
+            unit=getattr(self, f"{datasource}_varunit", None),
+        )
 
     def _reduce_patch_dimension(self, data, source_ds=None):
         """Collapse CABLE-style patch output to grid cells when patch fractions exist."""
@@ -460,42 +527,37 @@ class ProcessingTransformMixin:
         return False
 
     @performance_monitor
-    def select_timerange(self, ds: xr.Dataset, syear: int, eyear: int) -> xr.Dataset:
+    def select_timerange(
+        self, ds: xr.Dataset, syear: int, eyear: int, native_tim_res=None, datasource=None
+    ) -> xr.Dataset:
         if eyear < syear:
             logging.error(f"Error: Invalid time range (syear={syear}, eyear={eyear})")
             raise ValueError(f"Invalid time range: eyear ({eyear}) must be >= syear ({syear})")
         date_range = getattr(self, "date_range", None)
         if date_range and len(date_range) == 2:
+            from openbench.data.time_utils import _parse_time_res
+
             start_ts, end_ts = effective_date_bounds(syear, eyear, date_range)
             if start_ts is None or end_ts is None or start_ts > end_ts:
                 return ds.isel(time=slice(0, 0)) if "time" in ds.dims else ds
             time_index = ds.indexes.get("time") if "time" in ds.dims else None
-            if self._is_monthly_dataset(ds, time_index):
+            # A single daily sample is still daily even if the comparison is monthly.
+            native = _parse_time_res(native_tim_res)
+            if native and native[1] in {"ME", "YE"} and datasource is not None:
+                from openbench.data.time_position import get_time_position
+
+                # Differencing two counter readings turns point labels into interval amounts.
+                position = get_time_position(self, datasource, ds, native_tim_res)
+                if position == "instant" and not self._accumulation_mode(datasource):
+                    return ds.sel(time=slice(*_calendar_bounds(time_index, start_ts, end_ts)))
+            if native and native[1] == "YE":
+                return ds.sel(time=slice(str(start_ts.year), str(end_ts.year)))
+            monthly = native[1] == "ME" if native else self._is_monthly_dataset(ds, time_index)
+            if monthly:
                 start_ts, end_ts = monthly_date_bounds(syear, eyear, date_range)
                 if start_ts is None or end_ts is None or start_ts > end_ts:
                     return ds.isel(time=slice(0, 0))
-            if isinstance(time_index, xr.CFTimeIndex) and len(time_index) > 0:
-                cf_cls = type(time_index[0])
-
-                def _to_cftime_bound(ts: pd.Timestamp, *, is_end: bool):
-                    try:
-                        return cf_cls(ts.year, ts.month, ts.day, ts.hour, ts.minute, ts.second, ts.microsecond)
-                    except ValueError:
-                        if is_end:
-                            day = ts.day - 1
-                            while day >= 1:
-                                try:
-                                    return cf_cls(ts.year, ts.month, day, 23, 59, 59, 999999)
-                                except ValueError:
-                                    day -= 1
-                        else:
-                            nxt = ts.replace(day=1) + pd.DateOffset(months=1)
-                            return cf_cls(nxt.year, nxt.month, 1, 0, 0, 0, 0)
-                        raise
-
-                start_key = _to_cftime_bound(start_ts, is_end=False)
-                end_key = _to_cftime_bound(end_ts, is_end=True)
-                return ds.sel(time=slice(start_key, end_key))
+            start_ts, end_ts = _calendar_bounds(time_index, start_ts, end_ts, monthly=monthly)
             return ds.sel(time=slice(start_ts, end_ts))
         return ds.sel(time=slice(str(syear), str(eyear)))
 

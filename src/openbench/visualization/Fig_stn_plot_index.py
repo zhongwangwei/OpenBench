@@ -1,6 +1,5 @@
 import logging
 import cartopy.crs as ccrs
-import cartopy.feature as cfeature
 import matplotlib
 import matplotlib.pyplot as plt
 import numpy as np
@@ -13,7 +12,7 @@ from openbench.util.filenames import filename_component
 from openbench.util.converttype import Convert_Type
 
 from .Fig_toolbox import get_index
-from ._geo_axes import add_rivers, configure_geo_axis
+from ._geo_axes import add_map_features, configure_geo_axis
 from ._validation import finite_min_max
 
 logger = logging.getLogger(__name__)
@@ -124,11 +123,7 @@ def make_stn_plot_index(file, method_name, main_nml, sources, option, *, value_c
         for spine in ax.spines.values():
             spine.set_linewidth(option["line_width"])
 
-        coastline = cfeature.NaturalEarthFeature("physical", "coastline", "110m", edgecolor="0.6", facecolor="none")
-        ax.add_feature(cfeature.LAND, facecolor="0.9")
-        ax.add_feature(coastline, linewidth=0.6)
-        ax.add_feature(cfeature.LAKES, alpha=1, facecolor="white", edgecolor="white", zorder=9)
-        add_rivers(ax, option)
+        add_map_features(ax, option, lake_zorder=9)
         configure_geo_axis(
             ax,
             option,

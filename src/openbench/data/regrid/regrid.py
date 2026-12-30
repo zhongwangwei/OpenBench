@@ -1,11 +1,11 @@
-from collections.abc import Hashable
+from collections.abc import Hashable, Sequence
 from typing import Any, overload
 
 import numpy as np
 import xarray as xr
 
 from .methods import categorical, conservative, interp
-from .utils import format_for_regrid
+from .utils import align_longitude_target, format_for_regrid
 
 
 @xr.register_dataarray_accessor("regrid")
@@ -24,6 +24,13 @@ class Regridder:
     def __init__(self, xarray_obj: xr.DataArray | xr.Dataset):
         self._obj = xarray_obj
 
+    def _interp(self, ds_target_grid, time_dim, method):
+        target = validate_input(self._obj, ds_target_grid, time_dim)
+        data = format_for_regrid(self._obj, target)
+        aligned, restore = align_longitude_target(data, target)
+        result = interp.interp_regrid(data, aligned, method)
+        return result.assign_coords(restore) if restore else result
+
     def linear(
         self,
         ds_target_grid: xr.Dataset,
@@ -39,9 +46,7 @@ class Regridder:
         Returns:
             Data regridded to the target dataset coordinates.
         """
-        ds_target_grid = validate_input(self._obj, ds_target_grid, time_dim)
-        ds_formatted = format_for_regrid(self._obj, ds_target_grid)
-        return interp.interp_regrid(ds_formatted, ds_target_grid, "linear")
+        return self._interp(ds_target_grid, time_dim, "linear")
 
     def nearest(
         self,
@@ -58,9 +63,7 @@ class Regridder:
         Returns:
             Data regridded to the target dataset coordinates.
         """
-        ds_target_grid = validate_input(self._obj, ds_target_grid, time_dim)
-        ds_formatted = format_for_regrid(self._obj, ds_target_grid)
-        return interp.interp_regrid(ds_formatted, ds_target_grid, "nearest")
+        return self._interp(ds_target_grid, time_dim, "nearest")
 
     def cubic(
         self,
@@ -77,9 +80,7 @@ class Regridder:
         Returns:
             Data regridded to the target dataset coordinates.
         """
-        ds_target_grid = validate_input(self._obj, ds_target_grid, time_dim)
-        ds_formatted = format_for_regrid(self._obj, ds_target_grid)
-        return interp.interp_regrid(ds_formatted, ds_target_grid, "cubic")
+        return self._interp(ds_target_grid, time_dim, "cubic")
 
     def conservative(
         self,
@@ -122,7 +123,8 @@ class Regridder:
 
         ds_target_grid = validate_input(self._obj, ds_target_grid, time_dim)
         ds_formatted = format_for_regrid(self._obj, ds_target_grid, cell_bounds=True)
-        return conservative.conservative_regrid(
+        ds_target_grid, restore = align_longitude_target(ds_formatted, ds_target_grid)
+        result = conservative.conservative_regrid(
             ds_formatted,
             ds_target_grid,
             latitude_coord,
@@ -131,11 +133,12 @@ class Regridder:
             nan_threshold,
             output_chunks,
         )
+        return result.assign_coords(restore) if restore else result
 
     def most_common(
         self,
         ds_target_grid: xr.Dataset,
-        values: np.ndarray,
+        values: np.ndarray | Sequence[int],
         time_dim: str | None = "time",
         fill_value: None | Any = None,
     ) -> xr.DataArray:
@@ -145,10 +148,12 @@ class Regridder:
         when the source and target grids are of a similar resolution.
 
         If two labels have the same count, the one listed first in ``values`` wins.
+        A one-cell target axis uses the median spacing of the same source axis.
+        If both axes have one cell, their centres must match for coverage.
 
         Args:
             ds_target_grid: Target grid dataset
-            values: Numpy array containing all labels expected to be in the
+            values: Sequence or NumPy array containing all labels expected to be in the
                 input data. For example, `np.array([0, 2, 4])`, if the data only
                 contains the values 0, 2 and 4.
             time_dim: Name of the time dimension. Defaults to "time". Use `None` to
@@ -173,7 +178,9 @@ class Regridder:
 
         ds_formatted = format_for_regrid(self._obj, ds_target_grid, stats=True)
 
-        return categorical.compute_mode(ds_formatted, ds_target_grid, values, time_dim, fill_value)
+        ds_target_grid, restore = align_longitude_target(ds_formatted, ds_target_grid)
+        result = categorical.compute_mode(ds_formatted, ds_target_grid, values, time_dim, fill_value)
+        return result.assign_coords(restore) if restore else result
 
 
 @overload

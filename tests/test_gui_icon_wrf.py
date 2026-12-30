@@ -5,13 +5,15 @@ import pytest
 import xarray as xr
 import yaml
 
-pytest.importorskip("PySide6")
+from tests.conftest import require_qt_widgets
 
-from openbench.config.adapter import simulation_file_layout
-from openbench.config.loader import _build_simulation
-from openbench.gui.config_manager import ConfigManager
-from openbench.gui.controller import WizardController
-from openbench.gui.pages.page_sim_data import PageSimData, _scan_local_cases
+require_qt_widgets()
+
+from openbench.config.adapter import simulation_file_layout  # noqa: E402
+from openbench.config.loader import _build_simulation  # noqa: E402
+from openbench.gui.config_manager import ConfigManager  # noqa: E402
+from openbench.gui.controller import WizardController  # noqa: E402
+from openbench.gui.pages.page_sim_data import PageSimData, _scan_local_cases  # noqa: E402
 
 
 @pytest.mark.parametrize(

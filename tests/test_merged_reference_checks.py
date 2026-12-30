@@ -6,6 +6,7 @@ import netCDF4
 import pytest
 
 from openbench.cli import check
+from tests.conftest import require_qt_widgets
 
 NAME = "OpenBench_Net_Radiation_Monthly"
 
@@ -78,7 +79,7 @@ def test_check_skips_csv_warning_only_for_standard_products(tmp_path, monkeypatc
 
 
 def test_gui_product_inspection_uses_header_only(tmp_path, monkeypatch):
-    pytest.importorskip("PySide6")
+    require_qt_widgets()
     import xarray as xr
 
     from openbench.gui.data_validator import DataValidator
@@ -96,7 +97,7 @@ def test_gui_product_inspection_uses_header_only(tmp_path, monkeypatch):
 def test_remote_gui_product_inspection_reads_only_variable_names(tmp_path, monkeypatch, capsys):
     import json
 
-    pytest.importorskip("PySide6")
+    require_qt_widgets()
     from openbench.gui import remote_python
     from openbench.gui.data_validator import RemoteNetCDFValidator
 

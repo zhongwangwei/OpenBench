@@ -22,6 +22,49 @@ except ImportError:
     logging.warning("psutil not available. Performance monitoring will be limited.")
 
 
+def regional_grid(processor, datasource):
+    """Only grid-to-grid evaluations may discard cells outside the project bounds."""
+    return (
+        datasource in {"ref", "sim"}
+        and getattr(processor, "ref_data_type", None) == getattr(processor, "sim_data_type", None) == "grid"
+        and all(getattr(processor, k, None) is not None for k in ("min_lat", "max_lat", "min_lon", "max_lon"))
+        and (processor.min_lat > -90 or processor.max_lat < 90 or processor.min_lon > -180 or processor.max_lon < 180)
+    )
+
+
+def regional_grid_masks(processor, lat, lon):
+    """Use the same remapping neighbours for planning reads and clipping fields."""
+    import numpy as np
+
+    target_step = float(getattr(processor, "compare_grid_res", None) or 0)
+
+    def mask(values, lo, hi, *, cyclic=False):
+        if values.size < 2:
+            return np.ones(values.size, dtype=bool)
+        steps = np.diff(np.sort(values.astype(float, copy=False)))
+        # Cutting an irregular axis can change inferred cell edges or close a real gap.
+        if np.ptp(steps) > 1e-4:
+            return np.ones(values.size, dtype=bool)
+        halo = max(1, steps.max(), target_step)
+        lo, hi = lo - halo, hi + halo
+        inside = (values >= lo) & (values <= hi)
+        if cyclic:
+            for shift in (-360, 360):
+                inside |= (values >= lo + shift) & (values <= hi + shift)
+        if inside.sum() < 2:
+            inside[:] = True
+        return inside
+
+    rows = mask(lat, processor.min_lat, processor.max_lat)
+    # Pole padding uses the mean over the entire outer latitude band.
+    if lat.size > 1:
+        dy = np.max(np.abs(np.diff(lat.astype(float, copy=False))))
+        south, north = lat.min(), lat.max()
+        if (processor.min_lat <= south <= -90 + dy) or (processor.max_lat >= north >= 90 - dy):
+            return rows, np.ones(lon.size, dtype=bool)
+    return rows, mask(lon, processor.min_lon, processor.max_lon, cyclic=True)
+
+
 def parse_time_offset(offset_str: str):
     """Parse a strict calendar-aware offset including years.
 

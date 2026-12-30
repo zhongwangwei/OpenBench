@@ -257,7 +257,7 @@ class PageRefData(BasePage):
         self.registry_label = QLabel(f"Registry: {ref_count} datasets available")
         self.content_layout.addWidget(self.registry_label)
 
-        self.zenodo_auto = QCheckBox("Download missing grid data from Zenodo when running")
+        self.zenodo_auto = QCheckBox("Download missing reference data from Zenodo when running")
         self._load_zenodo_setting()
         self.zenodo_auto.toggled.connect(self._save_zenodo_setting)
         self.content_layout.addWidget(self.zenodo_auto)
@@ -724,13 +724,9 @@ class PageRefData(BasePage):
                         if not self.zenodo_auto.isEnabled():
                             message = "No datasets found here. The project's custom Zenodo settings still apply."
                         elif self.zenodo_auto.isChecked():
-                            message = (
-                                "No datasets found here. Zenodo downloads are enabled for supported grid datasets."
-                            )
+                            message = "No datasets found here. Zenodo downloads are enabled for supported datasets."
                         else:
-                            message = (
-                                "No datasets found here. Enable Zenodo downloads to select supported grid datasets."
-                            )
+                            message = "No datasets found here. Enable Zenodo downloads to select supported datasets."
                         message = translate_text(message, get_language_manager().language)
                     QMessageBox.information(self, "Scan Complete", message)
                 return

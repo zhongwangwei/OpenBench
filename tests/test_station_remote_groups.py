@@ -1,8 +1,8 @@
 """Older remote scanners can return several products in one station group."""
 
-import pytest
+from tests.conftest import require_qt_widgets
 
-pytest.importorskip("PySide6")
+require_qt_widgets()
 
 
 def test_remote_station_products_split_by_file(monkeypatch):

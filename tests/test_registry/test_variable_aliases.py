@@ -31,7 +31,7 @@ def test_water_aliases_normalize_only_equivalent_logical_names(name, canonical):
 @pytest.mark.parametrize(
     ("old", "canonical", "sources"),
     [
-        ("Sensible_Heat_Flux", "Sensible_Heat", {"OpenBench_Sensible_Heat_Daily"}),
+        ("Sensible_Heat_Flux", "Sensible_Heat", {"Urban-PLUMBER_Daily"}),
         ("Latent_Heat_Flux", "Latent_Heat", {"OpenBench_Latent_Heat_Daily"}),
         ("FCH4", "Methane", {"OpenBench_Wetland_Methane_Emission_Monthly", "FLUXNET-CH4_Monthly"}),
         ("Crop_Yield_Maize", "Crop_Yield_Corn", {"GDHY2019ver_LowRes"}),

@@ -29,14 +29,14 @@ from openbench.data.compute import (
     convert_fallback,
     fallback_inputs,
 )
-from openbench.data.coordinates import STN_DIM_NAMES
+from openbench.data.coordinates import MERGED_STATION_DIM_NAMES
 from openbench.data.station_missing import (
     StationDataUnavailable,
     mask_station_missing,
     record_station_skip,
     requested_station_field,
 )
-from openbench.util.converttype import Convert_Type
+from openbench.util.converttype import Convert_Type, time_metadata_fields
 from openbench.util.names import get_xarray_key_case_insensitive
 from openbench.util.netcdf import batch_directory_sync, dataset_to_dataarray, open_raw_station_dataset
 from openbench.util.netcdf import write_netcdf_atomic as _write_netcdf_atomic
@@ -47,6 +47,7 @@ _MERGED_STATION_ID_VARS = (
     "source_station_id",
     "site_id",
     "station_key",
+    "lake_id",
     "station_name",
     "site_name",
     "SITE_NAME",
@@ -66,6 +67,12 @@ def _parallel():
 
 def _delayed():
     return _processing_attr("delayed", delayed)
+
+
+def _station_lookup_ids(stations, datasource):
+    if datasource == "ref" and "ref_station_id" in stations:
+        return stations["ref_station_id"]
+    return stations.get("ID")
 
 
 def _station_value_to_string(value: Any) -> str:
@@ -97,13 +104,6 @@ def _station_value_to_string(value: Any) -> str:
 _ID_MAPS: OrderedDict[tuple, dict[str, int]] = OrderedDict()
 _ID_MAP_LOCK = Lock()
 _BATCH_VALUES = 2**21
-
-
-def _clock_fields(data):
-    fields = {"time_bnds", "time_bounds", "history_window_seconds", "history_window_end_minutes"}
-    if "time" in data and "bounds" in data.time.attrs:
-        fields.add(data.time.attrs["bounds"])
-    return fields
 
 
 def _station_coordinates(data, fields):
@@ -185,7 +185,10 @@ class StationProcessingCoreMixin:
     """Split station processing helpers."""
 
     item: str
+    compare_tim_res: str
+    check_time: Callable
     _accumulation_mode: Callable[[str], str]
+    select_timerange: Callable
 
     def process_station_data(self, data_params: Dict[str, Any]) -> None:
         try:
@@ -254,6 +257,7 @@ class StationProcessingCoreMixin:
     def _station_batch(self, datasource):
         table = self.station_list
         paths = table[f"{datasource}_dir"].values
+        ids = _station_lookup_ids(table, datasource)
         start = 0
         results = []
         while start < len(table):
@@ -264,7 +268,7 @@ class StationProcessingCoreMixin:
                 results.append(self._make_stn_parallel(table, datasource, start))
             else:
                 with _station_source(paths[start]) as raw:
-                    rows = self._direct_station_rows(raw, datasource, table["ID"].iloc[start:stop])
+                    rows = self._direct_station_rows(raw, datasource, ids.iloc[start:stop])
                     for i, data in enumerate(rows, start):
                         results.append(self._make_stn_parallel(table, datasource, i, raw=raw, decoded=data))
             start = stop
@@ -311,12 +315,7 @@ class StationProcessingCoreMixin:
             return ""
         return getattr(self, f"{source_key}_model", source_key)
 
-    def _apply_station_filter(self, source_name: str, datasource: str, stn_data: xr.Dataset):
-        from openbench.data.custom import variable_filter
-
-        _, filter_func = variable_filter(source_name)
-        if not filter_func:
-            return None, None
+    def _apply_station_filter(self, source_name: str, datasource: str, stn_data: xr.Dataset, filter_func):
         logging.info("Applying station filter for %s", source_name)
         updated_self, filtered_data = filter_func(self, stn_data)
         if updated_self is None or filtered_data is None:
@@ -350,7 +349,7 @@ class StationProcessingCoreMixin:
             yield from (None for _ in ids)
             return
 
-        keep = _clock_fields(raw) | fields | _station_coordinates(raw, fields)
+        keep = time_metadata_fields(raw) | fields | _station_coordinates(raw, fields)
         subset = raw[[k for k in raw.variables if k in keep]]
         # The station label is used for lookup on raw, then dropped from each series.
         if dim in subset.coords and dim not in keep:
@@ -407,7 +406,14 @@ class StationProcessingCoreMixin:
     def process_single_station_data(
         self, stn_data: xr.Dataset, start_year: int, end_year: int, datasource: str
     ) -> xr.Dataset:
-        from openbench.data.time_position import apply_time_position, get_time_position
+        from openbench.data.custom import variable_filter
+        from openbench.data.time_position import (
+            apply_time_position,
+            get_time_position,
+            hourly_midpoints,
+            to_project_time,
+        )
+        from openbench.data.time_utils import _parse_time_res, normalize_cftime_axis, normalize_station_time
 
         var_attr = self.ref_varname if datasource == "ref" else self.sim_varname
         var_attr_is_list = isinstance(var_attr, list)
@@ -432,20 +438,38 @@ class StationProcessingCoreMixin:
                 source_name = getattr(self, f"{source_key}_model")
             except AttributeError:
                 source_name = source_key
-            # Resolve the native interval while the bounds are still available.
-            # A timestamp at next January's midnight can belong to December.
             path = stn_data.encoding.get("source")
+            # Daily resets follow the original source clock, even for ISO text labels.
             raw_index = stn_data.indexes.get("time")
-            stn_data = apply_time_position(
-                stn_data,
-                position=get_time_position(self, datasource),
-                tim_res=getattr(self, f"{datasource}_tim_res", None),
-                source_files=[path] if path else None,
-                model=source_name if datasource == "sim" else None,
-                item=getattr(self, "item", ""),
-                native_name=original_varname,
-                years=(start_year, end_year),
-            )
+            if raw_index is not None and not isinstance(raw_index, (pd.DatetimeIndex, xr.CFTimeIndex)):
+                labels = stn_data.time.values
+                if labels.dtype.kind == "S":
+                    labels = labels.astype(str)
+                stn_data = stn_data.assign_coords(time=stn_data.time.copy(data=pd.to_datetime(labels)))
+                raw_index = stn_data.indexes["time"]
+            actual_station_var = get_xarray_key_case_insensitive(stn_data, original_varname)
+            native = getattr(self, f"{datasource}_tim_res", None)
+
+            def positioned(data, name):
+                return apply_time_position(
+                    data,
+                    position=get_time_position(self, datasource),
+                    tim_res=native,
+                    source_files=[path] if path else None,
+                    model=source_name if datasource == "sim" else None,
+                    item=getattr(self, "item", ""),
+                    native_name=name,
+                    years=(start_year, end_year),
+                    keep_midpoints=True,
+                )
+
+            # The standard item is a last resort. Its clock must not affect a
+            # successful compute or an explicitly configured fallback.
+            clock_var = actual_station_var
+            if clock_var is None:
+                clock_var, _ = self._station_target_and_conversion(stn_data, datasource)
+            if clock_var is not None:
+                stn_data = positioned(stn_data, clock_var)
             stn_data = mask_station_missing(stn_data)
             corrected_reference = datasource == "ref" and bool(getattr(self, "ref_corrected_wse_from", None))
             should_compute = (
@@ -453,7 +477,6 @@ class StationProcessingCoreMixin:
                 or getattr(self, "ref_compute", None)
                 or getattr(self, f"{source_key}_compute", None)
             )
-            actual_station_var = get_xarray_key_case_insensitive(stn_data, current_var_list[0])
             if actual_station_var is None:
                 # Same priority: runtime fallback → compute → filter → direct
                 runtime_fallback_used = False
@@ -505,16 +528,21 @@ class StationProcessingCoreMixin:
                     raise StationDataUnavailable(f"Corrected field '{current_var_list[0]}' not found in station data.")
                 else:
                     # Priority 2: filter (station filters handle CaMA allocation etc.)
-                    filtered_ds, filtered_vars = self._apply_station_filter(source_name, datasource, stn_data)
-                    if filtered_ds is not None:
-                        ds = filtered_ds
-                        current_var_list = filtered_vars
+                    _, filter_func = variable_filter(source_name)
+                    if filter_func:
+                        ds, current_var_list = self._apply_station_filter(
+                            source_name, datasource, positioned(stn_data, original_varname), filter_func
+                        )
                     elif (item_var := self._station_item_variable(stn_data)) is not None:
                         current_var_list = [item_var]
                         ds = stn_data[item_var]
                         self.__dict__.pop(f"_fb_convert_{datasource}", None)
                     else:
                         raise StationDataUnavailable(f"Variable '{current_var_list[0]}' not found in station data.")
+                if clock_var is None and (computed is not None or item_var is not None):
+                    clock = positioned(stn_data, item_var or original_varname)
+                    if clock is not stn_data and "time" in ds.dims:
+                        ds = ds.assign_coords(time=clock.time)
             else:
                 # Catalog compute wins over a same-named raw variable, as on the grid
                 # path (e.g. -ds['FIRA']); read the raw variable only when the compute
@@ -535,10 +563,11 @@ class StationProcessingCoreMixin:
                     current_var_list = [getattr(self, "item", current_var_list[0])]
                     ds = computed
                 elif not corrected_reference:
-                    filtered_ds, filtered_vars = self._apply_station_filter(source_name, datasource, stn_data)
-                    if filtered_ds is not None:
-                        ds = filtered_ds
-                        current_var_list = filtered_vars
+                    _, filter_func = variable_filter(source_name)
+                    if filter_func:
+                        ds, current_var_list = self._apply_station_filter(
+                            source_name, datasource, stn_data, filter_func
+                        )
                     else:
                         ds = stn_data[actual_station_var]
                 else:
@@ -568,17 +597,18 @@ class StationProcessingCoreMixin:
                 logging.error("Time dimension not found in the station data.")
                 raise ValueError("Time dimension not found in the station data.")
 
-            # Ensure the time coordinate is datetime-like. Keep cftime indexes intact;
-            # xarray can slice them by ISO strings while pandas cannot parse noleap dates.
-            if not np.issubdtype(ds.time.dtype, np.datetime64):
-                time_index = ds.indexes.get("time")
-                if not hasattr(time_index, "calendar"):
-                    ds["time"] = pd.to_datetime(ds.time.values)
-                    raw_index = None
-
-            native = getattr(self, f"{datasource}_tim_res", None)
             accumulation = self._accumulation_mode(datasource)
-            if accumulation == "run":
+            if accumulation and accumulation not in {"run", "day"}:
+                ds = self._deaccumulate_if_configured(ds, datasource)
+            position = get_time_position(self, datasource, ds, native)
+            step = _parse_time_res(native)
+            times = ds.indexes["time"]
+            samples = hourly_midpoints(times, step, position, ds)
+            ds = ds.drop_vars("_ob_interval_midpoint", errors="ignore")
+            if samples is not times:
+                ds = ds.assign_coords(time=samples)
+            ds = to_project_time(self, ds, datasource, native)
+            if accumulation in {"run", "day"}:
                 from openbench.data._processing_transforms import running_amounts
 
                 # Keep one predecessor outside the requested years, even for end-labelled observations.
@@ -591,6 +621,7 @@ class StationProcessingCoreMixin:
                     native,
                     getattr(self, f"{datasource}_varunit"),
                     raw_index=raw_index[region] if raw_index is not None else None,
+                    mode=accumulation,
                 ).isel(time=slice(start - region.start, None))
             else:
                 ds = ds.sel(time=slice(f"{start_year:04d}", f"{end_year:04d}"))
@@ -598,23 +629,55 @@ class StationProcessingCoreMixin:
             if len(ds.time) == 0:
                 raise StationDataUnavailable(f"No data found for the specified time range {start_year}-{end_year}")
 
+            instant = position == "instant"
+            if instant and isinstance(ds.indexes.get("time"), xr.CFTimeIndex):
+                ds = normalize_cftime_axis(ds, source_path=datasource)
+
             # A monthly mean can hide a missing day or hour in the native series.
             if native and getattr(self, "time_alignment", None) == "strict" and not self._is_climatology_mode():
-                from openbench.data.time_utils import normalize_cftime_axis
-
                 self._validate_strict_time_coverage(
-                    normalize_cftime_axis(ds, source_path=datasource), start_year, end_year, native
+                    normalize_cftime_axis(ds, source_path=datasource, tim_res=native),
+                    start_year,
+                    end_year,
+                    native,
+                    instant=instant,
                 )
 
-            if accumulation and accumulation != "run":
-                ds = self._deaccumulate_if_configured(ds, datasource)
-
             # Resample to compare_tim_res (skip for climatology — handled by Mod_Climatology)
+            keep_bins = False
             if not self._is_climatology_mode():
-                ds = self._resample_to_compare_resolution(ds, f"{datasource} station data")
+                if getattr(self, "date_range", None):
+                    # Keep predecessors for differencing, but never average outside the window.
+                    if not instant and step and step[1] == "D":
+                        ds = normalize_station_time(ds, native)
+                    ds = self.select_timerange(ds, start_year, end_year, native, datasource)
+                    if not ds.sizes["time"]:
+                        raise StationDataUnavailable("No station samples in the requested date range")
+                ds = self._resample_to_compare_resolution(ds, f"{datasource} station data", native)
+
+                # Windowed samples have already been selected and checked.
+                # Reindexing their bin labels can shift the anchor or discard a partial bin.
+                count, unit = _parse_time_res(self.compare_tim_res) or (0, "")
+                keep_bins = bool(
+                    native
+                    and (
+                        getattr(self, "date_range", None)
+                        or unit in {"W", "ME", "YE"}
+                        or (unit == "D" and count > 1)
+                        or (unit == "h" and count and 24 % count)
+                    )
+                )
 
             ds = self.check_coordinate(ds)
-            ds = self.check_dataset_time_integrity(ds, start_year, end_year, self.compare_tim_res, datasource)
+            if keep_bins:
+                ds = self.check_time(
+                    normalize_cftime_axis(ds, source_path=datasource, tim_res=self.compare_tim_res),
+                    start_year,
+                    end_year,
+                    self.compare_tim_res,
+                )
+            else:
+                ds = self.check_dataset_time_integrity(ds, start_year, end_year, self.compare_tim_res, datasource)
 
             current_varunit = getattr(self, f"{datasource}_varunit")
             if current_varunit:
@@ -623,7 +686,8 @@ class StationProcessingCoreMixin:
                     f"Applied unit conversion for {datasource} station data: {current_varunit} -> {converted_unit}"
                 )
 
-            ds = self.select_timerange(ds, start_year, end_year)
+            if not keep_bins:
+                ds = self.select_timerange(ds, start_year, end_year)
             values = dataset_to_dataarray(ds) if isinstance(ds, xr.Dataset) else ds
             if not bool(np.isfinite(values).any()):
                 raise StationDataUnavailable("No finite station data in the requested time range")
@@ -675,7 +739,7 @@ class StationProcessingCoreMixin:
         # A catalog compute can override even a same-named raw variable.
         if target is None or self._compute_expressions_for_file_lookup(datasource):
             return _decode_station_cf(data)
-        clock_fields = _clock_fields(data)
+        clock_fields = time_metadata_fields(data)
         if not expression:
             # Decode first so CF coordinates survive. Avoid downcasting and masking
             # hundreds of unrelated numeric station fields for each direct read.
@@ -744,7 +808,7 @@ class StationProcessingCoreMixin:
         if stn_data.sizes.get(station_dim, 0) <= 1:
             return stn_data.isel({station_dim: 0}, drop=True)
 
-        station_id = _station_value_to_string(station.get("ID", ""))
+        station_id = _station_value_to_string(_station_lookup_ids(station, datasource))
         if not station_id:
             raise ValueError("A station ID is required to select a series from a merged station file")
         index = self._merged_station_index(stn_data, station_dim, station_id)
@@ -757,7 +821,7 @@ class StationProcessingCoreMixin:
         var_names = list(var_attr) if isinstance(var_attr, list) else [var_attr]
         configured_var = var_names[0] if var_names else None
         actual_var = get_xarray_key_case_insensitive(stn_data, configured_var) if configured_var else None
-        candidate_dims = [dim for dim in stn_data.dims if str(dim).lower() in STN_DIM_NAMES]
+        candidate_dims = [dim for dim in stn_data.dims if str(dim).lower() in MERGED_STATION_DIM_NAMES]
 
         if actual_var is not None:
             var_dims = set(stn_data[actual_var].dims)

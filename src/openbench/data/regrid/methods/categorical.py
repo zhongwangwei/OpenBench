@@ -1,6 +1,6 @@
 """Most-common-label regridding of categorical data (land cover, climate zones)."""
 
-from collections.abc import Hashable
+from collections.abc import Hashable, Sequence
 from typing import Any
 
 import numpy as np
@@ -10,23 +10,21 @@ import xarray as xr
 from .. import utils
 from ._shared import (
     construct_intervals,
-    reduce_data_to_new_domain,
     restore_properties,
 )
 
 
 def _bin_index(coord_values: np.ndarray, intervals: pd.IntervalIndex) -> np.ndarray:
     """Index of the left-closed target interval holding each value; -1 outside."""
-    breaks = np.append(intervals.left.to_numpy(), intervals.right[-1])
-    index = np.searchsorted(breaks, coord_values, side="right") - 1
-    index[(index < 0) | (index >= len(intervals))] = -1
+    index = np.searchsorted(intervals.left.to_numpy(), coord_values, side="right") - 1
+    index[coord_values >= intervals.right.to_numpy()[index]] = -1
     return index
 
 
 def compute_mode(
     data: xr.DataArray,
     target_ds: xr.Dataset,
-    values: np.ndarray,
+    values: np.ndarray | Sequence[int],
     time_dim: str | None,
     fill_value: None | Any = None,
 ) -> xr.DataArray:
@@ -35,14 +33,15 @@ def compute_mode(
     Source cells are binned into the target cells and labels are counted with a
     single ``np.bincount``. Labels absent from ``values`` are ignored; ties go to
     the label listed first in ``values``, which is also returned for a target
-    cell without any counted source cell.
+    covered cell containing only unlisted labels. Cells without source points
+    receive the requested fill value.
 
     Args:
         data: Input DataArray, with an integer data type. If your data does not consist
             of integer type values, you will have to encode them to integer types.
             It is assumed that the coordinates of this data are sorted.
         target_ds: Dataset which coordinates the input dataset should be regrid to.
-        values: Numpy array containing all labels expected to be in the input
+        values: Sequence or NumPy array containing all labels expected to be in the input
             data. For example, `np.array([0, 2, 4])`, if the data only contains the
             values 0, 2 and 4.
         time_dim: Name of the time dimension. Defaults to "time". Use `None` to force
@@ -68,21 +67,34 @@ def compute_mode(
 
     coords: list[Hashable] = utils.common_coords(data, target_ds, remove_coord=time_dim)
     target_coords = xr.Dataset(target_ds.coords)  # stores coords for reindexing later
-    sorted_target_coords = target_coords.sortby(coords)
+    sorted_target_coords = target_coords.sortby(coords).drop_duplicates(dim=coords)
 
-    bounds = [construct_intervals(sorted_target_coords[coord].to_numpy()) for coord in coords]
-
-    data = reduce_data_to_new_domain(data, sorted_target_coords, coords)
+    original = data
     for coord in coords:
         if data[coord].dims != (coord,):
             raise ValueError(f"Most-common regridding requires a 1-D dimension coordinate {coord!r}")
 
-    labels = pd.Index(values.astype(data.dtype))
+    labels = pd.Index(np.asarray(values, dtype=data.dtype))
+    bounds = [
+        construct_intervals(
+            sorted_target_coords[c].to_numpy(), data[c].to_numpy(), longitude=str(c).lower() in {"lon", "longitude"}
+        )
+        for c in coords
+    ]
+    # Use the same outer edges for clipping and voting, including wide edge cells.
+    data = data.sel({c: slice(b.left.min(), b.right.max()) for c, b in zip(coords, bounds)})
+    axis_index = {c: _bin_index(data[c].to_numpy(), interval) for c, interval in zip(coords, bounds)}
+    if any(index.size == 0 for index in axis_index.values()):
+        # Keep non-spatial axes; the empty index masks every target cell.
+        template = original.isel({c: 0 for c in coords}, drop=True)
+        empty = xr.zeros_like(template).expand_dims({f"{c}_bins": sorted_target_coords.sizes[c] for c in coords})
+        result = restore_properties(empty, original, sorted_target_coords, axis_index, fill_value)
+        return result.reindex_like(target_coords, copy=False)
+
     shape = tuple(len(interval) for interval in bounds)
     target_size = int(np.prod(shape))
     # Target cell of every source grid point, independent of any leading dims.
-    axis_index = [_bin_index(data[coord].to_numpy(), interval) for coord, interval in zip(coords, bounds)]
-    grids = np.meshgrid(*axis_index, indexing="ij")
+    grids = np.meshgrid(*axis_index.values(), indexing="ij")
     inside = np.all([grid >= 0 for grid in grids], axis=0)
     cell = np.where(inside, np.ravel_multi_index([np.maximum(grid, 0) for grid in grids], shape), -1).ravel()
 
@@ -109,6 +121,6 @@ def compute_mode(
         dask_gufunc_kwargs={"output_sizes": dict(zip(bin_dims, shape)), "allow_rechunk": True},
     )
 
-    result = restore_properties(result, data, target_ds, coords, fill_value)
+    result = restore_properties(result, original, sorted_target_coords, axis_index, fill_value)
     result = result.reindex_like(target_coords, copy=False)
     return result

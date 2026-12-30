@@ -9,8 +9,11 @@ import xarray as xr
 
 from openbench.data._processing_selection import open_field_dataset
 from openbench.data._processing_station_extract import station_targets
+from openbench.data._processing_transforms import effective_date_bounds
 from openbench.data.native_intervals import station_field, station_samples
 from openbench.data.routing import validate_station_geometry
+from openbench.data.time_position import project_time_shift, to_project_time
+from openbench.data.time_utils import _parse_time_res
 from openbench.data.unstructured import CellLocator
 from openbench.util.netcdf import batch_directory_sync
 
@@ -50,12 +53,21 @@ def extract_native_stations(processor, params, layout=None):
     """Return false for a regular dataset that happens to use the native prefix."""
     mixed = layout == "mixed" if layout else params["prefix"].startswith("mixed_")
     name = params["varname"][0]
-    years = range(processor.minyear, processor.maxyear + 1)
+    date_range = getattr(processor, "date_range", None)
+    monthly = _parse_time_res(params["tim_res"]) == (1, "ME")
+    first, last = processor.minyear, processor.maxyear
+    start, end = effective_date_bounds(first, last, date_range, monthly=monthly)
+    if start is None or end is None:
+        raise ValueError(f"No MPAS station samples in requested date_range {date_range}")
+    shift = pd.Timedelta(hours=project_time_shift(processor, "sim", params["tim_res"]))
+    years = range((start - shift).year, (end - shift).year + 1)
     with ExitStack() as stack, batch_directory_sync():
         sources = []
         mesh = None
         for year in years:
             path = Path(params["data_dir"]) / f"{params['prefix']}{year}{params['suffix'] or ''}.nc"
+            if shift and (year < first or year > last) and not path.is_file():
+                continue
             if mesh is None and not path.is_file():
                 return False
             ds = stack.enter_context(open_field_dataset(path, cache=False))
@@ -81,18 +93,25 @@ def extract_native_stations(processor, params, layout=None):
                 raise ValueError(f"Native MPAS grid changed in {path}")
             mesh = current
             field = station_field(ds, params, year, path, "MPAS").reset_coords(drop=True)
-            processor._validate_strict_time_coverage(field, year, year, params["tim_res"])
-            sources.append(field)
+            field = to_project_time(processor, field, "sim", params["tim_res"]).sel(time=slice(start, end))
+            if field.sizes["time"]:
+                sources.append(field)
 
-        if mesh is None:
-            raise ValueError("No native MPAS years selected")
+        if mesh is None and not layout:
+            return False
+        if not sources:
+            raise ValueError(f"No MPAS station samples in requested date_range {date_range}")
+        if getattr(processor, "time_alignment", None) == "strict":
+            # A project year can span two native cache years. Validate only the small time axis.
+            times = xr.concat([field.time for field in sources], dim="time")
+            processor._validate_strict_time_coverage(times, first, last, params["tim_res"])
         stations = _station_cells(processor, mesh)
         lat, lon, ids, _ = mesh
         # Read each chosen cell only once, even for multiple colocated stations.
         size = max(1, 2**25 // (8 * sum(f.sizes["time"] for f in sources)))
         indices = sorted(stations)
-        for start in range(0, len(indices), size):
-            cells = indices[start : start + size]
+        for offset in range(0, len(indices), size):
+            cells = indices[offset : offset + size]
             sampled = xr.concat([f.isel(nCells=cells).load() for f in sources], dim="time")
             data = station_samples(processor, sampled, params)
             for i, cell in enumerate(cells):

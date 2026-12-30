@@ -13,6 +13,7 @@ import pandas as pd
 import xarray as xr
 from joblib import Parallel, delayed
 
+from openbench.data._processing_time_core import _TEMPORAL_RESOLUTION_ATTR
 from openbench.data.coordinates import valid_station_location
 from openbench.data.station_missing import StationDataUnavailable, mask_station_missing, record_station_skip
 from openbench.util.netcdf import write_netcdf_atomic as _write_netcdf_atomic
@@ -34,6 +35,29 @@ def _delayed():
 def _cyclic_lon_delta(lon_values, target_lon: float):
     """Shortest absolute distance between longitudes, accounting for wrap."""
     return np.abs((np.asarray(lon_values, dtype=float) - float(target_lon) + 180.0) % 360.0 - 180.0)
+
+
+def _global_cell_tolerance(dataset: xr.Dataset, lat: str, lon: str) -> float | None:
+    """A global rectangular grid can have different latitude and longitude steps."""
+    if min(dataset.sizes.get(lat, 0), dataset.sizes.get(lon, 0)) < 3:
+        return None
+    ys, xs = dataset[lat].values, dataset[lon].values
+    if ys.ndim != 1 or xs.ndim != 1:
+        return None
+    # Only complete grids justify widening the scalar default. A subset may
+    # have gaps between selected cells, or stop short of the requested site.
+    # Float32 degrees can lose precision near 360 when differencing adjacent centres.
+    epsilon = float(360 * np.finfo(np.float32).eps)
+    dx = 360.0 / len(xs)
+    poles = np.isclose(abs(ys[0]), 90, rtol=0, atol=epsilon)
+    dy = 180.0 / (len(ys) - int(poles))
+    if not np.allclose(np.abs(ys[[0, -1]]), dy * (len(ys) - 1) / 2, rtol=0, atol=epsilon):
+        return None
+    for values, step in ((ys, dy), (xs, dx)):
+        signed_step = step if values[-1] > values[0] else -step
+        if not np.allclose(np.diff(values.astype(float, copy=False)), signed_step, rtol=0, atol=epsilon):
+            return None
+    return max(dx, dy) / 2 + epsilon
 
 
 def _nearest_longitudes(index, targets):
@@ -171,7 +195,7 @@ class StationExtractionMixin:
         lat_coord = find_lat_name(all_names) or "lat"
         lon_coord = find_lon_name(all_names) or "lon"
 
-        tolerance = self._station_snap_tolerance(datasource)
+        tolerance = self._station_snap_tolerance(datasource, dataset, lat_coord, lon_coord)
         # Paired extraction has already located each cell. Check the snap
         # distance without rebuilding two nearest-neighbor indexers per site.
         # Leave seam crossings to the cyclic fallback below.
@@ -221,10 +245,13 @@ class StationExtractionMixin:
             data = data.expand_dims({lat_coord: [lat_values[lat_idx]], lon_coord: [lon_values[lon_idx]]})
             return data
 
-    def _station_snap_tolerance(self, datasource: str) -> float:
+    def _station_snap_tolerance(self, datasource: str, dataset, lat, lon) -> float:
         explicit = getattr(self, "station_snap_tolerance", None)
         if explicit is not None:
             return float(explicit)
+        native = _global_cell_tolerance(dataset, lat, lon)
+        if native is not None:
+            return native
         # Station sampling precedes remapping. Use the spacing of the sampled side.
         for attr in (f"{datasource}_grid_res", "compare_grid_res"):
             try:
@@ -237,7 +264,14 @@ class StationExtractionMixin:
 
     def process_extracted_data(self, data: xr.Dataset, start_year: int, end_year: int) -> xr.Dataset:
         data = mask_station_missing(data)
-        data = data.sel(time=slice(str(start_year), str(end_year)))
+        # A native batch covering this site's years was clipped before reduction.
+        # Slicing its labels again would discard a final bin ending next year.
+        if not (
+            _TEMPORAL_RESOLUTION_ATTR in data.time.attrs
+            and start_year == getattr(self, "minyear", None)
+            and end_year == getattr(self, "maxyear", None)
+        ):
+            data = data.sel(time=slice(str(start_year), str(end_year)))
 
         if len(data.time) == 0:
             logging.warning(f"No data available in time range {start_year}-{end_year}. Skipping this station.")

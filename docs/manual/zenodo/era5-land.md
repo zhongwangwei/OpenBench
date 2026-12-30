@@ -28,6 +28,24 @@ reference:
 
 ## Follow new versions through a Concept DOI
 
+### Check for corrected years
+
+With automatic downloads enabled, run **openbench check --zenodo-updates openbench.yaml**
+to compare the selected download receipts with current Zenodo manifests.
+This reads metadata only for the comparison. Ordinary checks still prefer
+local files. A new DOI alone does not mean the requested data changed.
+
+The 1.0.2 releases of [daily runoff](https://doi.org/10.5281/zenodo.25715384)
+and [monthly runoff](https://doi.org/10.5281/zenodo.25715387) revised 2000,
+2002–2008 and 2010–2017. The 2001 files are unchanged. Monthly runoff is
+the mean daily depth for that month. The 1.0.2 releases of
+[daily albedo](https://doi.org/10.5281/zenodo.25705824) and
+[monthly albedo](https://doi.org/10.5281/zenodo.25705825) revised all years
+from 1979 through 2020. For a fresh evaluation with corrected inputs, use
+a separate reference directory. Keep the previous directory for reproducibility.
+
+### Select a publication
+
 For annual records that include `openbench-manifest.json`, configure the stable
 Zenodo Concept DOI under the matching dataset and variable. Check, dry-run, and
 evaluation resolve the latest public version. Evaluation uses the selected

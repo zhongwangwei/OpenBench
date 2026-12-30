@@ -3,11 +3,16 @@
 from types import SimpleNamespace
 
 import pytest
-from PySide6.QtCore import QThread
-from PySide6.QtWidgets import QCheckBox, QLabel, QLineEdit, QMessageBox
 
-from openbench.data.registry import scanner
-from openbench.gui.pages import _scan_worker, page_ref_data, page_sim_data
+from tests.conftest import require_qt_widgets
+
+require_qt_widgets()
+
+from PySide6.QtCore import QThread  # noqa: E402
+from PySide6.QtWidgets import QCheckBox, QLabel, QLineEdit, QMessageBox  # noqa: E402
+
+from openbench.data.registry import scanner  # noqa: E402
+from openbench.gui.pages import _scan_worker, page_ref_data, page_sim_data  # noqa: E402
 
 
 @pytest.mark.parametrize("accept", [False, True])

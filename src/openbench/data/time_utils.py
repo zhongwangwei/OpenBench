@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 import logging
 import re
+from typing import TypeVar
 
 import numpy as np
 import pandas as pd
@@ -10,6 +11,7 @@ from openbench.data.station_missing import StationDataUnavailable
 
 CDO_ABSOLUTE_DAY_UNITS = "day as %Y%m%d.%f"
 CDO_ABSOLUTE_YEAR_UNITS = "year as %Y.%f"
+_TimeSeries = TypeVar("_TimeSeries", xr.DataArray, xr.Dataset)
 
 # CF calendars that produce cftime objects when xarray decodes them.
 # `proleptic_gregorian` and `gregorian` decode to numpy.datetime64 directly.
@@ -32,10 +34,11 @@ def _with_time(ds, time):
 
 
 def normalize_cftime_axis(
-    ds: xr.Dataset,
+    ds: _TimeSeries,
     *,
     source_path: str | None = None,
-) -> xr.Dataset:
+    tim_res: str | None = None,
+) -> _TimeSeries:
     """Convert a cftime time coordinate to numpy datetime64.
 
     Climate model output frequently uses non-Gregorian CF calendars
@@ -67,7 +70,10 @@ def normalize_cftime_axis(
         return ds
 
     # cftime values present — capture the calendar before we convert
-    calendar = time_var.encoding.get("calendar") or time_var.attrs.get("calendar") or "unknown"
+    index = ds.indexes.get("time")
+    calendar = (
+        time_var.encoding.get("calendar") or time_var.attrs.get("calendar") or getattr(index, "calendar", "unknown")
+    )
 
     # Convert only when the calendar can be represented one-to-one as Gregorian
     # datetimes. Do not clamp impossible dates (for example 360_day Feb 30) —
@@ -75,7 +81,20 @@ def normalize_cftime_axis(
     try:
         from xarray.coding.times import cftime_to_nptime
 
-        new_values = cftime_to_nptime(time_var.values)
+        labels = time_var.values
+        # A monthly value labelled February 30 still has a unique Gregorian
+        # month. Never fold distinct daily samples onto the same date.
+        cadence = _parse_time_res(tim_res)
+        if (
+            isinstance(index, xr.CFTimeIndex)
+            and cadence
+            and cadence[1] == "ME"
+            and calendar in {"360_day", "all_leap", "366_day"}
+        ):
+            months = pd.Index(index.year * 12 + index.month)
+            if months.is_unique:
+                labels = np.array([t.replace(day=15) for t in index])
+        new_values = cftime_to_nptime(labels)
     except Exception as exc:
         raise ValueError(
             f"Cannot losslessly convert CF calendar {calendar!r} time axis "
@@ -101,7 +120,7 @@ def normalize_cftime_axis(
     return ds
 
 
-def decode_nonstandard_time(ds: xr.Dataset | xr.DataArray, source_path: str | None = None) -> xr.Dataset | xr.DataArray:
+def decode_nonstandard_time(ds: _TimeSeries, source_path: str | None = None) -> _TimeSeries:
     """Decode non-standard time units that xarray/cftime cannot handle.
 
     This function is called automatically when ``xr.open_dataset()`` falls

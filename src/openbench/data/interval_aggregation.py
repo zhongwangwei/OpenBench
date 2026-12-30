@@ -11,6 +11,14 @@ import numpy as np
 _MAX_OUTPUT_BYTES = 32 * 1024**2
 
 
+class PartialMonth(list[datetime]):
+    """A single midpoint label cannot reconstruct both clipped month edges."""
+
+    def __init__(self, start: datetime, end: datetime):
+        super().__init__([start + (end - start) / 2])
+        self.bounds = [(start, end)]
+
+
 def month_windows(year):
     """Gregorian windows shared by boundary snapshots and interval-labelled grids."""
     for month in range(1, 13):
@@ -98,11 +106,12 @@ def iter_snapshot_blocks(
         for offset in range(0, steps, block_steps):
             size = min(block_steps, steps - offset)
             out = {v: np.zeros((size, *spatial_shape)) for v in fields}
-            times = (
-                [start.replace(day=15)]
-                if target_hours is None
-                else [start + timedelta(hours=(offset + i + 0.5) * width) for i in range(size)]
-            )
+            if target_hours is not None:
+                times = [start + timedelta(hours=(offset + i + 0.5) * width) for i in range(size)]
+            elif width == calendar.monthrange(year, start.month)[1] * 24:
+                times = [start.replace(day=15)]
+            else:
+                times = PartialMonth(start, start + timedelta(hours=width))
             for i in range(size):
                 for _ in range(count):
                     path, cur = _next_snapshot(records)

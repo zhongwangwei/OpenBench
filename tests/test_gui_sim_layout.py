@@ -4,9 +4,11 @@ from types import SimpleNamespace
 
 import pytest
 
-pytest.importorskip("PySide6")
-from openbench.gui.data_validator import FilePathGenerator
-from openbench.gui.pages import page_sim_data as page
+from tests.conftest import require_qt_widgets
+
+require_qt_widgets()
+from openbench.gui.data_validator import FilePathGenerator  # noqa: E402
+from openbench.gui.pages import page_sim_data as page  # noqa: E402
 
 
 def validate(monkeypatch, case, selected):

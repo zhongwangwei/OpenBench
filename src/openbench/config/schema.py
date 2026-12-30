@@ -105,6 +105,18 @@ class ProjectConfig:
     standalone_report: bool = False  # Also embed figures into a single HTML file
 
 
+def evaluation_years(project: ProjectConfig) -> list[int]:
+    """Return the calendar years touched by the evaluation, keeping the configured span intact."""
+    if not getattr(project, "date_range", None):
+        return project.years
+    from openbench.data._processing_transforms import effective_date_bounds
+
+    start, end = effective_date_bounds(*project.years, project.date_range)
+    if start is None or end is None:
+        raise ValueError("project.date_range does not overlap project.years")
+    return [start.year, end.year]
+
+
 @dataclass
 class EvaluationConfig:
     """Which variables to evaluate."""

@@ -6,13 +6,15 @@ from types import SimpleNamespace
 import pytest
 import yaml
 
-pytest.importorskip("PySide6")
-from openbench.config.adapter import simulation_file_layout
-from openbench.config.loader import _build_simulation
-from openbench.data import sim_scanner
-from openbench.gui.config_manager import ConfigManager
-from openbench.gui.controller import WizardController
-from openbench.gui.pages import page_sim_data
+from tests.conftest import require_qt_widgets
+
+require_qt_widgets()
+from openbench.config.adapter import simulation_file_layout  # noqa: E402
+from openbench.config.loader import _build_simulation  # noqa: E402
+from openbench.data import sim_scanner  # noqa: E402
+from openbench.gui.config_manager import ConfigManager  # noqa: E402
+from openbench.gui.controller import WizardController  # noqa: E402
+from openbench.gui.pages import page_sim_data  # noqa: E402
 
 
 @pytest.mark.parametrize("remote", [False, True])

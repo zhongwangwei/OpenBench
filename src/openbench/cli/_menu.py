@@ -28,6 +28,7 @@ _GROUPS = {
         ("Show dataset details", "ref show"),
         ("Show data path", "ref path"),
         ("Delete a user entry", "ref delete"),
+        ("Audit local grid values", "ref audit"),
     ),
     "model": (
         ("Register a new model", "model register"),
@@ -55,7 +56,7 @@ def _query_name(group):
     registry = RegistryManager()
     if group == "model":
         return choose_model(registry).name
-    names = [ref.name for ref in registry.list_references()]
+    names = [ref.name for ref in registry.list_references() if group != "grid" or ref.data_type.casefold() == "grid"]
     return choose_name(names, "Reference")
 
 
@@ -100,9 +101,9 @@ def menu_args(group):
             group = command
             continue
         args = command.split()
-        if command in {"ref show", "ref path", "model show", "model validate"}:
+        if command in {"ref show", "ref path", "ref audit", "model show", "model validate"}:
             try:
-                args.extend(["--", _query_name(args[0])])
+                args.extend(["--", _query_name("grid" if command == "ref audit" else args[0])])
             except BackRequested:
                 continue
         return args

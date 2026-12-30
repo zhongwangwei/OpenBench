@@ -22,13 +22,13 @@ from PySide6.QtWidgets import (
     QLineEdit,
 )
 
-from PySide6.QtCore import QThread, Signal
+from PySide6.QtCore import QSignalBlocker, QThread, Signal
 
 from openbench.data._system_resources import effective_cpu_count
 from openbench.gui.pages.base_page import BasePage
 from openbench.gui.widgets.remote_config import RemoteConfigWidget, _InstallProgressDialog
 
-_DETACHED_INSTALL_WORKERS = []
+_DETACHED_INSTALL_WORKERS: list[QThread] = []
 
 
 class _LocalInstallWorker(QThread):
@@ -222,7 +222,6 @@ class PageRuntime(BasePage):
         # Kept as a hidden field so save/load config and remote mode still work.
         self.local_openbench_input = QLineEdit()
         self.local_openbench_input.setPlaceholderText("Path to OpenBench installation directory")
-        self.local_openbench_input.textChanged.connect(self._on_config_changed)
         self.local_openbench_input.setVisible(False)
 
         self.btn_browse_openbench = QPushButton("Browse")
@@ -237,10 +236,11 @@ class PageRuntime(BasePage):
         self.btn_install_openbench.clicked.connect(self._install_openbench)
         self.btn_install_openbench.setVisible(False)
 
-        # Auto-fill with current OpenBench root
+        # Set the default before connecting autosave, so startup cannot overwrite the saved profile.
         from openbench.gui.path_utils import get_openbench_root
 
         self.local_openbench_input.setText(get_openbench_root())
+        self.local_openbench_input.textChanged.connect(self._on_config_changed)
 
         self.content_layout.addWidget(self.local_env_group)
 
@@ -859,12 +859,12 @@ class PageRuntime(BasePage):
         self.conda_combo.blockSignals(False)
         self._sync_python_combo_to_conda_selection()
 
-    def _get_conda_envs(self, python_path: str) -> list:
+    def _get_conda_envs(self, python_path: str) -> list[tuple[str, str]]:
         """Get list of conda environments."""
         import subprocess
         import json
 
-        envs = []
+        envs: list[tuple[str, str]] = []
         if not python_path:
             return envs
 
@@ -914,6 +914,11 @@ class PageRuntime(BasePage):
 
         return envs
 
+    def _restore_num_cores(self, count: int) -> None:
+        with QSignalBlocker(self.num_cores_spin):
+            self.num_cores_spin.setMaximum(max(128, count))
+            self.num_cores_spin.setValue(count)
+
     def load_from_config(self):
         """Load settings from controller config."""
         config = self.controller.config
@@ -925,11 +930,7 @@ class PageRuntime(BasePage):
             execution_mode = general.get("execution_mode", "local")
             self._set_execution_mode("remote" if execution_mode == "remote" else "local")
 
-            self.num_cores_spin.blockSignals(True)
-            try:
-                self.num_cores_spin.setValue(general.get("num_cores") or 0)
-            finally:
-                self.num_cores_spin.blockSignals(False)
+            self._restore_num_cores(general.get("num_cores") or 0)
 
             python_path = general.get("python_path", "")
             self.python_combo.blockSignals(True)
@@ -991,7 +992,7 @@ class PageRuntime(BasePage):
             remote_config = self.remote_config_widget.get_config()
             general["remote"] = remote_config
         if self.radio_remote.isChecked():
-            general["num_cores"] = int(remote_config.get("num_cores") or self.num_cores_spin.value())
+            general["num_cores"] = self.remote_config_widget.num_cores_spin.value()
         else:
             general["num_cores"] = self.num_cores_spin.value()
 
@@ -1088,11 +1089,7 @@ class PageRuntime(BasePage):
             execution_mode = settings.get("execution_mode", "local")
             self._set_execution_mode("remote" if execution_mode == "remote" else "local")
 
-            self.num_cores_spin.blockSignals(True)
-            try:
-                self.num_cores_spin.setValue(settings.get("num_cores") or 0)
-            finally:
-                self.num_cores_spin.blockSignals(False)
+            self._restore_num_cores(settings.get("num_cores") or 0)
 
             python_path = settings.get("python_path", "")
             self.python_combo.blockSignals(True)

@@ -14,6 +14,7 @@ from openbench.data.registry.manager import (
     _build_reference,
     canonical_model_key,
     model_snapshot_overlay,
+    reference_choices,
     reference_lookup_key,
 )
 from openbench.data.registry.schema import ModelProfile, ReferenceDataset
@@ -34,7 +35,7 @@ try:  # servers on an older OpenBench have no hints; the snapshot must still loa
 except Exception:
     hints = []
 print(json.dumps({
-    "references": [ref.to_dict() for ref in registry.list_references()],
+    "references": [ref.to_dict() for ref in getattr(registry, "all_references", registry.list_references)()],
     "deleted_references": sorted(getattr(registry, "_deleted_references", ())),
     "models": [model.to_dict() for model in registry.list_models()],
     "model_aliases": getattr(registry, "_model_aliases", {}),
@@ -230,7 +231,7 @@ class RemoteRegistrySnapshot:
         fresh = _load_remote_snapshot(self._controller, self._cache_key)
         self._replace(
             {
-                "references": [ref.to_dict() for ref in fresh.list_references()],
+                "references": [ref.to_dict() for ref in fresh._references.values()],
                 "deleted_references": fresh._deleted_references,
                 "models": [model.to_dict() for model in fresh.list_models()],
                 "model_aliases": fresh._model_aliases,
@@ -241,7 +242,7 @@ class RemoteRegistrySnapshot:
 
     def list_references(self) -> list[ReferenceDataset]:
         self._ensure_current_target()
-        return sorted(self._references.values(), key=lambda ref: ref.name)
+        return reference_choices("", sorted(self._references.values(), key=lambda ref: ref.name))
 
     def get_reference(
         self,
@@ -306,11 +307,9 @@ class RemoteRegistrySnapshot:
 
     def references_for_variable(self, variable: str) -> list[ReferenceDataset]:
         self._ensure_current_target()
-        return [
-            self._references[key]
-            for key in self._var_index.get(normalize_name(canonical_variable_name(variable)), [])
-            if key in self._references
-        ]
+        variable_key = normalize_name(canonical_variable_name(variable))
+        refs = [self._references[key] for key in self._var_index.get(variable_key, []) if key in self._references]
+        return reference_choices(variable_key, refs)
 
     def reference_statuses(self, variables, years, *, data_root="", overrides=None, zenodo=None):
         """Check paths on the selected server in one call, never on the desktop."""

@@ -130,23 +130,15 @@ class Layout:
     def time(self):
         import pandas as pd
 
-        full_year_days = {365, 366}
-        is_jan1 = self.start is None or (pd.Timestamp(self.start) == pd.Timestamp(f"{self.year}-01-01 00:00:00"))
-        if is_jan1 and self.count * self.hours in {d * 24 for d in full_year_days}:
-            dates = pd.date_range(
-                f"{self.year}-01-01", f"{self.year + 1}-01-01", freq=f"{self.hours}h", inclusive="left"
-            )
-            # inspect_file verifies a full year with or without the leap day. Leave
-            # missing dates for the shared coverage check, never shift March values.
-            if self.count != len(dates):
-                dates = dates[~((dates.month == 2) & (dates.day == 29))]
-        else:
-            start_ts = pd.Timestamp(self.start) if self.start is not None else pd.Timestamp(f"{self.year}-01-01")
-            if self.leap is False and calendar.isleap(self.year):
-                candidates = pd.date_range(start_ts, periods=self.count + 24 // self.hours, freq=f"{self.hours}h")
-                dates = candidates[~((candidates.month == 2) & (candidates.day == 29))][: self.count]
-            else:
-                dates = pd.date_range(start_ts, periods=self.count, freq=f"{self.hours}h")
+        jan1 = pd.Timestamp(self.year, 1, 1)
+        start = pd.Timestamp(self.start) if self.start is not None else jan1
+        # A 365-day file can also be a partial Gregorian leap year.
+        infer_noleap = self.leap is None and start == jan1 and self.count * self.hours == 365 * 24
+        skip_leap_day = calendar.isleap(self.year) and (self.leap is False or infer_noleap)
+        periods = self.count + (24 // self.hours if skip_leap_day else 0)
+        dates = pd.date_range(start, periods=periods, freq=f"{self.hours}h")
+        if skip_leap_day:
+            dates = dates[~((dates.month == 2) & (dates.day == 29))][: self.count]
         # Native files label the right edge. Centre once.
         return dates + pd.Timedelta(hours=self.hours / 2)
 
@@ -185,7 +177,7 @@ def _namelist_window(namelist, year):
 
 
 def inspect_file(path, *, sample=False, allow_partial: bool = False):
-    from datetime import datetime, timedelta
+    from datetime import datetime
     import numpy as np
 
     name = _NAME.fullmatch(path.name)
@@ -271,25 +263,25 @@ def inspect_file(path, *, sample=False, allow_partial: bool = False):
                 hours = int(round(hours_f)) if abs(hours_f - round(hours_f)) < 1e-6 else -1
             if not isinstance(hours, int) or hours <= 0 or 24 % hours:
                 raise ValueError(f"{path}: invalid IFRQ_OUT {hours}")
-            first_offset = float(time_hours[0])
-            if np.isclose(first_offset, hours, atol=1e-6):
-                expected_offsets = (positions + 1) * hours
-                start_dt = origin
-            elif np.isclose(first_offset, 0.0, atol=1e-6):
-                expected_offsets = positions * hours
-                start_dt = origin
-            else:
-                expected_offsets = first_offset + positions * hours
-                start_dt = origin + timedelta(hours=first_offset - hours)
-            if not np.allclose(time_hours, expected_offsets, atol=1e-6):
-                raise ValueError(f"{path}: invalid CaMa-Flood end-of-interval times")
-            if origin != datetime(year, 1, 1) or first_offset not in (hours,):
-                explicit_subyear = True
+            cal = "noleap" if leap is False else "standard"
             if hasattr(time, "calendar"):
                 cal = time.calendar.strip().lower()
                 if cal not in ("standard", "gregorian", "proleptic_gregorian", "noleap", "365_day"):
                     raise ValueError(f"{path}: unsupported CaMa-Flood calendar {cal}")
                 leap = cal not in ("noleap", "365_day")
+            first_offset = float(time_hours[0])
+            if np.isclose(first_offset, hours, rtol=0, atol=1e-6):
+                first_offset = hours
+            elif np.isclose(first_offset, 0.0, atol=1e-6):
+                first_offset = 0.0
+            # A distant epoch must not relax the tolerance on interval spacing.
+            if not np.allclose(time_hours, first_offset + positions * hours, rtol=0, atol=1e-6):
+                raise ValueError(f"{path}: invalid CaMa-Flood end-of-interval times")
+            start_hours = first_offset - hours if first_offset else 0.0
+            # The epoch can precede both leap days and the Gregorian transition.
+            start = np.asarray(netCDF4.num2date([start_hours], f"hours since {origin}", calendar=cal)).item()
+            start_dt = datetime.fromisoformat(start.isoformat())
+            explicit_subyear = origin != datetime(year, 1, 1) or first_offset != hours
     if not isinstance(hours, int) or hours <= 0 or 24 % hours:
         raise ValueError(f"{path}: invalid IFRQ_OUT {hours}")
     days = {365, 366} if calendar.isleap(year) and leap is None else {365 + int(bool(leap) and calendar.isleap(year))}
@@ -356,12 +348,18 @@ def binding(
     inline,
     years=(),
     *,
+    project=None,
+    station_only=False,
     deep=False,
     allocation=False,
     year_window=None,
     allow_partial: bool = False,
 ):
     """Resolve a native stream without changing translated or coupled CaMa-Flood inputs."""
+    from datetime import datetime, timedelta
+
+    from openbench.data.time_position import source_years, timezone_shift
+
     root = Path(directory)
     if not directory or not root.is_dir():
         return None
@@ -369,15 +367,24 @@ def binding(
     if not paths or (prefix and not any(prefix in (f, "o_" + f) for f in _FIELDS)):
         return None
     requested = inline.get("varname")
-    matches = [
+    candidates = [
         p
         for p in paths
         if _FIELDS[_field(p)][0] == variable
         and (year_window is None or year_window[0] <= int(p.stem[-4:]) <= year_window[1])
-        and (not years or int(p.stem[-4:]) in years)
         and (not prefix or p.stem[:-4] == prefix)
         and (not requested or _field(p) == requested)
     ]
+    # Subdaily streams can cross a file boundary. Inspect the header to find
+    # the actual cadence before requiring any adjacent files.
+    shift = 0.0
+    if years and project is not None:
+        shift = timezone_shift("Hour", "auto", inline.get("timezone"), getattr(project, "timezone", None))
+    window = getattr(project, "date_range", None)
+    matches = [p for p in candidates if not years or int(p.stem[-4:]) in years]
+    if not matches and years and station_only and shift:
+        source = {y for year in years for y in source_years(year, year, window, shift)}
+        matches = [p for p in candidates if int(p.stem[-4:]) in source]
     if not matches:
         raise ValueError(f"{root}: no native CaMa-Flood output for {variable} (prefix {prefix!r})")
     first = matches[0]
@@ -388,16 +395,46 @@ def binding(
         raise ValueError(f"{variable}: expected CaMa-Flood varunit {unit}, got {inline['varunit']}")
     if inline.get("compute") or inline.get("accumulated") or inline.get("convert"):
         raise ValueError(f"{variable}: native CaMa-Flood outputs require direct variable bindings")
-    required = [root / f"{prefix}{year}{first.suffix}" for year in years] or [first]
-    layout = inspect_file(required[0], sample=not deep, allow_partial=allow_partial)
+    layout = inspect_file(first, sample=not deep, allow_partial=allow_partial)
+    required_years = set(years)
+    if shift and layout.hours < 24:
+        from openbench.data._processing_transforms import effective_date_bounds
+
+        strict = getattr(project, "time_alignment", "intersection") == "strict"
+        offset = timedelta(hours=shift)
+        half_step = timedelta(hours=layout.hours / 2)
+        for year in years:
+            start, end = effective_date_bounds(year, year, window)
+            if start is None or end is None:
+                continue
+            start, end = start - offset, end - offset
+            if start.year == end.year == year:
+                continue
+            other = start.year if start.year < year else end.year
+            # Stations open only the source years. Grids open the nominal year first.
+            wholly_shifted = start.year == end.year
+            if station_only and wholly_shifted:
+                required_years.discard(year)
+            # An absent fringe is optional in intersection mode. In strict
+            # mode the neighbouring file must supply any midpoints in range.
+            boundary_sample = datetime(year, 1, 1) - half_step if other < year else datetime(year + 1, 1, 1) + half_step
+            if (
+                wholly_shifted
+                or (strict and start <= boundary_sample <= end)
+                or (root / f"{prefix}{other}{first.suffix}").is_file()
+            ):
+                required_years.add(other)
+    required = [root / f"{prefix}{year}{first.suffix}" for year in sorted(required_years)]
     if allocation:
         from openbench.data.routing import validate_allocation_axes
 
-        validate_allocation_axes(layout.lat, layout.lon, required[0], layout.step)
-    for i, path in enumerate(required[1:], 1):
+        validate_allocation_axes(layout.lat, layout.lon, first, layout.step)
+    for i, path in enumerate(required):
+        if path == first:
+            continue
         if not path.is_file():
             raise FileNotFoundError(f"Missing CaMa-Flood file {path}")
-        if deep or path.suffix == ".bin" or i in (len(required) // 2, len(required) - 1):
+        if deep or path.suffix == ".bin" or i in (0, len(required) // 2, len(required) - 1):
             layout.check_compatible(inspect_file(path, sample=not deep, allow_partial=allow_partial), path)
     return dict(
         prefix=prefix,
@@ -515,6 +552,7 @@ def extract_stations(processor, params, fmt):
 
     from openbench.data._processing_selection import open_field_dataset
     from openbench.data.native_intervals import extract_regular_stations
+    from openbench.data.time_position import project_time_shift, source_years
     from openbench.data.time_utils import comparison_time_freq
 
     years = range(processor.minyear, processor.maxyear + 1)
@@ -524,8 +562,14 @@ def extract_stations(processor, params, fmt):
     files = {}
     first = None
     allow_partial = bool(getattr(processor, "date_range", None))
-    for year in years:
+    shift = project_time_shift(processor, "sim", params["tim_res"])
+    inputs = source_years(processor.minyear, processor.maxyear, getattr(processor, "date_range", None), shift)
+    if not inputs:
+        raise ValueError(f"No native CaMa-Flood years in date_range {processor.date_range}")
+    for year in inputs:
         path = Path(params["data_dir"]) / f"{params['prefix']}{year}.{fmt}"
+        if year not in years and not path.is_file():
+            continue
         layout = inspect_file(path, allow_partial=allow_partial)
         if first is None:
             first = layout
@@ -534,6 +578,10 @@ def extract_stations(processor, params, fmt):
         else:
             first.check_compatible(layout, path)
         files[year] = path, layout
+    if not files:
+        raise FileNotFoundError(
+            f"No CaMa-Flood files for source years {inputs[0]}-{inputs[-1]} in {params['data_dir']}"
+        )
     extract_regular_stations(
         processor,
         params,

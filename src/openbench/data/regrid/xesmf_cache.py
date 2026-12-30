@@ -12,9 +12,10 @@ from typing import Any
 import numpy as np
 import xarray as xr
 
+from openbench.util._nc_paths import netcdf_write_path, open_nc_dataset
 from openbench.util.netcdf import write_file_atomic
 
-XESMF_WEIGHT_SCHEMA_VERSION = 1
+XESMF_WEIGHT_SCHEMA_VERSION = 2
 
 
 def cached_regridder(
@@ -40,7 +41,12 @@ def cached_regridder(
         if cache_path.exists():
             return _new_regridder(xe, source, target, method, periodic=periodic, weights=str(cache_path))
         regridder = _new_regridder(xe, source, target, method, periodic=periodic)
-        write_file_atomic(cache_path, lambda tmp: regridder.to_netcdf(str(tmp)), suffix=".nc")
+
+        def save_weights(tmp):
+            with netcdf_write_path(tmp) as path:
+                regridder.to_netcdf(str(path))
+
+        write_file_atomic(cache_path, save_weights, suffix=".nc")
         return regridder
 
 
@@ -53,9 +59,12 @@ def _new_regridder(
     periodic: bool,
     weights: str | None = None,
 ):
-    kwargs: dict[str, object] = {"periodic": periodic}
+    # Mask empty rows only. skipna=True would renormalize partially covered cells.
+    kwargs: dict[str, object] = {"periodic": periodic, "unmapped_to_nan": True}
     if weights is not None:
-        kwargs["weights"] = weights
+        # Let xESMF compute lazy grid coordinates outside the file lock.
+        with open_nc_dataset(xr.open_dataset, weights) as cached:
+            kwargs["weights"] = cached.load()
     return xe.Regridder(source, target, method, **kwargs)
 
 

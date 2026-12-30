@@ -1,8 +1,8 @@
 from pathlib import Path
 
-import pytest
+from tests.conftest import require_qt_widgets
 
-pytest.importorskip("PySide6")
+require_qt_widgets()
 
 from openbench.gui.pages.page_general import PageGeneral  # noqa: E402
 from openbench.gui.pages.page_ref_data import PageRefData  # noqa: E402

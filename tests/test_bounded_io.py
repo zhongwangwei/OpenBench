@@ -1,5 +1,8 @@
 """Keep disk writes atomic while separating source computation and batch sync."""
 
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
 import dask.array as da
 import numpy as np
 import pytest
@@ -8,9 +11,27 @@ import xarray as xr
 from openbench.util import netcdf
 
 
+def test_atomic_write_reuses_existing_directory_and_cleans_up_failed_replace(tmp_path, monkeypatch):
+    target = tmp_path / "stations" / "one.nc"
+    netcdf.write_file_atomic(target, lambda path: path.write_bytes(b"first"))
+    with monkeypatch.context() as patch:
+        patch.setattr(netcdf.Path, "mkdir", lambda *_a, **_kw: pytest.fail("redundant mkdir"))
+        patch.setattr(netcdf.Path, "exists", lambda *_: pytest.fail("redundant lookup"))
+        netcdf.write_file_atomic(target, lambda path: path.write_bytes(b"second"))
+
+    def fail_replace(*_args):
+        raise PermissionError("destination busy")
+
+    monkeypatch.setattr(netcdf.os, "replace", fail_replace)
+    with pytest.raises(PermissionError, match="destination busy"):
+        netcdf.write_file_atomic(target, lambda path: path.write_bytes(b"incomplete"))
+    assert list(target.parent.iterdir()) == [target]
+    assert target.read_bytes() == b"second"
+
+
 def test_batch_fsync_flushes_replacements_once_even_on_failure(tmp_path, monkeypatch):
-    directories = []
-    files = []
+    directories: list[Path] = []
+    files: list[Path] = []
     monkeypatch.setattr(netcdf, "_fsync_directory", directories.append)
     monkeypatch.setattr(netcdf, "_fsync_file", files.append)
     with pytest.raises(RuntimeError):
@@ -25,7 +46,7 @@ def test_batch_fsync_flushes_replacements_once_even_on_failure(tmp_path, monkeyp
 
 
 def test_large_batches_limit_unsynced_replacements_per_directory(tmp_path, monkeypatch):
-    synced = []
+    synced: list[Path] = []
     monkeypatch.setattr(netcdf, "_fsync_file", lambda _: None)
     monkeypatch.setattr(netcdf, "_fsync_directory", synced.append)
     with netcdf.batch_directory_sync():
@@ -59,10 +80,19 @@ def test_station_marker_deletion_is_synced_before_new_outputs(tmp_path, monkeypa
 
 
 def test_small_lazy_transforms_finish_under_lock_before_opening_store(tmp_path, monkeypatch):
+    from openbench.util._nc_paths import NETCDF_IO_LOCK
+
     states = []
 
+    def locked():
+        with ThreadPoolExecutor(1) as pool:
+            if not pool.submit(NETCDF_IO_LOCK.acquire, False).result():
+                return True
+            pool.submit(NETCDF_IO_LOCK.release).result()
+            return False
+
     def transform(chunk):
-        states.append(netcdf._NETCDF_WRITE_LOCK.locked())
+        states.append(locked())
         return chunk + 1
 
     source = tmp_path / "input.nc"
@@ -70,7 +100,7 @@ def test_small_lazy_transforms_finish_under_lock_before_opening_store(tmp_path, 
     write = xr.DataArray.to_netcdf
 
     def store(*args, **kwargs):
-        assert states and all(states) and netcdf._NETCDF_WRITE_LOCK.locked()
+        assert states and all(states) and locked()
         return write(*args, **kwargs)
 
     monkeypatch.setattr(xr.DataArray, "to_netcdf", store)
@@ -79,7 +109,7 @@ def test_small_lazy_transforms_finish_under_lock_before_opening_store(tmp_path, 
         array = da.map_blocks(transform, src.flow.data, dtype=np.int64, meta=np.empty(0, dtype="int64"))
         data = xr.DataArray(array, dims="time", name="flow")
         netcdf.write_netcdf_atomic(data, path)
-        assert data.chunks and not netcdf._NETCDF_WRITE_LOCK.locked()
+        assert data.chunks and not locked()
     with xr.open_dataset(path) as result:
         np.testing.assert_array_equal(result.flow.values, np.arange(1, 49))
 

@@ -17,7 +17,7 @@ from dataclasses import dataclass, replace
 from typing import Any, Optional, Sequence, TypeVar
 
 from openbench.config.provenance import PROVENANCE_FIELDS
-from openbench.config.schema import OpenBenchConfig
+from openbench.config.schema import OpenBenchConfig, evaluation_years
 from openbench.data.registry.schema import ReferenceDataset, VariableMapping
 from openbench.util.names import (
     canonical_variable_name,
@@ -88,13 +88,15 @@ def _model_profile_for_entry(entry, registry) -> Any | None:
 
 
 def _effective_entry_resolution(
-    entry, registry, var_name: str | None, *, years=None, inspect_files: bool = True
+    entry, registry, var_name: str | None, *, years=None, inspect_files: bool = True, allow_partial: bool = False
 ) -> tuple[str | None, float | None]:
     model_profile = _model_profile_for_entry(entry, registry)
     if var_name:
         from openbench.config.adapter import simulation_file_layout
 
-        layout = simulation_file_layout(entry, model_profile, var_name, year_window=years, inspect_files=inspect_files)
+        layout = simulation_file_layout(
+            entry, model_profile, var_name, year_window=years, inspect_files=inspect_files, allow_partial=allow_partial
+        )
         return layout["tim_res"], layout["grid_res"]
     return (
         entry.tim_res or getattr(model_profile, "tim_res", None),
@@ -163,10 +165,16 @@ def derive_target_resolution_context(
     sim_tim_values: list[str | None] = []
     sim_grid_values: list[float | None] = []
     inspect_files = not bool(getattr(cfg.project, "only_drawing", False))
+    years = evaluation_years(cfg.project)
     for entry in sim_entries:
         for context_var in context_vars:
             tim_res, grid_res = _effective_entry_resolution(
-                entry, registry, context_var, years=cfg.project.years, inspect_files=inspect_files
+                entry,
+                registry,
+                context_var,
+                years=years,
+                inspect_files=inspect_files,
+                allow_partial=bool(getattr(cfg.project, "date_range", None)),
             )
             sim_tim_values.append(tim_res)
             sim_grid_values.append(grid_res)

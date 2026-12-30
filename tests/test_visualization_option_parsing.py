@@ -82,6 +82,66 @@ def test_parallel_coordinate_plot_accepts_fig_only_and_marker_highlight_defaults
     assert ax is not None
 
 
+@pytest.mark.parametrize(
+    ("markers", "expected"),
+    [(None, [".", ".", ".", "."]), (np.array([]), [".", ".", ".", "."]), (np.array(["s", "^"]), ["s", ".", "^", "s"])],
+)
+def test_parallel_coordinates_array_highlights_and_marker_cycle(markers, expected):
+    import matplotlib.pyplot as plt
+
+    from openbench.visualization.Fig_parallel_coordinates import parallel_coordinate_plot
+
+    names = np.array(["a", "b", "c", "d"])
+    fig, ax = parallel_coordinate_plot(
+        np.arange(8.0).reshape(4, 2),
+        ["m1", "m2"],
+        names,
+        models_to_highlight=names[[0, 2, 3]],
+        models_to_highlight_by_line=False,
+        models_to_highlight_markers=markers,
+        option={"markers": "."},
+    )
+    try:
+        fig.canvas.draw()
+        assert [line.get_label() for line in ax.lines] == names.tolist()
+        assert [line.get_marker() for line in ax.lines] == expected
+        assert all(line.get_linestyle() == "None" for line in ax.lines)
+    finally:
+        plt.close(fig)
+
+
+@pytest.mark.parametrize("pair", [("M1", "M2"), ["M1", "M2"]])
+def test_parallel_coordinates_compares_numpy_model_names_in_requested_order(pair):
+    import matplotlib.pyplot as plt
+
+    from openbench.visualization.Fig_parallel_coordinates import parallel_coordinate_plot
+
+    fig, ax = parallel_coordinate_plot(
+        np.array([[0.8, 0.7], [0.1, 0.2]]),
+        ["x", "y"],
+        np.array(["M2", "M1"]),
+        comparing_models=pair,
+        fill_between_lines=True,
+        arrow_between_lines=True,
+    )
+    try:
+        fig.canvas.draw()
+        assert len(ax.patches) == 2
+        assert len(ax.collections) == 2
+        assert ax.collections[0].get_paths()
+        assert not ax.collections[1].get_paths()
+    finally:
+        plt.close(fig)
+
+
+@pytest.mark.parametrize("pair", [(), ("M1",), ("M1", "M2", "M3"), ["M1"], "M1", ("M1", "unknown")])
+def test_parallel_coordinates_rejects_invalid_comparison(pair):
+    from openbench.visualization.Fig_parallel_coordinates import parallel_coordinate_plot
+
+    with pytest.raises(ValueError, match="comparing_models"):
+        parallel_coordinate_plot(np.eye(2), ["x", "y"], ["M1", "M2"], comparing_models=pair)
+
+
 def test_taylor_legend_dict_uses_values_when_marker_legend_is_on():
     options = Fig_taylor_diagram._get_options(
         Fig_taylor_diagram._default_options(np.array([0.5])),

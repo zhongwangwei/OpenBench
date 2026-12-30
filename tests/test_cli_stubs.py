@@ -2014,13 +2014,13 @@ def test_ref_register_builtin_path_writes_only_sparse_overlay(tmp_path, monkeypa
 
     result = runner.invoke(
         cli,
-        ["ref", "register", "GRDD_Monthly", "--root-dir", str(data_root)],
+        ["ref", "register", "OpenBench_Streamflow_Monthly", "--root-dir", str(data_root)],
     )
 
     assert result.exit_code == 0, result.output
     descriptor = yaml.safe_load(
         (home / ".openbench" / "references" / "reference_catalog.yaml").read_text(encoding="utf-8")
-    )["GRDD_Monthly"]
+    )["OpenBench_Streamflow_Monthly"]
     assert descriptor == {"root_dir": str(data_root)}
 
 

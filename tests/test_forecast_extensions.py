@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import os
+import json
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -139,6 +139,50 @@ def test_fss_honors_instance_window_and_multi_outputs(tmp_path: Path):
     assert (metrics_dir / "Precipitation_ref_Obs_sim_Sim_FSS_thr10_w5.nc").is_file()
 
 
+@pytest.mark.parametrize("chunked", [False, True])
+def test_close_thresholds_preserve_values_and_grid_metadata(tmp_path, chunked):
+    thresholds = [0.1, 1.000001, 1.000002]
+    runner = Evaluation_grid(
+        dict(
+            item="Precipitation",
+            ref_source="Obs",
+            sim_source="Sim",
+            casedir=str(tmp_path),
+            metrics=["POD", "FSS", "Brier_Score"],
+            forecast_threshold=thresholds,
+            fss_window=[1, 3],
+        ),
+        {},
+    )
+    obs = xr.DataArray(np.full((2, 3, 3), 2.0), dims=("time", "lat", "lon"), attrs={"units": "mm day-1"})
+    sim = xr.full_like(obs, 1.0000015)
+    if chunked:
+        obs, sim = obs.chunk(time=1), sim.chunk(time=1)
+    runner._ensemble_sim = xr.concat([sim, obs], dim="member")
+    runner._ensemble_obs = obs
+    if chunked:
+        runner._process_chunked_metrics(sim, obs, {}, workers=2)
+    else:
+        runner.output_manager = None
+        runner._process_metrics_in_order(sim, obs)
+
+    assert len(list((tmp_path / "metrics").glob("*.nc"))) == 12
+    for metric in runner.metrics:
+        stem = f"Precipitation_ref_Obs_sim_Sim_{metric}"
+        windows = [1, 3] if metric == "FSS" else [None]
+        pairs = [(t, w) for t in thresholds for w in windows]
+        with xr.open_dataarray(tmp_path / "metrics" / f"{stem}.nc") as primary:
+            suffixes = ["", *json.loads(primary.attrs["forecast_variants"])]
+        for suffix, (threshold, window) in zip(suffixes, pairs, strict=True):
+            with xr.open_dataarray(tmp_path / "metrics" / f"{stem}{suffix}.nc") as result:
+                assert result.attrs["forecast_threshold"] == threshold
+                assert result.attrs["threshold_units"] == "mm day-1"
+                assert result.attrs.get("fss_window") == window
+                detected = threshold <= 1.0000015
+                expected = (0.0 if detected else 0.25) if metric == "Brier_Score" else float(detected)
+                np.testing.assert_allclose(result, expected)
+
+
 # ---------------------------------------------------------------------------
 # 2. GRIB filter_by_keys propagation
 # ---------------------------------------------------------------------------
@@ -233,14 +277,9 @@ def test_healpix_validation_and_dataset_attachment():
 # ---------------------------------------------------------------------------
 
 
-def test_gui_forecast_config_dialog_roundtrip():
-    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-    pytest.importorskip("PySide6")
-    from PySide6.QtWidgets import QApplication
-
+def test_gui_forecast_config_dialog_roundtrip(qapp):
     from openbench.gui.pages.page_sim_data import ForecastConfigDialog
 
-    _ = QApplication.instance() or QApplication([])
     initial = {
         "layout": "dir_per_init",
         "lead_windows": {"edges": [0, 24, 48]},

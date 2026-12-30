@@ -15,7 +15,6 @@ from tests.test_colm_routing_preview import _routing_case
 @pytest.mark.parametrize("remote", [False, True])
 @pytest.mark.parametrize("choice", ["run_hist_cama_", "run_hist_unitcat_", "Standalone CaMa-Flood"])
 def test_select_routing_source(tmp_path, request, monkeypatch, remote, choice):
-    pytest.importorskip("PySide6")
     request.getfixturevalue("qapp")
     from openbench.gui.config_manager import ConfigManager
     from openbench.gui.controller import WizardController
@@ -82,7 +81,6 @@ def test_select_routing_source(tmp_path, request, monkeypatch, remote, choice):
 
 
 def test_only_coupled_distinct_preview(tmp_path, request):
-    pytest.importorskip("PySide6")
     request.getfixturevalue("qapp")
     from openbench.gui.pages import page_sim_data as page
 

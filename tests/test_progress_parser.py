@@ -1,7 +1,7 @@
 import pytest
 
-from openbench.gui.pages.page_run_monitor import count_evaluation_tasks
 from openbench.gui.progress_parser import parse_progress_line
+from tests.conftest import require_qt_widgets
 
 
 def _state(**overrides):
@@ -183,6 +183,9 @@ def test_progress_parser_large_task_fraction_survives_for_display():
 
 
 def test_evaluation_task_count_uses_each_variables_bound_sources():
+    require_qt_widgets()
+    from openbench.gui.pages.page_run_monitor import count_evaluation_tasks
+
     config = {
         "ref_data": {
             "general": {

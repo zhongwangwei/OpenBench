@@ -40,7 +40,12 @@ def _published(monkeypatch, end=2020):
         },
     }
     calls = []
-    monkeypatch.setattr(zenodo_latest, "resolve_zenodo_manifest", lambda doi: calls.append(doi) or (end, manifest))
+
+    def resolve(doi):
+        calls.append(doi)
+        return end, manifest
+
+    monkeypatch.setattr(zenodo_latest, "resolve_zenodo_manifest", resolve)
     monkeypatch.setattr(zenodo, "build_opener", lambda *_: SimpleNamespace(open=lambda *a, **kw: BytesIO(body)))
     return calls
 
@@ -139,7 +144,10 @@ def test_optional_extension_offline_only_when_local_intersection_is_complete(tmp
         raise DataProcessingError("offline", original_error=TimeoutError("no connection"))
 
     monkeypatch.setattr(zenodo_latest, "resolve_zenodo_manifest", unavailable)
-    download_configured_references(prepare_zenodo(cfg))
+    checks = {}
+    download_configured_references(prepare_zenodo(cfg, update_checks=checks))
+    if not whole:
+        assert checks == {}  # Local native files have no Zenodo receipt to compare.
     assert "offline" in caplog.text
     cfg.project.time_alignment = "strict"
     with pytest.raises(DataProcessingError):
@@ -179,6 +187,7 @@ def test_unpublished_sibling_cannot_inherit_or_bypass_managed_file(tmp_path, mon
 
 @pytest.mark.parametrize("failure", ["forbidden", "redirect", "certificate"])
 def test_optional_lookup_only_falls_back_on_network_unavailability(tmp_path, monkeypatch, failure):
+    from email.message import Message
     from ssl import SSLCertVerificationError
     from urllib.error import HTTPError, URLError
 
@@ -188,7 +197,7 @@ def test_optional_lookup_only_falls_back_on_network_unavailability(tmp_path, mon
     folder.mkdir(parents=True)
     (folder / "Rnmm2024.nc").write_bytes(netcdf_bytes(2024))
     error = {
-        "forbidden": HTTPError("https://zenodo.org", 403, "Forbidden", {}, None),
+        "forbidden": HTTPError("https://zenodo.org", 403, "Forbidden", Message(), None),
         "redirect": URLError("redirected outside trusted HTTPS origins"),
         "certificate": URLError(SSLCertVerificationError("certificate invalid")),
     }[failure]
@@ -329,3 +338,87 @@ def test_filename_only_shared_receipt_recovers_binding_from_matching_completed_r
     selected = prepare_zenodo(_project(tmp_path, TEMP, [TEMP_MAX], [2020, 2020]))
     assert zenodo_run_metadata(selected)[TEMP][TEMP_MAX]["file"]["coverage"] == [2003, 2020]
     download_configured_references(selected)
+
+
+@pytest.mark.parametrize("missing_year", [False, True])
+def test_check_updates_compares_only_installed_years_and_preserves_inputs(tmp_path, monkeypatch, missing_year):
+    from click.testing import CliRunner
+
+    from openbench.cli.main import cli
+
+    cfg = _project(tmp_path, CLARA, [NET], [2019, 2021])
+    (ref,) = resolve_all_references(cfg, get_registry(), strict=True)
+    root = Path(effective_reference_layout(cfg, ref)[3])
+    root.mkdir(parents=True)
+    native = root / "Rnmm2019.nc"
+    native.write_bytes(b"local data")
+    (tmp_path / "sim").mkdir()
+    for year in range(2019, 2022):
+        (tmp_path / "sim" / f"{year}.nc").touch()
+    payload = netcdf_bytes(2020, 2021)
+    years = {str(y): _entry(f"Rnmm{y}.nc", payload) for y in range(2019, 2022)}
+    manifest = {"dataset": CLARA, "variable": NET, "years": years}
+    monkeypatch.setattr(zenodo_latest, "resolve_zenodo_manifest", lambda doi: (123, manifest))
+    monkeypatch.setattr(zenodo, "build_opener", lambda *_: SimpleNamespace(open=lambda *a, **kw: BytesIO(payload)))
+    download_configured_references(prepare_zenodo(cfg))
+    if missing_year:
+        (root / "Rnmm2020.nc").unlink()
+    before = {p: p.read_bytes() for p in root.iterdir() if p.is_file()}
+    _offline(monkeypatch)
+    runner = CliRunner()
+    args = ["check", str(tmp_path / "test.yaml")]
+    if not missing_year:
+        plain = runner.invoke(cli, args)
+        assert plain.exit_code == 0, plain.output
+    calls = []
+    for y in ("2019", "2021"):
+        years[y]["sha256"] = "a" * 64
+
+    def resolve(doi):
+        calls.append(doi)
+        return 456, manifest
+
+    monkeypatch.setattr(zenodo_latest, "resolve_zenodo_manifest", resolve)
+    result = runner.invoke(cli, [*args, "--zenodo-updates"])
+    assert result.exit_code == 0, result.output
+    assert "Changed years: 2021" in result.output
+    assert "10.5281/zenodo.456" in result.output and "10.5281/zenodo.123" in result.output
+    assert "separate reference directory" in result.output
+    assert len(calls) == 1
+    if not missing_year:
+        # An unchanged year on the same new record should not prompt a refresh.
+        _project(tmp_path, CLARA, [NET], [2020, 2020])
+        result = runner.invoke(cli, [*args, "--zenodo-updates"])
+        assert result.exit_code == 0, result.output
+        assert "Download receipts match the selected years" in result.output
+        assert "Changed years" not in result.output
+        years.pop("2020")
+        result = runner.invoke(cli, [*args, "--zenodo-updates"])
+        assert "Years absent from latest: 2020" in result.output
+    assert {p: p.read_bytes() for p in root.iterdir() if p.is_file()} == before
+
+
+def test_update_check_shares_whole_record_and_keeps_offline_selection(tmp_path, monkeypatch):
+    from openbench.cli.check import _zenodo_update_message
+
+    cfg = _project(tmp_path, TEMP, [TEMP_MAX, TEMP_MIN], [2017, 2017])
+    _published(monkeypatch)
+    download_configured_references(prepare_zenodo(cfg))
+    calls = _published(monkeypatch, end=2021)
+    checks: dict = {}
+    selected = prepare_zenodo(cfg, update_checks=checks)
+    assert len(calls) == 1 and len(checks) == 2
+    for key, check in checks.items():
+        local = selected.reference._zenodo_versions[key[0]][key[1]]
+        assert local.record_id == 2020
+        assert "Updated file or coverage" in _zenodo_update_message(check)
+    _offline(monkeypatch)
+
+    def unavailable(doi):
+        raise ConnectionError("offline")
+
+    monkeypatch.setattr(zenodo_latest, "resolve_zenodo_manifest", unavailable)
+    checks = {}
+    offline = prepare_zenodo(cfg, update_checks=checks)
+    assert zenodo_run_metadata(offline) == zenodo_run_metadata(selected)
+    assert len(checks) == 2 and all("unavailable" in message for message in checks.values())

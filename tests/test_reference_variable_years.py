@@ -9,6 +9,7 @@ import yaml
 from openbench.config import adapter
 from openbench.data.registry import manager
 from openbench.data.registry.schema import VariableMapping
+from tests.conftest import require_qt_widgets
 
 
 def _reference():
@@ -132,7 +133,7 @@ def test_cli_probes_effective_years_but_strict_keeps_project(monkeypatch, tmp_pa
 
 
 def test_gui_and_remote_keep_variable_years():
-    pytest.importorskip("PySide6")
+    require_qt_widgets()
     from openbench.gui.pages.page_ref_data import _registry_source_data
     from openbench.gui.pages.page_registry import _merge_reference_editor_dataset
     from openbench.gui.remote_registry import _build_remote_reference
@@ -205,7 +206,7 @@ def test_save_cleared_bundled_variable_years_survives_reload(monkeypatch, tmp_pa
 @pytest.mark.parametrize("dataset_years", [None, [2000, 2010]])
 @pytest.mark.parametrize("clear_binding", [False, True])
 def test_gui_edit_one_binding_does_not_change_other_binding_years(monkeypatch, dataset_years, clear_binding):
-    pytest.importorskip("PySide6")
+    require_qt_widgets()
     from openbench.data.registry.schema import reference_years
     from openbench.gui.config_manager import ConfigManager
     from openbench.gui.pages.page_ref_data import PageRefData, _registry_source_data
@@ -271,7 +272,7 @@ def test_gui_edit_one_binding_does_not_change_other_binding_years(monkeypatch, d
 def test_split_namelist_exports_preserve_binding_years_locally_and_remotely(
     tmp_path, variable_scope, years_override, shared_dataset_override
 ):
-    pytest.importorskip("PySide6")
+    require_qt_widgets()
     from openbench.gui.config_manager import ConfigManager
     from openbench.gui.pages.page_preview import PagePreview
     from openbench.gui.pages.page_ref_data import _registry_source_data

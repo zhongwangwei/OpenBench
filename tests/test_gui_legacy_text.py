@@ -8,6 +8,7 @@ import yaml
 
 from openbench.config.user_settings import get_user_settings_path
 from openbench.gui.config_manager import ConfigManager
+from tests.conftest import require_qt_widgets
 from tests.test_unicode_paths import project_dir as project_dir
 
 
@@ -54,7 +55,7 @@ def test_unreadable_definition_cannot_replace_previous_export(project_dir, raw):
 
 
 def test_invalid_settings_do_not_change_reference_root_or_start_scan(tmp_path, monkeypatch):
-    pytest.importorskip("PySide6")
+    require_qt_widgets()
     from openbench.gui.pages.page_ref_data import PageRefData
 
     settings = get_user_settings_path()
@@ -80,7 +81,7 @@ def test_invalid_settings_do_not_change_reference_root_or_start_scan(tmp_path, m
 
 @pytest.mark.parametrize("name", ["../escape", "CON", "a?b", "x."])
 def test_preview_rejects_invalid_name_before_resolving_output(tmp_path, monkeypatch, name):
-    pytest.importorskip("PySide6")
+    require_qt_widgets()
     from openbench.gui.pages.page_preview import PagePreview
 
     cfg = _legacy_config(tmp_path / "unused.yaml")
@@ -116,7 +117,7 @@ def test_missing_general_fails_clearly_or_loads_relative_definition(tmp_path, mo
 
 
 def test_preview_displays_no_yaml_or_output_for_invalid_name(tmp_path):
-    pytest.importorskip("PySide6")
+    require_qt_widgets()
     from openbench.gui.pages.page_preview import PagePreview
 
     outputs, previews = [], []

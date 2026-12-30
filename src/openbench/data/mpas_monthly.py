@@ -117,7 +117,17 @@ def _increment(key, delta, signed, path):
 
 
 def iter_cells(
-    files, mesh, year, tim_res, variables, signed_udrunoff=False, *, target_res="Month", wind=None, bounds=None
+    files,
+    mesh,
+    year,
+    tim_res,
+    variables,
+    signed_udrunoff=False,
+    *,
+    target_res="Month",
+    wind=None,
+    bounds=None,
+    source_bounds=None,
 ):
     """Yield one block at a time, keeping runoff and precipitation in mm/day."""
     if tim_res not in _HOURS or target_res not in {*_HOURS, "Month"}:
@@ -126,7 +136,8 @@ def iter_cells(
     if target_res != "Month" and _HOURS[target_res] % hours:
         raise ValueError(f"Cannot aggregate MPAS {tim_res} snapshots to {target_res}")
     extra_kw = {"bounds": bounds} if bounds is not None else {}
-    records = _year_records(files, mesh, year, tim_res, variables, wind=wind, **extra_kw)
+    raw_kw = {"bounds": source_bounds} if source_bounds is not None else extra_kw
+    records = _year_records(files, mesh, year, tim_res, variables, wind=wind, **raw_kw)
     # Wind magnitude is already computed from both components in _records.
     fields = {v: FIELDS[v][1] if v in _CUMULATIVE else FIELDS[v][1][:1] for v in variables}
 

@@ -1,6 +1,8 @@
 import pytest
 
-pytest.importorskip("PySide6")
+from tests.conftest import require_qt_widgets
+
+require_qt_widgets()
 
 from openbench.gui.controller import WizardController  # noqa: E402
 from openbench.gui.pages.page_general import PageGeneral  # noqa: E402

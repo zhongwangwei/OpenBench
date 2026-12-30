@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from openbench.gui.data_validator import FilePathGenerator, RemoteNetCDFValidator
+from tests.conftest import require_qt_widgets
 
 
 class CapturingSSH:
@@ -37,7 +37,8 @@ class CapturingSSH:
 def test_remote_validation_treats_single_extensions_as_alternatives(
     monkeypatch, groupby, prefix, extension, metadata_valid
 ):
-    from openbench.gui.data_validator import DataValidator
+    require_qt_widgets()
+    from openbench.gui.data_validator import DataValidator, FilePathGenerator
 
     existing = f"/remote/data/tas{extension}" if extension else None
 
@@ -75,6 +76,9 @@ def test_remote_validation_treats_single_extensions_as_alternatives(
 
 
 def test_remote_glob_quotes_directory_and_find_pattern():
+    require_qt_widgets()
+    from openbench.gui.data_validator import FilePathGenerator
+
     ssh = CapturingSSH(response=("/remote/proj/a.nc\n", "", 0))
     root = "/remote/proj/bad'; touch /tmp/openbench_pwn; echo '"
     prefix = "tas'; touch /tmp/prefix_pwn; echo '"
@@ -102,6 +106,9 @@ def test_remote_glob_quotes_directory_and_find_pattern():
 
 
 def test_remote_validator_quotes_file_checks():
+    require_qt_widgets()
+    from openbench.gui.data_validator import RemoteNetCDFValidator
+
     ssh = CapturingSSH(response=("", "", 0))
     path = "/data/a'; touch /tmp/openbench_pwn; echo '.nc"
 
@@ -112,6 +119,9 @@ def test_remote_validator_quotes_file_checks():
 
 
 def test_remote_inspect_script_embeds_path_as_json_and_quotes_environment():
+    require_qt_widgets()
+    from openbench.gui.data_validator import RemoteNetCDFValidator
+
     ssh = CapturingSSH(response=(json.dumps({"success": True, "variables": ["tas"]}), "", 0))
     path = '/data/has "quotes" and \\ backslash.nc'
     python_path = "/opt/py'thon/bin/python"
@@ -151,6 +161,9 @@ def test_gui_remote_shell_commands_do_not_single_quote_fstring_paths():
 
 
 def test_remote_glob_exposes_ssh_failures_instead_of_looking_empty():
+    require_qt_widgets()
+    from openbench.gui.data_validator import FilePathGenerator
+
     class FailingSSH:
         def execute(self, command, timeout=30):
             raise RuntimeError("network down")
@@ -172,11 +185,12 @@ def test_remote_glob_exposes_ssh_failures_instead_of_looking_empty():
 
 
 def test_remote_validation_reports_listing_failure_not_no_files():
+    require_qt_widgets()
+    from openbench.gui.data_validator import DataValidator
+
     class FailingSSH:
         def execute(self, command, timeout=30):
             raise RuntimeError("network down")
-
-    from openbench.gui.data_validator import DataValidator
 
     validator = DataValidator(is_remote=True, ssh_manager=FailingSSH())
     result = validator.validate_source(

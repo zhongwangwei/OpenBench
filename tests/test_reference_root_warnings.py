@@ -46,10 +46,11 @@ def test_unresolved_selected_root_warns_once_with_selected_dataset(cfg, caplog):
 
 
 def test_selected_station_list_still_needs_root_after_only_directory_override(cfg, tmp_path, caplog):
-    cfg.reference.sources = dict.fromkeys(cfg.evaluation.variables, "FLUXNET_PLUMBER2")
-    cfg.reference.overrides = {"FLUXNET_PLUMBER2": {"root_dir": str(tmp_path)}}
+    cfg.evaluation.variables = ["Evapotranspiration"]
+    cfg.reference.sources = {"Evapotranspiration": "Xu_et_al2025_stn"}
+    cfg.reference.overrides = {"Xu_et_al2025_stn": {"root_dir": str(tmp_path)}}
     build_legacy_namelists(cfg)
-    assert "FLUXNET_PLUMBER2.fulllist" in caplog.text
+    assert "Xu_et_al2025_stn.fulllist" in caplog.text
     assert "OPENBENCH_REF_ROOT" in caplog.text
 
 

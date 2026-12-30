@@ -3,8 +3,11 @@
 import numpy as np
 import pytest
 import xarray as xr
+import yaml
+from click.testing import CliRunner
 
-from openbench.cli.check import _simulation_findings
+from openbench.cli.check import _simulation_findings, reference_data_findings
+from openbench.cli.main import cli
 from openbench.config import adapter, loader
 from openbench.config.resolver import resolve_all_references
 from openbench.config.schema import EvaluationConfig, OpenBenchConfig, ProjectConfig, ReferenceConfig, SimulationEntry
@@ -152,6 +155,51 @@ def test_bad_simulation_id_or_missing_source_reports_reason(joined, tmp_path):
     assert "OpenBench_ResOpsUS_Daily_full.nc" in str(check()["errors"])
 
 
+@pytest.mark.parametrize("args", [("check",), ("check", "--deep"), ("run", "--dry-run")])
+def test_planned_station_download_defers_only_reference_join(tmp_path, monkeypatch, args):
+    monkeypatch.setenv("OPENBENCH_REF_ROOT", str(tmp_path / "Reference"))
+    pin = dict(record_id=111, filename="OpenBench_ResOpsUS_Daily_full.nc", size=1, sha256="1" * 64)
+    config = tmp_path / "cfg.yaml"
+    case = dict(
+        model="CoLM",
+        root_dir=str(tmp_path),
+        prefix="q_",
+        data_groupby="Year",
+        tim_res="Day",
+        variables={ITEM: {"varname": "qresv_in", "station_mapping": SPEC}},
+    )
+    project = dict(name="flow", output_dir=str(tmp_path / "out"), years=[2001, 2001], tim_res="Day")
+    config.write_text(
+        yaml.safe_dump(
+            dict(
+                project=project,
+                evaluation={"variables": [ITEM]},
+                reference={ITEM: SOURCE, "zenodo": {SOURCE: pin}},
+                simulation={"case": case},
+            )
+        )
+    )
+    _write_sim(tmp_path, 2001, [11, 12])
+    result = CliRunner().invoke(cli, [*args, str(config)])
+    assert result.exit_code == 0, result.output
+    assert "Zenodo download: 1 file" in result.output
+    if args[0] == "check":
+        assert "station IDs will be matched after download" in result.output
+    assert not list(tmp_path.rglob(pin["filename"]))
+    _write_sim(tmp_path, 2001, [11, 11])
+    result = CliRunner().invoke(cli, [*args, str(config)])
+    assert result.exit_code != 0 and "duplicate native ID" in result.output, result.output
+
+
+def test_station_path_only_check_does_not_open_the_distribution(tmp_path):
+    ref = RegistryManager(user_dir=tmp_path / "registry").get_reference("OpenBench_Streamflow_Lite_Daily")
+    args = ref, ref.variables["Streamflow"], str(tmp_path), str(tmp_path)
+    assert reference_data_findings(*args, check_station_fields=False)[0]
+    (tmp_path / ref.station_matching.dataset_file).touch()
+    assert not reference_data_findings(*args, check_station_fields=False)[0]
+    assert reference_data_findings(*args)[0]
+
+
 def _routelink(path, ids=(102, 101, 103), gauges=(" 001", "    ", "1"), axis="feature_id"):
     import netCDF4 as nc
 
@@ -167,6 +215,7 @@ def _routelink(path, ids=(102, 101, 103), gauges=(" 001", "    ", "1"), axis="fe
 
 
 def test_routelink_joins_exact_gages_and_checks_simulation(tmp_path, monkeypatch):
+    from openbench.config.zenodo import _download_identity
     from openbench.data.native_ids import read_mapping
 
     monkeypatch.setenv("OPENBENCH_REF_ROOT", str(tmp_path))
@@ -199,8 +248,10 @@ def test_routelink_joins_exact_gages_and_checks_simulation(tmp_path, monkeypatch
     )
     registry = RegistryManager(user_dir=tmp_path / "registry")
 
-    def check():
-        return _simulation_findings(cfg, registry, comparison_only=False, mode="deep")["sim"]
+    def check(*downloads):
+        return _simulation_findings(cfg, registry, comparison_only=False, mode="deep", planned_downloads=downloads)[
+            "sim"
+        ]
 
     findings = check()
     assert findings["errors"] == []
@@ -211,6 +262,13 @@ def test_routelink_joins_exact_gages_and_checks_simulation(tmp_path, monkeypatch
     assert "no shared" in str(check()["errors"])
     xr.Dataset(coords={"other": ["001", "2"]}).to_netcdf(path)
     assert "station_id_var" in str(check()["errors"])
+    planned = _download_identity(path)
+    assert "station_id_var" in str(check(planned)["errors"])
+    path.unlink()
+    assert "cannot find" in str(check(_download_identity(route))["errors"])
+    assert not check(planned)["errors"]
+    _routelink(route, ids=(101, 101, 102))
+    assert "duplicate" in str(check(planned)["errors"])
 
 
 @pytest.mark.parametrize(

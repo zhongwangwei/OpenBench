@@ -19,6 +19,7 @@ import re
 import subprocess
 import tarfile
 import zipfile
+from email.parser import BytesParser
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
@@ -59,12 +60,12 @@ def _project_root() -> Path:
     return Path(__file__).resolve().parent.parent
 
 
-def _find_exactly_one(pattern: str) -> Path | None:
+def _find_exactly_one(pattern: str) -> Path:
     explicit_dir = os.environ.get("OPENBENCH_DIST_DIR")
     directory = Path(explicit_dir) if explicit_dir is not None else _project_root() / "dist"
     candidates = sorted(directory.glob(pattern))
     if not candidates and explicit_dir is None:
-        return None
+        pytest.skip(f"no {pattern} under dist/ — run `python -m build` first")
     assert len(candidates) == 1, f"expected exactly one {pattern} artifact under {directory}; found: {candidates}"
     return candidates[0]
 
@@ -119,18 +120,19 @@ def test_sdist_only_allows_masks_under_its_package_source_tree():
 
 
 def _wheel_members() -> list[str]:
-    whl = _find_exactly_one("colm_openbench-*.whl")
-    if whl is None:
-        pytest.skip("no built wheel under dist/ — run `python -m build --wheel` first")
-    with zipfile.ZipFile(whl) as zf:
+    with zipfile.ZipFile(_find_exactly_one("colm_openbench-*.whl")) as zf:
         return zf.namelist()
 
 
 def _sdist_path() -> Path:
-    tarball = _find_exactly_one("colm_openbench-*.tar.gz")
-    if tarball is None:
-        pytest.skip("no built sdist under dist/ — run `python -m build --sdist` first")
-    return tarball
+    return _find_exactly_one("colm_openbench-*.tar.gz")
+
+
+def _read_member(archive: tarfile.TarFile, member: tarfile.TarInfo) -> bytes:
+    stream = archive.extractfile(member)
+    assert stream is not None, member.name
+    with stream:
+        return stream.read()
 
 
 def _sdist_members() -> list[str]:
@@ -185,8 +187,7 @@ def test_sdist_readme_relative_links_resolve() -> None:
     """Local README links must be usable after unpacking the source release."""
     with tarfile.open(_sdist_path(), "r:gz") as archive:
         files = {member.name.split("/", 1)[1]: member for member in archive if member.isfile()}
-        with archive.extractfile(files["README.md"]) as stream:
-            readme = stream.read().decode("utf-8")
+        readme = _read_member(archive, files["README.md"]).decode("utf-8")
 
     links = (urlsplit(link) for link in re.findall(r"\]\(([^)\s]+)\)", readme))
     relative = {unquote(link.path) for link in links if link.path and not link.scheme and not link.netloc}
@@ -239,14 +240,66 @@ def test_archives_contain_bundled_classification_masks(archive_members) -> None:
     assert not missing, f"Archive missing bundled classification masks: {missing}"
 
 
-@pytest.mark.parametrize("archive_members", [_wheel_members, _sdist_members], ids=["wheel", "sdist"])
-def test_archives_contain_all_package_resource_files(archive_members) -> None:
-    """Every non-Python resource in src/openbench should be shipped."""
-    package_root = _project_root() / "src" / "openbench"
-    expected = {"openbench/" + path.relative_to(package_root).as_posix() for path in _package_resource_files()}
-    missing = sorted(expected - _package_members(archive_members))
+def _matches_checkout(path: Path, data: bytes) -> bool:
+    expected = path.read_bytes()
+    if data == expected:
+        return True
+    # Allow Git's Windows line endings only for text, never for binary resources.
+    if path.suffix not in {".py", ".md", ".yaml", ".yml", ".json", ".csv", ".txt", ".toml", ".qss", ".svg", ".rgb"}:
+        return False
+    return data.replace(b"\r\n", b"\n") == expected.replace(b"\r\n", b"\n")
 
-    assert not missing, "Archive missing package resources:\n  " + "\n  ".join(missing[:50])
+
+@pytest.mark.parametrize("kind", ["wheel", "sdist"])
+def test_archive_package_files_match_checkout(kind) -> None:
+    """An old release can have the right filenames but stale code or data."""
+    src = _project_root() / "src"
+    expected = {p.relative_to(src).as_posix() for p in (src / "openbench").rglob("*.py") if p.is_file()}
+    expected.difference_update(_violations(list(expected)))
+    expected.update(path.relative_to(src).as_posix() for path in _package_resource_files())
+
+    if kind == "wheel":
+        with zipfile.ZipFile(_find_exactly_one("colm_openbench-*.whl")) as wheel:
+            shipped = {
+                name: wheel.read(name) if name in expected else b""
+                for name in wheel.namelist()
+                if name.startswith("openbench/") and not name.endswith("/")
+            }
+    else:
+        shipped = {}
+        with tarfile.open(_sdist_path(), "r:gz") as sdist:
+            for member in sdist:
+                path = member.name.partition("/")[2]
+                if member.isfile() and path.startswith("src/openbench/"):
+                    name = path.removeprefix("src/")
+                    shipped[name] = _read_member(sdist, member) if name in expected else b""
+
+    assert shipped.keys() == expected, f"Package files differ in {kind}: {sorted(expected ^ shipped.keys())}"
+    stale = sorted(name for name, data in shipped.items() if not _matches_checkout(src / name, data))
+    assert not stale, f"Stale package files in {kind}, rebuild the archives:\n  " + "\n  ".join(stale)
+
+
+def test_wheel_description_matches_readme() -> None:
+    with zipfile.ZipFile(_find_exactly_one("colm_openbench-*.whl")) as wheel:
+        (name,) = [path for path in wheel.namelist() if path.endswith(".dist-info/METADATA")]
+        description = BytesParser().parsebytes(wheel.read(name)).get_payload(decode=True)
+    assert isinstance(description, bytes)
+    assert _matches_checkout(_project_root() / "README.md", description), "Stale wheel description, rebuild the wheel"
+
+
+def test_sdist_documentation_and_tests_match_checkout() -> None:
+    root = _project_root()
+    expected = {"README.md", "CHANGELOG.md", "pyproject.toml"}
+    expected.update(path.relative_to(root).as_posix() for path in (root / "tests").rglob("*.py") if path.is_file())
+    shipped = {}
+    with tarfile.open(_sdist_path(), "r:gz") as archive:
+        for member in archive:
+            name = member.name.partition("/")[2]
+            if member.isfile() and (name in expected or (name.startswith("tests/") and name.endswith(".py"))):
+                shipped[name] = _read_member(archive, member)
+    assert shipped.keys() == expected, f"Source release files differ: {sorted(expected ^ shipped.keys())}"
+    stale = sorted(name for name, data in shipped.items() if not _matches_checkout(root / name, data))
+    assert not stale, "Stale sdist files, rebuild the archives:\n  " + "\n  ".join(stale)
 
 
 def test_no_generated_artifacts_are_tracked_under_package_or_tests() -> None:

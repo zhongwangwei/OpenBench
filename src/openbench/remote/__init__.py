@@ -1,7 +1,6 @@
 """SSH infrastructure for remote execution (requires colm-openbench[remote]).
 
-This package requires paramiko. If not installed, importing submodules
-will raise ImportError with an installation hint.
+Path helpers remain available without paramiko for local GUI use.
 """
 
 

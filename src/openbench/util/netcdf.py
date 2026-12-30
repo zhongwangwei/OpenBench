@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import os
 import tempfile
-import threading
+from collections.abc import Hashable
 from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
@@ -13,16 +13,12 @@ from typing import Any
 
 import numpy as np
 
+from openbench.util._nc_paths import NETCDF_IO_LOCK as NETCDF_IO_LOCK
+from openbench.util._nc_paths import netcdf_backend as netcdf_backend
 from openbench.util._nc_paths import netcdf_write_path, open_nc_dataset, open_nc_header
 
 logger = logging.getLogger(__name__)
 
-# HDF5 (the default netCDF4 backend) is not thread-safe unless built with
-# --enable-threadsafe. OpenBench writes scratch NetCDF files from joblib
-# ``prefer="threads"`` workers (e.g. station matching), so concurrent
-# ``to_netcdf`` calls can segfault the interpreter. Serialize the actual HDF5
-# write with a process-wide lock; per-site compute still runs in parallel.
-_NETCDF_WRITE_LOCK = threading.Lock()
 _BATCH_DIRECTORIES: ContextVar[dict[Path, int] | None] = ContextVar("netcdf_batch_directories", default=None)
 _DIRECTORY_SYNC_INTERVAL = 64
 
@@ -79,8 +75,7 @@ def _needs_local_dask_netcdf_write(data: Any) -> bool:
     except ImportError:
         return False
 
-    arrays = data.variables.values() if isinstance(data, xr.Dataset) else (data.variable,)
-    return any(is_dask_collection(variable.data) for variable in arrays)
+    return is_dask_collection(data)
 
 
 def _has_distributed_futures(data: Any) -> bool:
@@ -123,7 +118,7 @@ def _supports_netcdf_compression(kwargs: dict[str, Any]) -> bool:
     return True
 
 
-def _compressible_variables(data: Any) -> list[str]:
+def _compressible_variables(data: Any) -> list[Hashable]:
     import xarray as xr
 
     if isinstance(data, xr.DataArray):
@@ -155,11 +150,11 @@ def _compression_encoding(
     kwargs: dict[str, Any],
     *,
     compression: bool | None = None,
-) -> dict[str, dict[str, Any]]:
+) -> dict[Hashable, dict[str, Any]]:
     if not _compression_enabled(compression) or not _supports_netcdf_compression(kwargs):
         return dict(kwargs.get("encoding") or {})
 
-    encoding: dict[str, dict[str, Any]] = {
+    encoding: dict[Hashable, dict[str, Any]] = {
         str(name): dict(value) for name, value in (kwargs.get("encoding") or {}).items()
     }
     defaults = {"zlib": True, "complevel": _netcdf_compression_level(), "shuffle": True}
@@ -284,30 +279,35 @@ def write_file_atomic(
 def atomic_output_path(output_path: str | os.PathLike[str], *, suffix: str = ".tmp"):
     """Publish a same-directory temporary file only after its writer closes successfully."""
     target = Path(output_path)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=suffix, dir=str(target.parent))
+    directory = target.parent
+    prefix = f".{target.name}."
+    try:
+        fd, tmp_name = tempfile.mkstemp(prefix=prefix, suffix=suffix, dir=directory)
+    except FileNotFoundError:
+        directory.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(prefix=prefix, suffix=suffix, dir=directory)
     os.close(fd)
     tmp_path = Path(tmp_name)
     try:
         yield tmp_path
         _fsync_file(tmp_path)
         os.replace(tmp_path, target)
-        directories = _BATCH_DIRECTORIES.get()
-        if directories is None:
-            _fsync_directory(target.parent)
-        else:
-            count = directories.get(target.parent, 0) + 1
-            if count >= _DIRECTORY_SYNC_INTERVAL:
-                _fsync_directory(target.parent)
-                directories.pop(target.parent, None)
-            else:
-                directories[target.parent] = count
-    finally:
+    except BaseException:
         try:
-            if tmp_path.exists():
-                tmp_path.unlink()
+            tmp_path.unlink(missing_ok=True)
         except OSError:
             logger.debug("Could not remove temporary output file: %s", tmp_path)
+        raise
+    directories = _BATCH_DIRECTORIES.get()
+    if directories is None:
+        _fsync_directory(directory)
+    else:
+        count = directories.get(directory, 0) + 1
+        if count >= _DIRECTORY_SYNC_INTERVAL:
+            _fsync_directory(directory)
+            directories.pop(directory, None)
+        else:
+            directories[directory] = count
 
 
 def write_netcdf_atomic(
@@ -358,8 +358,7 @@ def write_netcdf_atomic(
         )
 
     def _locked_write(tmp_path: Path) -> None:
-        # Serialize HDF5 writes across threads (netCDF4/HDF5 is not thread-safe).
-        with netcdf_write_path(tmp_path) as safe_path, _NETCDF_WRITE_LOCK:
+        with netcdf_write_path(tmp_path) as safe_path:
             if lazy:
                 from dask import config
 

@@ -3,6 +3,7 @@ from pathlib import Path
 from openbench.gui import config_manager as config_manager_module
 from openbench.gui import path_utils
 from openbench.gui.config_manager import ConfigManager
+from tests.conftest import require_qt_widgets
 
 
 def test_resolve_model_path_does_not_search_install_root_v2_nml_tree(tmp_path, monkeypatch):
@@ -49,6 +50,7 @@ def test_gui_widgets_do_not_prefer_v2_nml_yaml_defaults():
 
 def test_gui_metric_and_score_options_come_from_core_registry():
     """GUI must not advertise metrics/scores the core cannot execute."""
+    require_qt_widgets()
     from openbench.core.registry import IMPLEMENTED_METRICS, IMPLEMENTED_SCORES
     from openbench.gui.pages.page_metrics import METRICS_ITEMS
     from openbench.gui.pages.page_scores import SCORES_ITEMS
@@ -68,6 +70,7 @@ def test_gui_metric_and_score_options_come_from_core_registry():
 
 
 def test_metric_and_score_labels_use_full_name_with_abbreviation():
+    require_qt_widgets()
     from openbench.core.registry import (
         IMPLEMENTED_METRICS,
         IMPLEMENTED_SCORES,

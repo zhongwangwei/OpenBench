@@ -1,5 +1,19 @@
+from collections.abc import Hashable
+from typing import overload
+
 import pandas as pd
 import xarray as xr
+
+
+def time_metadata_fields(data):
+    """Numeric interval boundaries must retain their precision until time decoding."""
+    fields = {"time_bnds", "time_bounds", "history_window_seconds", "history_window_end_minutes"}
+    time = data.coords.get("time")
+    if time is not None:
+        bounds = time.attrs.get("bounds") or time.encoding.get("bounds")
+        if bounds:
+            fields.add(bounds)
+    return fields
 
 
 class Convert_Type:
@@ -11,20 +25,38 @@ class Convert_Type:
         self.author = "Qingchen Xu / xuqingchen0@gmail.com"
 
     @staticmethod
-    def convert_nc(ds: xr.DataArray | xr.Dataset) -> xr.DataArray | xr.Dataset:
-        def _can_downcast_coord(name: str, coord: xr.DataArray) -> bool:
+    @overload
+    def convert_nc(ds: xr.DataArray, *, preserve_coords: bool = False) -> xr.DataArray: ...
+
+    @staticmethod
+    @overload
+    def convert_nc(ds: xr.Dataset, *, preserve_coords: bool = False) -> xr.Dataset: ...
+
+    @staticmethod
+    def convert_nc(ds: xr.DataArray | xr.Dataset, *, preserve_coords: bool = False) -> xr.DataArray | xr.Dataset:
+        """Use the evaluation data precision, optionally keeping original grid and time labels."""
+
+        clock_fields = time_metadata_fields(ds)
+
+        def _can_downcast_coord(name: Hashable, coord: xr.DataArray) -> bool:
             # Time coordinates often arrive as numeric float64 before decode;
             # downcasting them to float32 loses sub-daily precision.
-            return str(name).lower() != "time" and coord.dtype.kind == "f" and coord.dtype.itemsize == 8
+            return (
+                name not in clock_fields
+                and str(name).lower() != "time"
+                and coord.dtype.kind == "f"
+                and coord.dtype.itemsize == 8
+            )
 
         if isinstance(ds, xr.Dataset):
             ds = ds.copy(deep=False)
             for var in ds.data_vars:
-                if ds[var].dtype.kind == "f" and ds[var].dtype.itemsize == 8:  # 检查是否 float64
+                if var not in clock_fields and ds[var].dtype.kind == "f" and ds[var].dtype.itemsize == 8:
                     ds[var] = ds[var].astype(dtype="float32", casting="same_kind", copy=False)
-        else:
-            if ds.dtype == "float64":
-                ds = ds.astype(dtype="float32", casting="same_kind", copy=False)
+        elif ds.name not in clock_fields and ds.dtype == "float64":
+            ds = ds.astype(dtype="float32", casting="same_kind", copy=False)
+        if preserve_coords:
+            return ds
         ds = ds.assign_coords(
             {
                 coord: ds.coords[coord].astype("float32")

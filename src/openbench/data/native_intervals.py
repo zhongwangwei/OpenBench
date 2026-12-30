@@ -54,22 +54,42 @@ def station_field(ds, params, year, path, reader):
         raise ValueError(f"Unexpected {reader} units {units!r} for {name} in {path}, expected {params['varunit']}")
     # Older prepared caches have centre labels only.
     bounds = FieldMetadata(ds).bounds_name
-    if bounds and (
-        bounds not in ds
-        or ds[bounds].dims[:1] != ("time",)
-        or not np.array_equal(ds[bounds].values, interval_bounds(time, params["tim_res"]))
-    ):
-        raise ValueError(f"Invalid native {reader} time bounds in {path} for {params['tim_res']}")
+    if bounds:
+        expected = interval_bounds(time, params["tim_res"])
+        actual = ds[bounds].values if bounds in ds and ds[bounds].dims[:1] == ("time",) else None
+        if (
+            reader == "MPAS"
+            and _parse_time_res(params["tim_res"]) == (1, "ME")
+            and actual is not None
+            and actual.shape == expected.shape
+            and actual.dtype.kind == "M"
+        ):
+            # Only the outer edges may be clipped. Partial means carry the exact midpoint.
+            for i in (0, -1):
+                left, right = actual[i]
+                if left < right and left + (right - left) / 2 == time.values[i]:
+                    if i == 0:
+                        expected[0, 0] = max(expected[0, 0], left)
+                    else:
+                        expected[-1, 1] = min(expected[-1, 1], right)
+        if not np.array_equal(actual, expected):
+            raise ValueError(f"Invalid native {reader} time bounds in {path} for {params['tim_res']}")
     return field
 
 
 def station_samples(processor, field, params):
     """Only call after selecting native cells and checking annual coverage."""
+    from openbench.data._processing_yearly import _cross_year_bins
     from openbench.data.station_missing import mask_station_missing
 
     data, _ = processor.process_units(mask_station_missing(field), params["varunit"], "sim")
     if processor._is_climatology_mode():
         return data
+    if _cross_year_bins(processor):
+        sites = processor.station_list
+        if (sites["use_syear"] != processor.minyear).any() or (sites["use_eyear"] != processor.maxyear).any():
+            # Let process_extracted_data clip each site's years before grouping the samples.
+            return data
     return processor._resample_to_compare_resolution(data, "native station samples")
 
 
@@ -88,6 +108,9 @@ def extract_regular_stations(processor, params, files, read, reader):
     """Sample an already verified fixed grid before converting and resampling."""
     import xarray as xr
 
+    from openbench.data.time_position import project_time_shift
+
+    shift = project_time_shift(processor, "sim", params["tim_res"])
     name = params["varname"][0]
     first_path, first_layout = next(iter(files.values()))
     size = max(1, min(1024, 2**24 // max(1, sum(layout.count for _, layout in files.values()) * 24)))
@@ -105,18 +128,38 @@ def extract_regular_stations(processor, params, files, read, reader):
             with read(path, native_points=(layout, indexers)) as points:
                 if name not in points:
                     raise ValueError(f"Missing native {reader} station field {name} in {path}")
+                field = station_field(points, params, year, path, reader)
+                if shift:
+                    # Check and clip after joining the native years, so local midnight
+                    # can select a sample from the previous or following UTC year.
+                    parts.append(field.load())
+                    continue
                 # As with grid evaluation, validate first, then pad absent dates at the native frequency.
                 data = worker.check_dataset_time_integrity(
-                    station_field(points, params, year, path, reader),
+                    field,
                     year,
                     year,
                     params["tim_res"],
                     "sim",
                     source_files=[str(path)],
                 )
+                if getattr(worker, "date_range", None):
+                    # Clip native samples before aggregating partial months or cross-year bins.
+                    data = worker.select_timerange(data, year, year, params["tim_res"])
+                    if data.sizes["time"] == 0:
+                        continue
                 parts.append(station_samples(worker, data, params) if year_aligned else data)
+        if not parts:
+            raise ValueError(f"No {reader} station samples in requested date_range {worker.date_range}")
         combined = xr.concat(parts, dim="time", coords="minimal", compat="equals", join="exact")
-        if not year_aligned:
+        if shift:
+            combined = worker.check_dataset_time_integrity(
+                combined, processor.minyear, processor.maxyear, params["tim_res"], "sim"
+            )
+            combined = worker.select_timerange(combined, processor.minyear, processor.maxyear, params["tim_res"])
+            if not combined.sizes["time"]:
+                raise ValueError(f"No {reader} station samples in requested date_range {worker.date_range}")
+        if shift or not year_aligned:
             combined = station_samples(worker, combined, params)
         grid = combined.to_dataset(name=name)
         worker._extract_station_batch("sim", grid, ("lat", "lon"), 0)

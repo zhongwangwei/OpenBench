@@ -119,6 +119,10 @@ def test_annual_cache_rescan_keeps_native_layout_and_each_variable(tmp_path, mon
     for variable, mapping in original.variables.items():
         folder = Path(original.root_dir) / (mapping.sub_dir or "")
         folder.mkdir(parents=True, exist_ok=True)
+        if not mapping.prefix_fallback:
+            # New native-only composite fields have no single-variable annual archive.
+            assert name == "SMAP_L4_0p25_MidRes" and variable not in {"Baseflow", "Snow_Depth"}
+            continue
         prefix = prefix_candidates(mapping.prefix, mapping.prefix_fallback)[1]
         paths[variable] = folder / f"{prefix}{year}{mapping.suffix}.nc"
         data = xr.DataArray(
@@ -140,18 +144,19 @@ def test_annual_cache_rescan_keeps_native_layout_and_each_variable(tmp_path, mon
         assert ref.variables == original.variables
         for variable, binding in ref.variables.items():
             files, _ = select_data_files(
-                str(paths[variable].parent),
+                str(Path(ref.root_dir) / (binding.sub_dir or "")),
                 binding.prefix,
                 binding.suffix,
                 year,
                 prefix_fallback=binding.prefix_fallback,
                 data_groupby=ref.data_groupby,
             )
-            assert files == [str(paths[variable])]
+            assert files == ([str(paths[variable])] if variable in paths else [])
 
     if name == "SMAP_L4_0p25_MidRes":
         from dataclasses import replace
 
+        assert ref.tim_res == original.tim_res
         # The folder aliases Baseflow, even if the user intentionally removed it.
         snow = {"Snow_Depth": ref.variables["Snow_Depth"]}
         manager.RegistryManager().save_reference(name, replace(ref, variables=snow))

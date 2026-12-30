@@ -1,9 +1,9 @@
 import sys
 from types import SimpleNamespace
 
-import pytest
+from tests.conftest import require_qt_widgets
 
-PySide6 = pytest.importorskip("PySide6")
+require_qt_widgets()
 from PySide6.QtWidgets import QLabel, QProgressBar  # noqa: E402
 
 from openbench.gui.widgets.progress_dashboard import ProgressDashboard, TaskStatus  # noqa: E402

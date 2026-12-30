@@ -204,3 +204,112 @@ def test_auto_time_offset_clips_previous_year_boundary(alignment):
     out = p.check_dataset_time_integrity(data, 2000, 2000, "6h", "sim", source_files=["q_2000.nc"])
     assert (out.time.dt.year == 2000).all()
     assert out.sizes["time"] == 366 * 4
+
+
+def test_cam6_mean_keeps_interval_metadata_without_bounds():
+    p = _processor("auto", "CAM6")
+    stamps = pd.date_range("2000-02-01", periods=12, freq="MS")
+    data = xr.DataArray(np.arange(12), coords={"time": stamps}, name="QFLX", attrs={"cell_methods": "time: mean"})
+    out = p.check_dataset_time_integrity(data, 2000, 2000, "1ME", "sim", source_files=["case_2000.nc"])
+    np.testing.assert_array_equal(out.values, data.values)
+    np.testing.assert_array_equal(out.time.dt.month, np.arange(1, 13))
+    data.attrs.clear()
+    xr.testing.assert_identical(apply_time_position(data, model="CAM6", tim_res="1ME"), data)
+
+
+@pytest.mark.parametrize("filename", ["hist_cama_2000.nc", "run_hist_cama_2000.nc"])
+@pytest.mark.parametrize("cadence", ["1D", "3h", "6h"])
+def test_partial_colm_history_uses_one_native_step(filename, cadence):
+    stamps = pd.date_range("2000-02-01", periods=3, freq=cadence)
+    labels = position_labels(stamps, cadence, model="CoLM", source_files=[filename])
+    assert list(labels) == list(stamps - pd.Timedelta(cadence))
+
+
+def test_distinct_variable_override_precedes_auto_inference():
+    from openbench.data.registry.schema import ModelProfile
+
+    profile = ModelProfile(name="CoLM", description="Test", time_offset={"Day": {"f_discharge": "-2 days"}})
+    stamps = pd.date_range("2000-01-03 12:00", periods=2)
+    opts = dict(tim_res="Day", model=profile, native_name="f_discharge")
+    assert list(position_labels(stamps, **opts)) == list(stamps - pd.Timedelta(days=2))
+    assert position_labels(stamps, position="center", **opts) is stamps
+    assert position_labels(stamps, "Day", model="CLM5", item="Streamflow") is stamps
+
+
+@pytest.mark.parametrize("mode", ["strict", "intersection"])
+@pytest.mark.parametrize(
+    "hours,first,count,shift,expected",
+    [
+        (5, "05:00", 10, 0, [3.0, 8.0]),
+        (6, "03:00", 12, -2, [3.5, 7.5]),
+        (6, "03:30", 12, -0.75, [3.5, 7.5]),
+    ],
+)
+def test_end_labels_keep_native_phase_across_midnight(mode, hours, first, count, shift, expected):
+    from openbench.data.processing import StationDatasetProcessing
+    from tests.test_windowed_time_processing import _field, _handler
+
+    cadence = f"{hours}h"
+    edges = pd.date_range(f"2001-01-01 {first}", periods=count, freq=cadence)
+    data = _field(edges)
+    for cls in (DatasetProcessing, StationDatasetProcessing):
+        proc = _handler(cls, cadence, "1D", ["2001-01-01", "2001-01-02"], "end")
+        proc.compare_tzone = shift
+        proc.time_alignment = mode
+        if cls is StationDatasetProcessing:
+            actual = proc.process_single_station_data(data.to_dataset(), 2001, 2001, "sim")
+        else:
+            selected = proc._aligned_grid_amounts(data, "sim", None, 2001, 2001, cadence, "m3 s-1", [], single=True)
+            actual = proc._resample_to_compare_resolution(selected, "grid", cadence)
+        np.testing.assert_allclose(actual, expected)
+
+
+@pytest.mark.parametrize("calendar", ["standard", "noleap"])
+def test_hourly_end_ticks_are_resolved_per_sample(calendar):
+    from openbench.data.time_position import hourly_midpoints
+
+    edges = pd.date_range("2001-01-01 03:00", periods=6, freq="6h")
+    stamps = edges - pd.to_timedelta([0, 60, 1, 0, 1, 60], unit="s")
+    if calendar == "noleap":
+        stamps = xr.CFTimeIndex([cftime.DatetimeNoLeap(*t.timetuple()[:6]) for t in stamps])
+    starts = apply_time_position(xr.Dataset(coords={"time": stamps}), tim_res="6h", position="end")
+    actual = hourly_midpoints(starts.indexes["time"], (6, "h"), "end")
+    assert isinstance(actual, type(stamps))
+    assert list(actual.strftime("%Y-%m-%d %H:%M")) == list((edges - pd.Timedelta(hours=3)).strftime("%Y-%m-%d %H:%M"))
+
+
+@pytest.mark.parametrize("clock", ["end", "last_tick", "bounds"])
+def test_offset_right_edge_in_next_year_is_borrowed_without_date_range(tmp_path, clock):
+    proc = _processor("auto" if clock == "bounds" else "end")
+    proc.sim_data_groupby = "year"
+    proc.sim_tim_res = proc.compare_tim_res = "5h"
+    (tmp_path / "scratch").mkdir()
+    edges = pd.date_range("2001-01-01 01:00", "2002-01-01 01:00", freq="5h")
+    stamps = edges - pd.Timedelta(minutes=int(clock == "last_tick"))
+    data = xr.Dataset({"q": ("time", np.arange(len(stamps), dtype=float))}, coords={"time": stamps})
+    if clock == "bounds":
+        data["time_bnds"] = (("time", "nv"), np.column_stack([edges - pd.Timedelta(hours=5), edges]))
+        data.time.attrs["bounds"] = "time_bnds"
+        data.time.encoding["units"] = "hours since 2001-01-01"
+    for year in (2001, 2002):
+        data.sel(time=str(year)).to_netcdf(tmp_path / f"q_{year}.nc")
+    proc.preprocess_yearly_files(str(tmp_path), 2001, 2001, "5h", "1", ["q"], str(tmp_path), "", "q_", "sim")
+    with xr.open_dataset(tmp_path / "scratch/sim_q_2001.nc") as out:
+        np.testing.assert_array_equal(out.q, data.q[1:])
+        assert out.indexes["time"].equals(edges[1:] - pd.Timedelta(hours=2.5))
+
+
+@pytest.mark.parametrize("position,offset", [("end", 3), ("center", 0), ("start", 3)])
+def test_month_files_keep_sample_phase_in_partial_day(tmp_path, position, offset):
+    proc = _processor(position)
+    proc.sim_data_groupby = "month"
+    proc.sim_tim_res, proc.compare_tim_res = "6h", "1D"
+    proc.date_range = ["2001-01-01 08:00", "2001-12-31 07:00"]
+    (tmp_path / "scratch").mkdir()
+    stamps = pd.date_range("2001-01-01", periods=365 * 4, freq="6h") + pd.Timedelta(hours=offset)
+    data = xr.DataArray(np.arange(len(stamps), dtype=float), coords={"time": stamps}, name="q")
+    for month, block in data.groupby("time.month"):
+        block.to_netcdf(tmp_path / f"q_2001-{month:02}.nc")
+    proc.preprocess_non_yearly_files(str(tmp_path), 2001, 2001, "6h", "1", ["q"], str(tmp_path), "", "q_", "sim")
+    with xr.open_dataset(tmp_path / "scratch/sim_q_2001.nc") as out:
+        np.testing.assert_allclose(out.q[-1], 1455.5 if position == "start" else 1456.5)

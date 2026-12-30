@@ -291,8 +291,8 @@ ZH_CN = {
     "No datasets found here. The project's custom Zenodo settings still apply.": (
         "此目录中未发现数据集。项目的自定义 Zenodo 配置仍然有效。"
     ),
-    "No datasets found here. Zenodo downloads are enabled for supported grid datasets.": (
-        "此目录中未发现数据集。已为支持的格点数据集启用 Zenodo 下载。"
+    "No datasets found here. Zenodo downloads are enabled for supported datasets.": (
+        "此目录中未发现数据集。已为支持的参考数据集启用 Zenodo 下载。"
     ),
     "Reference Scan Root": "参考数据扫描根目录",
     "Directory to scan for reference datasets (e.g., /Volumes/work/Reference)": "用于扫描参考数据集的目录（例如 /Volumes/work/Reference）",
@@ -301,7 +301,7 @@ ZH_CN = {
     "Scan": "扫描",
     "Scan Directory": "扫描目录",
     "Scan for Datasets": "扫描数据集",
-    "Download missing grid data from Zenodo when running": "运行时从 Zenodo 下载缺失的格点数据",
+    "Download missing reference data from Zenodo when running": "运行时从 Zenodo 下载缺失的参考数据",
     "Use local files first. Download missing files for supported references into their data directories.": (
         "优先使用本地文件。对于支持下载的参考数据，将缺失文件下载到相应的数据目录。"
     ),
@@ -331,6 +331,7 @@ ZH_CN = {
     "Status:": "状态：",
     "Node:": "节点：",
     "SSH Key": "SSH 密钥",
+    "SSH Agent / Default Keys": "SSH 代理 / 默认密钥",
     "None (internal trust)": "无（内部信任）",
     "Save Settings": "保存设置",
     "Load Settings": "加载设置",
@@ -439,8 +440,8 @@ ZH_CN = {
     "Scan Failed": "扫描失败",
     "Scan Incomplete": "扫描未完成",
     "Scan Complete": "扫描完成",
-    "No datasets found here. Enable Zenodo downloads to select supported grid datasets.": (
-        "此目录中未发现数据集。勾选 Zenodo 下载选项后，即可选择支持下载的格点数据集。"
+    "No datasets found here. Enable Zenodo downloads to select supported datasets.": (
+        "此目录中未发现数据集。勾选 Zenodo 下载选项后，即可选择支持下载的参考数据集。"
     ),
     "No supported reference datasets found.": "未发现受支持的参考数据集。",
     "Save Failed": "保存失败",

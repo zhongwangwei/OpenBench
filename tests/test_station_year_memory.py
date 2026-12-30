@@ -51,7 +51,8 @@ def _processor(tmp_path, monkeypatch, *, station=True):
 
     monkeypatch.setattr(processor, "select_var", select)
 
-    def check(ds, *args, source_files):
+    def check(ds, *args, source_files, single):
+        assert not single
         assert source_files == files
         assert ds.indexes["time"].is_monotonic_increasing
         return ds

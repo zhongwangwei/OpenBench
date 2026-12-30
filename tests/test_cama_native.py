@@ -44,6 +44,7 @@ def _output(root, fmt, leap, hours=24):
 
 
 def test_runtime_and_resolution_ignore_unselected_native_years(tmp_path, monkeypatch):
+    from openbench.cli.check import _simulation_findings
     from openbench.config.adapter import build_legacy_namelists
     from openbench.config.resolver import derive_target_resolution_context
     from openbench.config.schema import (
@@ -85,6 +86,28 @@ def test_runtime_and_resolution_ignore_unselected_native_years(tmp_path, monkeyp
     inspected.clear()
     build_legacy_namelists(cfg)
     assert set(inspected) == {"o_outflw2000.nc"}
+
+    # Neither resolution inference nor validation should open 1999 or require 2001.
+    cfg.reference.overrides = {}
+    cfg.project.years = [1999, 2001]
+    cfg.project.date_range = ["2000-01-01", "2000-03-31"]
+    cfg.project.tim_res = cfg.project.grid_res = None
+    inspected.clear()
+    main, _, sim = build_legacy_namelists(cfg)
+    assert (main["general"]["syear"], main["general"]["eyear"]) == (2000, 2000)
+    assert sim["Streamflow"]["flow_cama_format"] == "nc"
+    findings = _simulation_findings(cfg, get_registry(), comparison_only=False, mode="deep")
+    assert not findings["flow"]["errors"]
+    assert set(inspected) == {"o_outflw2000.nc"}
+    assert cfg.project.years == [1999, 2001]
+
+    # A native file covering just the requested quarter is also valid at preflight.
+    quarter = _output(tmp_path / "partial", "bin", True)
+    with quarter.open("r+b") as stream:
+        stream.truncate(91 * 3 * 4 * 4)
+    cfg.simulation["flow"].root_dir = str(quarter.parent)
+    assert build_legacy_namelists(cfg)[2]["Streamflow"]["flow_cama_format"] == "bin"
+    assert not _simulation_findings(cfg, get_registry(), comparison_only=False, mode="deep")["flow"]["errors"]
 
 
 def _processor(tmp_path, path, typ, frequency="Day", strict=False):
@@ -144,6 +167,77 @@ def test_native_calendar_aligns_exactly_with_daily_observations(tmp_path, fmt, l
         np.testing.assert_array_equal(sim, expected)
         if typ == "grid":
             assert result.outflw.sel(lat=30.375, lon=114.875).isnull().all()
+
+
+@pytest.mark.parametrize("fmt", ["bin", "nc"])
+@pytest.mark.parametrize("typ", ["grid", "stn"])
+def test_native_date_range_excludes_other_years_before_preprocessing(tmp_path, fmt, typ):
+    path = _output(tmp_path / "model", fmt, True)
+    proc = _processor(tmp_path, path, typ)
+    proc.minyear = proc.sim_syear = 1999
+    proc.maxyear = proc.sim_eyear = 2001
+    proc.date_range = ["2000-01-01", "2000-03-31"]
+    proc.prepare_source("sim")
+    assert (proc.minyear, proc.maxyear) == (1999, 2001)
+    with xr.open_dataset(next((tmp_path / "data").rglob("*.nc"))) as result:
+        assert result.indexes["time"].equals(pd.date_range("2000-01-01", "2000-03-31"))
+
+
+@pytest.mark.parametrize("fmt,typ", [("bin", "stn"), ("nc", "grid")])
+@pytest.mark.parametrize("strict", [False, True])
+def test_native_midnight_end_needs_no_next_year_file(tmp_path, fmt, typ, strict):
+    path = _output(tmp_path / "model", fmt, True)
+    proc = _processor(tmp_path, path, typ, strict=strict)
+    proc.maxyear = proc.sim_eyear = 2001
+    proc.date_range = ["2000-06-01", "2001-01-01 00:00:00"]
+    proc.compare_tim_res = "1ME"
+    proc.prepare_source("sim")
+    with xr.open_dataset(next((tmp_path / "data").rglob("*.nc"))) as result:
+        assert result.indexes["time"].equals(pd.date_range("2000-06-30", periods=7, freq="ME"))
+
+
+@pytest.mark.parametrize("typ", ["grid", "stn"])
+def test_native_skips_only_years_without_samples(tmp_path, typ):
+    path = _output(tmp_path / "model", "bin", True)
+    _output(tmp_path / "other", "bin", False).rename(path.parent / "outflw2001.bin")
+    proc = _processor(tmp_path, path, typ)
+    proc.maxyear = proc.sim_eyear = 2001
+    if typ == "stn":
+        proc.station_list.loc[:, "use_eyear"] = 2001
+    proc.date_range = ["2000-12-31 18:00", "2001-01-02"]
+    proc.prepare_source("sim")
+    with xr.open_dataset(next((tmp_path / "data").rglob("*.nc"))) as result:
+        assert result.indexes["time"].equals(pd.date_range("2001-01-01", periods=2))
+
+
+@pytest.mark.parametrize("typ", ["grid", "stn"])
+def test_native_subday_without_samples_reports_window(tmp_path, typ):
+    path = _output(tmp_path / "model", "bin", True)
+    proc = _processor(tmp_path, path, typ)
+    proc.date_range = ["2000-03-01 00:00:00", "2000-03-01 06:00:00"]
+    with pytest.raises(ValueError, match="No .*samples.*date_range.*2000-03-01"):
+        proc.prepare_source("sim")
+    assert not list((tmp_path / "data").rglob("*.nc"))
+
+
+@pytest.mark.parametrize("strict", [False, True])
+def test_native_station_clips_days_before_monthly_mean(tmp_path, strict):
+    path = _output(tmp_path / "model", "bin", True)
+    proc = _processor(tmp_path, path, "stn", strict=strict)
+    proc.date_range = ["2000-03-01", "2000-03-15"]
+    proc.compare_tim_res = "1ME"
+    proc.prepare_source("sim")
+    with xr.open_dataset(next((tmp_path / "data").rglob("*.nc"))) as result:
+        assert result.indexes["time"].equals(pd.DatetimeIndex(["2000-03-31"]))
+        assert result.outflw.item() == 10000 + np.arange(60, 75).mean()
+
+
+def test_native_strict_date_range_still_rejects_missing_day_inside_window(tmp_path):
+    path = _output(tmp_path / "model", "bin", False)
+    proc = _processor(tmp_path, path, "stn", strict=True)
+    proc.date_range = ["2000-02-28", "2000-03-01"]
+    with pytest.raises(ValueError, match="missing=.*2000-02-29"):
+        proc.prepare_source("sim")
 
 
 @pytest.mark.parametrize("fmt", ["bin", "nc"])

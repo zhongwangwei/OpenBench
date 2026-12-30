@@ -72,8 +72,8 @@ file changes. OpenBench turns that into one declarative config:
 
 - **Unified configuration** — a single `openbench.yaml` replaces the 4–6 file
   setup of earlier versions, with `_defaults` merging and `!include` splitting.
-- **Reference data registry** — **275** built-in reference datasets
-  (116 gridded and 159 station datasets). You can list, inspect, scan, and register data sources.
+- **Reference data registry** — **227** built-in reference datasets
+  (118 gridded and 109 station datasets). You can list, inspect, scan, and register data sources.
 - **Model profiles** — **37** built-in profiles (CoLM, CLM5, CAM6, ECLand, LM4, NoahMP5,
   JULES7, VIC5, ERA5, ERA5-Land, IFS, AIFS, GloFAS, EC-Earth3, GLDAS2, MATSIRO, CaMa-Flood, ICON, WRF, WRF-Hydro, CWRF, …) supplying
   variable name mappings and unit conversions automatically.
@@ -109,7 +109,7 @@ source .venv/bin/activate  # Windows: .venv\Scripts\activate
 python -m pip install --upgrade pip
 ```
 
-The current release is **3.4.3**.
+The current release is **3.5.0**.
 
 Install from PyPI:
 
@@ -134,7 +134,7 @@ pip install "colm-openbench[all]"
 Upgrade an existing installation to the latest release:
 
 ```bash
-python -m pip install --upgrade "colm-openbench==3.4.3"
+python -m pip install --upgrade "colm-openbench==3.5.0"
 openbench --version
 openbench smoke-test
 ```
@@ -179,7 +179,7 @@ post-release compatibility patches:
 ```bash
 conda create -n openbench-build --override-channels -c conda-forge python=3.12 conda-build
 conda run -n openbench-build conda build conda/ --python 3.12 --override-channels -c conda-forge --no-anaconda-upload --output-folder ./dist/conda
-conda create -n openbench-conda --override-channels -c ./dist/conda -c conda-forge colm-openbench=3.4.3
+conda create -n openbench-conda --override-channels -c ./dist/conda -c conda-forge colm-openbench=3.5.0
 conda run -n openbench-conda openbench smoke-test
 ```
 
@@ -642,10 +642,51 @@ openbench model register MyModel --data-type grid --grid-res 0.25 \
 | instant | The label is a point measurement. Keep its timestamp until the usual comparison resampling. |
 
 The **native** output step determines the interval. For hourly output,
-00:59 and 01:00 can both label the first hour. For monthly output,
+00:59 and 01:00 can both label the first hour. With `time_position: end`,
+a six-hour interval ending at 03:00 starts at 21:00 the previous day.
+For monthly output,
 January 31 at 23:59 and February 1 at 00:00 can both label January.
 A midnight timestamp alone cannot distinguish a daily mean from an
 instantaneous observation. Set the profile explicitly when necessary.
+
+For hourly data, `project.timezone` is the comparison clock, expressed in
+hours east of UTC. The source offset comes from the reference dataset or
+the simulation variable's `timezone`. Both default to zero. For example,
+08:00 at UTC+8 belongs to 00:00 in a UTC project. Fractional offsets are
+supported. Supply hourly samples to compute a different local day's mean.
+Daily calendar averages retain their original day. Daily point measurements
+use the comparison clock, including those detected automatically from
+`time: point` or CAM6 metadata. Offsets are fixed throughout the year.
+
+OpenBench selects samples before aggregating them. For hourly and daily
+intervals it tests the interval midpoint against `project.date_range`.
+Point measurements use their actual timestamps. Partial comparison bins
+keep their selected samples even when the bin label falls outside the window.
+A date-only end includes that day. An explicit midnight on the first day
+of a month closes the previous month when it is later than the start.
+For example, an end of `2001-02-01 00:00` excludes February, while
+`2001-02-01` includes February 1. Identical timestamps select one instant.
+
+With `data_groupby: Single`, strict checks use the requested years on the
+project clock. A file can span additional years without requiring a
+separate `date_range`. Missing steps within the requested period still fail
+the check.
+
+For `accumulated: year`, the reset follows January 1 on the source clock.
+If a December interval falls in the new project year, OpenBench uses the
+preceding total from the source file for December. Only the first native
+interval after the reset can use its total directly. If that interval is
+missing, the next total cannot establish a single increment and stays
+missing until two adjacent readings are available.
+
+In auto mode a distinct per-variable `time_offset` can correct an inferred
+position. Explicit positions and recorded interval bounds take precedence.
+Use `time_position: end` for right-edge labels when the file gives too
+little evidence to infer them. For accumulated forecasts, OpenBench uses
+the midpoint of each increment to select the window and assign its day.
+For accumulated precipitation, negative increments within 1e-10 mm of zero
+(1e-13 m or 1e-10 kg m⁻²) are treated as zero before conversion to a rate.
+Larger decreases and missing increments stay missing.
 
 For native three-hourly GLDAS data, auto treats the **_inst** suffix as instantaneous
 and **_acc** and **_tavg** as end labels. These rules do not apply to monthly
@@ -677,6 +718,9 @@ independently of the atmospheric snapshots.
 OpenBench assigns intervals before clipping years. When a grid file stores
 December's final value at the start of the next file, keep that file
 accessible as well. Missing samples are never copied from adjacent days.
+OpenBench selects source samples before aggregating them. A final multi-month
+interval can carry a label in the next year even when all its samples fall
+within the selected years.
 
 #### ICON, WRF and CWRF
 
@@ -960,12 +1004,16 @@ The [Puerto Rico example](docs/manual/wrf-hydro-usgs-pr.yaml) pairs NOAA
 NWM 3.0 channel output with USGS_PR_Hourly, a regional sample of approved
 [USGS discharge observations](https://api.waterdata.usgs.gov/ogcapi/v0/collections/continuous?f=html)
 on the UTC hour for 2011 and 2012. The two-year time axis has 17,544 hours,
-including 29 February. Observation gaps remain missing. Place USGS_PR_Hourly.nc under
-Station/Water/StreamFlow/Hourly in the reference root. This separate file
-can coexist with OpenBench_Streamflow_Hourly_full.nc.
+including 29 February. Observation gaps remain missing. The sample has 75
+gauges, 73 of which match the example RouteLink file by ID. With automatic
+downloads enabled, OpenBench retrieves USGS_PR_Hourly.nc if missing from
+Station/Water/StreamFlow/Hourly under the reference root. It can coexist
+with OpenBench_Streamflow_Hourly_full.nc. Supply the model and RouteLink
+files separately.
 
 ~~~yaml
 reference:
+  zenodo: auto
   Streamflow: USGS_PR_Hourly
 simulation:
   NWM:
@@ -1187,8 +1235,10 @@ conflict or an invalid CF clock stops the default write. A sampled
 scan can miss anomalies in other files. Use **openbench check CONFIG --deep**
 to inspect all selected grid headers before an evaluation. Coverage uses
 decoded dates when available. Model time offsets respect the source calendar.
-If evaluation requires a Gregorian date that cannot represent a source date
-such as 30 February, OpenBench reports the conflict.
+Declared monthly intervals in a 360-day calendar retain their month even
+when the source labels February with day 30. If an instantaneous sample
+requires a Gregorian date that cannot represent the source date, OpenBench
+reports the conflict.
 
 Discovery samples stations even when a site has multiple files. CSV export
 checks the remaining files and merges multi-file sites when needed. Later
@@ -1244,6 +1294,7 @@ invalidate existing station artifacts.
 | `ref list` | List all available reference datasets |
 | `ref show NAME` | Show details of a dataset |
 | `ref scan DIR` | Scan a directory and auto-register datasets you already have |
+| `ref audit NAME` | Read local grid values and report potential data quality issues |
 | `ref register NAME` | Register or update a reference dataset |
 | `ref register-profile` | Register a reference profile (variable mappings) |
 | `ref path NAME` | Print the local path for a dataset |
@@ -1256,12 +1307,18 @@ Use **openbench ref scan DIR --dry-run** to preview reference datasets without
 registering them. Standard layouts with a resolution label usually need only
 directory and file names. For grids without a resolution label or ambiguous
 layouts, discovery may inspect up to three sample files per data directory.
+For profiles that require a specific field, discovery checks the first,
+middle and last matching files. To check every registered year for missing
+fields, run `openbench ref audit NAME --variable VARIABLE` without `--year`.
 Registration checks for changed local samples and prepares station lists for
 legacy layouts after the last selection. Standard merged references defer indexing
 until evaluation. If a sample changed, scan again. Repair unreadable
 station files or missing coordinates in a merged station file before registering.
 If a dataset fails validation, the selected batch stays unregistered.
 Use **--only PATTERN** to retry with a subset.
+When grid files are renamed, a rescan updates automatically recorded
+prefixes and suffixes. It preserves edited patterns and explicit patterns
+from older registrations without a record of how they were chosen.
 **ref scan DIR --rescan** updates legacy automatic station lists when stations are
 added or removed. OpenBench preserves custom paths and compares each managed
 list with its saved SHA-256 digest before replacement. It keeps edited lists
@@ -1270,6 +1327,66 @@ move the old CSV aside and rescan. Numeric station IDs retain their values,
 and text IDs retain leading zeros.
 If a failed write cannot restore an existing station list, the error message
 gives the location of the saved original.
+
+#### Audit local grid data
+
+Run this optional check on a registered dataset before a large evaluation.
+It reads local NetCDF fields in blocks and never downloads, repairs or fills data.
+Normal `init`, `scan`, `check` and `run` commands do not run this audit.
+
+```bash
+openbench ref audit GLEAM_v4.3a_MidRes --variable Evapotranspiration --year 1992 -o gleam-1992.jsonl
+```
+
+`--year` selects files for that year in partitioned datasets and filters
+dated samples by calendar year within each selected file. An undated
+two-dimensional latitude/longitude grid in a yearly file uses the file
+year with a warning. Time series require decodable dates.
+Omit either filter to widen the selection.
+Use `openbench ref audit --all -o grids.jsonl` only for a full inventory.
+It can read terabytes of data.
+
+To check for completely zero grids after a data conversion, run
+`openbench ref audit Rn-Xu2022_0p25_MidRes --year 1996 --zeros-only -o zeros.jsonl`.
+This checks every selected time slice. A nonzero, masked or nonfinite cell
+rules out the slice immediately. Every reported slice has at least two
+cells and all cells decode to zero. Files compressed in whole-grid chunks
+may still require reading most of the file. The report includes
+`slices_checked` and `all_zero_times` and omits other value statistics.
+Leave off `--zeros-only` to check for empty slices and out-of-range values too.
+
+For a product with a fixed land mask, check whether the same grid cells
+contain valid values at every time step, even when the total stays the same.
+
+```bash
+openbench ref audit ERA5LAND_MidRes --variable Net_Radiation --fixed-mask -o masks.jsonl
+```
+
+For each dataset and variable, `--fixed-mask` uses the mask shared by more than
+half of the selected nonempty slices across readable files. It compares array
+positions on the assumption that the grid and spatial axis order are unchanged.
+The report gives the reference count in `mask_reference_cells` and dates that
+differ in `mask_mismatch_times`. Both are null with a warning if fewer than two
+nonempty slices are available or no mask has a majority. Empty slices remain
+in `empty_times`. A mismatch warrants review. Avoid this check for products
+whose coverage varies naturally, such as cloud-screened satellite observations.
+It uses the normal audit read pass, holds per-slice signatures until the variable
+is complete and cannot be combined with `--zeros-only`.
+
+The optional JSON Lines report must be a new file. Each record identifies a
+file and field or a lookup error. It lists finite counts, extrema, infinities,
+screening results and fully missing time slices after applying the NetCDF mask.
+Fully populated grids of zeros appear separately in `all_zero_times`. Review
+these dates for possible processing errors. Zeros still count as valid values.
+The audit checks time gaps within the registered years, including across files.
+This avoids applying today's sampling frequency to earlier records in the same file.
+The audit also checks 1-D grid coordinates and recognized units. It flags
+text-valued `valid_min`, `valid_max` and `valid_range` on numeric fields
+because some readers ignore these bounds. OpenBench leaves the file's
+masking rules unchanged. Warnings
+allow exit code 0 because gaps and unusual values may be valid for a product.
+Missing files, unreadable fields and unsupported derived expressions yield
+exit code 1 after the remaining fields have been checked.
 
 ### `openbench model` — model profiles
 
@@ -1336,6 +1453,20 @@ Configure thresholds/neighborhood windows with `project.forecast_threshold`
 and `project.fss_window` (scalar or list, emitting `_thr*`/`_w*` extra outputs),
 supply WMO climatologies via `evaluation.climatology`, and plot skill decay
 versus lead time with the `Lead_Time_Skill` comparison.
+
+Grid maps show the event threshold and, for FSS, the window size in grid
+cells. The first combination keeps the original file name. Additional maps
+use the same threshold and window suffixes as their NetCDF files. Redrawing
+uses the conditions recorded in those files, so editing the YAML does not
+relabel an existing result. Recompute older results once to record the
+conditions and enable automatic redraw of all combinations.
+
+The automatic ETS colour scale spans −1/3 to 1 and centres on zero.
+For `Spread_Skill_Ratio`, the scale centres on one and extends from zero
+to at least two, rounding the 95th percentile up to the next integer.
+Set `vmin_max_on: true` with explicit limits to compare maps on a fixed
+scale. Lead-time plots use the saved hours or window labels and show
+physical units when available.
 
 Six additional grid-only forecast-verification comparison items are available:
 
@@ -1438,14 +1569,14 @@ Example `openbench ref list` output:
 Name                           Category     Type   Res      Years          Variables
 ────────────────────────────────────────────────────────────────────────────────────────────────────
 AH4GUC_LowRes                  Urban        grid   0.5°     2010-2010      1
-BRSC_Monthly                   Water        stn    stn      2000-2020      1
-Beck_2017_Daily                Water        stn    stn      1990-2025      1
-CAMELSH_Hourly                 Water        stn    stn      1980-2024      1
 CARE_LowRes                    Energy       grid   0.25°    2000-2020      1
 CARE_MidRes                    Energy       grid   0.25°    2000-2020      1
 CERES_EBAF_Ed4.2_LowRes        Energy       grid   1.0°     ?              7
+CLARA_3_LowRes                 Energy       grid   0.25°    1979-2024      8
+CLASS_LowRes                   Energy       grid   0.5°     2003-2009      1
+CN05.1_MidRes                  Meteorology  grid   0.25°    1961-2021      2
 ...
-Total: 275 datasets
+Total: 227 datasets
 ```
 
 Many datasets come in multiple resolutions (`_LowRes`, `_MidRes`); a base name
@@ -1463,6 +1594,61 @@ under those names take precedence.
 | Rn-Xu2022_0p25_MidRes | Rn-Xu2022_MidRes | Daily net radiation |
 | MSWX_LowRes | MSWX_0p25_LowRes | Monthly meteorology including precipitation |
 | MSWX_0p25_MidRes | MSWX_MidRes | Daily meteorology |
+
+### Evaluate PLUMBER2 tower fluxes
+
+Select **FLUXNET_PLUMBER2** (170 towers, 1992–2018) or **PLUMBER2S**
+(90 of the same towers, 1996–2017). Each selection downloads one hourly
+NetCDF for all eight fluxes. The station index is embedded. Do not count the
+90 shared towers twice. See the [field mappings, time offsets and site counts](docs/manual/station-references.md).
+For legacy per-site files, run openbench ref scan --rescan to register their
+station list. The [source data](https://doi.org/10.25914/5fdb0902607e1) and
+these evaluation subsets use [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
+
+### Evaluate station discharge with Streamflow Lite
+
+For Streamflow, choose **OpenBench_Streamflow_Lite_Daily** (3,011 stations,
+30 December 1942 through 31 December 2025) or **OpenBench_Streamflow_Lite_Monthly**
+(3,019 stations, January 1943 through February 2026). Coverage varies by station.
+The files contain discharge in m³/s and CaMa-Flood allocations at 3, 6 and 15
+arc minutes. Stations without a usable allocation or outside the configured
+basin area range can be excluded. Lite has no hourly observations.
+
+[Streamflow Lite v2](https://doi.org/10.5281/zenodo.25739816) adds a static Human Impact Index (HII) on a scale of
+0–10. To restrict evaluation to less affected basins, set
+**streamflow_max_hii** to **2** in the **project** section. This includes
+scores equal to 2 and retains 1,634 stations at each frequency before
+spatial and time filters. One station at each frequency has no score.
+Omit the setting to keep stations regardless of HII.
+
+[Lite v1](https://doi.org/10.5281/zenodo.25737586) lacks HII. Both versions
+use the same filenames and source names. OpenBench preserves local files.
+For a previous automatic download, run **openbench check --zenodo-updates openbench.yaml**
+to check for v2. To keep v1 and download v2, use a new reference directory
+with automatic downloads enabled for a fresh run.
+
+Select one source in **openbench init** and enable Zenodo downloads, or use
+this reference section in an existing Streamflow project.
+
+    reference:
+      Streamflow: OpenBench_Streamflow_Lite_Monthly
+      zenodo: auto
+
+OpenBench downloads only the selected time step as a single NetCDF.
+No station CSV is required. For manual installation, extract the
+[Lite v2 ZIP](https://zenodo.org/records/25739816/files/OpenBench_Streamflow_Lite_GRDC_WMO_2025.zip)
+into **Station/Water/StreamFlow/Lite** under the reference root. Keep the nested
+Reference folder so Lite and the full series can coexist.
+
+[Streamflow Lite](https://doi.org/10.5281/zenodo.25737585) adapts the
+[GRDC WMO 2025 special release](https://doi.org/10.5281/zenodo.23587317)
+by Mischel, Plessow and Zentis (2026), with observations from WMO Members.
+Credit the original providers and retain the
+[processing notes](https://zenodo.org/records/25739816/files/README.txt) and
+[provider notices](https://zenodo.org/records/25739816/files/WMO_SGWRR_2025_Licences.txt)
+when sharing the data. The [CC BY-NC-SA 4.0 license](https://creativecommons.org/licenses/by-nc-sa/4.0/)
+limits use to noncommercial purposes and requires attribution, identification
+of changes and the same license for adaptations.
 
 ### Evaluate reservoir storage
 
@@ -1517,13 +1703,27 @@ Before preprocessing, an evaluation verifies both size and SHA-256 for
 those files and every new download. A mismatch stops the run and leaves
 the original file in place.
 
+To check whether a publisher has revised years you already downloaded, run
+**openbench check --zenodo-updates openbench.yaml**. In automatic mode this
+compares OpenBench download receipts for the selected inputs with the latest
+public manifests. It reports changed years or whole files and leaves local
+files and version selections untouched. Add **--deep** to verify local bytes
+against the selected checksums too. Files you supplied without a download
+receipt are outside the update check. To use a revised release alongside
+the old one, choose a separate reference directory for a fresh run.
+
 For published records with a CF time coordinate, the deep check and the
 evaluation compare the time axis with the annual file year or the declared
 first and last years. A whole-period file must include observations in the
 requested window. Sparse observations can have gaps between years.
 OpenBench warns if it cannot verify dates for static or non-CF inputs.
 
-Station data and sources without a matching catalog entry still require local files.
+For station data, automatic downloads include the two PLUMBER2 selections,
+the three [Urban-PLUMBER time scales](docs/manual/station-references.md),
+both Streamflow Lite frequencies, USGS_PR_Hourly and Transpiration_GLEAM_hybird.
+The latter provides historical SAPFLUXNET observations for Canopy_Transpiration.
+Check the [crown area, units and time conventions](docs/manual/station-references.md)
+before comparing with model output. The three full Streamflow series require local files.
 
 For an existing project, set `reference.zenodo: auto` to use the bundled
 Concept DOIs. OpenBench checks the configured local reference path first.
@@ -1916,6 +2116,20 @@ local years and download only missing or incomplete years. Both 0.25° Rn-Xu
 reference names also reuse complete local monthly inputs and cache missing
 years as annual NetCDFs. Each archive keeps its observation cadence.
 
+**Rn-Xu2022 0.25° data quality notice.** [Version 1.0.0](https://zenodo.org/records/24997375)
+has 1,089 additional missing days and 388 all-zero days across 1984–1986,
+1995–1998 and 2019. Both 0.25° reference names use these files. A complete
+set of filenames can still contain bad values. To check a local copy, run
+`openbench ref audit Rn-Xu2022_0p25_MidRes --variable Net_Radiation --year 1996`
+and review the empty and all-zero dates. All 366 days in the original
+1996 file are affected. Repeat for the other years you use.
+
+[Version 1.0.1](https://doi.org/10.5281/zenodo.25658962) restores those 1,477
+days from the 0.05° data and retains 195 days missing at the source. To
+compare versions without overwriting local inputs, use a new, empty
+`reference.data_root` with `reference.zenodo: auto` in a new project.
+Remove any explicit 1.0.0 pin in that project.
+
 The published IMERG archive for 2025 covers January through March. With
 no annual cache, auto mode uses those three local months offline and
 looks up the archive only if a month is missing. An existing annual cache
@@ -1963,9 +2177,73 @@ The monthly SMAP snow-depth archive uses the default single-file layout of
 each month from January 2016 through December 2024. Cite the original
 [SMAP L4 SPL4SMGP v7 data](https://doi.org/10.5067/EVKPQZ4AFC4D).
 
-Select `SMAP_L4_0p25_MidRes` for both daily baseflow and daily snow depth.
-OpenBench caches their annual files separately. The `SMAP_L4_MidRes` snow-depth
-archive also remains available.
+The local SMAP_L4_0p25_MidRes composite maps 20 daily fields from
+SPL4SMGP V7 for 2016–2024. The files belong under
+Grid/MidRes/Composite/SMAP_L4_0p25 and follow the pattern SMAP_L4_SM_gph_YYYYMM.nc.
+Only Baseflow and Snow_Depth have individual Zenodo downloads for this composite.
+
+All 45 composite fields are missing on June 13, 2016 due to source corruption.
+The standalone daily snow series SMAP_L4_MidRes retains unverified values for
+that day. Existing configurations selecting composite snow depth keep their
+original files, separate cache and DOI. SMAP_L4_LowRes provides monthly snow
+depth.
+
+Both [SPL4SMGP V8](https://doi.org/10.5067/T5RUATAQREF8) grids retain all 45
+source fields. Each SMAP_L4_V8_SM_gph_YYYYMM.nc file contains one month of daily
+means. Each daily mean requires all eight UTC intervals. Both grids are
+remapped directly from the native EASE-Grid data.
+
+| Reference | Grid | Directory under the reference root |
+| --- | --- | --- |
+| SMAP_L4_V8_0p25_MidRes | 0.25° | Grid/MidRes/Composite/SMAP_L4_V8_0p25 |
+| SMAP_L4_V8_0p1_HigRes | 0.1° | Grid/HigRes/Composite/SMAP_L4_V8_0p1 |
+
+Each V8 grid supports 25 existing evaluation variables. OpenBench reads 20
+directly and computes five from the daily means before temporal aggregation.
+
+| Derived variable | Calculation |
+| --- | --- |
+| Total_Runoff | Surface runoff plus baseflow |
+| Net_Radiation | Net downward shortwave plus net downward longwave flux |
+| Surface_Upward_SW_Radiation | Downward shortwave minus net downward shortwave flux |
+| Surface_Albedo | Reflected shortwave divided by incoming shortwave, missing when incoming flux is zero or negative |
+| Root_Zone_Soil_Temperature | Estimated 0–1 m mean temperature in K, weighted by each layer's thickness within the top metre |
+
+The root-zone estimate uses the [SPL4SMLM V8 constants](https://nsidc.org/data/spl4smlm/versions/8)
+from Vv8013 for all V8 months, including earlier processing revisions.
+It assumes uniform temperature within each layer. The weights for surface_temp
+and soil_temp_layer1 through soil_temp_layer4 are 0.05, 0.0988, 0.1952,
+0.3859 and 0.2701. A missing input leaves the estimate missing.
+The [SMAP product specification](https://nsidc.org/sites/default/files/documents/technical-reference/smap_l4_sm_psd_v17_for_l4sm_version_8.pdf#page=81)
+defines surface_temp over land including snow cover. Using it for the upper
+5 cm can bias the estimate under snow. The V7 estimate uses a different
+surface-layer assumption.
+
+Select the V8 reference for each evaluation variable in the wizard or in
+your project YAML. For example, these settings compare soil moisture and
+latent heat against the 0.1° product.
+
+```yaml
+evaluation:
+  variables: [Surface_Soil_Moisture, Root_Zone_Soil_Moisture, Root_Zone_Soil_Temperature, Latent_Heat, Total_Runoff]
+reference:
+  Surface_Soil_Moisture: SMAP_L4_V8_0p1_HigRes
+  Root_Zone_Soil_Moisture: SMAP_L4_V8_0p1_HigRes
+  Root_Zone_Soil_Temperature: SMAP_L4_V8_0p1_HigRes
+  Latent_Heat: SMAP_L4_V8_0p1_HigRes
+  Total_Runoff: SMAP_L4_V8_0p1_HigRes
+```
+
+SMAP surface and root-zone soil moisture cover 0–5 cm and 0–100 cm,
+respectively. Check the simulation depth and units before comparing.
+For a field missing from the model profile, set its varname and varunit
+under simulation → case name → variables → evaluation variable. Use
+Model_Level_Wind_Speed for wind at the center of the lowest atmospheric layer.
+
+The configured years 2016–2024 describe the collection window.
+Check local coverage before evaluating. OpenBench keeps missing inputs
+missing in derived fields and never substitutes V7 files for V8 data.
+
 For the alternate `Rn-Xu2022_MidRes` name, use the same 0.25° override under
 that name and set `manifest_dataset: Rn-Xu2022_0p25_MidRes` for Net_Radiation.
 
@@ -2137,9 +2415,16 @@ uses the same Concept DOI for 21 model and forcing combinations.
 | AH4GUC_LowRes | 2010 monthly climatology | [24805700](https://doi.org/10.5281/zenodo.24805700) | [1.0.1](https://doi.org/10.5281/zenodo.24987470) |
 | CERES_EBAF_Ed4.2_LowRes | March 2000–May 2024 | [24829496](https://doi.org/10.5281/zenodo.24829496) | [1.0.1](https://doi.org/10.5281/zenodo.24978846) |
 | CLASS_LowRes | 2003–2009 | [24985347](https://doi.org/10.5281/zenodo.24985347) | [1.0.0](https://doi.org/10.5281/zenodo.24985348) |
+| FLUXNET_PLUMBER2 | 1992–2018 hourly, 170 towers | [25777280](https://doi.org/10.5281/zenodo.25777280) | [1.0.0](https://doi.org/10.5281/zenodo.25777281) |
+| PLUMBER2S | 1996–2017 hourly, 90 towers | [25777270](https://doi.org/10.5281/zenodo.25777270) | [1.0.0](https://doi.org/10.5281/zenodo.25777271) |
 | GloFlux_LowRes | 2001–2023 (monthly, 0.25°) | [25004320](https://doi.org/10.5281/zenodo.25004320) | [1.0.0](https://doi.org/10.5281/zenodo.25004321) |
 | GloFlux_HigRes | 2001–2023 (monthly, native grid) | [25062161](https://doi.org/10.5281/zenodo.25062161) | [1.0.0](https://doi.org/10.5281/zenodo.25062162) |
 | ETMonitor_LowRes (Urban_Latent_Heat_Flux) | 2001–2019 (monthly) | [24990218](https://doi.org/10.5281/zenodo.24990218) | [1.0.0](https://doi.org/10.5281/zenodo.24990219) |
+| Transpiration_GLEAM_hybird | 2003–2019 daily labels, 87 of 90 sites with data, 2019 empty | [25777716](https://doi.org/10.5281/zenodo.25777716) | [1.0.1](https://doi.org/10.5281/zenodo.25778660) |
+| Urban-PLUMBER_30min | 2003–2020, 17 station IDs | [25779406](https://doi.org/10.5281/zenodo.25779406) | [1.0.0](https://doi.org/10.5281/zenodo.25779407) |
+| Urban-PLUMBER_Hourly | 2002–2020, 21 station IDs | [25779406](https://doi.org/10.5281/zenodo.25779406) | [1.0.0](https://doi.org/10.5281/zenodo.25779407) |
+| Urban-PLUMBER_Daily | 2002–2020, 21 station IDs | [25779406](https://doi.org/10.5281/zenodo.25779406) | [1.0.0](https://doi.org/10.5281/zenodo.25779407) |
+| USGS_PR_Hourly | 2011–2012 hourly, 75 gauges | [25778658](https://doi.org/10.5281/zenodo.25778658) | [1.0.0](https://doi.org/10.5281/zenodo.25778659) |
 | HOMTS_LowRes (Surface_Soil_Temperature) | 1960–2017 (monthly) | [24989846](https://doi.org/10.5281/zenodo.24989846) | [1.0.0](https://doi.org/10.5281/zenodo.24989847) |
 | HOMTS_MidRes (six soil temperature depths) | 1960–2017 (daily, mainland China) | [24991085](https://doi.org/10.5281/zenodo.24991085) | [1.0.0](https://doi.org/10.5281/zenodo.24991086) |
 | SWAMPS_v3.2_LowRes (Inundation_Fraction) | 1992–2020 (monthly) | [25001912](https://doi.org/10.5281/zenodo.25001912) | [1.0.0](https://doi.org/10.5281/zenodo.25001913) |
@@ -2280,6 +2565,25 @@ station evaluations write an aggregated CSV
 with `xarray` / `pandas` for downstream analysis.
 
 ## Performance Tuning
+
+OpenBench serializes NetCDF access within each process. If your Python
+threads call xarray directly alongside OpenBench, pass the shared backend
+to `open_dataset`, `open_dataarray` or `open_mfdataset`. This protects file
+opening, lazy reads and closing, including reads from Dask workers.
+
+```python
+import xarray as xr
+from openbench.util.netcdf import netcdf_backend, write_netcdf_atomic
+
+with xr.open_dataset("input.nc", engine=netcdf_backend(), chunks="auto") as ds:
+    write_netcdf_atomic(ds.mean("time"), "mean.nc")
+```
+
+You can also use `openbench.util.dataset_loader.open_dataset` for automatic
+chunking. For synchronous calls to `netCDF4.Dataset`, import
+`NETCDF_IO_LOCK` from `openbench.util.netcdf` and hold it from opening
+through closing. Release it before waiting for other threads or Dask tasks.
+OpenBench leaves the default xarray engine unchanged.
 
 For high-resolution grids or many simulation files, tune IO and Dask in
 `openbench.yaml`:

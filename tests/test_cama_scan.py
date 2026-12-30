@@ -88,7 +88,6 @@ def test_truncated_binary_scan_error(tmp_path):
 @pytest.mark.parametrize("remote", [False, True])
 @pytest.mark.parametrize("fmt", ["bin", "nc"])
 def test_native_cama_gui_preview(tmp_path, request, remote, monkeypatch, fmt):
-    pytest.importorskip("PySide6")
     request.getfixturevalue("qapp")
     from openbench.gui.config_manager import ConfigManager, is_builtin_model, model_definition_from_registry
     from openbench.gui.controller import WizardController

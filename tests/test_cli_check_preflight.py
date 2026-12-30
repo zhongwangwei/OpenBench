@@ -402,6 +402,35 @@ def test_check_rejects_unregistered_reference_by_default(tmp_path, monkeypatch):
         assert "not in registry" in result.output
 
 
+def test_custom_merged_station_reference_requires_a_selection(tmp_path, monkeypatch):
+    import xarray as xr
+
+    root = tmp_path / "ref"
+    root.mkdir()
+    xr.Dataset({"runoff": (("time", "station"), [[1.0, 2.0]])}).to_netcdf(root / "tower_obs.nc")
+    mapping = _var("runoff")
+    mapping.prefix, mapping.suffix = "tower", "_obs"
+    ref = _ref("DemoRef", str(root), data_type="stn", data_groupby="single", var_map=mapping)
+    model = _model(variables={"Runoff": _var("runoff")})
+    _install_registry(monkeypatch, _Registry({"DemoRef": ref}, {"KnownModel": model}))
+    sim = tmp_path / "sim"
+    sim.mkdir()
+    for year in (2001, 2002):
+        _write_time_netcdf(sim / f"{year}.nc", [year])
+    path = _write_config(tmp_path, _base_config(tmp_path))
+    monkeypatch.setenv("OPENBENCH_CUSTOM_DIR", str(tmp_path))
+    for command in (["check"], ["check", "--deep"], ["run", "--dry-run"]):
+        result = runner.invoke(cli, [*command, str(path)])
+        assert result.exit_code == 1, result.output
+        assert "Station reference 'DemoRef' has no fulllist" in result.output
+        assert "openbench ref scan" in result.output
+
+    # Preflight must allow a station filter without running user code.
+    (tmp_path / "DemoRef_filter.py").write_text("raise RuntimeError('must not be imported')")
+    result = runner.invoke(cli, ["check", "--deep", str(path)])
+    assert result.exit_code == 0, result.output
+
+
 def test_check_flags_station_fulllist_time_and_year_problems(tmp_path, monkeypatch):
     sim_root = tmp_path / "sim"
     sim_root.mkdir()
@@ -734,6 +763,31 @@ def test_check_validates_metric_score_comparison_statistics_and_option_names(tmp
     assert "timezone 99 is outside" in result.output
     assert "data_groupby 'BadGroup' is invalid" in result.output
     assert "project.output_dir exists but is not a directory" in result.output
+
+
+@pytest.mark.parametrize("command", [["check"], ["run", "--dry-run"]])
+def test_basic_is_a_plot_template_not_a_statistics_method(tmp_path, monkeypatch, command):
+    sim_root = tmp_path / "sim"
+    ref_root = tmp_path / "ref"
+    sim_root.mkdir()
+    ref_root.mkdir()
+    _touch_year_files(sim_root, ref_root)
+    _install_registry(
+        monkeypatch,
+        _Registry(
+            {"DemoRef": _ref("DemoRef", str(ref_root))},
+            {"KnownModel": _model("KnownModel", variables={"Runoff": _var("runoff")})},
+        ),
+    )
+    config = _base_config(tmp_path)
+    config["statistics"] = {"enabled": True, "items": ["Basic"]}
+    result = runner.invoke(cli, [*command, str(_write_config(tmp_path, config))])
+    assert result.exit_code == 1, result.output
+    assert "Unknown statistics item 'Basic'. Choose Mean, Median, Min, Max or Sum." in result.output
+
+    config["statistics"]["items"] = ["Mean", "Median", "Max", "Min", "Sum"]
+    result = runner.invoke(cli, [*command, str(_write_config(tmp_path, config))])
+    assert result.exit_code == 0, result.output
 
 
 def test_run_dry_run_validates_model_resolution_like_check(tmp_path, monkeypatch):

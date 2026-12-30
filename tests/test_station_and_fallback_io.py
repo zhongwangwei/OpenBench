@@ -77,6 +77,29 @@ def test_merged_station_batch_uses_one_file_handle(tmp_path, monkeypatch):
     assert opens == [str(path)]
 
 
+@pytest.mark.parametrize("count", [1, 2])
+def test_spatial_match_uses_native_ids_in_merged_files(tmp_path, count):
+    from openbench.config.runtime_info import GeneralInfoReader
+    from openbench.util.station_ids import read_station_csv
+
+    sim, ref = tmp_path / "sim.nc", tmp_path / "ref.nc"
+    _merged(sim, ["RU-Fyo", "FR-Pue"])
+    _merged(ref, ["NA", "RUS_FYO"])
+    matched = GeneralInfoReader._match_station_lists(
+        pd.DataFrame(dict(ID=["RU-Fyo", "FR-Pue"], sim_lat=[56, 43], sim_lon=[32, 3], sim_dir=str(sim))),
+        pd.DataFrame(dict(ID=["NA", "RUS_FYO"], ref_lat=[43, 56], ref_lon=[3, 32], ref_dir=str(ref))),
+    )
+    path = tmp_path / "matched.csv"
+    matched.assign(use_syear=2001, use_eyear=2001).to_csv(path, index=False)
+    proc = _processor(tmp_path)
+    proc.station_list = read_station_csv(path).iloc[:count]
+    for side, expected in [("sim", [0, 1]), ("ref", [1, 0])]:
+        saved = []
+        proc.save_station_data = lambda data, station, source: saved.append((station.ID, data.item()))
+        proc.process_station_data({"datasource": side})
+        assert saved == list(zip(["RU-Fyo", "FR-Pue"], expected))[:count]
+
+
 @pytest.mark.parametrize("mode", ["grid", "lazy", "station"])
 def test_fallback_ignores_unrelated_arrays(tmp_path, monkeypatch, mode):
     proc = _processor(tmp_path)

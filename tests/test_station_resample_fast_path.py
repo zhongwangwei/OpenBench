@@ -10,6 +10,14 @@ from openbench.data.processing import DatasetProcessing
 from openbench.util.groupby import without_flox
 
 
+def test_empty_time_axis_is_not_resampled():
+    data = xr.DataArray([], dims="time", coords={"time": pd.DatetimeIndex([])})
+    proc = object.__new__(DatasetProcessing)
+    proc.compare_tim_res = "D"
+    assert _resample(data, "D", "mean") is data
+    assert proc._resample_to_compare_resolution(data, "empty year") is data
+
+
 @pytest.mark.parametrize("how", ["mean", "sum"])
 def test_daily_station_only_resamples_a_probe(monkeypatch, how):
     days = pd.date_range("2004-01-01", "2005-12-31", freq="D")

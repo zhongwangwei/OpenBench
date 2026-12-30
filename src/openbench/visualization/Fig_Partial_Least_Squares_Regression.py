@@ -4,7 +4,6 @@ from openbench.visualization._figure_io import save_figure
 from openbench.util.filenames import filename_component
 
 import cartopy.crs as ccrs
-import cartopy.feature as cfeature
 import matplotlib
 import matplotlib.pyplot as plt
 import numpy as np
@@ -12,7 +11,7 @@ import xarray as xr
 from matplotlib import colors, rcParams
 
 from openbench.util.converttype import Convert_Type
-from openbench.visualization._geo_axes import add_rivers, configure_geo_axis
+from openbench.visualization._geo_axes import add_map_features, configure_geo_axis
 
 from openbench.util._nc_paths import open_nc_dataset
 
@@ -55,11 +54,10 @@ def get_index(vmin, vmax, colormap):
     ticks = matplotlib.ticker.MultipleLocator(base=colorbar_ticks)
     mticks = ticks.tick_values(vmin=vmin, vmax=vmax)
     decimals = max(2, -math.floor(math.log10(colorbar_ticks)) + 1)
-    tol = 1e-12 * max(1.0, abs(float(vmin)), abs(float(vmax)))
     rounded: list[float] = []
     for tick in mticks:
         val = round(float(tick), decimals)
-        if vmin - tol <= val <= vmax + tol and (not rounded or val > rounded[-1]):
+        if vmin <= val <= vmax and (not rounded or val > rounded[-1]):
             rounded.append(val)
     mticks = rounded
 
@@ -70,7 +68,7 @@ def get_index(vmin, vmax, colormap):
     elif len(bnd) > cmap.N:
         bnd = np.linspace(vmin, vmax, min(21, cmap.N))
     if len(mticks) < 2 or len(mticks) > 15:
-        mticks = [round(float(t), decimals) for t in np.linspace(vmin, vmax, 6)]
+        mticks = [float(t) for t in np.linspace(vmin, vmax, 6)]
     norm = colors.BoundaryNorm(bnd, cmap.N)
     return mticks, norm, bnd
 
@@ -108,24 +106,13 @@ def map(file, method_name, data_sources, ilon, ilat, data, title, main_nml, opti
 
     if option["show_method"] == "interpolate":
         lon, lat = np.meshgrid(ilon, ilat)
-        if "intercepts" in title:
-            cs = ax.contourf(lon, lat, data, cmap=option["cmap"], extend=option["extend"])
-        else:
-            cs = ax.contourf(lon, lat, data, levels=bnd, cmap=option["cmap"], norm=norm, extend=option["extend"])
+        cs = ax.contourf(lon, lat, data, levels=bnd, cmap=option["cmap"], norm=norm, extend=option["extend"])
     else:
-        if "intercepts" in title:
-            cs = ax.imshow(data, cmap=option["cmap"], extent=extent, origin=origin)
-        else:
-            cs = ax.imshow(
-                data, cmap=option["cmap"], vmin=option["vmin"], vmax=option["vmax"], extent=extent, origin=origin
-            )
-        # cs = ax.imshow(data, cmap=option['cmap'], vmin=option['vmin'], vmax=option['vmax'], extent=extent, origin=origin)
+        cs = ax.imshow(
+            data, cmap=option["cmap"], vmin=option["vmin"], vmax=option["vmax"], extent=extent, origin=origin
+        )
 
-    coastline = cfeature.NaturalEarthFeature("physical", "coastline", "50m", edgecolor="0.6", facecolor="none")
-    ax.add_feature(cfeature.LAND, facecolor="0.9")
-    ax.add_feature(coastline, linewidth=0.6)
-    ax.add_feature(cfeature.LAKES, alpha=1, facecolor="white", edgecolor="white")
-    add_rivers(ax, option)
+    add_map_features(ax, option, coastline="50m")
     configure_geo_axis(
         ax,
         option,
@@ -136,8 +123,8 @@ def map(file, method_name, data_sources, ilon, ilat, data, title, main_nml, opti
     ax.set_adjustable("datalim")
     ax.set_aspect("equal", adjustable="box")
 
-    if option["title"] is None:
-        option["title"] = f"Mann-Kendall Test Results ({title})"
+    if not option["title"]:
+        option["title"] = f"Partial Least Squares Regression ({title})"
     ax.set_xlabel(option["xticklabel"], fontsize=option["xtick"] + 1, labelpad=20)
     ax.set_ylabel(option["yticklabel"], fontsize=option["ytick"] + 1, labelpad=40)
     ax.set_title(option["title"], fontsize=option["title_size"])
@@ -189,38 +176,27 @@ def make_Partial_Least_Squares_Regression(
         "r_squared": "neither",
         "anomaly": "both",
     }
-    nX = statistic_nml[f"{data_sources[0]}_nX"]
+    nX = int(statistic_nml[f"{data_sources[0]}_nX"])
     with open_nc_dataset(xr.open_dataset, f"{file}") as _ds:
         ds = _ds.load()
     ds = Convert_Type.convert_nc(ds)
     ilat = ds.lat.values
     ilon = ds.lon.values
 
-    for var in ds.data_vars:
-        if var not in ["best_n_components", "r_squared"]:
-            for x in range(nX):
-                data = ds[var][x]
-                fvar = f"{var}_X{x + 1}"
-
-                option["extend"] = info[var]
-                if var == "p_values":
-                    option["vmin"], option["vmax"] = 0, 1
-                else:
-                    option["vmin"], option["vmax"] = (
-                        math.floor(data.min(skipna=True).values),
-                        math.ceil(data.max(skipna=True).values),
-                    )
-                map(file, method_name, data_sources, ilon, ilat, data, fvar, main_nml, option)
-        else:
-            data = ds[var]
-            fvar = var
-
+    for var, field in ds.data_vars.items():
+        per_predictor = "variable" in field.dims
+        for x in range(nX if per_predictor else 1):
+            data = field.isel(variable=x) if per_predictor else field
+            finite = data.values[np.isfinite(data.values)]
+            if not finite.size:
+                continue
             option["extend"] = info[var]
-            if var == "r_squared":
+            if var in {"p_values", "r_squared"}:
                 option["vmin"], option["vmax"] = 0, 1
             else:
-                option["vmin"], option["vmax"] = (
-                    math.floor(data.min(skipna=True).values),
-                    math.ceil(data.max(skipna=True).values),
-                )
+                lo, hi = math.floor(finite.min()), math.ceil(finite.max())
+                if lo == hi:
+                    lo, hi = lo - 0.5, hi + 0.5
+                option["vmin"], option["vmax"] = lo, hi
+            fvar = f"{var}_X{x + 1}" if per_predictor else var
             map(file, method_name, data_sources, ilon, ilat, data, fvar, main_nml, option)

@@ -24,6 +24,7 @@ from openbench.util.station_ids import read_station_csv
 logger = logging.getLogger(__name__)
 
 RuntimeInfoBuilder = Callable[[dict[str, Any]], dict[str, Any]]
+_ForecastInputs = list[tuple[Path, tuple[str, ...]]]
 _PREFLIGHT_CHUNK_VALUES = 1_000_000
 
 
@@ -302,6 +303,8 @@ _CSI_TABLE_COLUMNS = {
 }
 
 
+_ENSEMBLE_ONLY_FORECAST_COMPARISONS = frozenset({"Reliability_Diagram", "Rank_Histogram", "ROC_Curve"})
+
 _FORECAST_DATA_COMPARISONS = frozenset(
     {
         "Performance_Diagram",
@@ -314,6 +317,80 @@ _FORECAST_DATA_COMPARISONS = frozenset(
 )
 
 
+def _active_forecast_comparisons(task: dict[str, Any]) -> set[str]:
+    bindings = task.get("bindings")
+    if bindings is None or _is_only_drawing_bindings(bindings):
+        return set()
+    cfg_comp = getattr(getattr(bindings, "cfg", None), "comparison", None)
+    runner_cfg = getattr(bindings, "runner_cfg", None)
+    if cfg_comp is not None:
+        comp_items = list(getattr(cfg_comp, "items", ()) or ()) if getattr(cfg_comp, "enabled", False) else []
+    elif runner_cfg is not None and getattr(runner_cfg, "general", {}).get("comparison", False):
+        comp_items = list(getattr(runner_cfg, "comparisons", ()) or ())
+    else:
+        comp_items = []
+    return set(comp_items) & _FORECAST_DATA_COMPARISONS
+
+
+def _is_only_drawing_bindings(bindings: Any) -> bool:
+    cfg_project = getattr(getattr(bindings, "cfg", None), "project", None)
+    if bool(getattr(cfg_project, "only_drawing", False)):
+        return True
+    runner_cfg = getattr(bindings, "runner_cfg", None)
+    general = getattr(runner_cfg, "general", None)
+    return isinstance(general, dict) and general.get("only_drawing") is True
+
+
+def _forecast_data_requirements(
+    output_dir: Path,
+    task: dict[str, Any],
+    *,
+    build_runtime_info_fn: RuntimeInfoBuilder | None = None,
+) -> _ForecastInputs:
+    bindings = task.get("bindings")
+    if bindings is None or _is_only_drawing_bindings(bindings):
+        return []
+    active = _active_forecast_comparisons(task)
+    if not active:
+        return []
+    ref_dtype, sim_dtype = task_output_data_types(task, build_runtime_info_fn=build_runtime_info_fn)
+    if ref_dtype == "stn" or sim_dtype == "stn":
+        return []
+    namelists = getattr(bindings, "namelists", None)
+    if namelists is None:
+        return []
+    var_name = str(task["var_name"])
+    ref_source = str(task["ref_source"])
+    sim_source = str(task["sim_source"])
+    sim_var = getattr(namelists, "simulation", {}).get(var_name, {}).get(f"{sim_source}_varname")
+    ref_var = getattr(namelists, "reference", {}).get(var_name, {}).get(f"{ref_source}_varname")
+    if sim_var and active <= _ENSEMBLE_ONLY_FORECAST_COMPARISONS:
+        sim_path = output_dir / "data" / f"{var_name}_sim_{sim_source}_{sim_var}.nc"
+        if sim_path.is_file():
+            try:
+                import xarray as xr
+
+                from openbench.core._comparison_forecast import _ens_dim
+                from openbench.util.names import select_data_array
+
+                with open_nc_dataset(xr.open_dataset, sim_path) as ds_sim:
+                    sim_da = select_data_array(ds_sim, str(sim_var), var_name)
+                    if _ens_dim(sim_da) is None:
+                        return []
+            except Exception:
+                pass
+    reqs: list[tuple[Path, tuple[str, ...]]] = []
+    if sim_var:
+        reqs.append((output_dir / "data" / f"{var_name}_sim_{sim_source}_{sim_var}.nc", (str(sim_var), var_name)))
+    if ref_var:
+        pair_ref = pair_ref_path(output_dir, task)
+        ref_target = (
+            pair_ref if pair_ref is not None else output_dir / "data" / f"{var_name}_ref_{ref_source}_{ref_var}.nc"
+        )
+        reqs.append((ref_target, (str(ref_var), var_name)))
+    return reqs
+
+
 def expected_output_paths(
     output_dir: Path,
     task: dict[str, Any],
@@ -321,10 +398,17 @@ def expected_output_paths(
     build_runtime_info_fn: RuntimeInfoBuilder | None = None,
 ) -> list[Path]:
     """Return the exact evaluation outputs needed to reuse this task."""
+    inputs = _forecast_data_requirements(output_dir, task, build_runtime_info_fn=build_runtime_info_fn)
+    return _output_paths(output_dir, task, inputs, build_runtime_info_fn)
+
+
+def _output_paths(
+    output_dir: Path, task: dict[str, Any], inputs: _ForecastInputs, build_runtime_info_fn: RuntimeInfoBuilder | None
+) -> list[Path]:
     metric_vars = task_output_requirement(task, "metrics")
     score_vars = task_output_requirement(task, "scores")
     if not metric_vars and not score_vars:
-        return []
+        return [path for path, _ in inputs]
 
     var_name = str(task["var_name"])
     ref_source = str(task["ref_source"])
@@ -346,58 +430,78 @@ def expected_output_paths(
     expected.extend(output_dir / "scores" / f"{stem}_{score}.nc" for score in score_vars)
     if "Inundation_CSI" in metric_vars:
         expected.extend(output_dir / "metrics" / f"{stem}{suffix}" for suffix in _CSI_TABLE_COLUMNS)
-    pair_ref = pair_ref_path(output_dir, task)
+    pair_ref = None if _is_only_drawing_bindings(task.get("bindings")) else pair_ref_path(output_dir, task)
     if pair_ref is not None:
         expected.append(pair_ref)
 
-    bindings = task.get("bindings")
-    if bindings is not None:
-        cfg_comp = getattr(getattr(bindings, "cfg", None), "comparison", None)
-        runner_cfg = getattr(bindings, "runner_cfg", None)
-        if cfg_comp is not None:
-            comp_items = list(getattr(cfg_comp, "items", ()) or ()) if getattr(cfg_comp, "enabled", False) else []
-        elif runner_cfg is not None and getattr(runner_cfg, "general", {}).get("comparison", False):
-            comp_items = list(getattr(runner_cfg, "comparisons", ()) or ())
-        else:
-            comp_items = []
-        if set(comp_items) & _FORECAST_DATA_COMPARISONS:
-            namelists = getattr(bindings, "namelists", None)
-            if namelists is not None:
-                sim_var = getattr(namelists, "simulation", {}).get(var_name, {}).get(f"{sim_source}_varname")
-                ref_var = getattr(namelists, "reference", {}).get(var_name, {}).get(f"{ref_source}_varname")
-                if sim_var:
-                    expected.append(output_dir / "data" / f"{var_name}_sim_{sim_source}_{sim_var}.nc")
-                if pair_ref is None and ref_var:
-                    expected.append(output_dir / "data" / f"{var_name}_ref_{ref_source}_{ref_var}.nc")
+    for req_path, _ in inputs:
+        if req_path not in expected:
+            expected.append(req_path)
     return expected
 
 
-def _has_finite_data(data: Any) -> bool:
-    """Scan an xarray variable in bounded chunks and stop at the first finite value."""
+def _forecast_pair_alignment_error(task: dict[str, Any], reqs: _ForecastInputs) -> str | None:
+    """Return an error string if forecast comparison inputs share no overlapping coordinates."""
+    if len(reqs) != 2:
+        return None
+    (sim_path, sim_vars), (ref_path, ref_vars) = reqs
+    active = _active_forecast_comparisons(task)
+    try:
+        import xarray as xr
+
+        from openbench.core._comparison_forecast import _align_forecast_pair, _ens_dim
+        from openbench.util.names import select_data_array
+
+        with open_nc_dataset(xr.open_dataset, ref_path) as ds_ref:
+            o = select_data_array(ds_ref, *ref_vars)
+            with open_nc_dataset(xr.open_dataset, sim_path) as ds_sim:
+                s = select_data_array(ds_sim, *sim_vars)
+                s, o = _align_forecast_pair(s, o, ref_label=str(ref_path), sim_label=str(sim_path))
+                if not _has_finite_data(s, o):
+                    return f"no paired finite samples between {ref_path} and {sim_path}"
+                if "FSS_Scale" in active and ("lat" not in s.dims or "lon" not in s.dims):
+                    return f"FSS_Scale requires 1-D lat and lon dimensions, got dims={s.dims}"
+                if "Rank_Histogram" in active:
+                    ens = _ens_dim(s)
+                    if ens is not None and set(s.dims) != set(o.dims) | {ens}:
+                        return (
+                            f"Rank_Histogram incompatible dimensions between "
+                            f"{ref_path} ({o.dims}) and {sim_path} ({s.dims})"
+                        )
+    except Exception as exc:
+        return f"could not validate alignment between {ref_path} and {sim_path}: {exc}"
+    return None
+
+
+def _has_finite_data(data: Any, paired: Any = None) -> bool:
+    """Scan aligned arrays in bounded chunks until a jointly finite sample is found."""
     import numpy as np
 
-    if not data.size or any(size == 0 for size in data.shape):
+    sizes = dict(data.sizes)
+    if paired is not None:
+        sizes.update(paired.sizes)
+    if not all(sizes.values()):
         return False
 
     remaining = _PREFLIGHT_CHUNK_VALUES
     chunk_sizes = []
-    for size in data.shape:
+    for size in sizes.values():
         chunk = min(int(size), remaining)
-        chunk_sizes.append(max(1, chunk))
-        remaining = max(1, remaining // max(1, chunk))
+        chunk_sizes.append(chunk)
+        remaining = max(1, remaining // chunk)
 
-    ranges = [range(0, int(size), chunk) for size, chunk in zip(data.shape, chunk_sizes)]
+    ranges = [range(0, size, chunk) for size, chunk in zip(sizes.values(), chunk_sizes)]
     for starts in product(*ranges):
-        indexers = {
-            dim: slice(start, min(start + chunk, int(size)))
-            for dim, size, chunk, start in zip(data.dims, data.shape, chunk_sizes, starts)
-        }
-        if np.isfinite(np.asarray(data.isel(indexers).values)).any():
+        indexers = {dim: slice(start, start + chunk) for dim, chunk, start in zip(sizes, chunk_sizes, starts)}
+        finite = np.isfinite(data.isel(indexers, missing_dims="ignore"))
+        if paired is not None:
+            finite = finite & np.isfinite(paired.isel(indexers, missing_dims="ignore"))
+        if finite.any():
             return True
     return False
 
 
-def output_file_is_readable(path: Path, required_variable: str | None = None) -> bool:
+def output_file_is_readable(path: Path, required_variable: str | tuple[str, ...] | list[str] | None = None) -> bool:
     """Return True when an output file exists and contains finite requested data."""
     if not path.is_file():
         return False
@@ -415,7 +519,20 @@ def output_file_is_readable(path: Path, required_variable: str | None = None) ->
             import xarray as xr
 
             with open_nc_dataset(xr.open_dataset, path) as ds:
-                if required_variable is not None:
+                if isinstance(required_variable, (tuple, list)):
+                    from openbench.util.names import select_data_array
+
+                    try:
+                        data = select_data_array(ds, *required_variable)
+                    except (KeyError, ValueError) as exc:
+                        logger.warning(
+                            "Evaluation output %s is missing requested variable %s: %s",
+                            path,
+                            required_variable,
+                            exc,
+                        )
+                        return False
+                elif required_variable is not None:
                     if required_variable in ds.data_vars:
                         data = ds[required_variable]
                     else:
@@ -519,22 +636,37 @@ def missing_expected_outputs(
     build_runtime_info_fn: RuntimeInfoBuilder | None = None,
 ) -> list[Path]:
     """Return requested outputs that are absent or unreadable."""
+    inputs = _forecast_data_requirements(output_dir, task, build_runtime_info_fn=build_runtime_info_fn)
+    return _missing_outputs(output_dir, task, inputs, build_runtime_info_fn)
+
+
+def _missing_outputs(
+    output_dir: Path,
+    task: dict[str, Any],
+    inputs: _ForecastInputs,
+    build_runtime_info_fn: RuntimeInfoBuilder | None,
+    *,
+    pair_verified: bool = False,
+) -> list[Path]:
     metric_vars = task_output_requirement(task, "metrics")
     score_vars = task_output_requirement(task, "scores")
-    expected = expected_output_paths(output_dir, task, build_runtime_info_fn=build_runtime_info_fn)
+    expected = _output_paths(output_dir, task, inputs, build_runtime_info_fn)
     if not expected:
         existing_outputs = find_existing_outputs(output_dir, task)
         return [] if any(output_file_is_readable(path) for path in existing_outputs) else [output_dir]
 
-    required_by_path: dict[Path, str] = {}
+    required_by_path: dict[Path, str | tuple[str, ...]] = {}
     for name, path in zip(metric_vars, expected[: len(metric_vars)]):
         required_by_path[path] = name
     for name, path in zip(score_vars, expected[len(metric_vars) :]):
         required_by_path[path] = name
+    required_by_path.update(inputs)
+    verified = {path for path, _ in inputs} if pair_verified else set()
     missing = [
         path
         for path in expected
-        if not output_file_is_readable(path, required_by_path.get(path) if path.suffix.lower() != ".csv" else None)
+        if path not in verified
+        and not output_file_is_readable(path, required_by_path.get(path) if path.suffix.lower() != ".csv" else None)
     ]
     missing.extend(
         station_outputs_missing_required_columns(output_dir, task, build_runtime_info_fn=build_runtime_info_fn)
@@ -563,19 +695,35 @@ def validate_comparison_only_inputs(
     """Ensure comparison-only mode has pre-existing evaluation outputs."""
     errors = []
     for task in tasks:
-        missing = missing_expected_outputs(output_dir, task, build_runtime_info_fn=build_runtime_info_fn)
-        if not missing:
-            continue
-        errors.append(
-            make_phase_error(
-                "preflight",
-                "missing prerequisite outputs for comparison-only mode",
-                variable=task["var_name"],
-                sim=task["sim_source"],
-                ref=task["ref_source"],
-                missing_outputs=[str(path) for path in missing if path != output_dir],
-            )
+        inputs = _forecast_data_requirements(output_dir, task, build_runtime_info_fn=build_runtime_info_fn)
+        align_err = _forecast_pair_alignment_error(task, inputs)
+        # One jointly finite sample proves both fields are readable. On failure,
+        # keep the individual checks so missing files are reported by name.
+        missing = _missing_outputs(
+            output_dir, task, inputs, build_runtime_info_fn, pair_verified=len(inputs) == 2 and align_err is None
         )
+        if missing:
+            errors.append(
+                make_phase_error(
+                    "preflight",
+                    "missing prerequisite outputs for comparison-only mode",
+                    variable=task["var_name"],
+                    sim=task["sim_source"],
+                    ref=task["ref_source"],
+                    missing_outputs=[str(path) for path in missing if path != output_dir],
+                )
+            )
+            continue
+        if align_err:
+            errors.append(
+                make_phase_error(
+                    "preflight",
+                    f"incompatible preprocessed inputs for comparison-only mode: {align_err}",
+                    variable=task["var_name"],
+                    sim=task["sim_source"],
+                    ref=task["ref_source"],
+                )
+            )
     return errors
 
 
@@ -698,6 +846,9 @@ def post_phase_preflight_errors(
             metric_vars,
             score_vars,
         )
+
+        for task in tasks:
+            task["bindings"] = bindings
 
     if not tasks:
         return []

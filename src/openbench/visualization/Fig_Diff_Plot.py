@@ -5,7 +5,6 @@ from openbench.visualization._rc_isolation import with_isolated_rc  # noqa: E402
 from openbench.visualization._figure_io import save_figure
 
 import cartopy.crs as ccrs
-import cartopy.feature as cfeature
 import matplotlib
 import matplotlib.pyplot as plt
 import numpy as np
@@ -25,7 +24,7 @@ from openbench.util.filenames import (
 
 from .Fig_toolbox import get_index, process_unit
 from ._downsample import downsample_for_plot
-from ._geo_axes import add_rivers, configure_geo_axis
+from ._geo_axes import add_map_features, configure_geo_axis
 from ._validation import finite_min_max, finite_values
 
 from openbench.util._nc_paths import open_nc_dataset
@@ -185,11 +184,7 @@ def plot_grid_map(basedir, filename, main_nml, metric, xitem, option):
     for spine in ax.spines.values():
         spine.set_linewidth(option["line_width"])
 
-    coastline = cfeature.NaturalEarthFeature("physical", "coastline", "110m", edgecolor="0.6", facecolor="none")
-    ax.add_feature(cfeature.LAND, facecolor="0.9")
-    ax.add_feature(coastline, linewidth=0.6)
-    ax.add_feature(cfeature.LAKES, alpha=1, facecolor="white", edgecolor="white")
-    add_rivers(ax, option)
+    add_map_features(ax, option)
     configure_geo_axis(
         ax,
         option,
@@ -345,11 +340,7 @@ def plot_stn_map(basedir, filename, stn_lon, stn_lat, metric, main_nml, var, var
             edgecolors="black",
             alpha=0.9,
         )
-    coastline = cfeature.NaturalEarthFeature("physical", "coastline", "110m", edgecolor="0.6", facecolor="none")
-    ax.add_feature(cfeature.LAND, facecolor="0.9")
-    ax.add_feature(coastline, linewidth=0.6)
-    ax.add_feature(cfeature.LAKES, alpha=1, facecolor="white", edgecolor="white")
-    add_rivers(ax, option)
+    add_map_features(ax, option)
     configure_geo_axis(
         ax,
         option,

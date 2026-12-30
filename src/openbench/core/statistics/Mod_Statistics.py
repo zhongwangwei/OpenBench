@@ -1,7 +1,6 @@
 # -*- coding: utf-8 -*-
 import logging
 import os
-import re
 import shutil
 from typing import Any, Dict, List
 
@@ -15,11 +14,16 @@ from openbench.util.netcdf import write_netcdf_atomic as _write_netcdf_atomic
 
 from openbench.core.statistics import statistics_calculate
 from openbench.data.processing import BaseDatasetProcessing
+from openbench.data.time_utils import _parse_time_res
 
 from openbench.util._nc_paths import open_nc_dataset
 
 
 class BasicProcessing(statistics_calculate, BaseDatasetProcessing):
+    main_nml: Dict[str, Any]
+    compare_grid_res: float
+    output_dir: str | os.PathLike[str]
+
     def __init__(self, info):
         """
         Initialize the Statistics class.
@@ -35,20 +39,13 @@ class BasicProcessing(statistics_calculate, BaseDatasetProcessing):
         self.__dict__.update(info)
         statistics_calculate.__init__(self, info)
 
-    def check_time_freq(self, time_freq: str) -> xr.Dataset:
-        if not [time_freq][0].isdigit():
-            time_freq = f"1{time_freq}"
-        match = re.match(r"(\d+)\s*([a-zA-Z]+)", time_freq)
-        if match:
-            num_value, unit = match.groups()
-            num_value = int(num_value) if num_value else 1
-            unit = self.freq_map.get(unit.lower())
-            time_freq = f"{num_value}{unit}"
-        else:
+    def check_time_freq(self, time_freq: str) -> str:
+        parsed = _parse_time_res(time_freq)
+        if parsed is None or parsed[0] < 1:
             raise ValueError(f"Invalid time resolution format: {time_freq}. Use '3month', '6hr', etc.")
-        return time_freq
+        return f"{parsed[0]}{parsed[1]}"
 
-    def process_data_source(self, source: str, config: Dict[str, Any]) -> xr.Dataset:
+    def process_data_source(self, source: str, config: Dict[str, Any]) -> xr.DataArray | xr.Dataset:
         source_config = {k: v for k, v in config.items() if k.startswith(source)}
         dirx = source_config[f"{source}_dir"]
         syear = int(source_config[f"{source}_syear"])
@@ -92,12 +89,12 @@ class BasicProcessing(statistics_calculate, BaseDatasetProcessing):
         syear: int,
         eyear: int,
         time_freq: str,
-    ) -> xr.Dataset:
+    ) -> xr.DataArray | xr.Dataset:
         VarFile = self.check_file_exist(os.path.join(dirx, f"{prefix}{suffix}.nc"))
         if isinstance(varname, str):
             varname = [varname]
         ds = self.select_var(syear, eyear, time_freq, VarFile, varname, "stat")
-        ds = self.load_and_process_dataset(ds, syear, eyear, time_freq, varunit)
+        ds = self.load_and_process_dataset(ds, syear, eyear, time_freq, varunit, single=True)
         return ds
 
     def process_yearly_groupby(
@@ -110,7 +107,7 @@ class BasicProcessing(statistics_calculate, BaseDatasetProcessing):
         syear: int,
         eyear: int,
         time_freq: str,
-    ) -> xr.Dataset:
+    ) -> xr.DataArray | xr.Dataset:
         VarFile = self.check_file_exist(os.path.join(dirx, f"{prefix}{syear}{suffix}.nc"))
         if isinstance(varname, str):
             varname = [varname]
@@ -128,16 +125,18 @@ class BasicProcessing(statistics_calculate, BaseDatasetProcessing):
         syear: int,
         eyear: int,
         time_freq: str,
-    ) -> xr.Dataset:
+    ) -> xr.DataArray | xr.Dataset:
         if isinstance(varname, str):
             varname = [varname]
         ds = self.combine_year(syear, dirx, dirx, suffix, prefix, varname, "stat", time_freq)
         ds = self.load_and_process_dataset(ds, syear, eyear, time_freq, varunit)
         return ds
 
-    def load_and_process_dataset(self, ds: xr.Dataset, syear: str, eyear: str, time_freq, varunit) -> xr.Dataset:
+    def load_and_process_dataset(
+        self, ds: xr.Dataset | xr.DataArray, syear: int, eyear: int, time_freq, varunit, *, single: bool = False
+    ) -> xr.Dataset | xr.DataArray:
         ds = self.check_coordinate(ds)
-        ds = self.check_dataset_time_integrity(ds, syear, eyear, time_freq, "stat")
+        ds = self.check_dataset_time_integrity(ds, syear, eyear, time_freq, "stat", single=single)
         ds = self.select_timerange(ds, syear, eyear)
         data_vars = list(ds.data_vars) if isinstance(ds, xr.Dataset) else []
         actual_unit = None
@@ -150,15 +149,19 @@ class BasicProcessing(statistics_calculate, BaseDatasetProcessing):
     def remap_data(self, data_list):
         """
         Remap all datasets to the resolution specified in main.nml.
-        Tries CDO first, then xESMF, and finally xarray's interp method.
+        Fall back from xESMF to SciPy for curvilinear grids, or CDO and
+        OpenBench's conservative regridder for rectilinear grids.
         """
 
-        remapping_methods = [self.remap_xesmf, self.remap_cdo, self.remap_interpolate]
-
+        new_grid = self.create_target_grid()
         remapped_data = []
         for i, data in enumerate(data_list):
-            data = self.preprocess_grid_data(data)
-            new_grid = self.create_target_grid()
+            data = self.check_coordinate(data)
+            if data["lon"].ndim == 2 and data["lat"].ndim == 2:
+                # An intermediate rectangular grid loses valid cells near the curved edges.
+                remapping_methods = (self.remap_xesmf, self._remap_curvilinear_scipy)
+            else:
+                remapping_methods = (self.remap_xesmf, self.remap_cdo, self.remap_interpolate)
             remapped = None
             for method in remapping_methods:
                 try:
@@ -180,36 +183,35 @@ class BasicProcessing(statistics_calculate, BaseDatasetProcessing):
             remapped_data.append(remapped)
         return remapped_data
 
-    def preprocess_grid_data(self, data: xr.Dataset) -> xr.Dataset:
-        # Check if lon and lat are 2D
+    def _remap_curvilinear_scipy(
+        self, data: xr.Dataset | xr.DataArray, target: xr.Dataset | None
+    ) -> xr.Dataset | xr.DataArray:
+        from openbench.data.regrid.regrid_wgs84 import convert_to_wgs84_scipy
+        from openbench.data.regrid.utils import call_on_dataset
+
+        result = call_on_dataset(convert_to_wgs84_scipy, data, self.compare_grid_res, target=target)
+        # Paired statistics align grid labels exactly, including across backends.
+        return Convert_Type.convert_nc(result) if target is not None else result
+
+    def preprocess_grid_data(self, data: xr.Dataset | xr.DataArray) -> xr.Dataset | xr.DataArray:
+        """Normalize a standalone source grid when no project target is supplied."""
         data = self.check_coordinate(data)
         if data["lon"].ndim == 2 and data["lat"].ndim == 2:
+            from openbench.data.regrid.utils import call_on_dataset
+
             try:
                 from openbench.data.regrid.regrid_wgs84 import convert_to_wgs84_xesmf
 
-                data = convert_to_wgs84_xesmf(data, self.compare_grid_res, cache_dir=self._xesmf_weight_cache_dir())
+                data = call_on_dataset(
+                    convert_to_wgs84_xesmf, data, self.compare_grid_res, cache_dir=self._xesmf_weight_cache_dir()
+                )
             except Exception as exc:
                 # Catch Exception (not bare `except:`) so KeyboardInterrupt and
                 # SystemExit can still propagate; log why xesmf failed so the
                 # silent scipy fallback is at least diagnosable.
                 logging.warning("xesmf regrid failed (%s); falling back to scipy.", exc)
-                from openbench.data.regrid.regrid_wgs84 import convert_to_wgs84_scipy
-
-                data = convert_to_wgs84_scipy(data, self.compare_grid_res)
-
-        # Convert longitude values
-        lon = data["lon"].values
-        lon_adjusted = np.where(lon > 180, lon - 360, lon)
-
-        # Create a new DataArray with adjusted longitude values
-        new_lon = xr.DataArray(lon_adjusted, dims="lon", attrs=data["lon"].attrs)
-
-        # Assign the new longitude to the dataset
-        data = data.assign_coords(lon=new_lon)
-
-        # If needed, sort the dataset by the new longitude values
-        data = data.sortby("lon")
-
+                data = self._remap_curvilinear_scipy(data, None)
+            data = call_on_dataset(self._normalize_longitude_axis, data)
         return data
 
     def create_target_grid(self) -> xr.Dataset:
@@ -221,32 +223,19 @@ class BasicProcessing(statistics_calculate, BaseDatasetProcessing):
         lat_new = np.arange(min_lat + self.compare_grid_res / 2, max_lat, self.compare_grid_res)
         return xr.Dataset({"lon": lon_new, "lat": lat_new})
 
-    def remap_interpolate(self, data: xr.Dataset, new_grid: xr.Dataset) -> xr.DataArray:
-        from openbench.data.regrid import Grid
+    def remap_interpolate(self, data: xr.Dataset | xr.DataArray, new_grid: xr.Dataset) -> xr.Dataset | xr.DataArray:
+        import openbench.data.regrid  # noqa: F401 - registers the xarray accessor
 
-        min_lon = self.main_nml["general"]["min_lon"]
-        min_lat = self.main_nml["general"]["min_lat"]
-        max_lon = self.main_nml["general"]["max_lon"]
-        max_lat = self.main_nml["general"]["max_lat"]
-
-        grid = Grid(
-            north=max_lat - self.compare_grid_res / 2,
-            south=min_lat + self.compare_grid_res / 2,
-            west=min_lon + self.compare_grid_res / 2,
-            east=max_lon - self.compare_grid_res / 2,
-            resolution_lat=self.compare_grid_res,
-            resolution_lon=self.compare_grid_res,
-        )
-        target_dataset = grid.create_regridding_dataset(lat_name="lat", lon_name="lon")
-        # Convert sparse arrays to dense arrays
-        data_regrid = data.regrid.conservative(target_dataset, nan_threshold=0)
+        data_regrid = data.regrid.conservative(new_grid, nan_threshold=0)
         return Convert_Type.convert_nc(data_regrid)
 
-    def remap_xesmf(self, data: xr.Dataset, new_grid: xr.Dataset) -> xr.DataArray:
+    def remap_xesmf(self, data: xr.Dataset | xr.DataArray, new_grid: xr.Dataset) -> xr.Dataset | xr.DataArray:
         import xesmf as xe
 
+        from openbench.data.regrid.utils import continuous_longitude_source
         from openbench.data.regrid.xesmf_cache import cached_regridder
 
+        data = continuous_longitude_source(data)
         regridder = cached_regridder(
             xe,
             data,
@@ -255,8 +244,7 @@ class BasicProcessing(statistics_calculate, BaseDatasetProcessing):
             cache_dir=self._xesmf_weight_cache_dir(),
             periodic=False,
         )
-        ds = regridder(data)
-        return list(Convert_Type.convert_nc(ds.data_vars).values())[0]
+        return Convert_Type.convert_nc(regridder(data))
 
     def _xesmf_weight_cache_dir(self) -> str | None:
         output_dir = getattr(self, "output_dir", None)
@@ -264,10 +252,15 @@ class BasicProcessing(statistics_calculate, BaseDatasetProcessing):
             return os.path.join(str(output_dir), "xesmf_weights")
         return None
 
-    def remap_cdo(self, data: xr.Dataset, new_grid: xr.Dataset) -> xr.DataArray:
+    def remap_cdo(self, data: xr.Dataset | xr.DataArray, new_grid: xr.Dataset) -> xr.Dataset | xr.DataArray:
         import tempfile
         import subprocess
 
+        from openbench.data.coordinates import snap_spatial_coords, with_cdo_grid_attrs
+        from openbench.data.regrid.methods.conservative import get_valid_threshold
+        from openbench.data.regrid.utils import continuous_longitude_source
+
+        data = continuous_longitude_source(data)
         temp_input_name = None
         temp_output_name = None
         temp_grid_name = None
@@ -284,17 +277,32 @@ class BasicProcessing(statistics_calculate, BaseDatasetProcessing):
             temp_grid_name = temp_grid.name
             temp_grid.close()
 
-            _write_netcdf_atomic(data, temp_input_name, compression=False)
+            _write_netcdf_atomic(with_cdo_grid_attrs(data), temp_input_name, compression=False)
             self.create_target_grid_file(temp_grid_name, new_grid)
 
             # List form (shell=False default) avoids shell injection on paths
             cmd = ["cdo", "-s", f"remapcon,{temp_grid_name}", temp_input_name, temp_output_name]
-            subprocess.run(cmd, check=True)
+            # Match the fallback's nan_threshold=0 unless the user overrides CDO.
+            env = os.environ.copy()
+            env.setdefault("REMAP_AREA_MIN", str(get_valid_threshold(0)))
+            try:
+                subprocess.run(cmd, check=True, env=env, capture_output=True, text=True)
+            except subprocess.CalledProcessError as exc:
+                detail = (exc.stderr or "").strip() or (exc.stdout or "").strip()
+                raise RuntimeError(
+                    detail.splitlines()[-1][:500] if detail else f"CDO exited with status {exc.returncode}"
+                ) from exc
             # Eagerly load and close the dataset BEFORE deleting temp_output.
             # Previously returned a lazy DataArray pointing at a deleted file.
-            with open_nc_dataset(xr.open_dataset, temp_output_name) as ds:
-                ds = ds.load()
-            return list(Convert_Type.convert_nc(ds.data_vars).values())[0]
+            opener = xr.open_dataarray if isinstance(data, xr.DataArray) else xr.open_dataset
+            with open_nc_dataset(opener, temp_output_name, decode_coords="all", decode_timedelta=False) as ds:
+                # CDO reconstructs centres from the increment, which can differ near zero.
+                aligned, _ = snap_spatial_coords(ds, new_grid)
+                for axis in ("lat", "lon"):
+                    if not aligned.indexes[axis].equals(new_grid.indexes[axis]):
+                        raise ValueError(f"CDO returned unexpected {axis} coordinates")
+                    aligned[axis].attrs = ds[axis].attrs
+                return Convert_Type.convert_nc(aligned.load())
         finally:
             for file_name in (temp_input_name, temp_output_name, temp_grid_name):
                 if file_name and os.path.exists(file_name):
@@ -315,7 +323,7 @@ class BasicProcessing(statistics_calculate, BaseDatasetProcessing):
             f.write(f"yfirst = {min_lat + self.compare_grid_res / 2}\n")
             f.write(f"yinc = {self.compare_grid_res}\n")
 
-    def save_result(self, method_name: str, result, data_sources: List[str]) -> xr.Dataset:
+    def save_result(self, method_name: str, result, data_sources: List[str]) -> str:
         filename_parts = [method_name] + data_sources
         filename = "_".join(filename_parts) + "_output.nc"
         output_file = os.path.join(self.output_dir, f"{method_name}", filename)
@@ -328,12 +336,10 @@ class BasicProcessing(statistics_calculate, BaseDatasetProcessing):
                     if method_name not in result.data_vars:
                         varname = next(iter(result.data_vars))
                         result = result.rename({varname: method_name})
-            result["lat"].attrs["_FillValue"] = float("nan")
             result["lat"].attrs["standard_name"] = "latitude"
             result["lat"].attrs["long_name"] = "latitude"
             result["lat"].attrs["units"] = "degrees_north"
             result["lat"].attrs["axis"] = "Y"
-            result["lon"].attrs["_FillValue"] = float("nan")
             result["lon"].attrs["standard_name"] = "longitude"
             result["lon"].attrs["long_name"] = "longitude"
             result["lon"].attrs["units"] = "degrees_east"
@@ -396,25 +402,20 @@ class StatisticsProcessing(BasicProcessing):
                 f"StatisticsProcessing: Climatology mode detected ({self.compare_tim_res}), skipping frequency conversion"
             )
         else:
-            match = re.match(r"(\d*)\s*([a-zA-Z]+)", self.compare_tim_res)
-            if not match:
-                logging.error("Invalid time resolution format. Use '3month', '6hr', etc.")
-                raise ValueError("Invalid time resolution format. Use '3month', '6hr', etc.")
-            value, unit = match.groups()
-            if not value:
-                value = 1
-            else:
-                value = int(value)  # Convert the numerical value to an integer
-            freq = self.freq_map.get(unit.lower())
-            if not freq:
-                logging.error(f"Unsupported time unit: {unit}")
-                raise ValueError(f"Unsupported time unit: {unit}")
-            self.compare_tim_res = f"{value}{freq}"
+            self.compare_tim_res = self.check_time_freq(self.compare_tim_res)
 
         if not os.path.exists(self.output_dir):
             os.makedirs(self.output_dir)
 
+    def _analysis_method(self, statistic_method):
+        method = getattr(self, f"stat_{statistic_method.lower()}", None)
+        if not callable(method):
+            raise ValueError(f"Analysis method '{statistic_method}' is not implemented.")
+        return method
+
     def setup_output_directories(self, statistic_method):
+        # Reject unsupported methods before removing any previous output.
+        self._analysis_method(statistic_method)
         if os.path.exists(os.path.join(self.output_dir, f"{statistic_method}")):
             shutil.rmtree(os.path.join(self.output_dir, f"{statistic_method}"))
         # Create a new output directory
@@ -588,6 +589,7 @@ class StatisticsProcessing(BasicProcessing):
             # Assuming data_source_config is a list or another iterable; adjust as necessary
             data_sources = data_source_config  # If it's already a list, no need to split
         for source in data_sources:
+            source = source.strip()
             nX = int(statistic_nml[f"{source}_nX"])
             if nX < 3:
                 # Raise rather than exit(1): exit() terminates the entire
@@ -597,7 +599,7 @@ class StatisticsProcessing(BasicProcessing):
                     f"Three Cornered Hat method requires at least 3 datasets; got nX={nX} for source {source!r}."
                 )
             sources = [f"{source}{i}" for i in range(1, nX + 1)]
-            output_file = self.run_analysis(source.strip(), sources, statistic_method)
+            output_file = self.run_analysis(source, sources, statistic_method)
             from openbench.visualization.Fig_Three_Cornered_Hat import make_Three_Cornered_Hat
 
             make_Three_Cornered_Hat(
@@ -623,9 +625,10 @@ class StatisticsProcessing(BasicProcessing):
             # Assuming data_source_config is a list or another iterable; adjust as necessary
             data_sources = data_source_config  # If it's already a list, no need to split
         for source in data_sources:
+            source = source.strip()
             nX = int(statistic_nml[f"{source}_nX"])
             sources = [f"{source}_Y"] + [f"{source}_X{i + 1}" for i in range(nX)]
-            output_file = self.run_analysis(source.strip(), sources, statistic_method)
+            output_file = self.run_analysis(source, sources, statistic_method)
             from openbench.visualization.Fig_Partial_Least_Squares_Regression import (
                 make_Partial_Least_Squares_Regression,
             )
@@ -699,32 +702,23 @@ class StatisticsProcessing(BasicProcessing):
             make_ANOVA(output_file, statistic_method, [source], self.main_nml["general"], statistic_nml, option)
 
     def run_analysis(self, source: str, sources: List[str], statistic_method):
-        method_function = getattr(self, f"stat_{statistic_method.lower()}", None)
-        if method_function:
-            data_list = [
-                self.process_data_source(isource.strip(), self.stats_nml[statistic_method]) for isource in sources
-            ]
+        method_function = self._analysis_method(statistic_method)
+        data_list = [self.process_data_source(isource.strip(), self.stats_nml[statistic_method]) for isource in sources]
 
-            if statistic_method == "Partial_Least_Squares_Regression":
-                try:
-                    self.process_data_source(sources[0].strip(), self.stats_nml[statistic_method])
-                except Exception:
-                    logging.error(
-                        "No dependent variable (Y) found. Ensure at least one variable has '_Y_' in its name."
-                    )
-                    raise ValueError(
-                        "No dependent variable (Y) found. Ensure at least one variable has '_Y_' in its name."
-                    )
+        if statistic_method == "Partial_Least_Squares_Regression":
+            try:
+                self.process_data_source(sources[0].strip(), self.stats_nml[statistic_method])
+            except Exception:
+                logging.error("No dependent variable (Y) found. Ensure at least one variable has '_Y_' in its name.")
+                raise ValueError("No dependent variable (Y) found. Ensure at least one variable has '_Y_' in its name.")
 
-            if len(data_list) == 0:
-                logging.error(f"No data sources found for '{statistic_method}'.")
-                raise ValueError(f"No data sources found for '{statistic_method}'.")
-            # Remap data
-            data_list = self.remap_data(data_list)
+        if len(data_list) == 0:
+            logging.error(f"No data sources found for '{statistic_method}'.")
+            raise ValueError(f"No data sources found for '{statistic_method}'.")
+        # Remap data
+        data_list = self.remap_data(data_list)
 
-            # Call the method with the loaded data
-            result = method_function(*data_list)
-            output_file = self.save_result(statistic_method, result, [source])
-            return output_file
-        else:
-            logging.warning(f"Warning: Analysis method '{statistic_method}' not implemented.")
+        # Call the method with the loaded data
+        result = method_function(*data_list)
+        output_file = self.save_result(statistic_method, result, [source])
+        return output_file

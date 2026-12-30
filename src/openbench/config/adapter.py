@@ -16,7 +16,7 @@ from dataclasses import asdict, dataclass, replace
 from typing import Any
 
 from openbench.config.resolver import resolve_time_position
-from openbench.config.schema import OpenBenchConfig, SimulationEntry, is_simple_project_name
+from openbench.config.schema import OpenBenchConfig, SimulationEntry, evaluation_years, is_simple_project_name
 from openbench.data._system_resources import effective_cpu_count
 from openbench.data.registry.schema import reference_years
 from openbench.util._nc_paths import open_nc_dataset
@@ -673,6 +673,9 @@ def _apply_reference_override(ref_ds, var_map, var_name: str, override: dict[str
     if ds_fields.get("time_position") and var_map is not None:
         # An explicit source clock outranks a variable's catalog default.
         var_map = replace(var_map, time_position=None)
+    if var_override.get("timezone") is not None:
+        # Each resolved binding carries its own copy of the dataset clock.
+        ref_ds = replace(ref_ds, timezone=var_override["timezone"])
     if var_override and var_map is not None:
         var_fields = {k: v for k, v in var_override.items() if hasattr(var_map, k)}
         if var_fields.get("fulllist"):
@@ -729,11 +732,11 @@ def _resolve_varname(
     else:
         return str(profile_var), "", ""
 
-    all_names = [primary] + [fb.varname for fb in fallbacks]
-
-    if not root_dir or not all_names:
+    # A formula's output need not exist in the source file. Check its inputs at preflight.
+    if not root_dir or (getattr(profile_var, "compute", None) and not fallbacks):
         return primary, primary_unit, ""
 
+    all_names = [primary] + [fb.varname for fb in fallbacks]
     from openbench.data.coordinates import glob_nc, nc_stem
 
     nc_files = glob_nc(root_dir)
@@ -840,14 +843,14 @@ def _find_nc_dir(ref_dir: str, data_root: str, sub_dir: str | None, data_groupby
 
 
 def reference_data_dir(
-    cfg: OpenBenchConfig, ref_ds, var_map, source_override: dict[str, Any] | None
+    cfg: OpenBenchConfig | None, ref_ds, var_map, source_override: dict[str, Any] | None
 ) -> tuple[str, str]:
     """Return ``(data_root, data_dir)`` preprocessing reads a reference variable from."""
     # Station data uses its own root_dir; grid data prefers data_root (shared
     # grid directory) over registry root_dir.
     data_type = getattr(ref_ds, "data_type", None)
     root_dir = _normalize_path(getattr(ref_ds, "root_dir", None))
-    configured_data_root = _normalize_path(getattr(cfg.reference, "data_root", None))
+    configured_data_root = _normalize_path(getattr(cfg.reference, "data_root", None)) if cfg else ""
     sub_dir = getattr(var_map, "sub_dir", None)
     if data_type == "stn":
         data_root = root_dir or configured_data_root
@@ -912,7 +915,7 @@ def effective_reference_layout(cfg: OpenBenchConfig, resolved_ref):
     return ref_ds, var_map, root, directory
 
 
-def station_mapping_for_references(cfg, resolved_refs, var_name, layout, *, info=None):
+def station_mapping_for_references(cfg, resolved_refs, var_name, layout, *, info=None, planned_downloads=()):
     """Bind a labelled crosswalk to this simulation, including its contents in the task identity."""
     from openbench.config.resolver import reference_data_type
     from openbench.data.native_ids import read_mapping
@@ -937,6 +940,23 @@ def station_mapping_for_references(cfg, resolved_refs, var_name, layout, *, info
                 continue
             raise ValueError(f"station_mapping requires station references for {var_name}")
         references[ref.resolved_name] = ref
+
+    def pending(source, directory, matching):
+        if not planned_downloads:
+            return False
+        from pathlib import Path
+
+        from openbench.config.zenodo import _download_identity
+        from openbench.data.station_matcher import resolve_station_dataset
+
+        if _download_identity(Path(directory) / matching.dataset_file) not in planned_downloads:
+            return False
+        if resolve_station_dataset(directory, matching.dataset_file) is not None:
+            return False
+        if info is not None:
+            info.append(f"{var_name} / {source}: station IDs will be matched after download")
+        return True
+
     if "file" in spec:
         mapping = read_mapping(spec, references)
         if str(spec["file"]).lower().endswith(".nc"):
@@ -949,6 +969,9 @@ def station_mapping_for_references(cfg, resolved_refs, var_name, layout, *, info
                 dataset, _, _, directory = effective_reference_layout(cfg, ref)
                 if dataset.station_matching.dataset_file:
                     pairs = mapping["by_reference"]
+                    if pending(source, directory, dataset.station_matching):
+                        pairs[source] = {}
+                        return mapping
                     pairs[source] = read_reference_pairs(
                         source, directory, dataset.station_matching, None, pairs[source], var_name, info, spec["id_var"]
                     )
@@ -966,8 +989,10 @@ def station_mapping_for_references(cfg, resolved_refs, var_name, layout, *, info
         matching = getattr(dataset, "station_matching", None)
         if not matching or not matching.dataset_file:
             raise ValueError(f"{key}: reference_id_var requires a station_matching dataset_file")
-        sources[key] = (directory, matching)
-    years = layout.get("required_years") or simulation_probe_years(cfg, var_name, resolved_refs)
+        # Even with no local references, match_netcdf_ids still validates the simulation ID axis.
+        if not pending(key, directory, matching):
+            sources[key] = (directory, matching)
+    years = layout.get("required_years") or simulation_probe_years(cfg, var_name, resolved_refs, layout=layout)
     return match_netcdf_ids({**layout, "dir": _normalize_path(layout["dir"])}, years, var_name, sources, info)
 
 
@@ -977,6 +1002,8 @@ def simulation_file_layout(
     var_name: str,
     *,
     native_years=(),
+    native_project=None,
+    native_station=False,
     deep=False,
     allocation=False,
     inspect_files=True,
@@ -1077,6 +1104,8 @@ def simulation_file_layout(
                 prefix,
                 inline_vars,
                 native_years,
+                project=native_project,
+                station_only=native_station,
                 deep=deep,
                 allocation=allocation,
                 year_window=year_window,
@@ -1162,12 +1191,13 @@ def build_runner_config(cfg: OpenBenchConfig) -> RunnerConfig:
 
     target_ctx = derive_target_resolution_context(cfg, registry)
     available_cores = effective_cpu_count(os.cpu_count() or 1)
+    start_year, end_year = evaluation_years(cfg.project)
 
     general = {
         "basename": basename,
         "basedir": cfg.project.output_dir,
-        "syear": cfg.project.years[0],
-        "eyear": cfg.project.years[1],
+        "syear": start_year,
+        "eyear": end_year,
         "min_year": cfg.project.min_year_threshold,
         "min_lat": cfg.project.lat_range[0],
         "max_lat": cfg.project.lat_range[1],
@@ -1502,6 +1532,7 @@ def build_legacy_namelists(cfg: OpenBenchConfig, *, comparison_only: bool = Fals
     registry = get_registry()
     field_cache = {}
     legacy = to_legacy_config(cfg)
+    start_year, end_year = legacy["general"]["syear"], legacy["general"]["eyear"]
 
     # --- main_nl: general settings + evaluation_items ---
     main_nl = {
@@ -1605,8 +1636,8 @@ def build_legacy_namelists(cfg: OpenBenchConfig, *, comparison_only: bool = Fals
             section[f"{prefix}_grid_res"] = ref_ds.grid_res
             # Unregistered coverage falls back to the project window.
             ref_years = reference_years(ref_ds, var_map) or []
-            section[f"{prefix}_syear"] = ref_years[0] if ref_years else cfg.project.years[0]
-            section[f"{prefix}_eyear"] = ref_years[1] if len(ref_years) > 1 else cfg.project.years[1]
+            section[f"{prefix}_syear"] = ref_years[0] if ref_years else start_year
+            section[f"{prefix}_eyear"] = ref_years[1] if len(ref_years) > 1 else end_year
             version = zenodo_version(cfg, resolved_name, var_name)
             if version is not None:
                 if len(version.dois) == 1:
@@ -1657,8 +1688,8 @@ def build_legacy_namelists(cfg: OpenBenchConfig, *, comparison_only: bool = Fals
             section[f"{prefix}_data_groupby"] = "Year"
             section[f"{prefix}_tim_res"] = "Month"
             section[f"{prefix}_grid_res"] = None
-            section[f"{prefix}_syear"] = cfg.project.years[0]
-            section[f"{prefix}_eyear"] = cfg.project.years[1]
+            section[f"{prefix}_syear"] = start_year
+            section[f"{prefix}_eyear"] = end_year
             section[f"{prefix}_dir"] = cfg.reference.data_root or ""
             section[f"{prefix}_prefix"] = ""
             section[f"{prefix}_suffix"] = ""
@@ -1683,11 +1714,11 @@ def build_legacy_namelists(cfg: OpenBenchConfig, *, comparison_only: bool = Fals
     ref_nml = {"general": ref_general, **ref_sections}
 
     # --- sim_nml ---
-    from openbench.config.reference_coverage import simulation_probe_years
+    from openbench.config.reference_coverage import simulation_evaluation_years
     from openbench.data.routing import CAMA_MODELS
     from openbench.data.simulation_inputs import reference_targets
 
-    allocations = reference_targets(cfg, resolved_refs).allocations if not cfg.project.only_drawing else set()
+    targets = reference_targets(cfg, resolved_refs) if not cfg.project.only_drawing else None
     sim_general: dict[str, Any] = {}
     sim_sections: dict[str, dict[str, Any]] = {}
 
@@ -1707,13 +1738,15 @@ def build_legacy_namelists(cfg: OpenBenchConfig, *, comparison_only: bool = Fals
 
             # Determine variable mapping: inline overrides > model profile > fallback
             if native_years is None and not output_only and model_name.casefold() in CAMA_MODELS:
-                native_years = simulation_probe_years(cfg, var_name, resolved_refs)
+                native_years = simulation_evaluation_years(cfg, var_name, resolved_refs)
             layout = simulation_file_layout(
                 sim_entry,
                 model_profile,
                 var_name,
                 native_years=native_years or (),
-                allocation=var_name in allocations,
+                native_project=cfg.project,
+                native_station=targets is not None and targets.stations.get(var_name) == "native",
+                allocation=targets is not None and var_name in targets.allocations,
                 inspect_files=not output_only,
                 allow_partial=bool(getattr(cfg.project, "date_range", None)),
             )
@@ -1804,8 +1837,8 @@ def build_legacy_namelists(cfg: OpenBenchConfig, *, comparison_only: bool = Fals
             var_section[f"{prefix}_tim_res"] = tim_res
             var_section[f"{prefix}_time_position"] = layout["time_position"]
             var_section[f"{prefix}_grid_res"] = grid_res
-            var_section[f"{prefix}_syear"] = cfg.project.years[0]
-            var_section[f"{prefix}_eyear"] = cfg.project.years[1]
+            var_section[f"{prefix}_syear"] = start_year
+            var_section[f"{prefix}_eyear"] = end_year
             var_section[f"{prefix}_dir"] = sim_dir
             var_section[f"{prefix}_prefix"] = var_prefix
             var_section[f"{prefix}_suffix"] = var_suffix

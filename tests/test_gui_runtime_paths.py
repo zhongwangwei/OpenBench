@@ -4,7 +4,9 @@ from types import SimpleNamespace
 
 import pytest
 
-pytest.importorskip("PySide6")
+from tests.conftest import require_qt_widgets
+
+require_qt_widgets()
 
 from openbench.gui.controller import WizardController  # noqa: E402
 from openbench.gui.pages.page_general import PageGeneral  # noqa: E402
@@ -18,6 +20,200 @@ def _runtime_page(qapp, monkeypatch):
     page = PageRuntime(WizardController())
     page._auto_save_settings = lambda: None
     return page
+
+
+@pytest.mark.parametrize("cores", [13, None])
+def test_runtime_startup_loads_saved_profile_before_autosaving(qapp, monkeypatch, tmp_path, cores):
+    import yaml
+
+    from openbench.config.schema import DEFAULT_NUM_CORES
+
+    path = tmp_path / "runtime_settings.yaml"
+    monkeypatch.setattr("openbench.gui.pages.page_runtime.get_default_runtime_settings_path", lambda: str(path))
+    monkeypatch.setattr(PageRuntime, "_detect_python", lambda self: None)
+    remote = {"host": "alice@example.test", "openbench_path": "/work/saved", "num_cores": cores}
+    saved = yaml.safe_dump({"execution_mode": "remote", "remote": remote})
+    path.write_text(saved, encoding="utf-8")
+    page = PageRuntime(WizardController())
+
+    assert path.read_text(encoding="utf-8") == saved
+    assert page.radio_remote.isChecked()
+    assert page.remote_config_widget.openbench_input.text() == "/work/saved"
+    assert page.controller.config["general"]["num_cores"] == (cores or DEFAULT_NUM_CORES)
+    page.remote_config_widget.openbench_input.setText("/work/edited")
+    assert yaml.safe_load(path.read_text(encoding="utf-8"))["remote"]["openbench_path"] == "/work/edited"
+
+
+def test_remote_settings_survive_startup_before_discovery(qapp, monkeypatch, tmp_path):
+    import yaml
+
+    from openbench.gui.remote_runner import build_remote_run_command
+    from openbench.gui.widgets.remote_config import RemoteConfigWidget
+
+    path = tmp_path / "runtime_settings.yaml"
+    monkeypatch.setattr("openbench.gui.pages.page_runtime.get_default_runtime_settings_path", lambda: str(path))
+    monkeypatch.setattr(PageRuntime, "_detect_python", lambda self: None)
+    monkeypatch.setattr(RemoteConfigWidget, "_get_saved_credential", lambda self, host: None)
+    remote = {
+        "host": "alice@example.test",
+        "num_cores": 192,
+        "python_path": "/opt/conda/envs/clim/bin/python",
+        "conda_env": "clim",
+    }
+    path.write_text(yaml.safe_dump({"execution_mode": "remote", "num_cores": 192, "remote": remote}), encoding="utf-8")
+    page = PageRuntime(WizardController())
+    widget = page.remote_config_widget
+    assert page.num_cores_spin.value() == widget.num_cores_spin.value() == 192
+    assert page.controller.config["general"]["num_cores"] == 192
+    # The login host can have fewer cores than the selected compute node.
+    manager = SimpleNamespace(is_connected=True)
+    monkeypatch.setattr(widget, "_ssh_manager", manager)
+    monkeypatch.setattr(widget, "_query_remote_cpu_count", lambda manager: 32)
+    assert widget._finish_handshake(manager, widget._current_server_config(), (), widget.openbench_input.text())
+    assert widget.num_cores_spin.value() == widget.num_cores_spin.maximum() == 32
+    widget.openbench_input.setText("/work/edited")
+    assert page.controller.config["general"]["num_cores"] == 32
+    page.load_from_config()
+    assert widget.num_cores_spin.value() == widget.num_cores_spin.maximum() == 32
+    saved = yaml.safe_load(path.read_text(encoding="utf-8"))
+    assert saved["num_cores"] == 192
+    profile = saved["remote"]
+    assert remote.items() <= profile.items()
+    cmd = build_remote_run_command(profile["python_path"], "/work/edited", "run.yaml", profile["conda_env"])
+    assert "conda activate clim" in cmd
+
+
+def test_remote_core_limit_tracks_login_node_and_user_edits(qapp, monkeypatch):
+    from openbench.gui.pages.page_run_monitor import PageRunMonitor
+
+    page = _runtime_page(qapp, monkeypatch)
+    widget = page.remote_config_widget
+    monkeypatch.setattr(widget, "_get_saved_credential", lambda host: None)
+    page._apply_runtime_settings(
+        {"execution_mode": "remote", "remote": {"host": "login", "num_cores": 192, "python_path": "/opt/python"}}
+    )
+    manager = SimpleNamespace(
+        is_connected=True,
+        is_jump_connected=True,
+        select_main_target=lambda: None,
+        disconnect_jump=lambda: None,
+        disconnect=lambda: None,
+    )
+    widget._ssh_manager = manager
+    counts = iter([64, 256])
+    monkeypatch.setattr(widget, "_query_remote_cpu_count", lambda manager: next(counts))
+    widget._confirmed_server_config = widget._current_server_config()
+
+    def connect():
+        node = widget._current_node_config()
+        assert widget._finish_handshake(manager, widget._current_server_config(), node, widget.openbench_input.text())
+        widget._confirmed_node_config = node
+        widget.connection_status_changed.emit(True)
+
+    connect()
+    assert widget.num_cores_spin.maximum() == widget.num_cores_spin.value() == 64
+    assert page._collect_runtime_settings()["remote"]["num_cores"] == 192
+    monitor = PageRunMonitor.__new__(PageRunMonitor)
+    monitor._get_ssh_manager = lambda: manager
+    monkeypatch.setattr("openbench.gui.pages.page_run_monitor.RemoteRunner", lambda path, ssh, config, *a, **kw: config)
+    assert monitor._create_remote_runner("run.yaml", page.controller.config["general"])["num_cores"] == 64
+    widget.node_group.setChecked(True)
+    widget.node_input.setText("compute")
+    connect()
+    assert widget.num_cores_spin.maximum() == 256
+    assert widget.num_cores_spin.value() == 192
+    widget.node_group.setChecked(False)
+    assert widget.num_cores_spin.maximum() == widget.num_cores_spin.value() == 64
+    widget.num_cores_spin.setValue(17)
+    assert page._collect_runtime_settings()["remote"]["num_cores"] == 17
+    widget.disconnect()
+    assert widget.num_cores_spin.value() == 17
+    assert widget.num_cores_spin.maximum() == 128
+
+
+def test_remote_profile_switch_replaces_interpreter_and_conda_selection(qapp, monkeypatch):
+    page = _runtime_page(qapp, monkeypatch)
+    widget = page.remote_config_widget
+    monkeypatch.setattr(widget, "_get_saved_credential", lambda host: None)
+    widget.set_config({"host": "a", "python_path": "/old/bin/python", "conda_env": "old"})
+    widget.python_combo.addItem("/old/bin/python")
+    widget.set_config({"host": "b", "python_path": "", "conda_env": ""})
+    assert widget.get_config()["python_path"] == ""
+    assert widget.get_config()["conda_env"] == ""
+    assert widget.python_combo.findText("/old/bin/python") == -1
+    assert widget.conda_combo.findText("old") == -1
+    widget.set_config({"host": "b", "python_path": "/custom/bin/python", "conda_env": "custom"})
+    assert widget.get_config()["conda_env"] == "custom"
+    assert widget.get_config()["python_path"] == "/custom/bin/python"
+    widget.set_config({"host": "b", "python_path": ""})
+    assert widget.get_config()["python_path"] == ""
+    assert widget.get_config()["conda_env"] == ""
+
+
+@pytest.mark.parametrize("event", ["main_path", "node_path", "uncheck", "success", "no_edits"])
+def test_runtime_persists_edits_during_connection_check(qapp, monkeypatch, tmp_path, event):
+    from unittest.mock import Mock
+
+    import yaml
+
+    from openbench.gui.widgets import remote_config
+
+    path = tmp_path / "runtime_settings.yaml"
+    monkeypatch.setattr("openbench.gui.pages.page_runtime.get_default_runtime_settings_path", lambda: str(path))
+    monkeypatch.setattr(PageRuntime, "_detect_python", lambda self: None)
+    page = PageRuntime(WizardController())
+    page.radio_remote.setChecked(True)
+    widget = page.remote_config_widget
+    widget._credential_manager = Mock()
+    widget.host_input.setText("alice@example.test")
+    widget.password_input.setText("test-secret")
+    widget.openbench_input.setText("/work/before")
+    manager = Mock(is_connected=True, is_jump_connected=True)
+    monkeypatch.setattr(remote_config, "SSHManager", lambda **kwargs: manager)
+    monkeypatch.setattr(remote_config, "call_responsive", lambda fn: fn())
+    for name in ("critical", "warning", "information"):
+        monkeypatch.setattr(remote_config.QMessageBox, name, lambda *args: None)
+    node = event in ("node_path", "uncheck")
+    if node:
+        widget._ssh_manager = manager
+        widget._confirmed_server_config = widget._current_server_config()
+        widget._confirmed_project_path = widget.openbench_input.text()
+        widget._confirmed_node_config = ()
+        widget.node_group.setChecked(True)
+        widget.node_input.setText("node-a")
+
+    def probe(*args, **kwargs):
+        if event == "no_edits":
+            manager.is_connected = False
+            return "", "", 1
+        widget.num_cores_spin.setValue(17)
+        if event == "uncheck":
+            widget.node_group.setChecked(False)
+        elif event != "success":
+            widget.openbench_input.setText("/work/after")
+        return "32", "", 0
+
+    monkeypatch.setattr(remote_config, "execute_responsive", probe)
+    page._switch_to_remote_storage = Mock(return_value=True)
+    page._auto_save_settings = Mock(wraps=page._auto_save_settings)
+    if node:
+        widget._confirm_node_connection()
+    else:
+        widget._test_connection()
+
+    assert page._switch_to_remote_storage.call_count == int(event == "success")
+    manager.select_main_target.assert_not_called()
+    if event == "no_edits":
+        page._auto_save_settings.assert_not_called()
+        return
+    page._auto_save_settings.assert_called_once_with()
+    text = path.read_text(encoding="utf-8")
+    assert "test-secret" not in text
+    remote = yaml.safe_load(text)["remote"]
+    assert remote == page.controller.config["general"]["remote"]
+    assert remote["openbench_path"] == ("/work/after" if event.endswith("_path") else "/work/before")
+    assert remote["use_jump"] == (event == "node_path")
+    assert remote["num_cores"] == 17
 
 
 def test_runtime_python_combo_uses_item_data_for_paths_with_spaces(qapp, monkeypatch):
@@ -676,7 +872,7 @@ def test_switching_local_is_blocked_during_active_remote_run(qapp, monkeypatch):
     assert switches == []
 
 
-@pytest.mark.parametrize("configured", [None, 0, 6])
+@pytest.mark.parametrize("configured", [None, 0, 6, 192])
 def test_runtime_preserves_local_auto_or_explicit_worker_setting(qapp, monkeypatch, tmp_path, configured):
     import yaml
 

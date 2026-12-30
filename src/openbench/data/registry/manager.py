@@ -39,7 +39,12 @@ from openbench.data.registry.schema import (
     VariableMapping,
     reference_grid_res,
 )
-from openbench.data.registry.station_names import canonical_station_name, canonical_station_overlays, station_products
+from openbench.data.registry.station_names import (
+    URBAN_PRODUCTS,
+    canonical_station_name,
+    canonical_station_overlays,
+    station_products,
+)
 from openbench.util.names import (
     LEGACY_CORRECTED_WSE,
     TODAYS_EARTH,
@@ -115,6 +120,31 @@ _RETIRED_REFERENCE_BASES: dict[str, dict[str, Any]] = {
         },
     }
 }
+
+
+def reference_choices(variable_key: str, refs: list[ReferenceDataset]) -> list[ReferenceDataset]:
+    """Filter new selections only. Explicit lookups retain the original files and DOI."""
+    # Only retire standard files covered by the composite. Keep custom paths and station selections.
+    if any(r.name in URBAN_PRODUCTS for r in refs):
+        by_name = {r.name: r for r in refs}
+        hidden = set()
+        for name, products in URBAN_PRODUCTS.items():
+            merged = by_name.get(name)
+            if merged is None or merged.fulllist:
+                continue
+            for old, stem in products.items():
+                ref = by_name.get(old)
+                if ref is None or ref.root_dir != merged.root_dir or ref.fulllist:
+                    continue
+                if ref.variables.keys() <= merged.variables.keys() and all(
+                    v.prefix == stem and not (v.fulllist or v.sub_dir or v.suffix) for v in ref.variables.values()
+                ):
+                    hidden.add(old)
+        refs = [ref for ref in refs if ref.name not in hidden]
+    # Keep the dedicated daily snow series as the default for new projects.
+    if variable_key == "snow_depth" and any(ref.name == "SMAP_L4_MidRes" for ref in refs):
+        return [ref for ref in refs if ref.name != "SMAP_L4_0p25_MidRes"]
+    return refs
 
 
 def _retired_descriptor(key: str) -> dict | None:
@@ -743,6 +773,10 @@ class RegistryManager:
     # --- Queries ---
 
     def list_references(self) -> list[ReferenceDataset]:
+        return reference_choices("", self.all_references())
+
+    def all_references(self) -> list[ReferenceDataset]:
+        """Include legacy descriptors for remote snapshots and explicit lookups."""
         entries = self._references | self._corrected_references
         return sorted(
             (ref for key, ref in entries.items() if key not in self._corrected_reference_conflicts),
@@ -920,11 +954,13 @@ class RegistryManager:
         return None
 
     def references_for_variable(self, variable: str) -> list[ReferenceDataset]:
-        """Get all reference datasets that support a given variable (O(1) index lookup)."""
-        return [
+        """Get reference choices for a new evaluation."""
+        variable_key = normalize_name(canonical_variable_name(variable))
+        refs = [
             self._references.get(key) or self._corrected_references[key]
-            for key in self._var_index.get(normalize_name(canonical_variable_name(variable)), [])
+            for key in self._var_index.get(variable_key, [])
         ]
+        return reference_choices(variable_key, refs)
 
     # --- Write methods ---
 

@@ -407,7 +407,8 @@ def test_curvilinear_xesmf_defaults_to_conservative(monkeypatch):
     methods = []
 
     class FakeRegridder:
-        def __init__(self, _source, target_grid, method, *, periodic=False):
+        def __init__(self, _source, target_grid, method, *, unmapped_to_nan, periodic=False):
+            assert unmapped_to_nan is True
             self.target_grid = target_grid
             methods.append((method, periodic))
 

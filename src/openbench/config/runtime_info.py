@@ -19,6 +19,7 @@ from typing import Any, Dict, Tuple
 
 from openbench.data.registry.station_names import is_station_product
 from openbench.util.exceptions import ConfigurationError
+from openbench.util.filenames import filename_component
 from openbench.util.station_ids import merge_on_station_id, read_station_csv
 
 # Heavy dependencies for data processing
@@ -201,6 +202,7 @@ class GeneralInfoReader:
                 datum = _resolved_vertical_datum(datum, nml[item].get(f"{source}_dir"))
             setattr(self, f"{source_type}_vertical_datum", datum)
             setattr(self, f"{source_type}_time_position", nml[item].get(f"{source}_time_position") or "auto")
+            setattr(self, f"{source_type}_timezone", nml[item].get(f"{source}_timezone") or 0)
             attributes = [
                 "data_type",
                 "varname",
@@ -415,11 +417,16 @@ class GeneralInfoReader:
                 self.stn_info = pd.DataFrame()
 
     def _uses_merged_reference(self):
+        from openbench.data.routing import is_station_matched_item
+
         prefix = getattr(self, "ref_prefix", "")
         return (
             bool(prefix)
             and getattr(self, "ref_data_type", None) == "stn"
             and is_station_product(self.ref_source, prefix)
+            and not (
+                is_station_matched_item(self.item) and getattr(self._get_custom_filter(), "is_station_matcher", False)
+            )
         )
 
     def _read_and_merge_station_lists(self):
@@ -541,6 +548,8 @@ class GeneralInfoReader:
                 for col in ref_stn.columns:
                     if col != "ID" and col not in combined:
                         combined[col] = ref_row[col]
+                # Keep the simulation ID for paired outputs, but select the reference by its own label.
+                combined["ref_station_id"] = ref_row["ID"]
                 rows.append(combined)
 
         if rows:
@@ -742,6 +751,7 @@ class GeneralInfoReader:
 
                     def _station_matcher_filter(info):
                         from openbench.data.station_matcher import (
+                            DIST_DATASET_SUFFIX,
                             resolve_station_dataset,
                             run_station_matching,
                             station_dataset_candidates,
@@ -754,6 +764,10 @@ class GeneralInfoReader:
                         varname = getattr(info, "ref_varname", None)
                         if isinstance(varname, (list, tuple)):
                             varname = varname[0] if varname else ""
+                        # An explicit distribution can share its filename with another source's fallback.
+                        scratch_name = dataset_path.stem
+                        if sm.dataset_file.endswith(DIST_DATASET_SUFFIX):
+                            scratch_name = filename_component(ref.name)
                         run_station_matching(
                             info,
                             str(dataset_path),
@@ -766,7 +780,7 @@ class GeneralInfoReader:
                             time_var=sm.time_var,
                             max_uparea=sm.max_uparea,
                             time_format=sm.time_format,
-                            scratch_subdir=f"{dataset_path.stem}_{info.item}" if per_item_scratch else None,
+                            scratch_subdir=f"{scratch_name}_{info.item}" if per_item_scratch else scratch_name,
                             varname=varname or None,
                             varname_falls_back=str(info.item).casefold() == "streamflow",
                             max_hii=self._streamflow_hii_limit(),

@@ -9,6 +9,7 @@ import pytest
 from openbench.config import adapter
 from openbench.data.registry import manager
 from openbench.data.registry.schema import VariableMapping
+from tests.conftest import require_qt_widgets
 
 SPEC = dict(
     quantity="orthometric_height", source="EGM2008", target="EGM96", source_geoid="08.pgm", target_geoid="96.pgm"
@@ -117,7 +118,7 @@ def test_gui_hidden_and_path_roundtrip():
     assert transformed["source_geoid"] == "/remote/stations/08.pgm"
     assert transformed["target_geoid"] == "/remote/stations/96.pgm"
     assert SPEC["source_geoid"] == "08.pgm"
-    pytest.importorskip("PySide6")
+    require_qt_widgets()
     from openbench.gui.pages.page_registry import _merge_reference_editor_dataset
 
     ref = reference()
@@ -138,6 +139,8 @@ def test_overlay_behavior_field():
 def test_saved_reference_clearing_bundled_datum(monkeypatch, tmp_path):
     import yaml
 
+    from openbench.data.registry import overlay_audit
+
     bundled = tmp_path / "bundled"
     bundled.mkdir()
     (bundled / "reference_catalog.yaml").write_text(yaml.safe_dump({"DatumRef": reference().to_dict()}))
@@ -145,6 +148,8 @@ def test_saved_reference_clearing_bundled_datum(monkeypatch, tmp_path):
     user = tmp_path / "user"
     catalog = user / "references" / "reference_catalog.yaml"
     monkeypatch.setattr(manager, "REGISTRY_DIR", bundled)
+    # The process-wide catalog cache is keyed by kind, not by the temporary directory.
+    monkeypatch.setattr(overlay_audit, "_bundled_catalog", overlay_audit._bundled_catalog.__wrapped__)
     monkeypatch.setattr(manager, "get_writable_reference_catalog_path", lambda: catalog)
     registry = manager.RegistryManager(user_dir=user)
     ref = registry.get_reference("DatumRef")

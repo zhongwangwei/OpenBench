@@ -1,7 +1,6 @@
 import logging
 import math
 import os
-import json
 from openbench.visualization._rc_isolation import with_isolated_rc  # noqa: E402
 from openbench.visualization._figure_io import save_figure
 from ._comparison_io import comparison_path
@@ -14,6 +13,7 @@ import xarray as xr
 from matplotlib import rcParams
 
 from openbench.util.converttype import Convert_Type
+from openbench.util.groupby_table import read_groupby_table
 from openbench.util.filenames import groupby_class_netcdf_stem
 from .Fig_toolbox import get_index
 
@@ -151,61 +151,8 @@ def _open_groupby_class_distribution(option, statistic):
 
 
 def _read_metrics_file(file):
-    """
-    Read metrics/scores file with fallback logic.
-    Try .csv first, then .txt if not found.
-    Auto-detect separator (tab or comma).
-    """
-    file_to_read = comparison_path(file)
-
-    metadata = {}
-    with open(file_to_read, "r", encoding="utf-8-sig") as f:
-        lines = f.readlines()
-    while lines and lines[0].startswith("#"):
-        key, separator, value = lines.pop(0)[1:].partition(":")
-        if separator:
-            metadata[key.strip()] = value.strip()
-    sep = "\t" if lines and "\t" in lines[0] else ","
-
-    # Clean lines by stripping trailing tabs/whitespace
-    cleaned_lines = []
-    for line in lines:
-        # Remove trailing tabs and whitespace, then add newline back
-        cleaned_line = line.rstrip("\t \n\r") + "\n"
-        cleaned_lines.append(cleaned_line)
-
-    # Write cleaned content to a temporary string buffer
-    from io import StringIO
-
-    cleaned_content = "".join(cleaned_lines)
-
-    # Read the cleaned content
-    df = pd.read_csv(StringIO(cleaned_content), sep=sep, header=0, index_col=0)
-
-    # Check if first row is "FullName" (old format with ID + FullName rows) - if so, skip ID row
-    if len(df.index) > 0 and df.index[0] == "FullName":
-        df = pd.read_csv(StringIO(cleaned_content), sep=sep, skiprows=1, header=0, index_col=0)
-
-    # Drop any unnamed columns that may result from trailing tabs
-    df = df.loc[:, ~df.columns.str.contains("^Unnamed")]
-
-    # Remove the index name as it shouldn't appear in visualizations
+    df = read_groupby_table(comparison_path(file))
     df.index.name = None
-
-    counts = {}
-    counts_by_statistic = {}
-    n_valid_by_statistic = metadata.pop("n_valid_by_statistic", None)
-    if n_valid_by_statistic:
-        counts_by_statistic = json.loads(n_valid_by_statistic)
-    if "n_valid" in df.index:
-        if df.index[-1] != "n_valid" or list(df.index).count("n_valid") != 1:
-            raise ValueError(f"{file}: n_valid must appear once as the final row")
-        counts = pd.to_numeric(df.loc["n_valid"], errors="raise").to_dict()
-        df = df.drop(index="n_valid")
-    df.attrs["metadata"] = metadata
-    df.attrs["n_valid"] = counts
-    if counts_by_statistic:
-        df.attrs["n_valid_by_statistic"] = counts_by_statistic
     return df
 
 

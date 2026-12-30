@@ -94,7 +94,8 @@ def resolve_variable_time_offset(profile, resolution, native_name, item, source_
     files = files or ([str(file_context)] if file_context else [])
     choices = []
     for filename in files:
-        basename = Path(filename).name.casefold()
+        # A stream can start the basename, e.g. hist_cama_2001.nc.
+        basename = "_" + Path(filename).name.casefold()
         patterns = sorted(
             (key for key, val in offsets.items() if key not in _RESERVED and isinstance(val, dict)),
             key=lambda x: (-len(x), x),

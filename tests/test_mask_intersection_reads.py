@@ -66,3 +66,20 @@ def test_no_finite_intersection_still_raises(monkeypatch, budget):
     reference = xr.DataArray(da.ones((3, 2), chunks=(1, 2)), dims=("time", "lat"))
     with pytest.raises(ValueError, match="no overlapping finite timestamps for GPP"):
         masking._mask_intersection(reference, reference < 0, "GPP")
+
+
+@pytest.mark.parametrize("budget", [0, 6])
+def test_windows_mask_reductions_keep_file_handles_in_the_writer_process(monkeypatch, budget):
+    from types import SimpleNamespace
+
+    def remote_scheduler(*args, **kwargs):
+        pytest.fail("a remote worker could retain the reference file across os.replace")
+
+    monkeypatch.setattr(masking, "os", SimpleNamespace(name="nt"))
+    monkeypatch.setattr(masking, "_MASK_CACHE_BYTES", budget)
+    ref = xr.DataArray(da.arange(6, chunks=2).reshape((3, 2)), dims=("time", "lat"))
+    with dask.config.set(scheduler=remote_scheduler):
+        result = masking._mask_intersection(ref, ref >= 3, "GPP")
+        assert dask.config.get("scheduler") is remote_scheduler
+    assert result.chunks is not None
+    np.testing.assert_equal(result.values, [[np.nan, 3], [4, 5]])

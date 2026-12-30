@@ -45,7 +45,7 @@ def file_candidate_names(varname, fallbacks=()) -> list[str]:
 def is_dated_directory(name: str) -> bool:
     """``YYYY``, ``YYYY-MM`` or ``YYYY_MM_DD`` with a plausible year (not e.g. ``1000`` or ``5000``)."""
     match = _DATED_DIRECTORY.fullmatch(name)
-    return bool(match) and 1800 <= int(match.group(1)) <= 2300
+    return match is not None and 1800 <= int(match.group(1)) <= 2300
 
 
 def _has_configured_name(path: str, names: set[str]) -> bool:
@@ -122,14 +122,13 @@ def iter_netcdf_paths(dirx: str):
             if entry.name.startswith(".") or is_metadata_name(entry.name):
                 continue
             try:
-                is_directory = entry.is_dir()
-                identity = entry.stat() if is_directory else None
+                identity = entry.stat() if entry.is_dir() else None
                 if identity is not None and not identity.st_ino:
                     # Windows DirEntry.stat() leaves st_ino/st_dev at 0; os.stat() fills them.
                     identity = os.stat(entry.path)
             except OSError:
                 continue
-            if is_directory:
+            if identity is not None:
                 key = (identity.st_dev, identity.st_ino)
                 if key not in ancestors:
                     subdirectories.append((entry.path, ancestors | {key}))
@@ -415,10 +414,10 @@ def select_data_files(
             # One candidate group is used whatever its variables (there is no
             # compute input to prefer), so its headers need not be opened.
             return (groups[0] if groups else []), False
-        grouped = [groups]
+        grouped: Iterable[list[list[str]]] = [groups]
     else:
         grouped = (groups_of(candidate) for candidate in prefixes)
-    first_matches = []
+    first_matches: list[str] = []
     for groups in grouped:
         for files in groups:
             if not files:
@@ -469,7 +468,7 @@ def year_matches(
         normalized_suffix = os.path.normcase(suffix)
         exact_names = {f"{candidate}{suffix}{ext}" for ext in NC_SUFFIXES}
         exact_folded = {name.casefold() for name in exact_names}
-        by_year = {year: [] for year in requested_years}
+        by_year: dict[int, list[str]] = {year: [] for year in requested_years}
         for path in inventory:
             basename = os.path.basename(path)
             stem = os.path.normcase(os.path.splitext(basename)[0] if basename.endswith(NC_SUFFIXES) else basename)
@@ -489,7 +488,7 @@ def year_matches(
             for year in matches:
                 by_year[year].append(path)
         inventories[candidate] = by_year
-    found = {}
+    found: dict[int, list[str]] = {}
     for year in requested_years:
         found[year] = []
         for candidate in prefixes:
@@ -592,8 +591,9 @@ def filter_files_by_date_range(paths: list[str], date_range, *, data_groupby: st
     """Conservatively prune filename-dated NetCDF lists to a padded ``date_range``.
 
     Adds ±1 day padding for day/hour-named files and ±1 month padding for
-    month-named files so interval-boundary timestamps (e.g. ``end``-labelled
-    records or UTC offsets) are never dropped. When ``data_groupby`` is
+    month-named files to cover interval boundaries and UTC offsets. For
+    ``Day`` files, including timestamped WRF files, keep the nearest earlier file date
+    if there is no file labelled with the preceding day. When ``data_groupby`` is
     ``Month`` or ``Year``, a day-labelled filename (such as a month-start
     ``20120101``) is interpreted as covering the full month or year. Year-named
     files, range-named files (multiple date tokens), and undated files are
@@ -611,7 +611,7 @@ def filter_files_by_date_range(paths: list[str], date_range, *, data_groupby: st
 
     import pandas as pd
 
-    from openbench.data.registry._filename_dates import _date_granularity, _most_specific_date_matches
+    from openbench.data.registry._filename_dates import _date_granularity, _iter_date_tokens
 
     try:
         start_ts = pd.Timestamp(str(date_range[0]).strip())
@@ -633,9 +633,11 @@ def filter_files_by_date_range(paths: list[str], date_range, *, data_groupby: st
     month_end = (end_ts.replace(day=1) + pd.DateOffset(months=2) - pd.Timedelta(days=1)).date()
 
     filtered: list[str] = []
+    previous_day = None
+    previous_files: list[str] = []
     for path in paths:
         name = os.path.basename(path)
-        matches = _most_specific_date_matches(name)
+        matches = list(_iter_date_tokens(name))
         if len(matches) != 1:
             filtered.append(path)
             continue
@@ -655,6 +657,13 @@ def filter_files_by_date_range(paths: list[str], date_range, *, data_groupby: st
                         filtered.append(path)
                 else:
                     file_day = date(year, int(match.group("month")), int(match.group("day")))
+                    # A day-labelled file can span several days, including the last total before the window.
+                    if groupby == "day" and file_day <= day_start:
+                        if previous_day is None or file_day > previous_day:
+                            previous_day = file_day
+                            previous_files.clear()
+                        if file_day == previous_day:
+                            previous_files.append(path)
                     if day_start <= file_day <= day_end:
                         filtered.append(path)
             elif gran == "month":
@@ -671,4 +680,7 @@ def filter_files_by_date_range(paths: list[str], date_range, *, data_groupby: st
                 filtered.append(path)
         except (TypeError, ValueError):
             filtered.append(path)
+    if filtered and previous_day is not None and previous_day < day_start:
+        keep = set(filtered).union(previous_files)
+        return [path for path in paths if path in keep]
     return filtered or paths

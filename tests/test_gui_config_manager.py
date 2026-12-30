@@ -4,6 +4,7 @@ import pytest
 import yaml
 
 from openbench.gui.config_manager import ConfigManager
+from tests.conftest import require_qt_widgets
 
 
 def _config():
@@ -839,7 +840,7 @@ def test_gui_unified_to_gui_preserves_explicit_streams_clear():
 
 
 def test_gui_scan_coverage_preserves_unresolved_detail():
-    pytest.importorskip("PySide6")
+    require_qt_widgets()
     from openbench.gui.pages.page_sim_data import _scan_coverage
 
     coverage = _scan_coverage({"provenance": {"unresolved_detail": "bad xml"}})

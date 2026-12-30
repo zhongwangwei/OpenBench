@@ -1,5 +1,7 @@
 """Grid-to-station batches share only the directory sync barrier."""
 
+from pathlib import Path
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -24,14 +26,16 @@ def test_point_batches_dispatch_only_selected_rows_and_cells(tmp_path, monkeypat
         {"q": (("lat", "lon"), np.arange(n).reshape(1, n))},
         coords={"lat": [0], "lon": np.arange(n)},
     ).to_netcdf(source)
-    proc.get_output_filename = lambda _: str(source)
+    monkeypatch.setattr(proc, "get_output_filename", lambda _: str(source))
     points = np.arange(8, dtype=float) % n
     if layout == "gaps":
         points[[0, 3, 4, 6]] = np.nan
     proc.station_list = pd.DataFrame(
         {"ID": list("abcdefgh"), "ref_lat": 0, "ref_lon": points}, index=[10, 20, 30, 40, 50, 60, 70, 80]
     )
-    file_syncs, dir_syncs, batches, seen = [], [], [], []
+    file_syncs: list[Path] = []
+    dir_syncs: list[Path] = []
+    batches, seen = [], []
     monkeypatch.setattr(netcdf, "_fsync_file", file_syncs.append)
     monkeypatch.setattr(netcdf, "_fsync_directory", dir_syncs.append)
 
@@ -62,13 +66,13 @@ def test_point_batches_dispatch_only_selected_rows_and_cells(tmp_path, monkeypat
     assert not source.exists()
 
 
-def test_parallel_batch_with_no_valid_points_preserves_following_ids(tmp_path):
+def test_parallel_batch_with_no_valid_points_preserves_following_ids(tmp_path, monkeypatch):
     proc = Processor()
     source = tmp_path / "flat.nc"
     proc.casedir = str(tmp_path)
     proc.ref_source, proc.sim_source, proc.item = "Ref", "Sim", "Flow"
     proc._is_climatology_mode = lambda: True
-    proc.get_output_filename = lambda _: str(source)
+    monkeypatch.setattr(proc, "get_output_filename", lambda _: str(source))
     output = tmp_path / "data/stn_Ref_Sim"
     xr.Dataset(
         {"q": (("time", "lat", "lon"), [[[4.0, 5.0, 6.0]]])},
@@ -87,7 +91,8 @@ def test_parallel_batch_with_no_valid_points_preserves_following_ids(tmp_path):
 
 @pytest.mark.parametrize("item,units", [("Streamflow", "m3 s-1"), ("Precipitation", "mm"), ("Sensible_Heat", "W m-2")])
 @pytest.mark.parametrize("different_years", [False, True])
-def test_point_resampling_matches_independent_station_files(item, units, different_years):
+@pytest.mark.parametrize("gap", [False, True])
+def test_point_resampling_matches_independent_station_files(item, units, different_years, gap):
     from openbench.data.processing import DatasetProcessing
 
     proc = object.__new__(DatasetProcessing)
@@ -112,8 +117,12 @@ def test_point_resampling_matches_independent_station_files(item, units, differe
         {"q": (("time", "_station_point"), data, {"units": units})},
         coords={"time": times, "lat": ("_station_point", [0.0] * 3), "lon": ("_station_point", [0.0, 1.0, 2.0])},
     )
+    if gap:
+        grid = grid.assign_coords(_station_point=[7, 9, 10])
+        missing = proc.station_list.iloc[[0]].assign(ID="missing", ref_lon=np.nan)
+        proc.station_list = pd.concat([proc.station_list.iloc[:1], missing, proc.station_list.iloc[1:]])
     expected = []
-    for j, row in proc.station_list.iterrows():
+    for j, row in proc.station_list[proc.station_list.ID != "missing"].iterrows():
         point = grid.isel(_station_point=j).expand_dims(["lat", "lon"], axis=[-2, -1])
         expected.append(proc.process_extracted_data(point, row.use_syear, row.use_eyear))
     calls, saved = [], []
@@ -125,8 +134,11 @@ def test_point_resampling_matches_independent_station_files(item, units, differe
 
     proc.process_extracted_data = process
     proc.save_extracted_data = lambda ds, *_: saved.append(ds)
-    proc._extract_station_batch("sim", grid, ("lat", "lon"), 0)
+    skipped = []
+    proc._skip_station_point = lambda row, *_: skipped.append(row.ID)
+    proc._extract_station_batch("sim", grid, ("lat", "lon"), 7 if gap else 0)
+    assert skipped == (["missing"] if gap else [])
     assert len(saved) == 3
     for a, b in zip(expected, saved):
         xr.testing.assert_identical(a, b)
-    assert calls == ([1, 1, 1] if different_years else [3])
+    assert calls == ([2, 1] if different_years else [3])

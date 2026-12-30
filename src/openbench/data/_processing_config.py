@@ -471,6 +471,14 @@ class ProcessingConfigMixin:
                     self.maxyear = min(int(data_params["eyear"]), int(getattr(self, "eyear", data_params["eyear"])))
                     if self.minyear > self.maxyear:
                         raise ValueError(f"{datasource} has no years in the requested project range")
+                date_range = getattr(self, "date_range", None)
+                if date_range:
+                    from openbench.data._processing_transforms import effective_date_bounds
+
+                    start, end = effective_date_bounds(self.minyear, self.maxyear, date_range)
+                    if start is None or end is None:
+                        raise ValueError(f"{datasource} has no years in the requested date_range")
+                    self.minyear, self.maxyear = start.year, end.year
                 logging.debug(f"Processing {data_params['data_type']} data")
                 self.process_grid_data(data_params)
             else:

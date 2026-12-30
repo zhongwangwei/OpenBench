@@ -13,7 +13,7 @@ from typing import Any
 
 import pandas as pd
 
-_ID_COLUMN_NAMES = frozenset({"id", "site_id", "site", "station_id"})
+_ID_COLUMN_NAMES = frozenset({"id", "site_id", "site", "station_id", "ref_station_id"})
 _KEY_COLUMN = "_station_id_key"
 
 

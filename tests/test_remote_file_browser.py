@@ -1,6 +1,8 @@
 import pytest
 
-PySide6 = pytest.importorskip("PySide6")
+from tests.conftest import require_qt_widgets
+
+require_qt_widgets()
 
 from openbench.gui.widgets.remote_config import RemoteFileBrowser  # noqa: E402
 from tests.gui_fakes import FakeLineEdit  # noqa: E402

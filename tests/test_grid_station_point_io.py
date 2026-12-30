@@ -145,3 +145,36 @@ def test_native_station_tolerance_uses_the_grid_being_sampled(side):
     proc.station_snap_tolerance = 0.1
     with pytest.raises(StationDataUnavailable, match="outside tolerance"):
         proc.extract_single_station_data(grid, row, side)
+
+
+@pytest.mark.parametrize("paired", [False, True])
+@pytest.mark.parametrize("poles", [False, True])
+def test_global_rectangular_station_uses_native_cell_extent(tmp_path, paired, poles):
+    proc = Processor()
+    proc.sim_grid_res = 1.875
+    lat = np.linspace(-90, 90, 96, dtype="f4") if poles else np.arange(89.0625, -90, -1.875)
+    lon = np.arange(0, 360, 2.5)
+    grid = xr.Dataset({"q": (("lat", "lon"), np.broadcast_to(lon, (96, 144)))}, coords={"lat": lat, "lon": lon})
+    proc.station_list = pd.DataFrame({"ID": ["A", "B"], "ref_lat": [0, 0], "ref_lon": [1.2, -1.2]})
+    row = proc.station_list.iloc[0]
+    if paired:
+        source = tmp_path / "grid.nc"
+        grid.to_netcdf(source)
+        proc.get_output_filename = lambda _: str(source)
+        saved = []
+        proc._save_station_point = lambda point, station, side: saved.append(point.q.item())
+        proc._skip_station_point = lambda station, side, reason: pytest.fail(reason)
+        proc.extract_station_data({"datasource": "sim"})
+        assert saved == [0, 0]
+        return
+
+    assert proc.extract_single_station_data(grid, row, "sim").q.item() == 0
+    # Without xarray indexes the manual cyclic fallback must use the same extent.
+    fallback = grid.drop_indexes(["lat", "lon"])
+    assert proc.extract_single_station_data(fallback, row, "sim").q.item() == 0
+    for subset in (grid.isel(lat=slice(1, None)), grid.isel(lon=slice(None, -1)), grid.drop_sel(lon=30)):
+        with pytest.raises(StationDataUnavailable, match="outside tolerance"):
+            proc.extract_single_station_data(subset, row, "sim")
+    proc.station_snap_tolerance = 0.9
+    with pytest.raises(StationDataUnavailable, match="outside tolerance"):
+        proc.extract_single_station_data(grid, row, "sim")

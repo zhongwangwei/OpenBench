@@ -4,7 +4,9 @@ from types import SimpleNamespace
 
 import pytest
 
-PySide6 = pytest.importorskip("PySide6")
+from tests.conftest import require_qt_widgets
+
+require_qt_widgets()
 
 from openbench.remote.storage import RemoteStorage  # noqa: E402
 from tests.gui_fakes import FakeButton, FakeControllerBase  # noqa: E402

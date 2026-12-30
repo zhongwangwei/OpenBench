@@ -21,13 +21,21 @@
 #         varname: ncvar_name
 #         varunit: unit string
 
-# ─── Composite station datasets (multi-variable, one NC per station) ─────────
+# ─── Composite station datasets (multi-variable) ─────────
 
 FLUXNET_PLUMBER2:
-  description: FLUXNET/PLUMBER2 multi-site flux tower dataset (170 sites)
+  scan:
+    layout: station_direct
+    root_sub_dir: Station/Composite/FLUXNET_PLUMBER2
+    file_glob: OpenBench_FLUXNET_PLUMBER2_Hourly_full.nc
+    per_station_fallbacks: &plumber2_site_fallbacks
+      Latent_Heat: Qle
+      Sensible_Heat: Qh
+  description: PLUMBER2 hourly tower observations (170 sites)
+  category: Composite
   tim_res: Hour
   data_groupby: single
-  variables:
+  variables: &plumber2_variables
     Latent_Heat:
       varname: Qle_cor
       varunit: W m-2
@@ -54,34 +62,16 @@ FLUXNET_PLUMBER2:
       varunit: mumolCO2 m-2 s-1
 
 PLUMBER2S:
-  description: PLUMBER2 supplementary flux tower dataset (90 sites)
+  scan:
+    layout: station_direct
+    root_sub_dir: Station/Composite/PLUMBER2S
+    file_glob: OpenBench_PLUMBER2S_Hourly_full.nc
+    per_station_fallbacks: *plumber2_site_fallbacks
+  description: PLUMBER2 hourly tower observations (90-site subset)
+  category: Composite
   tim_res: Hour
   data_groupby: single
-  variables:
-    Latent_Heat:
-      varname: Qle_cor
-      varunit: W m-2
-    Sensible_Heat:
-      varname: Qh_cor
-      varunit: W m-2
-    Ground_Heat:
-      varname: Qg
-      varunit: W m-2
-    Net_Radiation:
-      varname: Rnet
-      varunit: W m-2
-    Surface_Upward_SW_Radiation:
-      varname: SWup
-      varunit: W m-2
-    Surface_Upward_LW_Radiation:
-      varname: LWup
-      varunit: W m-2
-    Gross_Primary_Productivity:
-      varname: GPP
-      varunit: mumolCO2 m-2 s-1
-    Net_Ecosystem_Exchange:
-      varname: NEE
-      varunit: mumolCO2 m-2 s-1
+  variables: *plumber2_variables
 
 OpenBench_FLUX_30min:
   scan:
@@ -190,10 +180,52 @@ OpenBench_FLUX_Daily:
   category: Composite
   tim_res: Day
   data_groupby: single
-  variables: *openbench_flux_station_variables
+  variables:
+    Latent_Heat:
+      sub_dir: ''
+      varname: LE
+      varunit: W/m2
+    Net_Ecosystem_Exchange:
+      sub_dir: ''
+      varname: NEE
+      varunit: umol/m2/s
+    Surface_Pressure:
+      sub_dir: ''
+      varname: Psurf
+      varunit: Pa
+    Surface_Relative_Humidity:
+      sub_dir: ''
+      varname: RH
+      varunit: '%'
+    Surface_Downward_SW_Radiation:
+      sub_dir: ''
+      varname: SWdown
+      varunit: W/m2
+    Surface_Air_Temperature:
+      sub_dir: ''
+      varname: Tair
+      varunit: K
+    Surface_Wind_Speed:
+      sub_dir: ''
+      varname: Wind
+      varunit: m/s
+    Evapotranspiration:
+      sub_dir: ''
+      varname: ET
+      varunit: kg/m2/s
+    Precipitation:
+      sub_dir: ''
+      varname: Precip
+      varunit: kg/m2/s
+    Net_Radiation:
+      sub_dir: ''
+      varname: Rn
+      varunit: W/m2
 
 OpenBench_FLUX_Daily_Benchmark:
   scan:
+    legacy_files:
+    - Composite/Daily/OpenBench_FLUX_daily_benchmark_redist.nc
     layout: station_direct
     root_sub_dir: Station/Composite/OpenBench_FLUX/daily_benchmark
     file_glob: OpenBench_FLUX_daily_benchmark_full.nc
@@ -205,6 +237,8 @@ OpenBench_FLUX_Daily_Benchmark:
 
 OpenBench_FLUX_Hourly_Benchmark:
   scan:
+    legacy_files:
+    - Composite/Hourly/OpenBench_FLUX_hourly_benchmark_redist.nc
     layout: station_direct
     root_sub_dir: Station/Composite/OpenBench_FLUX/hourly_benchmark
     file_glob: OpenBench_FLUX_hourly_benchmark_full.nc
@@ -216,6 +250,8 @@ OpenBench_FLUX_Hourly_Benchmark:
 
 OpenBench_FLUX_Monthly_Benchmark:
   scan:
+    legacy_files:
+    - Composite/Monthly/OpenBench_FLUX_monthly_benchmark_redist.nc
     layout: station_direct
     root_sub_dir: Station/Composite/OpenBench_FLUX/monthly_benchmark
     file_glob: OpenBench_FLUX_monthly_benchmark_full.nc
@@ -275,10 +311,6 @@ UrbanFlux_30min:
       sub_dir: ''
       varname: SWup
       varunit: W/m2
-    Snowfall:
-      sub_dir: ''
-      varname: Snowf
-      varunit: kg/m2/s
     Surface_Air_Temperature:
       sub_dir: ''
       varname: Tair
@@ -297,7 +329,12 @@ UrbanFlux_Hourly:
   category: Urban
   tim_res: Hour
   data_groupby: single
-  variables: *urbanflux_station_variables
+  variables: &urbanflux_station_variables_with_snow
+    <<: *urbanflux_station_variables
+    Snowfall:
+      sub_dir: ''
+      varname: Snowf
+      varunit: kg/m2/s
 
 UrbanFlux_Daily:
   scan:
@@ -308,7 +345,49 @@ UrbanFlux_Daily:
   category: Urban
   tim_res: Day
   data_groupby: single
+  variables: *urbanflux_station_variables_with_snow
+
+Urban-PLUMBER_30min:
+  scan:
+    layout: station_direct
+    root_sub_dir: Station/Anth/Urban/UrbanFlux/30min
+    file_glob: Urban-PLUMBER_30min.nc
+    exact_file: true
+  description: Urban-PLUMBER v1 tower observations (30-minute, UTC)
+  category: Urban
+  tim_res: 30min
+  time_position: center
+  data_groupby: single
+  years: [2003, 2020]
   variables: *urbanflux_station_variables
+
+Urban-PLUMBER_Hourly:
+  scan:
+    layout: station_direct
+    root_sub_dir: Station/Anth/Urban/UrbanFlux/hourly
+    file_glob: Urban-PLUMBER_Hourly.nc
+    exact_file: true
+  description: Urban-PLUMBER v1 tower observations (hourly, UTC)
+  category: Urban
+  tim_res: Hour
+  time_position: center
+  data_groupby: single
+  years: [2002, 2020]
+  variables: *urbanflux_station_variables_with_snow
+
+Urban-PLUMBER_Daily:
+  scan:
+    layout: station_direct
+    root_sub_dir: Station/Anth/Urban/UrbanFlux/daily
+    file_glob: Urban-PLUMBER_Daily.nc
+    exact_file: true
+  description: Urban-PLUMBER v1 tower observations (daily, UTC)
+  category: Urban
+  tim_res: Day
+  time_position: start
+  data_groupby: single
+  years: [2002, 2020]
+  variables: *urbanflux_station_variables_with_snow
 
 UrbanFlux:
   scan:
@@ -415,13 +494,18 @@ LAI_Yuan2011_OpenBench:
 Transpiration_GLEAM_hybird:
   scan:
     layout: station_direct
-    root_sub_dir: Station/Water/Transpiration/GLEAM_Hybird
-    nc_sub_dir: dataset
-  description: GLEAM Hybrid station transpiration
+    root_sub_dir: Station/Water/Transpiration/GLEAM_History/records
+    file_glob: gleam_history_T_daily.nc
+    exact_file: true
+    legacy_station:
+      root_sub_dir: Station/Water/Transpiration/GLEAM_Hybird
+      nc_sub_dir: dataset
+      fulllist: ${OPENBENCH_REF_ROOT}/Station/Water/Transpiration/GLEAM_Hybird/list/Transpiration_GLEAM_hybird.csv
+  description: Historical station transpiration observations, not independent GLEAM model output. Units assumed to be mm day-1 (unverified).
   category: Water
   tim_res: Day
   data_groupby: single
-  fulllist: ${OPENBENCH_REF_ROOT}/Station/Water/Transpiration/GLEAM_Hybird/list/Transpiration_GLEAM_hybird.csv
+  years: [2003, 2019]
   variables:
     Canopy_Transpiration:
       sub_dir: ''
@@ -471,284 +555,6 @@ Xu_et_al2025_stn:
 
 # Profile-driven scans for StreamFlow folders that contain many named
 # single-file station datasets in one shared directory.
-
-BRSC_Monthly:
-  scan:
-    layout: station_shared_files
-    root_sub_dir: Station/Water/StreamFlow/Monthly
-    file_glob: BRSC_monthly.nc
-  description: Bureau of River System Compilation monthly streamflow
-  tim_res: Month
-  data_groupby: single
-  station_matching:
-    method: cama_allocation
-    dataset_file: BRSC_monthly.nc
-    station_id_var: station
-    time_var: time
-    discharge_var: Disch
-    lat_var: Lat
-    lon_var: Lon
-    area_var: upstream_area
-  variables:
-    Streamflow:
-      varname: Disch
-      varunit: m3 s-1
-
-Beck_2017_Daily:
-  scan:
-    layout: station_shared_files
-    root_sub_dir: Station/Water/StreamFlow/Daily
-    file_glob: Beck_2017_daily.nc
-  description: Beck et al. 2017 daily streamflow dataset
-  tim_res: Day
-  data_groupby: single
-  station_matching:
-    method: cama_allocation
-    dataset_file: Beck_2017_daily.nc
-    station_id_var: station_id
-    time_var: time
-    discharge_var: discharge
-    lat_var: lat
-    lon_var: lon
-    area_var: area
-  variables:
-    Streamflow:
-      min_uparea: 1000.0
-      max_uparea: 50000000000.0
-      varname: discharge
-      varunit: m3 s-1
-
-Caravan_Daily:
-  scan:
-    layout: station_shared_files
-    root_sub_dir: Station/Water/StreamFlow/Daily
-    file_glob: Caravan_daily.nc
-  description: Caravan daily streamflow dataset
-  tim_res: Day
-  data_groupby: single
-  station_matching:
-    method: cama_allocation
-    dataset_file: Caravan_daily.nc
-    station_id_var: station
-    time_var: time
-    discharge_var: streamflow
-    lat_var: lat
-    lon_var: lon
-    area_var: area
-  variables:
-    Streamflow:
-      min_uparea: 1000.0
-      max_uparea: 50000000000.0
-      varname: streamflow
-      varunit: m3 s-1
-
-Dai_Trenberth_Monthly:
-  scan:
-    layout: station_shared_files
-    root_sub_dir: Station/Water/StreamFlow/Monthly
-    file_glob: coastal-stns-Vol-monthly.updated-May2019.nc
-  description: Dai & Trenberth monthly streamflow at river mouths
-  tim_res: Month
-  data_groupby: single
-  station_matching:
-    method: direct
-    dataset_file: coastal-stns-Vol-monthly.updated-May2019.nc
-    station_id_var: id
-    time_var: time
-    time_format: YYYYMM
-    discharge_var: FLOW
-    lat_var: lat
-    lon_var: lon
-    area_var: area_stn
-  variables:
-    Streamflow:
-      varname: FLOW
-      varunit: m3 s-1
-
-GRDC_Caravan_extension_Daily:
-  scan:
-    layout: station_shared_files
-    root_sub_dir: Station/Water/StreamFlow/Daily
-    file_glob: GRDC_Caravan_extension_daily.nc
-  description: GRDC Caravan extension daily streamflow
-  tim_res: Day
-  data_groupby: single
-  station_matching:
-    method: cama_allocation
-    dataset_file: GRDC_Caravan_extension_daily.nc
-    station_id_var: station
-    time_var: time
-    discharge_var: streamflow
-    lat_var: lat
-    lon_var: lon
-    area_var: area
-  variables:
-    Streamflow:
-      min_uparea: 1000.0
-      max_uparea: 50000000000.0
-      varname: streamflow
-      varunit: m3 s-1
-
-GRDC_Daily:
-  scan:
-    layout: station_shared_files
-    root_sub_dir: Station/Water/StreamFlow/Daily
-    file_glob: GRDC_daily.nc
-  description: GRDC daily streamflow
-  tim_res: Day
-  data_groupby: single
-  station_matching:
-    method: cama_allocation
-    dataset_file: GRDC_daily.nc
-    station_id_var: GRDC_Num
-    time_var: Time
-    discharge_var: Disch
-    lat_var: Lat
-    lon_var: Lon
-    area_var: Upstream_Area
-  variables:
-    Streamflow:
-      min_uparea: 1000.0
-      max_uparea: 50000000000.0
-      varname: Disch
-      varunit: m3 s-1
-
-GRDC_Monthly:
-  scan:
-    layout: station_shared_files
-    root_sub_dir: Station/Water/StreamFlow/Monthly
-    file_glob: GRDC_monthly.nc
-  description: GRDC Monthly streamflow (consolidated with CaMa allocation)
-  years:
-  - 1806
-  - 2019
-  tim_res: Month
-  data_groupby: single
-  station_matching:
-    method: cama_allocation
-    dataset_file: GRDC_monthly.nc
-    station_id_var: GRDC_Num
-    time_var: Time
-    discharge_var: Disch
-    lat_var: Lat
-    lon_var: Lon
-    area_var: Upstream_Area
-  variables:
-    Streamflow:
-      min_uparea: 1000.0
-      max_uparea: 50000000000.0
-      varname: Disch
-      varunit: m3 s-1
-
-GRDC_RESG_Monthly:
-  scan:
-    layout: station_shared_files
-    root_sub_dir: Station/Water/StreamFlow/Monthly
-    file_glob: RSEG_monthly.nc
-  description: GRDC RESG monthly streamflow
-  tim_res: Month
-  data_groupby: single
-  station_matching:
-    method: cama_allocation
-    dataset_file: RSEG_monthly.nc
-    station_id_var: GRDC_Num
-    time_var: Time
-    discharge_var: Disch
-    lat_var: Lat
-    lon_var: Lon
-    area_var: ''
-  variables:
-    Streamflow:
-      varname: Disch
-      varunit: m3 s-1
-
-GRDD_Monthly:
-  scan:
-    layout: station_shared_files
-    root_sub_dir: Station/Water/StreamFlow/Monthly
-    file_glob: GRDD_monthly.nc
-  description: GRDD monthly streamflow
-  tim_res: Month
-  data_groupby: single
-  station_matching:
-    method: cama_allocation
-    dataset_file: GRDD_monthly.nc
-    station_id_var: station
-    time_var: time
-    discharge_var: discharge
-    lat_var: lat
-    lon_var: lon
-    area_var: area
-  variables:
-    Streamflow:
-      varname: discharge
-      varunit: m3 s-1
-
-GSHA_Monthly:
-  scan:
-    layout: station_shared_files
-    root_sub_dir: Station/Water/StreamFlow/Monthly
-    file_glob: GSHA_monthly.nc
-  description: GSHA monthly streamflow
-  tim_res: Month
-  data_groupby: single
-  station_matching:
-    method: cama_allocation
-    dataset_file: GSHA_monthly.nc
-    station_id_var: station_id
-    time_var: time
-    discharge_var: mean
-    lat_var: latitude
-    lon_var: longitude
-    area_var: area
-  variables:
-    Streamflow:
-      varname: mean
-      varunit: m3 s-1
-
-GSIM_Monthly:
-  scan:
-    layout: station_shared_files
-    root_sub_dir: Station/Water/StreamFlow/Monthly
-    file_glob: GSIM_monthly.nc
-  description: Global Streamflow Indices and Metadata monthly
-  tim_res: Month
-  data_groupby: single
-  station_matching:
-    method: cama_allocation
-    dataset_file: GSIM_monthly.nc
-    station_id_var: station_id
-    time_var: time
-    discharge_var: MEAN
-    lat_var: latitude
-    lon_var: longitude
-    area_var: area
-  variables:
-    Streamflow:
-      varname: MEAN
-      varunit: m3 s-1
-
-Hubei_Hydro_Daily:
-  scan:
-    layout: station_shared_files
-    root_sub_dir: Station/Water/StreamFlow/Daily
-    file_glob: Hubei_Hydro_Daily.nc
-  description: Hubei Hydrological Bureau daily streamflow
-  tim_res: Day
-  data_groupby: single
-  station_matching:
-    method: cama_allocation
-    dataset_file: Hubei_Hydro_Daily.nc
-    station_id_var: station
-    time_var: time
-    discharge_var: streamflow
-    lat_var: lat
-    lon_var: lon
-    area_var: area
-  variables:
-    Streamflow:
-      varname: streamflow
-      varunit: m3 s-1
 
 OpenBench_Streamflow_Daily:
   scan:
@@ -801,6 +607,7 @@ USGS_PR_Hourly:
     layout: station_shared_files
     root_sub_dir: Station/Water/StreamFlow/Hourly
     file_glob: USGS_PR_Hourly.nc
+    exact_file: true
   description: USGS Puerto Rico instantaneous streamflow at UTC hours (2011–2012)
   category: Water
   tim_res: Hour
@@ -818,6 +625,59 @@ USGS_PR_Hourly:
     area_var: ''
   variables:
     Streamflow:
+      prefix: USGS_PR_Hourly
+      varname: discharge
+      varunit: m3 s-1
+
+OpenBench_Streamflow_Lite_Daily:
+  scan:
+    layout: station_shared_files
+    root_sub_dir: Station/Water/StreamFlow/Lite/Reference/Station/Water/StreamFlow/Daily
+    file_glob: OpenBench_Streamflow_Daily_dist.nc
+  description: OpenBench Streamflow Lite Daily (GRDC WMO 2025)
+  tim_res: Day
+  data_groupby: single
+  years: [1942, 2025]
+  station_matching:
+    method: cama_allocation
+    dataset_file: OpenBench_Streamflow_Daily_dist.nc
+    station_id_var: station
+    time_var: time
+    discharge_var: discharge
+    lat_var: lat
+    lon_var: lon
+    area_var: upstream_area
+  variables:
+    Streamflow:
+      min_uparea: 1000.0
+      max_uparea: 50000000000.0
+      prefix: OpenBench_Streamflow_Daily_dist
+      varname: discharge
+      varunit: m3 s-1
+
+OpenBench_Streamflow_Lite_Monthly:
+  scan:
+    layout: station_shared_files
+    root_sub_dir: Station/Water/StreamFlow/Lite/Reference/Station/Water/StreamFlow/Monthly
+    file_glob: OpenBench_Streamflow_Monthly_dist.nc
+  description: OpenBench Streamflow Lite Monthly (GRDC WMO 2025)
+  tim_res: Month
+  data_groupby: single
+  years: [1943, 2026]
+  station_matching:
+    method: cama_allocation
+    dataset_file: OpenBench_Streamflow_Monthly_dist.nc
+    station_id_var: station
+    time_var: time
+    discharge_var: discharge
+    lat_var: lat
+    lon_var: lon
+    area_var: upstream_area
+  variables:
+    Streamflow:
+      min_uparea: 1000.0
+      max_uparea: 50000000000.0
+      prefix: OpenBench_Streamflow_Monthly_dist
       varname: discharge
       varunit: m3 s-1
 
@@ -843,94 +703,6 @@ OpenBench_Streamflow_Monthly:
       min_uparea: 1000.0
       max_uparea: 50000000000.0
       varname: discharge
-      varunit: m3 s-1
-
-R_ArcticNet_Daily:
-  scan:
-    layout: station_shared_files
-    root_sub_dir: Station/Water/StreamFlow/Daily
-    file_glob: R-ArcticNet_daily.nc
-  description: R-ArcticNET daily streamflow
-  tim_res: Day
-  data_groupby: single
-  station_matching:
-    method: cama_allocation
-    dataset_file: R-ArcticNet_daily.nc
-    station_id_var: Station_ID
-    time_var: Time
-    discharge_var: Disch
-    lat_var: Lat
-    lon_var: Lon
-    area_var: Upstream_Area
-  variables:
-    Streamflow:
-      varname: Disch
-      varunit: m3 s-1
-
-R_ArcticNet_Monthly:
-  scan:
-    layout: station_shared_files
-    root_sub_dir: Station/Water/StreamFlow/Monthly
-    file_glob: R-ArcticNet_monthly.nc
-  description: R-ArcticNET monthly streamflow
-  tim_res: Month
-  data_groupby: single
-  station_matching:
-    method: cama_allocation
-    dataset_file: R-ArcticNet_monthly.nc
-    station_id_var: Station_ID
-    time_var: Time
-    discharge_var: Disch
-    lat_var: Lat
-    lon_var: Lon
-    area_var: Upstream_Area
-  variables:
-    Streamflow:
-      varname: Disch
-      varunit: m3 s-1
-
-YCZ_Bulletin_Monthly:
-  scan:
-    layout: station_shared_files
-    root_sub_dir: Station/Water/StreamFlow/Monthly
-    file_glob: YCZ_Bulletin_monthly.nc
-  description: Yangtze Conservancy Zone Bulletin monthly streamflow
-  tim_res: Month
-  data_groupby: single
-  station_matching:
-    method: cama_allocation
-    dataset_file: YCZ_Bulletin_monthly.nc
-    station_id_var: station
-    time_var: time
-    discharge_var: Disch
-    lat_var: Lat
-    lon_var: Lon
-    area_var: upstream_area
-  variables:
-    Streamflow:
-      varname: Disch
-      varunit: m3 s-1
-
-YRC_Daily:
-  scan:
-    layout: station_shared_files
-    root_sub_dir: Station/Water/StreamFlow/Daily
-    file_glob: YRC_daily.nc
-  description: Yellow River Conservancy Commission daily streamflow
-  tim_res: Day
-  data_groupby: single
-  station_matching:
-    method: cama_allocation
-    dataset_file: YRC_daily.nc
-    station_id_var: station
-    time_var: time
-    discharge_var: streamflow
-    lat_var: lat
-    lon_var: lon
-    area_var: area
-  variables:
-    Streamflow:
-      varname: streamflow
       varunit: m3 s-1
 
 # ─── Grid datasets ───────────────────────────────────────────────────────────
@@ -1039,7 +811,7 @@ Rn-Xu2022_0p25:
     Rn-Xu2022 0.25 degree daily net radiation. Zenodo record 24997375
     contains 1,089 additional missing days and 388 all-zero days.
     Version 1.0.1 (Zenodo 25658962) restores these days.
-    Check older copies for missing or all-zero days before use.
+    Check older copies with openbench ref audit before use.
   category: Energy
   tim_res: Day
   data_groupby: Month
@@ -2040,24 +1812,6 @@ globsnow_v3_MidRes:
     Snow_Water_Equivalent:
       varname: swe
       varunit: mm
-CAMELSH_Hourly:
-  description: CAMELS-H hourly streamflow (China)
-  category: Water
-  tim_res: Hour
-  data_groupby: single
-  station_matching:
-    area_var: drainage_area
-    dataset_file: CAMELSH_hourly.nc
-    discharge_var: streamflow
-    lat_var: lat
-    lon_var: lon
-    method: cama_allocation
-    station_id_var: station
-    time_var: time
-  variables:
-    Streamflow:
-      varname: streamflow
-      varunit: m3 s-1
 OpenBench_ResOpsUS_Inflow_Daily:
   scan:
     layout: station_shared_files
@@ -2067,7 +1821,7 @@ OpenBench_ResOpsUS_Inflow_Daily:
   category: Water
   tim_res: Day
   data_groupby: single
-  years: [1900, 2020]
+  years: [1869, 2021]
   station_matching:
     method: cama_allocation
     dataset_file: OpenBench_ResOpsUS_Daily_full.nc
@@ -2081,6 +1835,8 @@ OpenBench_ResOpsUS_Inflow_Daily:
     Dam_Inflow:
       varname: Dam_Inflow
       varunit: m3 s-1
+      prefix: OpenBench_ResOpsUS_Daily_full
+      years: [1884, 2021]
 
 OpenBench_ResOpsUS_Outflow_Daily:
   scan:
@@ -2091,7 +1847,7 @@ OpenBench_ResOpsUS_Outflow_Daily:
   category: Water
   tim_res: Day
   data_groupby: single
-  years: [1900, 2020]
+  years: [1869, 2021]
   station_matching:
     method: cama_allocation
     dataset_file: OpenBench_ResOpsUS_Daily_full.nc
@@ -2105,6 +1861,8 @@ OpenBench_ResOpsUS_Outflow_Daily:
     Dam_Outflow:
       varname: Dam_Outflow
       varunit: m3 s-1
+      prefix: OpenBench_ResOpsUS_Daily_full
+      years: [1869, 2021]
 
 OpenBench_ResOpsUS_Storage_Daily:
   scan:
@@ -2115,7 +1873,7 @@ OpenBench_ResOpsUS_Storage_Daily:
   category: Water
   tim_res: Day
   data_groupby: single
-  years: [1900, 2020]
+  years: [1869, 2021]
   station_matching:
     method: cama_allocation
     dataset_file: OpenBench_ResOpsUS_Daily_full.nc
@@ -2129,6 +1887,8 @@ OpenBench_ResOpsUS_Storage_Daily:
     Dam_Water_Storage:
       varname: Dam_Water_Storage
       varunit: m3
+      prefix: OpenBench_ResOpsUS_Daily_full
+      years: [1900, 2021]
 
 OpenBench_Sediment_Daily:
   scan:
@@ -2361,6 +2121,8 @@ OpenBench_LakeLevel_Daily:
       years: *id002
 OpenBench_Water_Surface_Elevation_Daily:
   scan:
+    legacy_files:
+    - Water/Water_Surface_Elevation/OpenBench_WSE_Daily/OpenBench_WSE_Daily_cgls-hydrosat-hydroweb_redist.nc
     layout: station_direct
     root_sub_dir: Station/Water/Water_Surface_Elevation/WSE_EGM2008/daily
     file_glob:
@@ -2421,6 +2183,8 @@ OpenBench_Transpiration_Daily:
       years: *id005
 OpenBench_Evapotranspiration_Daily:
   scan:
+    legacy_files:
+    - Water/Evapotranspiration/OpenBench_ET_Daily/OpenBench_ET_Daily_full.nc
     layout: station_direct
     root_sub_dir: Station/Water/Evapotranspiration/BEFED/daily
     file_glob:
@@ -2461,6 +2225,8 @@ OpenBench_Ground_Heat_Daily:
       years: *id007
 OpenBench_Latent_Heat_Daily:
   scan:
+    legacy_files:
+    - Heat/Latent_Heat/OpenBench_LH_Daily/OpenBench_LH_Daily_full.nc
     layout: station_direct
     root_sub_dir: Station/Heat/Composite/Filled_LE/daily
     file_glob:
@@ -2501,6 +2267,8 @@ OpenBench_Net_Radiation_Daily:
       years: *id009
 OpenBench_Leaf_Area_Index_8day:
   scan:
+    legacy_files:
+    - Bio/Yuan2011/lai_8-day_500.nc
     layout: station_direct
     root_sub_dir: Station/Bio/Leaf_Area_Index/Yuan2011/8day
     file_glob:
@@ -2521,6 +2289,8 @@ OpenBench_Leaf_Area_Index_8day:
       years: *id010
 OpenBench_Leaf_Area_Index_Monthly:
   scan:
+    legacy_files:
+    - Bio/Yuan2011/lai_monthly_500.nc
     layout: station_direct
     root_sub_dir: Station/Bio/Leaf_Area_Index/Yuan2011/monthly
     file_glob:
@@ -2541,6 +2311,9 @@ OpenBench_Leaf_Area_Index_Monthly:
       years: *id011
 OpenBench_Net_Radiation_Monthly:
   scan:
+    legacy_files:
+    - Heat/GEBA/GEBA_monthly.nc
+    - Heat/Composite/OpenBench_Heat_Monthly/OpenBench_Heat_Monthly_full.nc
     layout: station_direct
     root_sub_dir: Station/Heat/GEBA/monthly
     file_glob:
@@ -2636,6 +2409,8 @@ OpenBench_Surface_Upward_LW_Radiation_Monthly:
       years: *id016
 OpenBench_Water_Table_Depth_Daily:
   scan:
+    legacy_files:
+    - Water/Water_Table_Depth/OpenBench_WTD_Daily/OpenBench_WTD_Daily_full.nc
     layout: station_direct
     root_sub_dir: Station/Water/Water_Table_Depth/USGS/daily
     file_glob:
@@ -2656,6 +2431,8 @@ OpenBench_Water_Table_Depth_Daily:
       years: *id017
 OpenBench_Water_Table_Depth_Monthly:
   scan:
+    legacy_files:
+    - Water/Water_Table_Depth/OpenBench_WTD_Monthly/OpenBench_WTD_Monthly_full.nc
     layout: station_direct
     root_sub_dir: Station/Water/Water_Table_Depth/USGS/monthly
     file_glob:
@@ -2674,8 +2451,27 @@ OpenBench_Water_Table_Depth_Monthly:
       varunit: m
       prefix: OpenBench_Water_Table_Depth_Monthly_full
       years: *id018
+FLUXNET-CH4_Monthly:
+  scan:
+    layout: station_direct
+    root_sub_dir: Station/Bio/Methane/FLUXNET-CH4_Monthly
+    file_glob: FLUXNET-CH4_Monthly.nc
+  description: FLUXNET-CH4 v1.0 monthly CH4 flux at 79 towers
+  category: Carbon
+  tim_res: Month
+  data_groupby: single
+  years: [2006, 2018]
+  fulllist: FLUXNET-CH4_Monthly.csv
+  variables:
+    Methane:
+      varname: FCH4
+      varunit: mg CH4 m-2 d-1
+
 OpenBench_Wetland_Methane_Emission_Monthly:
   scan:
+    legacy_files:
+    - Bio/CH4_FluxnetANN/FCH4_F_ANN_monthly_wetland_tier1.nc
+    - Bio/Methane/OpenBench_CH4_Monthly/OpenBench_CH4_Monthly_full.nc
     layout: station_direct
     root_sub_dir: Station/Bio/Methane/FLUXNET-CH4_Monthly
     file_glob:
@@ -3401,6 +3197,8 @@ OpenBench_Urban_Latent_Heat_Flux_Daily:
       years: *id054
 OpenBench_Snow_Water_Equivalent_Daily:
   scan:
+    legacy_files:
+    - Water/Snow_Water_Equivalent/OpenBench_SnowWE_Daily/OpenBench_SnowWE_Daily_redist.nc
     layout: station_direct
     root_sub_dir: Station/Water/Snow_Water_Equivalent/Daily
     file_glob:
@@ -4480,6 +4278,9 @@ OpenBench_Root_Zone_Soil_Moisture_Daily:
       years: *id108
 OpenBench_Surface_Soil_Moisture_Daily_ISMN:
   scan:
+    legacy_files:
+    - Water/Surface_Soil_Moisture/OpenBench_SM_Daily/OpenBench_SM_Daily_full.nc
+    - Water/Surface_Soil_Moisture/OpenBench_SM_Daily_ZYG/OpenBench_SM_Daily_full.nc
     layout: station_direct
     root_sub_dir: Station/Water/Surface_Soil_Moisture/ISMN/daily
     file_glob:

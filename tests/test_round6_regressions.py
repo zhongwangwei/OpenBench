@@ -417,14 +417,14 @@ def test_r7_p2_3_mpas_river_monthly_points_midmonth_date_range(tmp_path):
 
 
 def test_r8_p2_1_forecast_version_and_source_fingerprint_in_digest(tmp_path):
-    assert forecast.FORECAST_VERSION == "forecast-v2"
+    assert forecast.FORECAST_VERSION == "forecast-v3"
     f = tmp_path / "fc.nc"
     f.write_bytes(b"data")
     run = forecast.ForecastRun(init_time=pd.Timestamp("2026-12-20"), files=(f,))
     d1 = forecast._cache_digest("file_per_init", [run], {"lead_hours": 24}, {})
     orig = forecast.FORECAST_VERSION
     try:
-        forecast.FORECAST_VERSION = "forecast-v1"
+        forecast.FORECAST_VERSION = "forecast-v2"
         d_old = forecast._cache_digest("file_per_init", [run], {"lead_hours": 24}, {})
     finally:
         forecast.FORECAST_VERSION = orig

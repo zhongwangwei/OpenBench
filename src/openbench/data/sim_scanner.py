@@ -1102,7 +1102,14 @@ def _grid_period_label(stamp, path: Path, grouping: str, model: str | None, head
 
         stamp = DatetimeNoLeap(stamp.year, stamp.month, stamp.day, stamp.hour, stamp.minute, stamp.second)
     return position_labels(
-        [stamp], grouping, position=position, source_files=path, model=profile, item=item, native_name=native
+        [stamp],
+        grouping,
+        position=position,
+        source_files=path,
+        model=profile,
+        item=item,
+        native_name=native,
+        cell_methods=field.get("cell_methods", ""),
     )[0]
 
 

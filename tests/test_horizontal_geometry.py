@@ -95,6 +95,107 @@ def test_curved_linear_remap_goes_directly_to_target():
     np.testing.assert_allclose(out.T2[0], (expected.lat + expected.lon))
 
 
+@pytest.mark.parametrize("name", ["T2", None])
+def test_curved_grid_remaps_dataarray_like_dataset(name):
+    proc = processor(regrid_backend="basic_interpolation")
+    data = proc.check_coordinate(field())
+    expected = proc.remap_data(data.to_dataset()).T2.rename(name)
+    result = proc.remap_data(data.rename(name))
+    xr.testing.assert_allclose(result, expected)
+    assert result.name == name
+    assert result.attrs["openbench_regrid_backend"] == "basic_interpolation"
+
+
+@pytest.mark.parametrize("use_xesmf", [True, False])
+def test_statistics_curved_dataarray_preserves_field(tmp_path, monkeypatch, use_xesmf):
+    from openbench.core.statistics.Mod_Statistics import StatisticsProcessing
+    from openbench.data.regrid import regrid_wgs84
+
+    calls = []
+
+    def regrid(ds, resolution, *, cache_dir):
+        if not use_xesmf:
+            raise ImportError("xESMF unavailable")
+        result = regrid_wgs84.convert_to_wgs84_scipy(ds, resolution)
+        calls.append(ds)
+        return result
+
+    monkeypatch.setattr(regrid_wgs84, "convert_to_wgs84_xesmf", regrid)
+    proc = StatisticsProcessing({"general": {"compare_grid_res": 0.5}}, {"general": {}}, tmp_path)
+    data = field().assign_attrs(units="K")
+    result = proc.preprocess_grid_data(data)
+    assert len(calls) == int(use_xesmf)
+    assert result.name == data.name and result.attrs["units"] == "K"
+    assert result.dims == ("time", "lat", "lon")
+    xr.testing.assert_identical(result.time, data.time)
+    np.testing.assert_allclose(result.sel(lat=11, lon=101), [112, 113])
+
+
+def test_statistics_xesmf_receives_curved_source_and_final_target(tmp_path, monkeypatch):
+    from openbench.core.statistics.Mod_Statistics import StatisticsProcessing
+
+    general = dict(min_lon=100, max_lon=102, min_lat=10, max_lat=12, compare_grid_res=0.5, compare_tim_res="Day")
+    proc = StatisticsProcessing({"general": general}, {"general": {}}, tmp_path)
+    calls = []
+
+    def regrid(source, target):
+        calls.append((source.lat.ndim, source.lon.ndim, target))
+        return (target.lat + target.lon).expand_dims(time=source.time)
+
+    monkeypatch.setattr(proc, "remap_xesmf", regrid)
+    proc.remap_data([field()])
+    ((lat_ndim, lon_ndim, target),) = calls
+    assert lat_ndim == lon_ndim == 2
+    xr.testing.assert_identical(target, proc.create_target_grid())
+
+
+@pytest.mark.parametrize("as_array", [False, True])
+@pytest.mark.parametrize("chunked", [False, True])
+def test_statistics_curved_remap_keeps_all_covered_edge_cells(tmp_path, monkeypatch, as_array, chunked):
+    import sys
+
+    from openbench.core.statistics.Mod_Statistics import StatisticsProcessing
+
+    monkeypatch.setitem(sys.modules, "xesmf", None)
+    general = dict(min_lon=100, max_lon=102, min_lat=10, max_lat=12, compare_grid_res=0.5, compare_tim_res="Day")
+    proc = StatisticsProcessing({"general": general}, {"general": {}}, tmp_path)
+    data = field().assign_attrs(units="K")
+    if chunked:
+        pytest.importorskip("dask.array")
+        data = data.chunk({"time": 1, "south_north": 2})
+    (result,) = proc.remap_data([data if as_array else data.to_dataset()])
+    assert isinstance(result, xr.DataArray if as_array else xr.Dataset)
+    field_out = result if as_array else result.T2
+    target = proc.create_target_grid()
+    assert field_out.name == "T2" and field_out.attrs["units"] == "K"
+    np.testing.assert_array_equal(field_out.lat, target.lat)
+    np.testing.assert_array_equal(field_out.lon, target.lon)
+    np.testing.assert_allclose(field_out, np.stack([target.lat + target.lon, target.lat + target.lon + 1]))
+
+
+@pytest.mark.parametrize(("resolution", "size"), [(0.1, 10), (0.2, 5)])
+def test_statistics_mixed_grids_keep_exact_spatial_alignment(tmp_path, monkeypatch, resolution, size):
+    from openbench.core.statistics.Mod_Statistics import StatisticsProcessing
+
+    general = dict(
+        min_lon=100.5, max_lon=101.5, min_lat=10.5, max_lat=11.5, compare_grid_res=resolution, compare_tim_res="Day"
+    )
+    proc = StatisticsProcessing({"general": general}, {"general": {}}, tmp_path)
+
+    def unavailable(*args):
+        raise ImportError("optional backend unavailable")
+
+    monkeypatch.setattr(proc, "remap_xesmf", unavailable)
+    monkeypatch.setattr(proc, "remap_cdo", unavailable)
+    curved, regular = proc.remap_data([field(), field(False)])
+    result = proc.stat_correlation(curved, regular).Correlation
+    assert result.shape == (size, size)
+    np.testing.assert_allclose(result, 1, atol=1e-6)
+    for name in ("lat", "lon"):
+        np.testing.assert_array_equal(curved[name], regular[name])
+    assert curved.dtype == regular.dtype == np.float32
+
+
 def test_curve_fallback_is_named_and_does_not_fill_holes(caplog):
     proc = processor()
     data = proc.check_coordinate(field()).to_dataset()

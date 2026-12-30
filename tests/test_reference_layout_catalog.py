@@ -433,6 +433,42 @@ def test_fluxcom_requires_field_in_each_opened_sample(tmp_path, monkeypatch, bad
         assert f"ET_{bad_year}_025_monthly.nc" in skips[0].hint
 
 
+def test_fluxcom_full_audit_finds_missing_fields_between_scan_samples(tmp_path, monkeypatch):
+    from dataclasses import replace
+    from unittest.mock import patch
+
+    import netCDF4
+
+    from openbench.cli._ref_audit import _audit_variable
+    from openbench.data.registry import scanner
+
+    monkeypatch.setenv("OPENBENCH_REF_ROOT", str(tmp_path))
+    item = "Gross_Primary_Productivity"
+    folder = tmp_path / "Grid/LowRes/Bio" / item / "FLUXCOM-X-BASE"
+    folder.mkdir(parents=True)
+    for year in range(2001, 2011):
+        with netCDF4.Dataset(folder / f"GPP_{year}_050_monthly.nc", "w") as ds:
+            for dim in ("lat", "lon"):
+                ds.createDimension(dim, 2)
+                ds.createVariable(dim, "f4", dim)[:] = [0, 0.5]
+            ds.createVariable("ET" if year in (2002, 2005) else "GPP", "f4", ("lat", "lon"))[:] = 1
+
+    with patch.object(scanner, "open_nc_header", wraps=scanner.open_nc_header) as opened:
+        groups = scanner.scan_reference_directory(tmp_path, max_workers=1)
+    assert [Path(call.args[1]).name for call in opened.call_args_list] == [
+        f"GPP_{year}_050_monthly.nc" for year in (2001, 2006, 2010)
+    ]
+    assert [g.base_name for g in groups] == ["FLUXCOM-X-BASE"]
+    ref = _catalog_reference(tmp_path / "user", "FLUXCOM-X-BASE_LowRes")
+    rows = list(_audit_variable(replace(ref, years=[2001, 2010]), item, year=None))
+    assert len(rows) == 10
+    assert [Path(row["path"]).name for row in rows if "error" in row] == [
+        "GPP_2002_050_monthly.nc",
+        "GPP_2005_050_monthly.nc",
+    ]
+    assert all("missing field" in row["error"] for row in rows if "error" in row)
+
+
 def test_modis_corrupt_second_candidate_and_fluxcom_header_check(tmp_path):
     import numpy as np
     import pandas as pd

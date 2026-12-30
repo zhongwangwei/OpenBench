@@ -25,7 +25,8 @@ from typing import Any, Callable
 
 import openbench
 from openbench.config.schema import OpenBenchConfig, SimulationEntry
-from openbench.data.coordinates import is_metadata_name, is_metadata_path, is_nc_name, nc_stem
+from openbench.data.coordinates import is_metadata_path, is_nc_name, nc_stem
+from openbench.data.file_lookup import iter_netcdf_paths, prefix_candidates, single_file_paths
 
 logger = logging.getLogger(__name__)
 
@@ -341,10 +342,11 @@ def _station_fulllist_files(list_path: Path, root_path: Path) -> set[Path]:
 class InputSnapshot:
     """Reuse input discovery and sample reads only while constructing one task plan."""
 
-    selections: dict[tuple[str | None, ...], dict[str, Any]] = field(default_factory=dict)
+    selections: dict[tuple[object, ...], dict[str, Any]] = field(default_factory=dict)
     directories: dict[tuple[Path, Path], list[Path]] = field(default_factory=dict)
     station_lists: dict[tuple[Path, Path], set[Path]] = field(default_factory=dict)
     signatures: dict[Path, dict[str, Any]] = field(default_factory=dict)
+    years: tuple[int, int] | list[int] | None = None
 
     def netcdf_files(self, root: Path, subdir: Path = Path(".")) -> list[Path]:
         key = (root, subdir)
@@ -356,14 +358,7 @@ class InputSnapshot:
                 files = root.rglob(str(subdir / "*"))
                 self.directories[key] = [p for p in files if is_nc_name(p.name) and not is_metadata_path(p)]
             else:
-                # Walk ordinary year/region folders without following symlinks.
-                paths = []
-                for parent, children, names in os.walk(root):
-                    children[:] = [name for name in children if not is_metadata_name(name)]
-                    paths.extend(
-                        Path(parent) / name for name in names if is_nc_name(name) and not is_metadata_name(name)
-                    )
-                self.directories[key] = paths
+                self.directories[key] = [Path(path) for path in iter_netcdf_paths(str(root))]
         return self.directories[key]
 
     def signature(self, path: Path) -> dict[str, Any] | None:
@@ -402,7 +397,28 @@ def input_file_signature(
     # Different variables or source names can refer to exactly the same inputs.
     cama_format = section.get(f"{source}_cama_format")
     mesh_file = section.get(f"{source}_mesh_file")
-    selection = (root, fulllist, prefix, suffix, varname, repr(datum), cama_format, mesh_file)
+    grouping = str(section.get(f"{source}_data_groupby", "")).strip().lower()
+    grid = not (fulllist or cama_format) and section.get(f"{source}_data_type") == "grid"
+    compute = grid and bool(section.get(f"{source}_compute"))
+    single = grid and grouping == "single"
+    prefixes: tuple[str, ...] = ()
+    if single or compute or (grid and grouping in {"year", "month", "day"}):
+        # A grid variable may only appear in the header, even when another filename contains it.
+        prefixes = tuple(prefix_candidates(prefix, section.get(f"{source}_prefix_fallback")))
+        varname = ""
+    selection = (
+        root,
+        fulllist,
+        prefix,
+        suffix,
+        varname,
+        repr(datum),
+        cama_format,
+        mesh_file,
+        prefixes,
+        single,
+        compute,
+    )
     if selection in snapshot.selections:
         return snapshot.selections[selection]
 
@@ -424,21 +440,59 @@ def input_file_signature(
 
         candidates.update(root_path.glob(f"{prefix}????.{cama_format}"))
         candidates.update(metadata_files(root_path))
+    elif root and single:
+        for candidate in prefixes:
+            for filename in single_file_paths(str(root_path), candidate, suffix):
+                # Case-insensitive filesystems can return the same file for .nc and .NC.
+                if not any(existing.samefile(filename) for existing in candidates):
+                    candidates.add(Path(filename))
+        if not candidates and not compute:
+            candidates.update(snapshot.netcdf_files(root_path))
     elif root and suffix.startswith(".CHRTOUT_DOMAIN"):
         # The domain is the complete extension. The field name appears only in the header.
         matcher = Path(glob.escape(prefix) + "*" + glob.escape(suffix))
         inventory = snapshot.netcdf_files(root_path, matcher.parent)
         candidates.update(path for path in inventory if Path(nc_stem(path)).match(matcher.name))
     elif root:
-        pattern = "*".join(glob.escape(part) for part in (prefix, varname, suffix, ""))
-        while "**" in pattern:
-            pattern = pattern.replace("**", "*")
-        matcher = Path(pattern)
-        inventory = snapshot.netcdf_files(root_path, matcher.parent)
-        candidates.update(path for path in inventory if path.match(matcher.name + path.suffix))
-        if not candidates:
+        for candidate in prefixes or (prefix,):
+            pattern = "*".join(glob.escape(part) for part in (candidate, varname, suffix, ""))
+            while "**" in pattern:
+                pattern = pattern.replace("**", "*")
+            matcher = Path(pattern)
+            inventory = snapshot.netcdf_files(root_path, matcher.parent)
+            candidates.update(path for path in inventory if path.match(matcher.name + path.suffix))
+        if not candidates and not compute:
             # Fall back to every NetCDF when the filename omits the configured variable.
             candidates.update(snapshot.netcdf_files(root_path))
+        if prefixes and snapshot.years and not (compute or mesh_file):
+            from openbench.data.registry._filename_dates import _DATE_TOKEN
+
+            # Only prune unambiguous flat partitions. Adjacent years can supply
+            # clock boundaries and accumulated totals even for a single-year run.
+            first, last = snapshot.years
+            for path in list(candidates):
+                stem = nc_stem(path)
+                if path.parent != root_path or not stem.endswith(suffix):
+                    continue
+                years = {
+                    int(stamp["year"])
+                    for candidate in prefixes
+                    if stem.startswith(candidate)
+                    and (stamp := _DATE_TOKEN.fullmatch(stem[len(candidate) : len(stem) - len(suffix)]))
+                }
+                if years and not any(first - 1 <= year <= last + 1 for year in years):
+                    candidates.remove(path)
+
+    if root and compute:
+        # compute_input_files can select other prefixes by header. Bound that search
+        # by the same filename years, including neighbours, without opening headers.
+        pool = snapshot.netcdf_files(root_path)
+        if snapshot.years and not single:
+            first, last = snapshot.years
+            years_in_scope = tuple(map(str, range(first - 1, last + 2)))
+            candidates.update(path for path in pool if any(year in path.name for year in years_in_scope))
+        else:
+            candidates.update(pool)
 
     if mesh_file:
         candidates.add(Path(mesh_file))

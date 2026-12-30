@@ -12,7 +12,7 @@ from openbench.util.converttype import Convert_Type
 
 from .Fig_toolbox import get_index, tick_length
 from ._downsample import downsample_for_plot, lat_lon_plot_args
-from ._geo_axes import add_rivers, configure_geo_axis
+from ._geo_axes import add_map_features, configure_geo_axis
 from ._validation import finite_min_max
 
 from openbench.util._nc_paths import open_nc_dataset
@@ -21,7 +21,6 @@ from openbench.util._nc_paths import open_nc_dataset
 @with_isolated_rc
 def make_geo_plot_index(file, method_name, main_nml, option):
     import cartopy.crs as ccrs
-    import cartopy.feature as cfeature
     from matplotlib import rcParams
 
     with open_nc_dataset(xr.open_dataset, f"{file}") as _ds:
@@ -63,11 +62,7 @@ def make_geo_plot_index(file, method_name, main_nml, option):
     for spine in ax.spines.values():
         spine.set_linewidth(option["line_width"])
 
-    coastline = cfeature.NaturalEarthFeature("physical", "coastline", "110m", edgecolor="0.6", facecolor="none")
-    ax.add_feature(cfeature.LAND, facecolor="0.9")
-    ax.add_feature(coastline, linewidth=0.6)
-    ax.add_feature(cfeature.LAKES, alpha=1, facecolor="white", edgecolor="white")
-    add_rivers(ax, option)
+    add_map_features(ax, option)
     configure_geo_axis(
         ax,
         option,

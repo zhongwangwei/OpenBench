@@ -21,7 +21,7 @@ from openbench.data._processing_station_core import (
     _station_value_to_string,
 )
 from openbench.data._station_match_cache import station_axes
-from openbench.data.coordinates import STN_DIM_NAMES, find_lat_name, find_lon_name
+from openbench.data.coordinates import MERGED_STATION_DIM_NAMES, find_lat_name, find_lon_name
 from openbench.data.station_missing import missing_sentinels, valid_station_mask
 from openbench.data.time_position import apply_time_position
 from openbench.util.names import get_xarray_key_case_insensitive
@@ -60,14 +60,14 @@ def _station_field_checks(identity):
     issues = {}
     with open_raw_station_dataset(identity[0]) as raw:
         for dim in raw.sizes:
-            if dim.lower() in STN_DIM_NAMES:
+            if dim.lower() in MERGED_STATION_DIM_NAMES:
                 try:
                     _station_labels(raw, dim)
                 except ValueError as exc:
                     issues[dim] = str(exc)
         fields = {}
         for name, field in raw.variables.items():
-            dim = next((d for d in field.dims if d.lower() in STN_DIM_NAMES), None)
+            dim = next((d for d in field.dims if d.lower() in MERGED_STATION_DIM_NAMES), None)
             fields[name.lower()] = issues.get(dim) if dim else f"No station dimension for {name}"
         return fields
 
@@ -119,7 +119,7 @@ def _read_product(path, variable, position, tim_res, identity):
         if not name:
             raise ValueError(f"{path}: no field {variable}")
         dims = raw[name].dims
-        dim = next((d for d in dims if d.lower() in STN_DIM_NAMES), None)
+        dim = next((d for d in dims if d.lower() in MERGED_STATION_DIM_NAMES), None)
         if not dim or len(dims) != 2 or "time" not in dims or "time" not in raw:
             raise ValueError(f"{path}: expected station and time dimensions for {variable}, found {dims}")
         axes = station_axes.get()

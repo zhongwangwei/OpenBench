@@ -60,4 +60,4 @@ def stat_sum(self, data):
     Returns:
         xarray.DataArray: Sum of the input data
     """
-    return data.sum(dim="time", skipna=True)
+    return data.sum(dim="time", skipna=True, min_count=1)

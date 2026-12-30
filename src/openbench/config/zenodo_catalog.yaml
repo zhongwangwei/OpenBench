@@ -811,6 +811,50 @@ MSWX_LowRes:
       manifest_dataset: MSWX_0p25_LowRes
     Precipitation:
       concept_doi: 10.5281/zenodo.24988942
+FLUXNET_PLUMBER2:
+  variables:
+    Latent_Heat:
+      concept_doi: 10.5281/zenodo.25777280
+    Sensible_Heat:
+      concept_doi: 10.5281/zenodo.25777280
+    Ground_Heat:
+      concept_doi: 10.5281/zenodo.25777280
+    Net_Radiation:
+      concept_doi: 10.5281/zenodo.25777280
+    Surface_Upward_SW_Radiation:
+      concept_doi: 10.5281/zenodo.25777280
+    Surface_Upward_LW_Radiation:
+      concept_doi: 10.5281/zenodo.25777280
+    Gross_Primary_Productivity:
+      concept_doi: 10.5281/zenodo.25777280
+    Net_Ecosystem_Exchange:
+      concept_doi: 10.5281/zenodo.25777280
+PLUMBER2S:
+  variables:
+    Latent_Heat:
+      concept_doi: 10.5281/zenodo.25777270
+    Sensible_Heat:
+      concept_doi: 10.5281/zenodo.25777270
+    Ground_Heat:
+      concept_doi: 10.5281/zenodo.25777270
+    Net_Radiation:
+      concept_doi: 10.5281/zenodo.25777270
+    Surface_Upward_SW_Radiation:
+      concept_doi: 10.5281/zenodo.25777270
+    Surface_Upward_LW_Radiation:
+      concept_doi: 10.5281/zenodo.25777270
+    Gross_Primary_Productivity:
+      concept_doi: 10.5281/zenodo.25777270
+    Net_Ecosystem_Exchange:
+      concept_doi: 10.5281/zenodo.25777270
+OpenBench_Streamflow_Lite_Daily:
+  variables:
+    Streamflow:
+      concept_doi: 10.5281/zenodo.25737585
+OpenBench_Streamflow_Lite_Monthly:
+  variables:
+    Streamflow:
+      concept_doi: 10.5281/zenodo.25737585
 Rn-Xu2022_0p25_MidRes:
   variables:
     Net_Radiation:
@@ -892,6 +936,10 @@ TEMP_Zhang_etal_2022_LowRes:
       concept_doi: 10.5281/zenodo.24980526
     Urban_Air_Temperature_Min:
       concept_doi: 10.5281/zenodo.24980526
+Transpiration_GLEAM_hybird:
+  variables:
+    Canopy_Transpiration:
+      concept_doi: 10.5281/zenodo.25777716
 Transpiration_Li_etal2024_LowRes:
   variables:
     Canopy_Transpiration:
@@ -900,6 +948,92 @@ TRIMS_LowRes:
   variables:
     Urban_Surface_Temperature:
       concept_doi: 10.5281/zenodo.24989941
+Urban-PLUMBER_30min:
+  variables:
+    Sensible_Heat:
+      concept_doi: 10.5281/zenodo.25779406
+    Latent_Heat:
+      concept_doi: 10.5281/zenodo.25779406
+    Urban_Latent_Heat_Flux:
+      concept_doi: 10.5281/zenodo.25779406
+    Surface_Downward_LW_Radiation:
+      concept_doi: 10.5281/zenodo.25779406
+    Surface_Upward_LW_Radiation:
+      concept_doi: 10.5281/zenodo.25779406
+    Precipitation:
+      concept_doi: 10.5281/zenodo.25779406
+    Surface_Pressure:
+      concept_doi: 10.5281/zenodo.25779406
+    Surface_Specific_Humidity:
+      concept_doi: 10.5281/zenodo.25779406
+    Surface_Downward_SW_Radiation:
+      concept_doi: 10.5281/zenodo.25779406
+    Surface_Upward_SW_Radiation:
+      concept_doi: 10.5281/zenodo.25779406
+    Surface_Air_Temperature:
+      concept_doi: 10.5281/zenodo.25779406
+    Surface_Wind_Speed:
+      concept_doi: 10.5281/zenodo.25779406
+Urban-PLUMBER_Hourly:
+  variables:
+    Sensible_Heat:
+      concept_doi: 10.5281/zenodo.25779406
+    Latent_Heat:
+      concept_doi: 10.5281/zenodo.25779406
+    Urban_Latent_Heat_Flux:
+      concept_doi: 10.5281/zenodo.25779406
+    Surface_Downward_LW_Radiation:
+      concept_doi: 10.5281/zenodo.25779406
+    Surface_Upward_LW_Radiation:
+      concept_doi: 10.5281/zenodo.25779406
+    Precipitation:
+      concept_doi: 10.5281/zenodo.25779406
+    Surface_Pressure:
+      concept_doi: 10.5281/zenodo.25779406
+    Surface_Specific_Humidity:
+      concept_doi: 10.5281/zenodo.25779406
+    Surface_Downward_SW_Radiation:
+      concept_doi: 10.5281/zenodo.25779406
+    Surface_Upward_SW_Radiation:
+      concept_doi: 10.5281/zenodo.25779406
+    Surface_Air_Temperature:
+      concept_doi: 10.5281/zenodo.25779406
+    Surface_Wind_Speed:
+      concept_doi: 10.5281/zenodo.25779406
+    Snowfall:
+      concept_doi: 10.5281/zenodo.25779406
+Urban-PLUMBER_Daily:
+  variables:
+    Sensible_Heat:
+      concept_doi: 10.5281/zenodo.25779406
+    Latent_Heat:
+      concept_doi: 10.5281/zenodo.25779406
+    Urban_Latent_Heat_Flux:
+      concept_doi: 10.5281/zenodo.25779406
+    Surface_Downward_LW_Radiation:
+      concept_doi: 10.5281/zenodo.25779406
+    Surface_Upward_LW_Radiation:
+      concept_doi: 10.5281/zenodo.25779406
+    Precipitation:
+      concept_doi: 10.5281/zenodo.25779406
+    Surface_Pressure:
+      concept_doi: 10.5281/zenodo.25779406
+    Surface_Specific_Humidity:
+      concept_doi: 10.5281/zenodo.25779406
+    Surface_Downward_SW_Radiation:
+      concept_doi: 10.5281/zenodo.25779406
+    Surface_Upward_SW_Radiation:
+      concept_doi: 10.5281/zenodo.25779406
+    Surface_Air_Temperature:
+      concept_doi: 10.5281/zenodo.25779406
+    Surface_Wind_Speed:
+      concept_doi: 10.5281/zenodo.25779406
+    Snowfall:
+      concept_doi: 10.5281/zenodo.25779406
+USGS_PR_Hourly:
+  variables:
+    Streamflow:
+      concept_doi: 10.5281/zenodo.25778658
 WAD2M_v2.0_LowRes:
   variables:
     Wetland_Fraction:

@@ -848,14 +848,20 @@ class ComparisonProcessing_only_drawing(metrics, scores, statistics_calculate):
                                 if name == "ROC_Curve":
                                     for thr in _thresholds(self):
                                         _probs, obs, _m = _prob_and_obs(s, o, ens, thr)
+                                        if obs.size == 0:
+                                            all_empty_legal = False
+                                            break
                                         oy = obs >= 0.5
-                                        if obs.size > 0 and int(oy.sum()) > 0 and int((~oy).sum()) > 0:
+                                        if int(oy.sum()) > 0 and int((~oy).sum()) > 0:
                                             all_empty_legal = False
                                             break
                                 elif name == "Rank_Histogram":
+                                    from openbench.core._comparison_forecast import _squeeze_singleton_extra_dims
+
                                     try:
-                                        m = int(s.sizes[ens])
-                                        ens_vals = s.transpose(*o.dims, ens).values.reshape(-1, m)
+                                        s_rank = _squeeze_singleton_extra_dims(s, o, ens)
+                                        m = int(s_rank.sizes[ens])
+                                        ens_vals = s_rank.transpose(*o.dims, ens).values.reshape(-1, m)
                                         obs_vals = o.values.ravel()
                                     except ValueError:
                                         dim_mismatch_sims.append(sim)

@@ -11,6 +11,7 @@ import json
 import logging
 import os
 import re
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -22,13 +23,24 @@ from openbench.util.netcdf import write_file_atomic
 logger = logging.getLogger(__name__)
 
 
+def _yaml_value(value: Any) -> Any:
+    """Keep f90nml's case-insensitive lookup until serialization, then unwrap its types."""
+    if isinstance(value, Mapping):
+        return {_yaml_value(k): _yaml_value(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_yaml_value(item) for item in value]
+    if isinstance(value, str):
+        return str(value)
+    return value
+
+
 def _write_yaml_atomic(path: Path, data: dict[str, Any]) -> None:
     """Write migrated YAML through a same-directory temp file."""
 
     def writer(tmp_path: Path) -> None:
         with tmp_path.open("w", encoding="utf-8") as handle:
             yaml.safe_dump(
-                data,
+                _yaml_value(data),
                 handle,
                 default_flow_style=False,
                 sort_keys=False,

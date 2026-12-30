@@ -7,6 +7,7 @@ from contextlib import contextmanager
 import numpy as np
 from netCDF4 import Dataset, date2num
 
+from openbench.data.interval_aggregation import PartialMonth
 from openbench.data.mpas_monthly import FIELDS
 from openbench.data.mpas_wind import WIND_FIELDS
 from openbench.util._nc_paths import netcdf_write_path
@@ -97,7 +98,12 @@ def field_writer(path, year, mesh, target, *, keep_native=False, tim_res=None, w
             for group in groups:
                 group["time"][block] = dates
             if tim_res is not None:
-                seconds = (interval_bounds(times, tim_res) - origin) / np.timedelta64(1, "s")
+                bounds = (
+                    np.asarray(times.bounds, dtype="datetime64[ns]")
+                    if isinstance(times, PartialMonth)
+                    else interval_bounds(times, tim_res)
+                )
+                seconds = (bounds - origin) / np.timedelta64(1, "s")
                 for group in groups:
                     write_time_bounds(group, block, seconds)
             for key, data in fields.items():

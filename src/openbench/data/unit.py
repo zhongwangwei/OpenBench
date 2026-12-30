@@ -223,6 +223,7 @@ class UnitProcessing:
                 "kg kg-1": lambda x: x,
                 "kg/kg": lambda x: x,
                 "fraction": lambda x: x,
+                "dimensionless": lambda x: x,
                 "m3 m-3": lambda x: x,
                 "m3/m3": lambda x: x,
                 "m**3 m**-3": lambda x: x,

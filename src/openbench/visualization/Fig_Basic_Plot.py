@@ -1,4 +1,7 @@
 import gc
+import json
+import math
+import re
 from itertools import count
 import logging
 import os
@@ -26,8 +29,8 @@ from openbench.util.converttype import Convert_Type
 
 from .Fig_toolbox import convert_unit
 from ._downsample import downsample_for_plot, lat_lon_plot_args
-from ._geo_axes import add_rivers, configure_geo_axis
-from ._validation import finite_min_max
+from ._geo_axes import add_map_features, configure_geo_axis
+from ._validation import finite_min_max, finite_values
 
 
 def convert_cftime_to_pandas(data_array):
@@ -70,7 +73,7 @@ def convert_cftime_to_pandas(data_array):
     return data_array
 
 
-from .Fig_toolbox import get_index, process_unit
+from .Fig_toolbox import get_colormap, get_index, process_unit
 
 logger = logging.getLogger(__name__)
 
@@ -136,10 +139,63 @@ def determine_display_unit(self):
     return display_unit
 
 
-def _load_grid_field(renderer, section, name):
-    filename = f"{renderer.item}_ref_{renderer.ref_source}_sim_{renderer.sim_source}_{name}.nc"
+def _load_grid_field(renderer, section, name, suffix=""):
+    filename = f"{renderer.item}_ref_{renderer.ref_source}_sim_{renderer.sim_source}_{name}{suffix}.nc"
     with open_nc_dataset(xr.open_dataset, os.path.join(renderer.casedir, section, filename)) as dataset:
         return Convert_Type.convert_nc(dataset[name].load())
+
+
+def _grid_metric_fields(renderer, metric, primary):
+    """Use the saved run's variant list, so stale files cannot change a redraw."""
+    variants = json.loads(primary.attrs.get("forecast_variants", "[]"))
+    if not isinstance(variants, list) or any(
+        not isinstance(suffix, str) or not re.fullmatch(r"_thrm?\d+(?:p\d+)?(?:e[+m]?\d+)?(?:_w\d+)?", suffix)
+        for suffix in variants
+    ):
+        raise ValueError(f"Invalid forecast_variants for {metric}")
+    yield metric, primary
+    for suffix in variants:
+        yield metric + suffix, _load_grid_field(renderer, "metrics", metric, suffix)
+
+
+def _forecast_title(title, field):
+    threshold = field.attrs.get("forecast_threshold")
+    if threshold is None:
+        return title
+    value = str(float(threshold)).removesuffix(".0")
+    units = convert_unit(field.attrs.get("threshold_units", ""))
+    event = f"Threshold ≥ {value} {units}".rstrip()
+    window = field.attrs.get("fss_window")
+    if window is not None:
+        event += f"   ·   Window {window} × {window} cells"
+    return f"{title}\n{event}" if title else event
+
+
+def _metric_scale(metric, option):
+    vmin, vmax, cmap = option["vmin"], option["vmax"], option["cmap"]
+    bounded_contours = option.get("show_method") == "interpolate" and metric in {
+        "POD",
+        "FAR",
+        "CSI",
+        "FSS",
+        "Brier_Score",
+        "Forecast_Score",
+    }
+    if not bounded_contours and metric not in {"ETS", "Spread_Skill_Ratio"}:
+        return get_index(vmin, vmax, cmap, metric)
+    if bounded_contours and vmin >= vmax:
+        # contourf needs increasing levels. Use the same limits for the colour-bar extensions.
+        vmin, vmax = matplotlib.ticker.MaxNLocator().nonsingular(vmin, vmax)
+        option["vmin"], option["vmax"] = vmin, vmax
+    if bounded_contours or option["vmin_max_on"]:
+        norm = matplotlib.colors.Normalize(vmin, vmax)
+    else:
+        # Keep the no-skill / ideal value at the centre of the automatic colour scale.
+        center = 0 if metric == "ETS" else 1
+        norm = matplotlib.colors.TwoSlopeNorm(center, vmin, vmax)
+    # Use 20 equally spaced colour bands, labelling every fifth boundary.
+    levels = norm.inverse(np.linspace(0, 1, 21))
+    return get_colormap(cmap), levels[::5], norm, levels, "neither"
 
 
 def make_plot_index_grid(self):
@@ -156,8 +212,6 @@ def make_plot_index_grid(self):
             option["extend"] = "both"  # Default value
 
         try:
-            import math
-
             field = _load_grid_field(self, "metrics", metric)
             if not option["vmin_max_on"]:
                 if metric in ["bias", "percent_bias", "rSD", "PBIAS_HF", "PBIAS_LF"]:
@@ -183,12 +237,16 @@ def make_plot_index_grid(self):
                     "rSpearman",
                     "ACC",
                     "Persistence_SS",
-                    "ETS",
                     "HSS",
                     "BSS",
                 ]:
                     option["vmin"], option["vmax"] = -1, 1
-                elif metric in ["FBI", "Spread_Skill_Ratio"]:
+                elif metric == "ETS":
+                    option["vmin"], option["vmax"] = -1 / 3, 1
+                elif metric == "Spread_Skill_Ratio":
+                    high = np.percentile(finite_values(field, label=metric), 95)
+                    option["vmin"], option["vmax"] = 0, max(2, math.ceil(high))
+                elif metric == "FBI":
                     option["vmin"], option["vmax"] = 0, 2
                 elif metric in ["LNSE", "ubNSE", "rNSE", "wNSE", "wsNSE"]:
                     low = field.quantile(0.05, dim=["lat", "lon"])
@@ -211,7 +269,7 @@ def make_plot_index_grid(self):
                     option["vmin"], option["vmax"] = 0, 1
 
             try:
-                cmap, mticks, norm, bnd, extend = get_index(option["vmin"], option["vmax"], option["cmap"], metric)
+                cmap, mticks, norm, bnd, extend = _metric_scale(metric, option)
             except ValueError as exc:
                 if str(exc) != "Maximum allowed size exceeded":
                     raise
@@ -228,12 +286,16 @@ def make_plot_index_grid(self):
                 )
                 continue
             option["extend"] = extend
-            plot_map_grid(self, cmap, norm, bnd, metric, "metrics", mticks, option, field)
+            for name, data in _grid_metric_fields(self, metric, field):
+                if "forecast_threshold" in data.attrs and not np.isfinite(data.values).any():
+                    logger.warning("Skipping %s map: no finite values for this event", name)
+                    continue
+                plot_map_grid(self, cmap, norm, bnd, name, "metrics", mticks, option, data)
         except Exception:
             logger.exception(f"ERROR: {key} {metric} plotting error, please check!")
             raise
         finally:
-            field = None
+            field = data = None
     for score in self.scores:
         # Skip global map plotting for nSpatialScore since it's constant globally
         if score == "nSpatialScore":
@@ -247,7 +309,7 @@ def make_plot_index_grid(self):
             option["vmin"], option["vmax"] = 0, 1
 
         try:
-            cmap, mticks, norm, bnd, extend = get_index(option["vmin"], option["vmax"], option["cmap"], score)
+            cmap, mticks, norm, bnd, extend = _metric_scale(score, option)
         except ValueError as exc:
             if str(exc) != "Maximum allowed size exceeded":
                 raise
@@ -267,11 +329,40 @@ def make_plot_index_grid(self):
         plot_map_grid(self, cmap, norm, bnd, score, "scores", mticks, option)
 
 
+def _index_colorbar(fig, ax, cs, ticks, option):
+    """Place the scale outside the actual map box unless the user supplied a position."""
+    pos = ax.get_position()
+    labels = ax.get_xticklabels()
+    boxes = [label.get_window_extent() for label in labels]
+    # Thin just the labels. Keep the original meridians, ticks and map limits.
+    stride = 1
+    while any(a.x1 + fig.dpi / 12 > b.x0 for a, b in zip(boxes[::stride], boxes[stride::stride])):
+        stride += 1
+    for i, label in enumerate(labels):
+        label.set_visible(i % stride == 0)
+
+    horizontal = option["colorbar_position"] == "horizontal"
+    if option["colorbar_position_set"]:
+        rect = [option[f"colorbar_{key}"] for key in ("left", "bottom", "width", "height")]
+    elif horizontal:
+        pad = (option["xtick"] + 18) / 72
+        if option["xticklabel"]:
+            pad += (option["xtick"] + 24) / 72
+        rect = [pos.x0, pos.y0 - pad / fig.get_figheight() - 0.025, pos.width, 0.025]
+    else:
+        rect = [pos.x1 + 0.025, pos.y0, 0.016, pos.height]
+
+    cb = fig.colorbar(
+        cs, cax=fig.add_axes(rect), ticks=ticks, extend=option["extend"], orientation=option["colorbar_position"]
+    )
+    cb.set_label(option["colorbar_label"].replace("\n", " "), fontsize=option["labelsize"], labelpad=10)
+    cb.solids.set_edgecolor("face")
+
+
 @with_isolated_rc
 def plot_map_grid(self, colormap, normalize, levels, xitem, k, mticks, option, field=None):
     option = option.copy()
     import cartopy.crs as ccrs
-    import cartopy.feature as cfeature
     from matplotlib import rcParams
 
     font = {"family": option["font"]}
@@ -297,24 +388,21 @@ def plot_map_grid(self, colormap, normalize, levels, xitem, k, mticks, option, f
     data, ilat, ilon, lon, lat, extent, origin = lat_lon_plot_args(data)
 
     var = data.values
-    min_value, max_value = finite_min_max(var, label=f"{xitem} grid map")
-    option["extend"] = colorbar_extend(min_value, max_value, option["vmin"], option["vmax"])
+    finite = finite_values(var, label=f"{xitem} grid map")
+    option["extend"] = colorbar_extend(finite.min(), finite.max(), option["vmin"], option["vmax"])
+    del finite
 
     fig = plt.figure(figsize=(option["x_wise"], option["y_wise"]))
     ax = fig.add_subplot(1, 1, 1, projection=ccrs.PlateCarree())
     if option["show_method"] == "interpolate":
         cs = ax.contourf(lon, lat, var, levels=levels, cmap=colormap, norm=normalize, extend=option["extend"])
     else:
-        cs = ax.imshow(var, cmap=colormap, vmin=mticks[0], vmax=mticks[-1], extent=extent, origin=origin)
+        cs = ax.imshow(var, cmap=colormap, norm=normalize, extent=extent, origin=origin)
 
     for spine in ax.spines.values():
         spine.set_linewidth(option["line_width"])
 
-    coastline = cfeature.NaturalEarthFeature("physical", "coastline", "110m", edgecolor="0.6", facecolor="none")
-    ax.add_feature(cfeature.LAND, facecolor="0.9")
-    ax.add_feature(coastline, linewidth=0.6)
-    ax.add_feature(cfeature.LAKES, alpha=1, facecolor="white", edgecolor="white")
-    add_rivers(ax, option)
+    add_map_features(ax, option)
     configure_geo_axis(
         ax,
         option,
@@ -329,55 +417,9 @@ def plot_map_grid(self, colormap, normalize, levels, xitem, k, mticks, option, f
 
     ax.set_xlabel(option["xticklabel"], fontsize=option["xtick"] + 1, labelpad=20)
     ax.set_ylabel(option["yticklabel"], fontsize=option["ytick"] + 1, labelpad=40)
-    ax.set_title(option["title"], fontsize=option["title_size"])
+    ax.set_title(_forecast_title(option["title"], field), fontsize=option["title_size"], pad=12)
 
-    if not option["colorbar_position_set"]:
-        pos = ax.get_position()
-        left, right, bottom, width, height = pos.x0, pos.x1, pos.y0, pos.width, pos.height
-        if (
-            (option["min_lat"] < -60)
-            & (option["max_lat"] > 89)
-            & (option["min_lon"] < -179)
-            & (option["max_lon"] > 179)
-        ):
-            if option["colorbar_position"] == "horizontal":
-                cbaxes = fig.add_axes([left + 0.03, bottom + 0.14, 0.15, 0.02])
-                # ax.text(-130, -40, option['colorbar_label'], fontsize=16, weight='bold', ha='center', va='bottom')
-            else:
-                cbaxes = fig.add_axes([left + 0.015, bottom + 0.08, 0.02, height / 3])
-                # ax.text(left + 0.02, bottom + 0.08+height / 6, option['colorbar_label'], fontsize=16, weight='bold',
-                #         ha='left', va='center')
-        else:
-            if option["colorbar_position"] == "horizontal":
-                if len(option["xticklabel"]) == 0:
-                    cbaxes = fig.add_axes([left + width / 8, bottom - 0.1, width / 4 * 3, 0.03])
-                else:
-                    cbaxes = fig.add_axes([left + width / 8, bottom - 0.15, width / 4 * 3, 0.03])
-            else:
-                cbaxes = fig.add_axes([right + 0.01, bottom, 0.015, height])
-    else:
-        cbaxes = fig.add_axes(
-            [option["colorbar_left"], option["colorbar_bottom"], option["colorbar_width"], option["colorbar_height"]]
-        )
-
-    cb = fig.colorbar(
-        cs,
-        cax=cbaxes,
-        ticks=mticks,
-        spacing="uniform",  # label= option['colorbar_label'],
-        extend=option["extend"],
-        orientation=option["colorbar_position"],
-    )
-    cb.set_label(
-        option["colorbar_label"],
-        rotation=0,  # 横向显示
-        fontsize=16,
-        weight="bold",
-        labelpad=10,  # 增大 label 和 colorbar 的间距
-        ha="left",  # 水平居中
-        va="bottom",  # 垂直底部对齐
-    )
-    cb.solids.set_edgecolor("face")
+    _index_colorbar(fig, ax, cs, mticks, option)
 
     output_name = (
         f"{join_filename_components(self.item, 'ref', self.ref_source, 'sim', self.sim_source, xitem)}"
@@ -576,7 +618,6 @@ def plot_stn(self, sim, obs, ID, key, RMSE, KGESS, correlation, lat_lon):
 def plot_stn_map(self, stn_lon, stn_lat, metric, cmap, norm, varname, s_m, mticks, option):
     option = option.copy()
     import cartopy.crs as ccrs
-    import cartopy.feature as cfeature
     import matplotlib
     import matplotlib.pyplot as plt
     from pylab import rcParams
@@ -598,12 +639,13 @@ def plot_stn_map(self, stn_lon, stn_lat, metric, cmap, norm, varname, s_m, mtick
     }
     rcParams.update(params)
     # Fail before silently omitting a requested station map.
-    min_value, max_value = finite_min_max(metric, label=f"{varname} station map")
+    finite = finite_values(metric, label=f"{varname} station map")
 
     fig = plt.figure(figsize=(option["x_wise"], option["y_wise"]))
     ax = fig.add_subplot(1, 1, 1, projection=ccrs.PlateCarree())
     # set the region of the map based on self.Max_lat, self.Min_lat, self.Max_lon, self.Min_lon
-    option["extend"] = colorbar_extend(min_value, max_value, option["vmin"], option["vmax"])
+    option["extend"] = colorbar_extend(finite.min(), finite.max(), option["vmin"], option["vmax"])
+    del finite
 
     cs = ax.scatter(
         stn_lon,
@@ -622,11 +664,7 @@ def plot_stn_map(self, stn_lon, stn_lat, metric, cmap, norm, varname, s_m, mtick
     for spine in ax.spines.values():
         spine.set_linewidth(option["line_width"])
 
-    coastline = cfeature.NaturalEarthFeature("physical", "coastline", "110m", edgecolor="0.6", facecolor="none")
-    ax.add_feature(cfeature.LAND, facecolor="0.9")
-    ax.add_feature(coastline, linewidth=0.6)
-    ax.add_feature(cfeature.LAKES, alpha=1, facecolor="white", edgecolor="white", zorder=9)
-    add_rivers(ax, option)
+    add_map_features(ax, option, lake_zorder=9)
     configure_geo_axis(
         ax,
         option,
@@ -643,54 +681,8 @@ def plot_stn_map(self, stn_lon, stn_lat, metric, cmap, norm, varname, s_m, mtick
     ax.set_ylabel(option["yticklabel"], fontsize=option["ytick"] + 1, labelpad=40)
     ax.set_title(option["title"], fontsize=option["title_size"], weight="bold")
 
-    if not option["colorbar_position_set"]:
-        pos = ax.get_position()
-        left, right, bottom, width, height = pos.x0, pos.x1, pos.y0, pos.width, pos.height
-        if (
-            (option["min_lat"] < -60)
-            & (option["max_lat"] > 89)
-            & (option["min_lon"] < -179)
-            & (option["max_lon"] > 179)
-        ):
-            if option["colorbar_position"] == "horizontal":
-                cbaxes = fig.add_axes([left + 0.03, bottom + 0.14, 0.15, 0.02])
-                # ax.text(-130, -40, option['colorbar_label'], fontsize=16, weight='bold', ha='center', va='bottom')
-            else:
-                cbaxes = fig.add_axes([left + 0.015, bottom + 0.08, 0.02, height / 3])
-                # ax.text(-160 + 7 * tick_length(np.median(mticks)), -40, option['colorbar_label'], fontsize=16, weight='bold', ha='left', va='center')
-        else:
-            if option["colorbar_position"] == "horizontal":
-                if len(option["xticklabel"]) == 0:
-                    cbaxes = fig.add_axes([left + width / 8, bottom - 0.1, width / 4 * 3, 0.03])
-                else:
-                    cbaxes = fig.add_axes([left + width / 8, bottom - 0.15, width / 4 * 3, 0.03])
-            else:
-                cbaxes = fig.add_axes([right + 0.01, bottom, 0.015, height])
-    else:
-        cbaxes = fig.add_axes(
-            [option["colorbar_left"], option["colorbar_bottom"], option["colorbar_width"], option["colorbar_height"]]
-        )
+    _index_colorbar(fig, ax, cs, mticks, option)
 
-    cb = fig.colorbar(
-        cs,
-        cax=cbaxes,
-        ticks=mticks,
-        spacing="uniform",
-        label="",
-        extend=option["extend"],
-        orientation=option["colorbar_position"],
-    )
-    cb.set_label(
-        option["colorbar_label"],
-        rotation=0,  # 横向显示
-        fontsize=16,
-        weight="bold",
-        labelpad=10,  # 增大 label 和 colorbar 的间距
-        ha="left",  # 水平居中
-        va="bottom",  # 垂直底部对齐
-    )
-    cb.solids.set_edgecolor("face")
-    # cb.set_label('%s' % (varname), position=(0.5, 1.5), labelpad=-35)
     output_name = (
         f"{join_filename_components(self.item, 'stn', self.ref_source, self.sim_source, varname)}"
         f".{option['saving_format']}"
@@ -743,8 +735,6 @@ def make_plot_index_stn(self):
         vmin, vmax = finite_min_max(plotvar, label=f"{metric} station map", percentile=(5, 95))
 
         try:
-            import math
-
             if not option["vmin_max_on"]:
                 if metric in ["bias", "percent_bias", "rSD", "PBIAS_HF", "PBIAS_LF"]:
                     option["vmin"], option["vmax"] = rounded_limits(vmin, vmax)
@@ -770,12 +760,15 @@ def make_plot_index_stn(self):
                     "rSpearman",
                     "ACC",
                     "Persistence_SS",
-                    "ETS",
                     "HSS",
                     "BSS",
                 ]:
                     option["vmin"], option["vmax"] = -1, 1
-                elif metric in ["FBI", "Spread_Skill_Ratio"]:
+                elif metric == "ETS":
+                    option["vmin"], option["vmax"] = -1 / 3, 1
+                elif metric == "Spread_Skill_Ratio":
+                    option["vmin"], option["vmax"] = 0, max(2, math.ceil(np.percentile(plotvar, 95)))
+                elif metric == "FBI":
                     option["vmin"], option["vmax"] = 0, 2
                 elif metric in ["LNSE", "ubNSE", "rNSE", "wNSE", "wsNSE"]:
                     option["vmin"], option["vmax"] = math.floor(vmin), 1
@@ -797,7 +790,7 @@ def make_plot_index_stn(self):
         except Exception:
             option["vmin"], option["vmax"] = 0, 1
 
-        cmap, mticks, norm, bnd, extend = get_index(option["vmin"], option["vmax"], option["cmap"], metric)
+        cmap, mticks, norm, bnd, extend = _metric_scale(metric, option)
         option["extend"] = extend
         plot_stn_map(self, lon_select, lat_select, plotvar, cmap, norm, metric, "metrics", mticks, option)
 
@@ -828,7 +821,6 @@ def make_plot_index_stn(self):
 def make_Basic(file, method_name, data_sources, main_nml, option):
     option = option.copy()
     import cartopy.crs as ccrs
-    import cartopy.feature as cfeature
     import xarray as xr
     from matplotlib import rcParams
 
@@ -872,11 +864,7 @@ def make_Basic(file, method_name, data_sources, main_nml, option):
     for spine in ax.spines.values():
         spine.set_linewidth(option["line_width"])
 
-    coastline = cfeature.NaturalEarthFeature("physical", "coastline", "110m", edgecolor="0.6", facecolor="none")
-    ax.add_feature(cfeature.LAND, facecolor="0.9")
-    ax.add_feature(coastline, linewidth=0.6)
-    ax.add_feature(cfeature.LAKES, alpha=1, facecolor="white", edgecolor="white")
-    add_rivers(ax, option)
+    add_map_features(ax, option)
     configure_geo_axis(
         ax,
         option,
@@ -943,5 +931,6 @@ def make_Basic(file, method_name, data_sources, main_nml, option):
     )
     cb.solids.set_edgecolor("face")
 
-    save_figure(fig, f"{file}.{option['saving_format']}", format=f"{option['saving_format']}", dpi=option["dpi"])
+    stem = os.path.splitext(file)[0]
+    save_figure(fig, f"{stem}.{option['saving_format']}", format=f"{option['saving_format']}", dpi=option["dpi"])
     plt.close(fig)

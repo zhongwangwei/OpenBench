@@ -162,8 +162,7 @@ def test_fluxnet_plumber2_does_not_advertise_latent_heat_as_evapotranspiration()
 
 def test_builtin_reference_catalog_includes_supported_legacy_station_variable_definitions():
     catalog = _load_builtin_yaml("reference_catalog.yaml")
-    aliases = {"GRDC_daily": "GRDC_Daily"}
-    retired = {"CH4_FluxnetANN", "GEBA", "HydroWeb", "LAI_Yuan2011", "ResOpsUS"}
+    retired = {"CH4_FluxnetANN", "GEBA", "GRDC_daily", "HydroWeb", "LAI_Yuan2011", "ResOpsUS"}
     assert retired.isdisjoint(catalog)
     missing_entries = []
     missing_variables = {}
@@ -171,14 +170,13 @@ def test_builtin_reference_catalog_includes_supported_legacy_station_variable_de
     for legacy_name, legacy_data in _load_legacy_yaml_dir("Ref_variables_definition_station").items():
         if legacy_name in retired:
             continue
-        entry_name = aliases.get(legacy_name, legacy_name)
-        if entry_name not in catalog:
+        if legacy_name not in catalog:
             missing_entries.append(legacy_name)
             continue
 
-        missing = _legacy_variable_names(legacy_data) - set(catalog[entry_name].get("variables", {}))
+        missing = _legacy_variable_names(legacy_data) - set(catalog[legacy_name].get("variables", {}))
         if missing:
-            missing_variables[f"{legacy_name}->{entry_name}"] = sorted(missing)
+            missing_variables[legacy_name] = sorted(missing)
 
     assert missing_entries == []
     assert missing_variables == {}
@@ -539,6 +537,19 @@ def test_station_matching_is_only_configured_for_station_matched_items():
     assert offenders == {
         "reference_catalog.yaml": [],
         "reference_profiles.yaml": [],
+    }
+
+
+@pytest.mark.parametrize("filename", ["reference_catalog.yaml", "reference_profiles.yaml"])
+def test_builtin_streamflow_station_sources(filename):
+    entries = _load_builtin_yaml(filename)
+    assert {name for name, entry in entries.items() if "Streamflow" in entry.get("variables", {})} == {
+        "OpenBench_Streamflow_Hourly",
+        "OpenBench_Streamflow_Daily",
+        "OpenBench_Streamflow_Monthly",
+        "OpenBench_Streamflow_Lite_Daily",
+        "OpenBench_Streamflow_Lite_Monthly",
+        "USGS_PR_Hourly",
     }
 
 

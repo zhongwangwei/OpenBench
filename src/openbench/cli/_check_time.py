@@ -172,6 +172,7 @@ def positioned_years(header, path, *, position, tim_res, model, item, native_nam
             item=item,
             native_name=native_name,
             years=(min(years), max(years)) if years else None,
+            cell_methods=header.cell_methods.get(native_name.lower(), ""),
         )
     return min(date.year for date in dates), max(date.year for date in dates)
 

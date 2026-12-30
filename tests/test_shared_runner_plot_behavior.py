@@ -4,6 +4,8 @@ import importlib
 
 import pytest
 
+from tests.conftest import require_qt_widgets
+
 
 @pytest.mark.parametrize(
     "module",
@@ -41,7 +43,7 @@ def test_nested_plot_options_override_without_mutation(module):
 
 
 def test_remote_and_local_task_progress_and_reset():
-    pytest.importorskip("PySide6")
+    require_qt_widgets()
     from openbench.gui.remote_runner import RemoteRunner
     from openbench.gui.runner import EvaluationRunner
     from openbench.runner.progress_events import GUI_PROGRESS_PREFIX

@@ -103,8 +103,16 @@ def test_native_grid_change_fails_before_writing(tmp_path):
     assert not list((tmp_path / "data/stn_OBS_MPAS").glob("*.nc"))
 
 
-def test_regular_grid_with_same_prefix_uses_normal_dispatch(tmp_path, monkeypatch):
-    proc = _processor(tmp_path, [("a", 0, 179, 2001, 2001)])
+@pytest.mark.parametrize("shift", [0, 8])
+def test_regular_grid_with_same_prefix_uses_normal_dispatch(tmp_path, monkeypatch, shift):
+    proc = _processor(
+        tmp_path,
+        [("a", 0, 179, 2001, 2001)],
+        sim_tim_res="Hour",
+        compare_tim_res="Hour",
+        compare_tzone=shift,
+        date_range=["2001-01-01 00:00", "2001-01-01 06:00"],
+    )
     write_netcdf_atomic(
         xr.Dataset({proc.item: (("time", "lat", "lon"), np.ones((1, 1, 1)))}), tmp_path / "native_diag_2001.nc"
     )

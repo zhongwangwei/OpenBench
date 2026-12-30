@@ -13,9 +13,23 @@ from matplotlib.colors import is_color_like
 
 from openbench.data.basin_mask import basin_mask_extent, load_basin_mask
 
+from ._natural_earth import MapFeature
+
 
 _CANONICAL_DEGREE_STEPS = (15.0, 30.0, 45.0, 60.0, 90.0, 180.0)
 _RIVER_RESOLUTIONS = {"110m", "50m", "10m"}
+
+
+def add_map_features(ax, option: Mapping, *, coastline="110m", lake_zorder=None):
+    """Add the map layers with the renderer's original styles and resolutions."""
+    land = MapFeature("physical", "land", cfeature.LAND.scaler, **cfeature.LAND.kwargs)
+    lakes = MapFeature("physical", "lakes", cfeature.LAKES.scaler, **cfeature.LAKES.kwargs)
+    coast = MapFeature("physical", "coastline", coastline, edgecolor="0.6", facecolor="none")
+    ax.add_feature(land, facecolor="0.9")
+    ax.add_feature(coast, linewidth=0.6)
+    lake_style = {} if lake_zorder is None else {"zorder": lake_zorder}
+    ax.add_feature(lakes, alpha=1, facecolor="white", edgecolor="white", **lake_style)
+    add_rivers(ax, option)
 
 
 def add_rivers(ax, option: Mapping):
@@ -49,9 +63,7 @@ def add_rivers(ax, option: Mapping):
     if not show_rivers:
         return None
 
-    rivers = cfeature.NaturalEarthFeature(
-        "physical", "rivers_lake_centerlines", resolution, edgecolor=color, facecolor="none"
-    )
+    rivers = MapFeature("physical", "rivers_lake_centerlines", resolution, edgecolor=color, facecolor="none")
     return ax.add_feature(rivers, linewidth=linewidth, alpha=alpha)
 
 

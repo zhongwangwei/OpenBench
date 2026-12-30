@@ -8,10 +8,11 @@ import glob
 import logging
 import os
 import sys
-from typing import Callable, Iterable, List
+from typing import Callable, Iterable, List, TypedDict
 
 import xarray as xr
 
+from openbench.data._processing_utils import regional_grid, regional_grid_masks
 from openbench.data.time_utils import decode_nonstandard_time
 from openbench.data.file_lookup import compute_input_files, filter_files_by_date_range, select_data_files
 from openbench.util.converttype import Convert_Type
@@ -25,7 +26,7 @@ from openbench.data.compute import (
     ComputeIntegrityError,
 )
 
-from openbench.util._nc_paths import open_nc_dataset, open_nc_mfdataset
+from openbench.util._nc_paths import NETCDF_IO_LOCK, open_nc_dataset, open_nc_mfdataset
 
 try:
     from openbench.util.dataset_loader import (
@@ -35,8 +36,7 @@ try:
     )
 except ImportError:  # pragma: no cover - mirrors processing.py fallback
     cached_glob = lambda pattern, **kwargs: sorted(glob.glob(pattern))
-    open_dataset_chunked = xr.open_dataset
-
+    open_dataset_chunked = partial(open_nc_dataset, xr.open_dataset)
     open_mfdataset_chunked = partial(open_nc_mfdataset, xr.open_mfdataset)
 
 
@@ -53,11 +53,29 @@ def _convert_type():
     return _processing_attr("Convert_Type", Convert_Type)
 
 
+def _can_skip_spatial_chunks(processor, field, chunks):
+    """Test the remapping halo against the selected field's stored tiles."""
+    import numpy as np
+
+    if not field.encoding.get("chunksizes") or not {"lat", "lon"} <= set(field.dims):
+        return False
+
+    lat, lon = (field[axis].values.astype("float32", copy=False) for axis in ("lat", "lon"))
+    if lon.size and lon.max() > 180:
+        lon = (lon + 180) % 360 - 180
+    masks = regional_grid_masks(processor, lat, lon)
+    for axis, inside in zip(("lat", "lon"), masks, strict=True):
+        width = chunks.get(axis, inside.size)
+        if width < inside.size and not np.logical_or.reduceat(inside, np.arange(0, inside.size, width)).all():
+            return True
+    return False
+
+
 def _open_monthly_field(path, *, field, **options):
     """Decode just a direct rectilinear field and its clock in wide history files."""
     from openbench.data.wrf import is_wrf_grid
 
-    store = xr.backends.NetCDF4DataStore.open(path)
+    store = xr.backends.NetCDF4DataStore.open(path, lock=NETCDF_IO_LOCK)
     try:
         nc = store.ds
         variables = nc.variables
@@ -82,6 +100,7 @@ def _open_monthly_field(path, *, field, **options):
             {k: store.open_store_variable(k, variables[k]) for k in dict.fromkeys(names) if k in variables},
             attrs=store.get_attrs(),
         )
+        options.pop("cache", None)  # Only open_dataset accepts the backend cache option.
         ds = xr.decode_cf(raw, **options)
         ds.encoding["source"] = str(path)
         ds.set_close(store.close)
@@ -91,10 +110,20 @@ def _open_monthly_field(path, *, field, **options):
         raise
 
 
+class _FieldOptions(TypedDict, total=False):
+    decode_timedelta: bool
+    decode_times: bool
+    cache: bool
+    group: str
+    engine: str
+    backend_kwargs: dict[str, object]
+
+
 def open_field_dataset(
     path,
     *,
     cama_format=None,
+    cama_allow_partial=False,
     native_points=None,
     group=None,
     chunked=False,
@@ -119,11 +148,11 @@ def open_field_dataset(
             raise ValueError(f"Expected one native CaMa-Flood {cama_format} file, got {path}")
         if native_selection is not None:
             raise ValueError("CaMa-Flood station sampling requires paired grid indices")
-        return open_native(path, points=native_points)
+        return open_native(path, points=native_points, allow_partial=cama_allow_partial)
     if native_points is not None:
         raise ValueError("CaMa-Flood station sampling requires a native format")
 
-    options: dict[str, object] = {"decode_timedelta": False}
+    options: _FieldOptions = {"decode_timedelta": False}
     if cache is not None:
         options["cache"] = cache
     if group is not None:
@@ -376,7 +405,7 @@ class SelectionMixin:
                 fb_exprs.append(str(conv))
         profile = get_registry().get_model(model) if isinstance(model, str) else None
         key = get_mapping_key_case_insensitive(profile.variables, item) if profile and item else None
-        mapping = profile.variables[key] if key else None
+        mapping = profile.variables[key] if profile is not None and key else None
         if mapping and mapping.fallbacks:
             for fb in mapping.fallbacks:
                 if getattr(fb, "convert", None):
@@ -402,7 +431,7 @@ class SelectionMixin:
         return_source: bool = False,
         force_chunking: bool = False,
         monthly_limit: int = 0,
-    ) -> xr.Dataset:
+    ) -> xr.DataArray | tuple[xr.DataArray, xr.Dataset]:
         if not load and not return_source:
             raise ValueError("select_var(load=False) requires return_source=True so the caller can close the dataset")
         # Track the original file-backed dataset separately from the derived
@@ -465,10 +494,21 @@ class SelectionMixin:
             filter_by_keys = getattr(self, f"{src_name}_filter_by_keys", None)
             if filter_by_keys is None:
                 filter_by_keys = getattr(self, f"{datasource}_filter_by_keys", None)
+            regional = (
+                not load
+                and not (
+                    inspect_size or native_ids or cama_format or allocating or mesh_file or isinstance(VarFile, list)
+                )
+                and regional_grid(self, datasource)
+                and str(VarFile).lower().endswith(".nc")
+                and self._direct_monthly_field(datasource, varname) is not None
+            )
             src_ds = open_field_dataset(
                 VarFile,
                 cama_format=cama_format,
-                chunked=not load and not inspect_size,
+                cama_allow_partial=bool(getattr(self, "date_range", None)),
+                chunked=not load and not (inspect_size or regional),
+                cache=False if regional else None,
                 force_chunking=force_chunking,
                 required=required,
                 alternatives=alternatives,
@@ -483,7 +523,27 @@ class SelectionMixin:
                 filter_by_keys=filter_by_keys,
             )
             ds = src_ds
-            if inspect_size and any(v.nbytes > monthly_limit for v in ds.variables.values()):
+            if regional:
+                from openbench.util.dataset_loader import CHUNK_SIZE_THRESHOLD, _merged_native_time_chunks
+
+                chunks = {}
+                if {"lat", "lon"} <= ds.indexes.keys():
+                    from dask import config
+                    from dask.utils import parse_bytes
+
+                    # Preserve spatial tiles so a later regional slice can skip whole reads.
+                    chunks = _merged_native_time_chunks(
+                        ds, max_bytes=parse_bytes(config.get("array.chunk-size")), regional=True
+                    )
+                field = ds.data_vars.get(get_xarray_key_case_insensitive(ds, varname[0]))
+                if (
+                    force_chunking
+                    or os.path.getsize(VarFile) >= CHUNK_SIZE_THRESHOLD
+                    or (field.nbytes if field is not None else ds.nbytes) >= CHUNK_SIZE_THRESHOLD
+                    or (chunks and field is not None and _can_skip_spatial_chunks(self, field, chunks))
+                ):
+                    ds = ds.chunk(chunks or "auto")
+            elif inspect_size and any(v.nbytes > monthly_limit for v in ds.variables.values()):
                 ds = ds.chunk("auto")
             from openbench.data.wrf import is_wrf_grid
 
@@ -560,14 +620,18 @@ class SelectionMixin:
 
             # The chosen DataArray cannot carry a two-dimensional CF bounds variable.
             if datasource != "stat" and "time" in ds.coords:
-                from openbench.data.time_position import get_time_position, interval_starts
+                from openbench.data.time_position import get_time_position, read_time_bounds, with_hourly_midpoints
 
                 position = get_time_position(self, datasource, ds, tim_res)
-                starts = (
-                    interval_starts(src_ds, cell_methods=ds.attrs.get("cell_methods", ""))
+                bounds = (
+                    read_time_bounds(src_ds, cell_methods=ds.attrs.get("cell_methods", ""))
                     if position == "auto"
                     else None
                 )
+                starts = None
+                if bounds is not None:
+                    starts = bounds[0]
+                    ds = with_hourly_midpoints(ds, bounds, tim_res)
                 if wrf and position == "end":
                     from openbench.data.wrf import DIAGNOSTIC_MEANS, diagnostic_starts, diagnostic_valid_mask
 

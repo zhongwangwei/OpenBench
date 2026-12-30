@@ -1,6 +1,8 @@
 import pytest
 
-PySide6 = pytest.importorskip("PySide6")
+from tests.conftest import require_qt_widgets
+
+require_qt_widgets()
 from PySide6.QtWidgets import QDialog, QMessageBox  # noqa: E402
 
 from openbench.gui.widgets._ssh_worker import SshExecuteWorker  # noqa: E402
@@ -333,6 +335,296 @@ def test_main_connect_discards_handshake_if_ui_target_changes(qapp, monkeypatch)
     assert widget.status_label.text() == "Connection failed"
 
 
+@pytest.fixture
+def direct_jump(qapp, monkeypatch):
+    from unittest.mock import Mock
+
+    from openbench.gui.widgets import remote_config
+
+    manager = Mock(is_connected=True, is_jump_connected=False)
+    manager.connect_with_jump.side_effect = lambda **kwargs: setattr(manager, "is_jump_connected", True)
+    manager.select_main_target.side_effect = lambda: setattr(manager, "is_jump_connected", False)
+    manager.disconnect.side_effect = lambda: setattr(manager, "is_connected", False)
+    manager.execute.side_effect = lambda *a, **kw: ("64" if manager.is_jump_connected else "4", "", 0)
+    monkeypatch.setattr(remote_config, "SSHManager", lambda **kwargs: manager)
+    monkeypatch.setattr(remote_config, "call_responsive", lambda fn: fn())
+    monkeypatch.setattr(remote_config, "execute_responsive", lambda ssh, *a, **kw: ssh.execute(*a, **kw))
+    monkeypatch.setattr(QMessageBox, "information", lambda *args: None)
+    monkeypatch.setattr(QMessageBox, "critical", lambda *args: pytest.fail(str(args)))
+    widget = RemoteConfigWidget()
+    widget.host_input.setText("alice@login")
+    widget.node_group.setChecked(True)
+    widget.node_input.setText("compute")
+    widget.num_cores_spin.setValue(64)
+    return widget, manager
+
+
+@pytest.mark.parametrize("manual", [False, True])
+def test_direct_jump_restores_login_cpu_limit(direct_jump, manual):
+    widget, manager = direct_jump
+    widget._test_connection()
+    assert widget.num_cores_spin.value() == widget.num_cores_spin.maximum() == 64
+    if manual:
+        widget._disconnect_node()
+    else:
+        widget.node_group.setChecked(False)
+    assert manager.is_connected and not manager.is_jump_connected
+    assert widget.num_cores_spin.value() == widget.num_cores_spin.maximum() == 4
+    assert widget.cpu_available_label.text() == "(Available on remote: 4)"
+    assert widget.get_config()["num_cores"] == 64
+
+
+@pytest.mark.parametrize("saved_auth", ["password", "key", None])
+def test_successful_key_change_reloads_without_persisting_new_node_password(direct_jump, saved_auth, tmp_path):
+    from openbench.remote.credentials import CredentialManager
+
+    widget, manager = direct_jump
+    store = CredentialManager(config_dir=str(tmp_path / "creds"))
+    if saved_auth:
+        store.save_credential(
+            host="alice@login",
+            auth_type=saved_auth,
+            password="old" if saved_auth == "password" else None,
+            key_file="/keys/old" if saved_auth == "key" else None,
+            jump_node="previous",
+            jump_auth="password",
+            node_password="saved-node",
+        )
+    widget._credential_manager = store
+    widget.set_config(dict(widget.get_config(), auth_type="key", key_file="/keys/new"))
+    if saved_auth == "password":
+        assert widget.radio_password.isChecked()
+        widget.radio_key.setChecked(True)
+    assert widget.key_input.text() == "/keys/new"
+    widget.radio_node_password.setChecked(True)
+    widget.node_password_input.setText("temporary")
+    widget._test_connection()
+    manager.connect.assert_called_once_with("alice@login", key_file="/keys/new")
+    saved = store.get_credential("alice@login")
+    if saved_auth:
+        assert not saved["password"] and saved["key_file"] == "/keys/new"
+        assert (saved["jump_node"], saved["node_password"]) == ("previous", "saved-node")
+    else:
+        assert saved is None
+    restored = RemoteConfigWidget()
+    restored._credential_manager = store
+    restored.set_config(widget.get_config())
+    assert restored._current_server_config() == ("alice@login", "key", "", "/keys/new")
+    assert not restored.node_password_input.text()
+
+
+@pytest.mark.parametrize("stage", ["connect", "home", "cpu", "jump", "node_only", "error", "node_error"])
+@pytest.mark.parametrize("destroy", [False, True])
+def test_abandoned_handshake_stops_before_next_request(direct_jump, stage, destroy, monkeypatch):
+    from unittest.mock import Mock
+
+    import shiboken6
+
+    widget, manager = direct_jump
+    replacement = Mock()
+    monkeypatch.setattr(QMessageBox, "warning", lambda *args: pytest.fail(str(args)))
+
+    def abandon(*args, **kwargs):
+        if destroy:
+            if shiboken6.isValid(widget):
+                shiboken6.delete(widget)
+        else:
+            widget._ssh_manager = replacement
+        if stage in {"error", "node_error"}:
+            raise OSError("connection abandoned")
+
+    if stage in {"connect", "error"}:
+        manager.connect.side_effect = abandon
+    elif stage == "home":
+        manager._get_home_dir.side_effect = abandon
+    elif stage == "cpu":
+        manager.execute.side_effect = abandon
+    else:
+        manager.connect_with_jump.side_effect = abandon
+    if stage in {"node_only", "node_error"}:
+        widget._ssh_manager = manager
+        widget._confirm_node_connection()
+    else:
+        widget._test_connection()
+    assert manager._get_home_dir.call_count == int(stage in {"home", "cpu", "jump"})
+    assert manager.execute.call_count == int(stage in {"cpu", "jump"})
+    assert manager.connect_with_jump.call_count == int(stage in {"jump", "node_only", "node_error"})
+    manager.disconnect.assert_called_once_with()
+    assert not manager.is_connected
+    replacement.disconnect.assert_not_called()
+
+
+@pytest.mark.parametrize("event", ["edit", "disconnect", "destroy", "callback", "jump_lost"])
+def test_main_connection_does_not_publish_or_save_stale_settings(qapp, monkeypatch, event):
+    from unittest.mock import Mock
+
+    import shiboken6
+
+    from openbench.gui.widgets import remote_config
+
+    widget = RemoteConfigWidget()
+    widget.host_input.setText("alice@login")
+    widget.cb_save_password.setChecked(True)
+    if event == "edit":
+        widget.radio_agent.setChecked(True)
+    else:
+        widget.password_input.setText("original")
+    manager = Mock(is_connected=True, is_jump_connected=False)
+    manager.get_active_target_identity.return_value = ("direct", "alice", "login", 22)
+    if event == "jump_lost":
+        widget.node_group.setChecked(True)
+        widget.node_input.setText("node-a")
+        manager.is_jump_connected = True
+    widget._credential_manager = Mock()
+    messages = []
+    statuses = []
+    widget.connection_status_changed.connect(statuses.append)
+    if event == "callback":
+        widget.connection_status_changed.connect(lambda connected: widget.disconnect() if connected else None)
+
+    def probe(*args, **kwargs):
+        if event == "edit":
+            widget.host_input.setText("bob@other")
+            widget.radio_password.setChecked(True)
+            widget.password_input.setText("unverified")
+        elif event == "disconnect":
+            widget.disconnect()
+        elif event == "destroy":
+            shiboken6.delete(widget)
+        elif event == "jump_lost":
+            manager.is_jump_connected = False
+        return "300", "", 0
+
+    monkeypatch.setattr(remote_config, "SSHManager", lambda **kwargs: manager)
+    monkeypatch.setattr(remote_config, "call_responsive", lambda fn: fn())
+    monkeypatch.setattr(remote_config, "execute_responsive", probe)
+    monkeypatch.setattr(QMessageBox, "information", lambda *args: messages.append(args))
+    monkeypatch.setattr(QMessageBox, "critical", lambda *args: None)
+    widget._test_connection()
+
+    assert not messages
+    widget._credential_manager.save_credential.assert_not_called()
+    if event != "callback":
+        assert True not in statuses
+    if shiboken6.isValid(widget):
+        assert not widget.is_connected()
+        assert widget.btn_test.isEnabled()
+        assert widget.cpu_available_label.text() == "(Available: Connect to detect)"
+        assert widget.num_cores_spin.maximum() == 128
+
+
+@pytest.mark.parametrize("event", ["uncheck", "drop", "replace"])
+def test_compute_handshake_never_publishes_an_unconfirmed_target(qapp, monkeypatch, event):
+    from unittest.mock import Mock
+
+    from openbench.gui.widgets import remote_config
+
+    widget = RemoteConfigWidget()
+    manager = Mock(is_connected=True, is_jump_connected=True)
+    manager.disconnect.side_effect = lambda: setattr(manager, "is_connected", False)
+    replacement = Mock(is_connected=True)
+    widget.host_input.setText("alice@login")
+    widget._ssh_manager = manager
+    widget._confirmed_server_config = widget._current_server_config()
+    widget._confirmed_project_path = widget.openbench_input.text()
+    widget._confirmed_node_config = ()
+    widget.cpu_available_label.setText("(Available on remote: 256)")
+    widget.num_cores_spin.setMaximum(256)
+    statuses = []
+    widget.connection_status_changed.connect(statuses.append)
+    widget.node_group.setChecked(True)
+    widget.node_input.setText("node-a")
+    widget.prepare_target_change = Mock(return_value=True)
+
+    def connect(**kwargs):
+        if event == "drop":
+            manager.disconnect()
+            raise remote_config.SSHConnectionError("lost main connection")
+
+    def probe(*args, **kwargs):
+        if event == "uncheck":
+            widget.node_group.setChecked(False)
+        elif event == "replace":
+            widget._ssh_manager = replacement
+        return "300", "", 0
+
+    manager.connect_with_jump.side_effect = connect
+    monkeypatch.setattr(remote_config, "call_responsive", lambda fn: fn())
+    monkeypatch.setattr(remote_config, "execute_responsive", probe)
+    monkeypatch.setattr(QMessageBox, "warning", lambda *a: None)
+    widget._confirm_node_connection()
+
+    assert True not in statuses
+    manager.select_main_target.assert_not_called()
+    assert manager.is_connected is False
+    if event == "replace":
+        assert widget._ssh_manager is replacement
+        replacement.disconnect.assert_not_called()
+    else:
+        assert widget._ssh_manager is None
+        assert (
+            widget._confirmed_server_config is widget._confirmed_project_path is widget._confirmed_node_config is None
+        )
+        assert widget.cpu_available_label.text() == "(Available: Connect to detect)"
+        assert widget.num_cores_spin.maximum() == 128
+        widget.host_input.setText("alice@elsewhere")
+        widget.prepare_target_change.assert_not_called()
+
+
+@pytest.mark.parametrize("allow", [True, False])
+def test_compute_reconnect_checks_saved_target_once_before_connecting(qapp, monkeypatch, allow):
+    from unittest.mock import Mock
+
+    from openbench.gui.widgets import remote_config
+
+    widget = RemoteConfigWidget()
+    widget.node_group.setChecked(True)
+    widget.node_input.setText("node-a")
+    widget._confirmed_node_config = widget._current_node_config()
+    with remote_config.QSignalBlocker(widget.node_input):
+        widget.node_input.setText("node-b")
+    manager = Mock(is_connected=True, is_jump_connected=True)
+    widget._ssh_manager = manager
+
+    def prepare():
+        widget._confirm_node_connection()  # A modal guard can re-enter the event loop.
+        return allow
+
+    widget.prepare_target_change = Mock(side_effect=prepare)
+    monkeypatch.setattr(remote_config, "call_responsive", lambda fn: fn())
+    monkeypatch.setattr(remote_config, "execute_responsive", lambda *a, **kw: ("192", "", 0))
+    monkeypatch.setattr(QMessageBox, "warning", lambda *a: None)
+
+    widget._confirm_node_connection()
+
+    widget.prepare_target_change.assert_called_once_with()
+    assert manager.connect_with_jump.call_count == int(allow)
+    assert widget.node_input.text() == ("node-b" if allow else "node-a")
+    assert widget._confirmed_node_config == widget._current_node_config()
+    if allow:
+        assert widget.cpu_available_label.text() == "(Available on remote: 192)"
+        assert widget.num_cores_spin.maximum() == 192
+
+
+def test_compute_disconnect_during_cpu_probe_does_not_announce_success(qapp, monkeypatch):
+    from unittest.mock import Mock
+
+    from openbench.gui.widgets import remote_config
+
+    widget = RemoteConfigWidget()
+    widget.node_group.setChecked(True)
+    widget.node_input.setText("node-a")
+    widget._ssh_manager = Mock(is_connected=True, is_jump_connected=True)
+    statuses = []
+    widget.connection_status_changed.connect(statuses.append)
+    monkeypatch.setattr(remote_config, "call_responsive", lambda fn: fn())
+    monkeypatch.setattr(widget, "_query_remote_cpu_count", lambda manager: widget.disconnect())
+    monkeypatch.setattr(QMessageBox, "warning", lambda *args: None)
+    widget._confirm_node_connection()
+    assert statuses == [False]
+    assert not widget.is_connected()
+
+
 def test_compute_connect_discards_handshake_if_ui_target_changes(qapp, monkeypatch):
     from openbench.gui.widgets import remote_config
 
@@ -355,10 +647,12 @@ def test_compute_connect_discards_handshake_if_ui_target_changes(qapp, monkeypat
     monkeypatch.setattr(remote_config, "call_responsive", lambda fn: fn())
     monkeypatch.setattr(remote_config.QMessageBox, "warning", staticmethod(lambda *a, **k: None))
 
+    manager = widget._ssh_manager
     widget._confirm_node_connection()
 
-    assert widget._ssh_manager.is_connected is False
-    assert widget._ssh_manager.is_jump_connected is False
+    assert widget._ssh_manager is None
+    assert manager.is_connected is False
+    assert manager.is_jump_connected is False
     assert widget.node_status_label.text().startswith("✗ Connection settings changed")
 
 
@@ -1792,6 +2086,72 @@ def test_remote_config_saved_credentials_auth_change_uses_one_atomic_guard(qapp,
         assert getattr(widget._ssh_manager, "disconnects", 0) == 0
 
 
+@pytest.mark.parametrize(
+    "settings, expected",
+    [
+        ({"use_jump": False}, ()),
+        ({"use_jump": True, "jump_node": "new", "jump_auth": "password"}, ("new", "password", "", "")),
+        ({"use_jump": True, "jump_node": "old", "jump_auth": "none"}, ("old", "none", "", "")),
+        (
+            {"use_jump": True, "jump_node": "old", "jump_auth": "key", "node_key_file": "/explicit"},
+            ("old", "key", "", "/explicit"),
+        ),
+        ({"use_jump": True, "jump_node": "old", "jump_auth": "password"}, ("old", "password", "stored", "")),
+        ({}, ("old", "password", "stored", "")),
+    ],
+)
+def test_saved_node_credentials_only_fill_matching_profile(qapp, settings, expected):
+    from unittest.mock import Mock
+
+    widget = RemoteConfigWidget()
+    widget._credential_manager = Mock()
+    widget._credential_manager.get_credential.return_value = {
+        "auth_type": "password",
+        "jump_node": "old",
+        "jump_auth": "password",
+        "node_password": "stored",
+    }
+    widget.set_config({"host": "alice@login", "auth_type": "agent", **settings})
+    assert widget.radio_agent.isChecked()
+    assert widget._current_node_config() == expected
+    assert widget.node_password_input.text() == (expected[2] if expected else "")
+
+
+def test_agent_login_round_trip_ignores_stale_credentials(qapp, monkeypatch):
+    from unittest.mock import Mock
+
+    from openbench.gui.widgets import remote_config
+
+    widget = RemoteConfigWidget()
+    widget.host_input.setText("alice@login")
+    widget.password_input.setText("unused")
+    widget.cb_save_password.setChecked(True)
+    widget.radio_key.setChecked(True)
+    widget.key_input.setText("/keys/unused")
+    widget.radio_agent.setChecked(True)
+    assert widget.password_row_widget.isHidden() and widget.key_row_widget.isHidden()
+    config = widget.get_config()
+    assert config["auth_type"] == "agent" and not config["key_file"]
+
+    manager = Mock()
+    widget._credential_manager = Mock()
+    widget._credential_manager.get_credential.return_value = {"auth_type": "password", "password": "saved"}
+    monkeypatch.setattr(remote_config, "SSHManager", lambda **kwargs: manager)
+    monkeypatch.setattr(remote_config, "call_responsive", lambda fn: fn())
+    monkeypatch.setattr(widget, "_query_remote_cpu_count", lambda manager: None)
+    monkeypatch.setattr(remote_config.QMessageBox, "information", lambda *args: None)
+    monkeypatch.setattr(remote_config.QMessageBox, "critical", lambda *args: pytest.fail(str(args)))
+    widget._test_connection()
+    manager.connect.assert_called_once_with("alice@login")
+    widget._credential_manager.save_credential.assert_not_called()
+
+    widget.radio_key.setChecked(True)
+    manager.disconnect.assert_called_once()
+    widget.set_config(config)
+    assert widget.radio_agent.isChecked()
+    assert widget._current_server_config() == ("alice@login", "agent", "", "")
+
+
 def test_test_connection_passes_compute_node_key_to_jump_connect(qapp, monkeypatch):
     from openbench.gui.widgets import remote_config
 
@@ -1907,10 +2267,12 @@ def test_update_remote_cpu_count_ignores_banner_lines(qapp, monkeypatch):
     widget = RemoteConfigWidget()
     widget._ssh_manager = SSH()
 
-    widget._update_remote_cpu_count()
+    assert widget._finish_handshake(
+        widget._ssh_manager, widget._current_server_config(), (), widget.openbench_input.text()
+    )
 
     assert widget.cpu_available_label.text() == "(Available on remote: 64)"
-    assert widget.num_cores_spin.maximum() >= 128
+    assert widget.num_cores_spin.maximum() == 64
 
 
 def test_parse_ssh_config_splits_multiple_host_aliases(tmp_path, monkeypatch):
@@ -1961,67 +2323,23 @@ def test_host_input_click_emits_with_existing_text(qapp):
     assert clicks == [True]
 
 
-def test_primary_server_edit_invalidates_existing_connection(monkeypatch):
-    from openbench.gui.widgets.remote_config import RemoteConfigWidget
-    from tests.gui_fakes import FakeButton, FakeLineEdit
+def test_primary_server_edit_invalidates_existing_connection(qapp):
+    from unittest.mock import Mock
 
-    class Radio:
-        def __init__(self, checked=False):
-            self.checked = checked
-
-        def isChecked(self):
-            return self.checked
-
-    class Label:
-        def setText(self, value):
-            self.text = value
-
-        def setStyleSheet(self, value):
-            self.style = value
-
-    class Signal:
-        def __init__(self):
-            self.values = []
-
-        def emit(self, *values):
-            self.values.append(values[0] if len(values) == 1 else values)
-
-    class SSH:
-        is_connected = True
-
-        def __init__(self):
-            self.disconnected = 0
-
-        def disconnect(self):
-            self.disconnected += 1
-            self.is_connected = False
-
-    widget = RemoteConfigWidget.__new__(RemoteConfigWidget)
-    widget.host_input = FakeLineEdit("alice@login")
-    widget.password_input = FakeLineEdit("old-secret")
-    widget.key_input = FakeLineEdit("")
-    widget.radio_password = Radio(True)
-    widget.radio_key = Radio(False)
-    widget.node_group = type("NodeGroup", (), {"isChecked": lambda self: False})()
-    widget.status_label = Label()
-    widget.node_status_label = Label()
-    widget.btn_test = FakeButton()
-    widget.btn_disconnect = FakeButton()
-    widget.btn_confirm_node = FakeButton()
-    widget.btn_disconnect_node = FakeButton()
-    widget.connection_status_changed = Signal()
-    widget.config_changed = Signal()
-    ssh = SSH()
+    widget = RemoteConfigWidget()
+    widget.host_input.setText("alice@login")
+    widget.password_input.setText("old-secret")
+    ssh = Mock(is_connected=True)
     widget._ssh_manager = ssh
     widget._confirmed_server_config = widget._current_server_config()
-    widget._confirmed_node_config = None
+    statuses = []
+    widget.connection_status_changed.connect(statuses.append)
 
-    widget.password_input.value = "new-secret"
-    widget._on_config_changed()
+    widget.password_input.setText("new-secret")
 
-    assert ssh.disconnected == 1
+    ssh.disconnect.assert_called_once_with()
     assert widget._ssh_manager is None
-    assert widget.connection_status_changed.values == [False]
+    assert statuses == [False]
 
 
 def test_compute_node_edit_pending_guard_restores_confirmed_target(qapp):
@@ -2171,7 +2489,7 @@ def test_compute_reconnect_success_emits_connected(qapp, monkeypatch):
     widget._ssh_manager = SSH()
     widget.node_group.setChecked(True)
     widget.node_input.setText("node-b")
-    widget._update_remote_cpu_count = lambda: None
+    widget._query_remote_cpu_count = lambda manager: None
     monkeypatch.setattr(remote_config, "call_responsive", lambda fn: fn())
     status_changed = []
     widget.connection_status_changed.connect(status_changed.append)

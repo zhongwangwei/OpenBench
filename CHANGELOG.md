@@ -2,26 +2,290 @@
 
 ## [Unreleased]
 
-## [3.4.3] - 2026-12-26
+## [3.5.0] - 2026-12-30
+
+### Added
+- Local SMAP L4 V8 references at 0.1° and 0.25° support 25 evaluation
+  variables, including five derived quantities. V7 remains separate.
+- Local ResOpsUS inflow, outflow and storage share one daily NetCDF.
+  Each variable uses its own observation window. Preflight validates
+  simulation IDs even when a station reference is pending download.
+- Urban-PLUMBER v1 station references at half-hourly, hourly and daily
+  resolution. A shared Zenodo record serves one NetCDF per selected frequency.
+  Existing projects can still select the original UrbanFlux files by name.
+- Automatic Zenodo downloads for FLUXNET_PLUMBER2, PLUMBER2S, USGS_PR_Hourly
+  and Transpiration_GLEAM_hybird. The historical transpiration reference
+  carries a warning about area normalization, units and day boundaries.
+- FLUXNET_PLUMBER2 and its PLUMBER2S subset use one hourly NetCDF per source
+  for eight evaluation variables, with station IDs and coordinates in the file.
+- Streamflow Lite daily and monthly station references support local discovery,
+  CaMa-Flood station matching and on-demand Zenodo downloads alongside the full series.
+  Lite revision 2 also supports the existing optional **streamflow_max_hii** filter.
+- **openbench check --zenodo-updates** compares automatic download receipts
+  with current Zenodo manifests and reports revised inputs without replacing files.
+- `openbench ref audit --fixed-mask` reports changes in valid grid cell
+  positions across files for products with fixed spatial coverage.
+
+### Changed
+- Retired 17 standalone streamflow entries from the bundled catalog and scanner.
+  Select a consolidated OpenBench series, Lite or USGS_PR_Hourly, or register
+  your own source to retain the original station selection.
+- Use exact filenames for 11 older merged station sources and lake IDs for
+  lake observations. Station scans distinguish tower methane from the wetland
+  product and skip known archive files when a current source is present.
+- Limit daily FLUX to its ten available fields and omit the empty half-hourly
+  UrbanFlux snowfall field. Hourly and daily snowfall remain available.
+- The `basic_interpolation` backend now uses `regrid.linear`. It wraps
+  global longitude grids at the seam and uses the outer latitude band's
+  mean at each covered pole. Results there can differ from 3.4.2.
+
+### Performance
+- Regional NetCDF reads avoid Dask overhead on small files when the
+  requested area touches every spatial tile. Small clipped fields are
+  read once before resampling. Large fields remain lazy even when
+  compression or integer packing makes the file small.
 
 ### Fixed
+- Global rectangular grids such as CLM5 now use their native grid spacing
+  when extracting stations, avoiding dropped sites near longitude cell edges.
+- Accumulated precipitation now treats negative roundoff up to 1e-10 mm
+  as zero. Larger drops and missing observations remain missing.
+- Conservative regridding uses double precision during aggregation to reduce
+  platform-dependent differences in small temperature biases.
+- HTML reports include land-cover and climate-zone tables with sample counts.
+- Station checks flag merged files that lack both a station list and a
+  supported way to identify individual stations.
+- xESMF now leaves cells outside the source grid missing and preserves
+  real zeros and partial coverage. Existing weights and processed grids
+  are refreshed automatically.
+- Threaded NetCDF reads and writes share a process-wide lock, including
+  lazy reads, metadata access and file closure with older versions of
+  xarray. External xarray readers can opt in with `engine=netcdf_backend()`
+  from `openbench.util.netcdf`.
+- The local GUI can start without Paramiko or cryptography. SSH connections
+  still require the remote dependencies.
+- Distinct forecast thresholds retain separate NetCDF files even when
+  they round to the same six significant digits. Grid maps and redraws
+  show the saved threshold and FSS window for each combination.
+- Forecast plots honour configured styles and use defaults for blank YAML
+  options. Irregular lead times keep their true spacing, with labels shown
+  where they fit. Rank ticks, multi-model legends and boundary markers
+  remain legible.
+- Automatic map colour bars sit outside the data. Threshold titles use
+  formatted units. ETS and spread–skill ratio maps use revised colour
+  ranges and 20 filled contour bands with five labelled ticks.
+- Interpolated POD, FAR, CSI, FSS, Brier Score and Forecast Score maps
+  now use 20 colour bands and five labelled ticks. Redrawing a saved
+  threshold or window preserves the configured colour limits.
+- CoLM CaMa streams retain their end labels across years. Split files
+  with overlapping timestamps or CF intervals centred across New Year
+  retain the correct samples and cumulative predecessors.
+- Station processing preserves numeric time bounds and uses the original
+  clock for daily resets on text timestamps. Filling a gap preserves the
+  last partial month or year in a date range.
+- MPAS uses complete project-clock intervals across years, checks river
+  files on the source clock and rejects empty output windows. Ordinary
+  station files can still fall back to the regular reader. CaMa-Flood
+  honours the declared calendar even for epochs before 1582.
+- Forecast comparisons and ACC prefer geographic coordinates over x/y,
+  WRF indices and projected axes. ACC rejects curvilinear and unstructured
+  climatologies that need regridding.
+  Forecast comparisons check the aligned data even without metric files.
+- Preflight checks account for neighbouring months and CaMa-Flood files
+  across time zones. Intersection mode respects reference coverage.
+- Rescanning preserves single-file names, annual cache fallbacks and
+  shared SMAP bindings. Recreated references retain explicit paths.
+  Offline update checks skip local files without download receipts.
+- Grid audits accept mixed-case grid types and report unsupported
+  calendars. Categorical regridding uses actual latitude cell edges.
+  Hellinger plots use the same colour limits for the image and its ticks.
+- Switching to a login key updates saved credentials after a successful
+  connection. Returning from a compute node restores the login CPU limit.
+  Abandoned SSH handshakes close their connections.
+- End-labelled intervals retain their timing across midnight and file
+  boundaries, including five-hour steps and off-hour sampling schedules.
+  A shortened first CF interval no longer hides later samples.
+- Strict daily checks require only the observations or interval midpoints
+  inside the requested window and keep partial days after aggregation.
+- Regional reads retain the neighbouring source cells needed for coarse
+  grids, date-line interpolation, conservative remapping and polar means.
+  Cropping a 0–360° grid to a western region now respects both longitude limits.
+- Changes to gridded inputs invalidate cached results even when a year
+  directory is a symlink, a fallback prefix changes the parsed date or
+  the filename omits the variable name. This also covers single files
+  alongside backups and computed variables with differently named input files.
+- Hourly interval values use their actual midpoints on the project clock
+  for date selection, including split files and non-integral time shifts.
+  Equivalent start, centre, end and CF bounds now give the same daily means.
+- Regional grids crossing the date line retain their true footprint during
+  interpolation, conservative remapping, area calculations and classification.
+- Point interpolation bridges a single missing longitude column on an
+  otherwise regular global grid with at least 99% of its columns present.
+  Conservative remapping and classification keep the gap uncovered.
+- Remote profiles restore the saved CPU count and Conda environment.
+  Switching profiles also clears a Python path left by the previous host.
+- A null remote CPU count falls back to the default without losing the
+  working directory. Remote runs respect the detected host or node limit
+  while retaining the preferred CPU count for other targets.
+- The runtime page restores saved settings before autosave starts.
+  Edits made during a failed SSH connection check survive a restart.
+- Release checks now detect outdated package resources in wheels and
+  source archives, plus stale README, changelog and tests in source archives.
+- Statistics remap curvilinear fields directly to the project grid.
+  Mixed-grid analyses keep matching cells across backends, including
+  near zero latitude or longitude. Sums preserve all-missing cells.
+  Grid and statistics regridding preserve individual array names.
+- SSH operations report connection failures when opening sessions,
+  sending commands, reading output or receiving exit status. A failed
+  reconnect cannot redirect compute-node commands to the login host.
+- Remote settings respect explicit jump and authentication choices.
+  Changing targets during a connection check no longer switches storage
+  to the login host. Failed connections clear stale targets and CPU counts.
+- Statistics preflight rejects the `Basic` plot template as an analysis
+  and lists the five supported alternatives. Hellinger distance and basic
+  statistics plots replace the input `.nc` extension with the image extension.
+- Categorical regridding preserves cell locations for descending axes,
+  accepts label lists and supports single-axis and single-cell inputs.
+  Cells outside regional coverage stay missing across the longitude seam.
+- Linear, nearest, cubic and conservative regridding accept a target with
+  only latitude or longitude and preserve the other axis in its original order.
+- Direct SSH connections can use the SSH agent and default keys when
+  no credentials are supplied. The remote settings panel exposes this
+  option separately from password and explicit key authentication.
+- Parallel coordinate comparisons accept NumPy model names and validate
+  the requested pair before drawing. Rescaled map features retain the
+  download lock and cache checks for the new resolution.
+
+## [3.4.3] - 2026-12-26
+
+### Added
+- Optional `openbench ref audit` checks stored grid values, coordinates, units,
+  and time gaps offline and can save findings to a new JSON Lines report.
+- Separate daytime and nighttime MODIS urban temperature choices sharing one
+  download. Reference scans distinguish local monthly LAI, both monthly
+  FLUXCOM-X-BASE grids through 2021, and the 1982–1983 LGS-Reco series.
+- Automatic download of `MODIS_MOD10CM_LowRes` monthly snow cover for 2001–2024.
+  The 0.25° product excludes native status codes before area averaging and leaves
+  five missing months as NaN. Move any older local copy outside the reference
+  directory before requesting the new file; OpenBench preserves local inputs.
+
+### Changed
+- `GIEMS_MC` and `GIEMS_MC_LowRes` now resolve to `GIEMS-MC_v1.1_LowRes` by default.
+  Recompute inundation area and fraction for comparisons with previous runs.
+  The new totals exclude rice and additional peatlands.
+
+### Fixed
+- On Windows, unified masks keep time intersection reads in the writing
+  process so Dask can finish without blocking reference file replacement.
+  Registry writers lock the first byte of a binary lock file.
+- Concurrent map plots share a single Natural Earth download per layer
+  and resolution. Interrupted downloads are repaired before rendering.
+- Parallel coordinate plots accept NumPy model lists and honor custom
+  highlight markers. Fortran namelist migration preserves nested variable
+  settings and mixed-case simulation names when writing YAML.
+- Strict checks for multi-year `Single` files use the requested years after
+  time zone and interval-label adjustments. Extra years outside the project
+  no longer cause valid grid or statistics inputs to fail.
+- Annual accumulations use the preceding December total when a time zone
+  shift moves the last source interval into January. A missing first
+  interval after the annual reset no longer inflates the following step.
+- Station and grid processing agree on partial daily and hourly bins.
+  Fixed-day and weekly cadences no longer trigger spurious upsampling errors.
+  Strict checks preserve multi-hour bin origins and detect irregular samples.
+  Yearly running totals retain the predecessor needed at a window boundary.
+- Monthly selection respects native calendar month ends. CoLM routing
+  output can recover December from a January label and WRF selections
+  retain timestamped files spanning the start of the requested window.
+  Partial Gregorian leap years retain February 29 in CaMa-Flood.
+  MPAS river checks reject windows crossing a natural target boundary.
+- Forecast readers retain the final accumulated interval across time aliases
+  and validate explicit valid times against lead times. Comparison checks
+  and execution agree on singleton dimensions and ensemble requirements.
+- ACC aligns climatology by geographic coordinates and checks the month
+  labels. Constant signals no longer incur a spurious phase penalty.
+  Statistical calculations preserve frequency multipliers and handle
+  NetCDF encodings and single-field datasets. Fixed distance color scales,
+  two-way ANOVA plots, constant or empty slices and variable labels.
+- Reference edits preserve the selected resolution, cleared fields and
+  portable paths. Rescans check full filename patterns. Offline grid audits
+  use available scalar dates, flag malformed ranges and disordered time
+  axes, and leave no empty report for a selection without fields.
+- Project validation, input checks and download plans account for explicit
+  month boundaries, variable time zones and adjacent source years.
+  Input signatures use the evaluation span plus its neighboring files.
+- Shifted grids retain the first local interval when the previous year's file
+  holds its midnight end label. Neighboring file reads respect the project
+  window and native calendar, including 360-day years. Running totals use
+  the previous file's final reading when the first selected increment
+  needs it, even after a time zone shift. Daily resets use the configured
+  interval when only one reading is available.
+- Daily point measurements detected automatically use the project time
+  zone, including stations that fall back to the standard item name.
+  Grid and MPAS river readers keep December's last interval when a small
+  positive offset leaves its January end label in the following file.
+  Quick MPAS checks also reject missing requested years.
+- Station and grid comparisons retain weekly, multi-month and annual
+  aggregates whose labels fall outside the selected sample window.
+- Station and grid comparisons now use the same samples for partial months
+  and continuous multi-day windows across New Year. Daily running totals
+  reset on the original clock. Station fallback variables retain their
+  point-measurement metadata during scanning and preprocessing.
+- Hourly inputs honor source and project UTC offsets before grouping, including
+  fractional offsets and records in neighboring files. Strict coverage checks
+  accept complete centered series. MPAS caches respect the selected window
+  and report actual bounds for partial monthly means.
+- CaMa-Flood decodes no-leap epochs across leap days and checks native
+  interval spacing independently of the epoch. Grid and station readers
+  accept the same partial-year files for a selected date range.
+- CAM6 interval means retain their clock metadata. CoLM recognizes a leading
+  `hist_cama_` and shifts right edges by the native interval. Distinct
+  variable corrections take precedence over inferred positions.
+- Rolling forecasts check dates against initialization and lead metadata.
+  Integer indexes no longer mask dates. Accumulated increments use their
+  interval midpoint for window selection and daily comparison.
+- CaMa-Flood and grid preprocessing now read only the years selected by
+  `project.date_range`, even when `project.years` spans more years. An explicit
+  end at January 1 00:00 UTC excludes the new year. A date-only end includes
+  that day. Empty years are skipped before resampling or remapping, and an
+  entirely empty window reports the requested dates.
+- Station and subdaily grid inputs are clipped before aggregation so partial
+  months use only the requested samples. For multi-day files, the last reading
+  before the window is retained to calculate the first increment of a running
+  total. Strict alignment still detects gaps within the window.
+- Statistics `remap_cdo` and `remap_xesmf` preserve DataArrays and all Dataset
+  fields during type conversion. CDO now receives missing latitude and longitude
+  metadata, respects `REMAP_AREA_MIN`, and logs a concise diagnostic on fallback.
+- Release checks compare the Python sources in both the wheel and the source
+  archive with the checkout to catch stale builds.
 - **Forecast verification & comparison integrity**:
   - Broadcast `s_det` and `o` in `_contingency` so extra non-ensemble dimensions (e.g., length-1 `height`) no longer misalign counts or degrade `Performance_Diagram` / `Threshold_Skill` scores.
   - Broadcast `prob`, `obs`, and `valid` in `_prob_and_obs` so extra non-ensemble dimensions do not raise `IndexError` in `ROC_Curve` / `Reliability_Diagram`.
-  - Check preprocessed grid input files in `expected_output_paths` whenever any of the six forecast-verification comparisons is enabled, and raise missing/unreadable input errors in `_comparison_forecast.py` instead of silently succeeding with incomplete models.
-  - Remove stale CSV and figure outputs when a forecast-verification comparison rerun legally produces zero rows (e.g., raising `forecast_threshold` makes `ROC_Curve` degenerate), and clean stale `_thr*` figures before re-rendering.
+  - Check preprocessed grid input files and validate requested variable names via `select_data_array` in `runner/preflight.py` whenever any of the six forecast-verification comparisons is enabled (skipping station-involved tasks via `task_output_data_types` and skipping `data/*.nc` requirements in `only_drawing` mode so mixed grid/station runs and CSV-only redraws work cleanly).
+  - Isolate `_load_pair` failures in all six forecast-verification comparisons and raise `RuntimeError` before `_emit` so unreadable, missing-variable, or zero-paired-finite-sample inputs never silently succeed or overwrite valid prior CSVs.
+  - Lazy-import `openbench.core.comparison` inside `_comparison_callable` so standalone callers work regardless of import order.
+  - Remove stale CSV and figure outputs via literal directory iteration (never `glob.glob`, avoiding `[...]` character-class bugs and preserving neighbor files like `.v2.csv`, `.notes.txt`, and `_thrAlt.csv`); restrict single-figure comparisons (`Performance_Diagram`, `Threshold_Skill`, `Rank_Histogram`) to exact `{stem}.{ext}` names, restrict multi-threshold comparisons to threshold regex patterns, protect emitted outputs across reference sources in the same item, and remove unkept stale figures after rendering (including when a new unplottable CSV returns `[]`).
+  - Share `_align_forecast_pair` (dimension-first alias normalization handling scalar metadata coords like `time` alongside `valid_time`, `forecast_reference_time + step` derivation using `_UNIT_MAP` lead units without positional `time` indices masking `init + step`, physical `lat`/`lon` checks across curvilinear/unstructured grids, explicit `ValueError` on mixed datetime/numeric time axes, raw numeric `time` precision preservation, and ULP-aware `float32`/`float64` coordinate snapping) between `_comparison_forecast._load_pair` and `runner/preflight.py`, reject empty overlaps, squeeze length-1 extra simulation dims in `Rank_Histogram`, and treat zero paired finite samples in `ROC_Curve` as a load error (preserving prior CSVs) rather than a degenerate single-class skip.
+  - Skip `pair_ref` requirements in `expected_output_paths` when `only_drawing` is enabled so `per_pair` + `unified_mask` redraws work from existing CSVs without the `data/` directory.
+  - Reject corrupt non-numeric and non-finite (`±inf`) cells (allowing only standard missing tokens) in `Fig_Forecast_Verification._read_verification_csv` with file/column/row diagnostics instead of silently coercing them to `NaN`.
   - Preserve `Model` and `Threshold_Tag` as raw strings when reading forecast-verification CSVs in `Fig_Forecast_Verification.py` so labels like `"01"` and `"1"` are not merged into one curve.
   - Catch `ValueError` during `Rank_Histogram` transpose in `only_drawing` and log `"incompatible dimensions"` instead of misreporting missing/degenerate samples.
 - **Date pruning, statistics, and WMO ACC**:
-  - Pass `data_groupby` to `filter_files_by_date_range` from both `cli/check.py` and `_processing_selection.py` so day-labelled monthly/yearly files (e.g., `q_20120101.nc`) are pruned by their full month/year coverage instead of a single day.
-  - Apply the per-cell joint finite mask across `Y` and all predictors **before** standardizing in `stat_partial_least_squares_regression` (and compute rescaled `anomaly` coefficients from the same valid-sample stds), preventing excluded timestamps from distorting `R²`, `p_values`, or coefficients.
-  - Normalize climatology longitudes in `float64`, deduplicate seam longitudes (`0°`/`360°`) within `1e-6`, snap near-identical coordinates to target labels before `s - clim`, and pad global periodic longitude grids cyclically before interpolation in `_load_climatology_for_acc`.
+  - Pass `data_groupby` to `filter_files_by_date_range` from both `cli/check.py` and `_processing_selection.py` so day-labelled monthly/yearly files (e.g., `q_20120101.nc`) are pruned by their full month/year coverage instead of a single day, and count all non-version date tokens via `_iter_date_tokens` so mixed day+month filenames (e.g., `q_20120101_201208.nc`) are never misclassified as single-day files.
+  - Sort `time` ascending when present, validate global `TimeSeriesSplit(n_splits=n_splits)` feasibility up front (raising `ValueError` for infeasible splits like 5 samples with 5 folds), apply the per-cell joint finite mask across `Y` and all predictors **before** standardizing in `stat_partial_least_squares_regression` (without capping `max_components` by unmasked training size), fit standardization strictly inside each CV training fold via `PLSRegression(scale=True)`, and compute rescaled `anomaly` coefficients from full valid-sample stds.
+  - Normalize climatology longitudes modulo 360 in `float64`, sort and deduplicate seam longitudes (`0°`/`360°`) including trailing wrap endpoints, use ULP- and spacing-aware tolerances for `float32`/`float64` coordinate equivalence (including `±360°` round trips), preserve per-point exact matches on both `lat` and `lon` during partial interpolation so adjacent `NaN`s never bleed onto valid cells, and tighten global periodicity detection so half-globe grids (e.g., `[0, 90, 180]`) stay regional.
+- **Registry compatibility**:
+  - Retain a migration-only legacy `GIEMS_MC_LowRes` base entry in `registry/manager.py` (used by `_merge_reference_catalog`, `_merge_reference_dir`, `save_reference`, and `overlay_audit.py`) so older sparse user overlays load, edit, and save cleanly without breaking the entire registry.
+  - Distinguish exact registration/write lookups (`resolve_retired_alias=False` in `cli/_register.py`) and explicit deletion tombstones (`_deleted_references` in `manager.py`) from retired `GIEMS_MC` read aliases so registering `GIEMS_MC_LowRes` never rewrites `GIEMS-MC_v1.1_LowRes` and deleting it survives restart without redirecting to `v1.1`.
+  - Check exact names and resolution variants before applying retired `GIEMS_MC` aliases in `reference_lookup_key` so explicit user registrations of `GIEMS_MC_LowRes` win locally and remotely even when queried by base name `GIEMS_MC`.
+  - Track automatically inferred grid filename patterns in `_provenance.scanned_patterns` for both `file_glob` (e.g., `MODIS_LST_Night` layout switches) and custom/empty-prefix grid directories so rescans follow renamed files while preserving manual edits, and validate `require_variable` across up to three sampled files (first, middle, and last).
+- **Offline grid audit (`grid_audit` / `openbench ref audit`)**:
+  - Detect bare NetCDF `valid_time` coordinates without a CF `coordinates` attribute, report `all_zero_times` only for fully populated zero slices, handle undated 2-D grids in yearly files using the file year with a warning, and scope cadence gap checks to registered `cadence_years`.
 - **Path expansion, CLI wizards, and `cftime` / colorbars**:
-  - Centralize `OPENBENCH_REF_ROOT` handling in `user_settings.expand_path_with_ref_root` across `manager.py`, `adapter.py`, and `cli/run.py` / `cli/check.py` so relative `OPENBENCH_REF_ROOT` values resolve cleanly to absolute paths and empty `OPENBENCH_REF_ROOT=""` falls back to the persisted reference root (or preserves the placeholder unexpanded) without leaving `$OPENBENCH_REF_ROOT_EXTRA` altered.
+  - Centralize `OPENBENCH_REF_ROOT` handling in `user_settings.expand_path_with_ref_root` across `manager.py`, `adapter.py`, `cli/run.py`, and `cli/check.py` (including Windows `%VAR%` and `%OPENBENCH_REF_ROOT%` token expansion) so relative `OPENBENCH_REF_ROOT` values resolve cleanly to absolute paths and empty `OPENBENCH_REF_ROOT=""` falls back to the persisted reference root (or preserves the placeholder unexpanded) without leaving `$OPENBENCH_REF_ROOT_EXTRA` altered.
   - Resolve `path` and `Station` ancestor directories before checking `is_relative_to` in `new_reference(..., profile=True)` so relative paths escaping outside `OPENBENCH_REF_ROOT` store absolute paths rather than dangling templates, and match canonical `Station` hierarchy when `ref_root` is unconfigured.
   - Track the resolved YAML file path (`_source_path`) in `choose_project` so switching between two files with identical name/output/variables clears prior `variables`, `mode`, and `cores` selections.
   - Use extracted `init_cf` (even without a separate `time` coordinate) when checking padded non-Gregorian `cftime` `file_per_init` runs in `forecast.py`.
-  - Compute precision from tick step size, filter ticks strictly inside `[vmin, vmax]`, and swap inverted `vmin > vmax` bounds across `Fig_ANOVA`, `Fig_Hellinger_Distance`, `Fig_Partial_Least_Squares_Regression`, and `Fig_Three_Cornered_Hat`.
+  - Compute precision from tick step size, enforce strict `vmin <= tick <= vmax` bounds without tolerance overshoot or out-of-range fallback rounding, and swap inverted `vmin > vmax` bounds across `Fig_ANOVA`, `Fig_Hellinger_Distance`, `Fig_Partial_Least_Squares_Regression`, and `Fig_Three_Cornered_Hat`.
 
 ## [3.4.2] - 2026-12-25
 

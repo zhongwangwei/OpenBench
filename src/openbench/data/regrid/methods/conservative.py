@@ -2,6 +2,7 @@
 
 import hashlib
 import logging
+import math
 import os
 import tempfile
 import threading
@@ -19,6 +20,8 @@ from .. import utils
 REGRID_WEIGHT_SCHEMA_VERSION = 2
 # Avoid dense axes above 32 MiB per float64 matrix (before working copies).
 _SPARSE_WEIGHT_ELEMENTS = 4 * 1024**2
+# Aim for 32 MiB per float64 working array, with at least one spatial plane.
+_MAX_EAGER_VALUES = 4 * 1024**2
 _WEIGHT_KEY = tuple[int, str, tuple[str, tuple[int, ...], str], tuple[str, tuple[int, ...], str]]
 
 _WEIGHTS_CACHE_LOCK = threading.Lock()
@@ -195,6 +198,25 @@ def conservative_regrid_dataset(
     return ds_regridded
 
 
+def _weighted_field(da, coords, contract, weights, skipna, nan_threshold):
+    """Round once after accumulation and bound eager float32 working memory."""
+    dtype = np.result_type(np.float32, da.dtype)
+
+    def apply(block):
+        return contract(block, weights, skipna, nan_threshold).astype(dtype, copy=False)
+
+    if da.chunks is not None or da.dtype != np.float32:
+        return apply(da)
+    dim = max((d for d in da.dims if d not in coords), key=da.sizes.__getitem__, default=None)
+    if dim is None or da.sizes[dim] <= 1:
+        return apply(da)
+    plane = math.prod(max(n, coords[d].size) if d in coords else n for d, n in da.sizes.items() if d != dim)
+    step = max(1, _MAX_EAGER_VALUES // max(1, plane))
+    if step >= da.sizes[dim]:
+        return apply(da)
+    return xr.concat([apply(da.isel({dim: slice(i, i + step)})) for i in range(0, da.sizes[dim], step)], dim=dim)
+
+
 def _regrid_dense(data, coords, latitude_coord, skipna, nan_threshold, output_chunks):
     data_vars = dict(data.data_vars)
     # Create weights array and coverage mask for each regridding dim.
@@ -208,6 +230,8 @@ def _regrid_dense(data, coords, latitude_coord, skipna, nan_threshold, output_ch
         source_coords = data[coord].to_numpy()
         if coord == latitude_coord:
             nd_weights = get_weights(source_coords, target_coords, spherical=True)
+        elif str(coord).lower() in {"lon", "longitude"}:
+            nd_weights = get_weights(source_coords, target_coords, longitude=True)
         else:
             nd_weights = get_weights(source_coords, target_coords)
 
@@ -233,12 +257,7 @@ def _regrid_dense(data, coords, latitude_coord, skipna, nan_threshold, output_ch
                 var_output_chunks,
             )
 
-        data_vars[array] = apply_weights(
-            da=data_vars[array],
-            weights=var_weights,
-            skipna=skipna,
-            nan_threshold=nan_threshold,
-        )
+        data_vars[array] = _weighted_field(data_vars[array], coords, apply_weights, var_weights, skipna, nan_threshold)
         # Mask out any regridded points outside the original domain
         # Limit to dims present on this array otherwise .where broadcasts
         var_covered = xr.DataArray(True)
@@ -249,11 +268,26 @@ def _regrid_dense(data, coords, latitude_coord, skipna, nan_threshold, output_ch
     return data_vars
 
 
-def _sparse_weights(source, target, spherical):
+def _overlap_intervals(source, target, longitude):
+    """A coarse target cell can reach both ends of a nearly global region."""
+    a = utils.to_intervalindex(source)
+    b = utils.longitude_intervals(target) if longitude else utils.to_intervalindex(target)
+    if not longitude or a[-1].right - a[0].left >= 360 - 1e-4:
+        return a, b, None
+    start = a.right.searchsorted(b[0].left + 360, side="right") - len(a)
+    stop = a.left.searchsorted(b[-1].right - 360, side="left") + len(a)
+    if not start and stop == len(a):
+        return a, b, None
+    turns, rows = np.divmod(np.arange(start, stop), len(a))
+    a = pd.IntervalIndex.from_arrays(a.left[rows] + turns * 360, a.right[rows] + turns * 360)
+    return a, b, rows
+
+
+def _sparse_weights(source, target, spherical, *, longitude=False):
     """Build a normalized CSR overlap matrix in linear storage for sorted axes."""
     from scipy.sparse import csr_matrix
 
-    a, b = utils.to_intervalindex(source), utils.to_intervalindex(target)
+    a, b, source_rows = _overlap_intervals(np.asarray(source, dtype=float), np.asarray(target, dtype=float), longitude)
     if not a.is_monotonic_increasing or not b.is_monotonic_increasing:
         raise ValueError("Sparse overlap requires sorted coordinates")
     # Each target overlaps a contiguous slice of the source cells.
@@ -270,21 +304,26 @@ def _sparse_weights(source, target, spherical):
     area = np.maximum(upper - lower, 0).astype(float)
     total = np.bincount(cols, weights=area, minlength=len(b))
     np.divide(area, total[cols], out=area, where=total[cols] > 0)
-    return csr_matrix((area, (rows, cols)), shape=(len(a), len(b))), total > 0
+    if source_rows is not None:
+        rows = source_rows[rows]
+    return csr_matrix((area, (rows, cols)), shape=(len(source), len(b))), total > 0
 
 
 def _regrid_sparse(data, coords, latitude_coord, skipna, nan_threshold):
     axes = {}
     coverage = xr.DataArray(True)
     for name, target in coords.items():
-        matrix, mask = _sparse_weights(data[name].to_numpy(), target.to_numpy(), name == latitude_coord)
+        matrix, mask = _sparse_weights(
+            data[name].to_numpy(),
+            target.to_numpy(),
+            name == latitude_coord,
+            longitude=str(name).lower() in {"lon", "longitude"},
+        )
         axes[name] = (target.values, matrix)
         coverage = coverage & xr.DataArray(mask, dims=[name], coords={name: target})
     output = {}
     for name, var in data.data_vars.items():
-        dtype = np.result_type(np.float32, var.dtype)
-        weights = {k: (target, mat.astype(dtype, copy=False)) for k, (target, mat) in axes.items()}
-        output[name] = _apply_sparse_matrices(var, weights, skipna, nan_threshold).where(coverage)
+        output[name] = _weighted_field(var, coords, _apply_sparse_matrices, axes, skipna, nan_threshold).where(coverage)
     return output
 
 
@@ -477,7 +516,9 @@ def get_valid_threshold(nan_threshold: float) -> float:
     return valid_threshold
 
 
-def get_weights(source_coords: np.ndarray, target_coords: np.ndarray, *, spherical: bool = False) -> np.ndarray:
+def get_weights(
+    source_coords: np.ndarray, target_coords: np.ndarray, *, spherical: bool = False, longitude: bool = False
+) -> np.ndarray:
     """Determine the weights to map from the old coordinates to the new coordinates.
 
     Args:
@@ -487,8 +528,10 @@ def get_weights(source_coords: np.ndarray, target_coords: np.ndarray, *, spheric
     Returns:
         Weights, which can be used with a dot product to apply the conservative regrid.
     """
-    source_coords = np.asarray(source_coords)
-    target_coords = np.asarray(target_coords)
+    # Compute cell edges and spherical overlaps in double precision even for
+    # float32 coordinates. Small latitude differences are sensitive to rounding.
+    source_coords = np.asarray(source_coords, dtype=float)
+    target_coords = np.asarray(target_coords, dtype=float)
     if source_coords.size == 0 or target_coords.size == 0:
         raise ValueError("Conservative regridding requires non-empty source and target coordinates")
     if source_coords.size == target_coords.size == 1:
@@ -500,7 +543,7 @@ def get_weights(source_coords: np.ndarray, target_coords: np.ndarray, *, spheric
         )
     if source_coords.size == 1 or target_coords.size == 1:
         raise ValueError("Conservative regridding requires explicit cell bounds for one-sided singleton coordinates")
-    mode = "spherical" if spherical else "linear"
+    mode = "spherical" if spherical else "longitude" if longitude else "linear"
     key = (REGRID_WEIGHT_SCHEMA_VERSION, mode, _coord_cache_token(source_coords), _coord_cache_token(target_coords))
     if _WEIGHTS_CACHE_MAXSIZE:
         with _WEIGHTS_CACHE_LOCK:
@@ -516,12 +559,15 @@ def get_weights(source_coords: np.ndarray, target_coords: np.ndarray, *, spheric
         _record_weight_cache_activity("disk")
         return disk_cached
 
-    target_intervals = utils.to_intervalindex(target_coords)
-    source_intervals = utils.to_intervalindex(source_coords)
+    source_intervals, target_intervals, source_rows = _overlap_intervals(source_coords, target_coords, longitude)
     if spherical:
         overlap = spherical_overlap(source_intervals, target_intervals)
     else:
         overlap = utils.overlap(source_intervals, target_intervals)
+    if source_rows is not None:
+        folded = np.zeros((len(source_coords), len(target_coords)), dtype=overlap.dtype)
+        np.add.at(folded, source_rows, overlap)
+        overlap = folded
     weights = utils.normalize_overlap(overlap)
     weights.setflags(write=False)
     _store_weights_to_disk(key, weights)
@@ -855,9 +901,9 @@ def format_weights(
 ) -> xr.DataArray:
     """Format the raw weights array such that:
 
-    1. Weights match the dtype of the input data
-    1. Weights are chunked 1:1 with the source data
-    2. Weights are chunked as requested in the target grid. If no chunks are
+    1. Weights retain at least double precision during accumulation.
+    2. Weights are chunked 1:1 with the source data.
+    3. Weights are chunked as requested in the target grid. If no chunks are
         provided, the same chunksize as the source grid will be used.
         See: https://github.com/dask/dask/issues/2225
     The explicit sparse apply path converts these arrays to SciPy CSR matrices
@@ -865,8 +911,8 @@ def format_weights(
     because xarray's sparse/dask dispatch is not stable across the supported
     dependency range.
     """
-    # Use single precision weights at minimum, double if input is double
-    weights_dtype = np.result_type(np.float32, input_dtype)
+    # Promote only the separable weights. Round once after both axes and coverage.
+    weights_dtype = np.result_type(np.float64, input_dtype)
     new_weights = weights.astype(weights_dtype, copy=False)
 
     chunks: dict[Hashable, tuple[int, ...] | int] = {}

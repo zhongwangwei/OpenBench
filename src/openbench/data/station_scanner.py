@@ -79,14 +79,43 @@ def station_metadata(ds: xr.Dataset) -> StationMetadata:
     return StationMetadata(coords, years)
 
 
-def station_clock(ds: xr.Dataset, *, position="auto", tim_res=None) -> xr.Dataset:
+def station_clock_kinds(axis, variables):
+    """A station list covers every field, including point samples sharing interval bounds."""
+    from openbench.data.time_position import variable_position
+
+    exclude = {
+        axis.name,
+        getattr(axis, "bounds", ""),
+        "time_bnds",
+        "time_bounds",
+        "history_window_seconds",
+        "history_window_end_minutes",
+    }
+    kinds = set()
+    for name, var in variables.items():
+        if name in exclude or axis.name not in (var.dims if hasattr(var, "dims") else var.dimensions):
+            continue
+        kinds.add(variable_position("auto", cell_methods=getattr(var, "cell_methods", "")))
+        if len(kinds) == 2:
+            break
+    return kinds
+
+
+def station_clock(ds: xr.Dataset, *, position="auto", tim_res=None, kinds=None) -> xr.Dataset:
     """Measure the represented dates without rewriting the native station file."""
     from openbench.data.time_position import apply_time_position
 
     if "time" not in ds.coords or not hasattr(ds.time, "dt") or ds.time.isnull().any():
         return ds
     try:
-        return apply_time_position(ds, position=position, tim_res=tim_res)
+        if position == "auto":
+            kinds = station_clock_kinds(ds.time, ds.data_vars) if kinds is None else kinds
+            if kinds == {"instant"}:
+                return ds
+        result = apply_time_position(ds, position=position, tim_res=tim_res)
+        if position == "auto" and "instant" in kinds and result is not ds:
+            result = result.assign_coords(_ob_point_time=("time", ds.time.values))
+        return result
     except ValueError as exc:
         if position != "auto":
             raise
@@ -538,7 +567,11 @@ def _site_coords(info: StationMetadata, row: pd.Series | None, name: str) -> tup
 def _dataset_year_range(ds: xr.Dataset) -> tuple[int, int]:
     if "time" not in ds.dims and "time" not in ds.coords:
         raise ValueError("No time coordinate")
-    return _year_bounds(ds["time"].values)
+    first, last = _year_bounds(ds["time"].values)
+    if "_ob_point_time" in ds.coords:
+        point_first, point_last = _year_bounds(ds["_ob_point_time"].values)
+        return min(first, point_first), max(last, point_last)
+    return first, last
 
 
 def _year_bounds(values) -> tuple[int, int]:

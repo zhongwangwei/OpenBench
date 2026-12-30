@@ -64,7 +64,7 @@ def _runner_bindings(*, simulations=("SimA", "SimB")):
 def test_statistics_loader_uses_preprocessed_dataset_units_not_original_config_unit():
     proc = BasicProcessing.__new__(BasicProcessing)
     proc.check_coordinate = lambda ds: ds
-    proc.check_dataset_time_integrity = lambda ds, *_args: ds
+    proc.check_dataset_time_integrity = lambda ds, *_args, **_kwargs: ds
     proc.select_timerange = lambda ds, *_args: ds
     ds = xr.Dataset(
         {"tas": (("time", "lat", "lon"), [[[273.15]]], {"units": "K"})},

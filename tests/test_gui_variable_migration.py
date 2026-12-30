@@ -4,10 +4,12 @@ from types import SimpleNamespace
 import pytest
 import yaml
 
-pytest.importorskip("PySide6")
+from tests.conftest import require_qt_widgets
 
-from openbench.gui.config_manager import ConfigManager, migrate_gui_variable_config
-from openbench.gui.controller import WizardController
+require_qt_widgets()
+
+from openbench.gui.config_manager import ConfigManager, migrate_gui_variable_config  # noqa: E402
+from openbench.gui.controller import WizardController  # noqa: E402
 
 
 def _legacy_config():

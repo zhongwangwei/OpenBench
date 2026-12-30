@@ -74,7 +74,7 @@ def test_gui_import_guard_reports_all_missing_runtime_dependencies(monkeypatch):
     real_import = gui_package.import_module
 
     def fake_import(name):
-        if name in {"psutil", "paramiko"}:
+        if name in {"PySide6.QtWidgets", "psutil"}:
             raise ImportError(name)
         return real_import(name)
 
@@ -84,7 +84,7 @@ def test_gui_import_guard_reports_all_missing_runtime_dependencies(monkeypatch):
         gui_package._check_gui_deps()
     except ImportError as exc:
         message = str(exc)
-        assert "psutil, paramiko" in message
+        assert "PySide6.QtWidgets, psutil" in message
         assert "colm-openbench[gui]" in message
     else:
         raise AssertionError("expected missing GUI dependencies to be reported")

@@ -16,15 +16,19 @@ from types import SimpleNamespace
 import pytest
 import yaml
 
-from openbench.gui import path_utils
-from openbench.gui.config_manager import (
+from tests.conftest import require_qt_widgets
+
+require_qt_widgets()
+
+from openbench.gui import path_utils  # noqa: E402
+from openbench.gui.config_manager import (  # noqa: E402
     ConfigManager,
     is_builtin_model,
     model_definition_from_registry,
     registry_model_profile,
 )
-from openbench.gui.pages import page_sim_data
-from tests.gui_fakes import FakeLineEdit as _Text
+from openbench.gui.pages import page_sim_data  # noqa: E402
+from tests.gui_fakes import FakeLineEdit as _Text  # noqa: E402
 
 # ---------------------------------------------------------------------------
 # Bug 1 — scan root inference

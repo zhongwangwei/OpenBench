@@ -6,7 +6,6 @@ from openbench.visualization._figure_io import save_figure
 from openbench.util.filenames import filename_component
 
 import cartopy.crs as ccrs
-import cartopy.feature as cfeature
 import matplotlib
 import matplotlib.pyplot as plt
 import numpy as np
@@ -14,7 +13,7 @@ import xarray as xr
 from matplotlib import colors, rcParams
 
 from openbench.util.converttype import Convert_Type
-from openbench.visualization._geo_axes import add_rivers, configure_geo_axis
+from openbench.visualization._geo_axes import add_map_features, configure_geo_axis
 from openbench.visualization._validation import finite_min_max
 
 from openbench.util._nc_paths import open_nc_dataset
@@ -58,11 +57,10 @@ def get_index(vmin, vmax, colormap):
     ticks = matplotlib.ticker.MultipleLocator(base=colorbar_ticks)
     mticks = ticks.tick_values(vmin=vmin, vmax=vmax)
     decimals = max(2, -math.floor(math.log10(colorbar_ticks)) + 1)
-    tol = 1e-12 * max(1.0, abs(float(vmin)), abs(float(vmax)))
     rounded: list[float] = []
     for tick in mticks:
         val = round(float(tick), decimals)
-        if vmin - tol <= val <= vmax + tol and (not rounded or val > rounded[-1]):
+        if vmin <= val <= vmax and (not rounded or val > rounded[-1]):
             rounded.append(val)
     mticks = rounded
 
@@ -73,7 +71,7 @@ def get_index(vmin, vmax, colormap):
     elif len(bnd) > cmap.N:
         bnd = np.linspace(vmin, vmax, min(21, cmap.N))
     if len(mticks) < 2 or len(mticks) > 15:
-        mticks = [round(float(t), decimals) for t in np.linspace(vmin, vmax, 6)]
+        mticks = [float(t) for t in np.linspace(vmin, vmax, 6)]
     norm = colors.BoundaryNorm(bnd, cmap.N)
     return mticks, norm, bnd
 
@@ -119,11 +117,7 @@ def map(file, method_name, data_sources, ilon, ilat, data, title, main_nml, opti
             data, cmap=option["cmap"], vmin=option["vmin"], vmax=option["vmax"], extent=extent, origin=origin
         )
 
-    coastline = cfeature.NaturalEarthFeature("physical", "coastline", "50m", edgecolor="0.6", facecolor="none")
-    ax.add_feature(cfeature.LAND, facecolor="0.9")
-    ax.add_feature(coastline, linewidth=0.6)
-    ax.add_feature(cfeature.LAKES, alpha=1, facecolor="white", edgecolor="white")
-    add_rivers(ax, option)
+    add_map_features(ax, option, coastline="50m")
     configure_geo_axis(
         ax,
         option,
@@ -134,8 +128,8 @@ def map(file, method_name, data_sources, ilon, ilat, data, title, main_nml, opti
     ax.set_adjustable("datalim")
     ax.set_aspect("equal", adjustable="box")
 
-    if option["title"] is None:
-        option["title"] = f"Mann-Kendall Test Results ({title})"
+    if not option["title"]:
+        option["title"] = f"ANOVA ({title})"
     ax.set_xlabel(option["xticklabel"], fontsize=option["xtick"] + 1, labelpad=20)
     ax.set_ylabel(option["yticklabel"], fontsize=option["ytick"] + 1, labelpad=40)
     ax.set_title(option["title"], fontsize=option["title_size"])
@@ -182,6 +176,21 @@ def make_ANOVA(file, method_name, data_sources, main_nml, statistic_nml, option)
     ds = Convert_Type.convert_nc(ds)
     ilat = ds.lat.values
     ilon = ds.lon.values
+
+    if "sum_sq" in ds:
+        for index, factor in enumerate(ds.factors.values):
+            for name in ("p_value", "sum_sq"):
+                data = ds[name].isel(factors=index).transpose("lat", "lon")
+                # The residual has a sum of squares but no p-value.
+                if not np.isfinite(data.values).any():
+                    continue
+                if name == "p_value":
+                    option.update(extend="neither", vmin=0, vmax=1)
+                else:
+                    lo, hi = finite_min_max(data, label="ANOVA sum_sq")
+                    option.update(extend="both", vmin=lo, vmax=hi)
+                map(file, method_name, data_sources, ilon, ilat, data, f"{name}_factor{factor}", main_nml, option)
+        return
 
     F_statistic = ds.F_statistic
     p_value = ds.p_value

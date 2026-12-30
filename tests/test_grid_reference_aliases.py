@@ -128,3 +128,42 @@ def test_grid_discovery_emits_canonical_names(tmp_path):
     assert sorted(v.registry_name for g in groups for v in g.variants.values()) == sorted(
         [new for _, new, _ in PAIRS] + ["MSWX_0p25_MidRes"]
     )
+
+
+def test_smap_snow_menu_prefers_complete_daily_series(tmp_path, monkeypatch):
+    from openbench.cli.init_cmd import _reference_candidates_by_variable
+
+    local = RegistryManager(user_dir=tmp_path)
+    remote = RemoteRegistrySnapshot(None, (), {"references": [r.to_dict() for r in local.list_references()]})
+    monkeypatch.setattr(remote, "_ensure_current_target", lambda: None)
+    composite = "SMAP_L4_0p25_MidRes"
+    for registry in (local, remote):
+        snow = [r.name for r in registry.references_for_variable("snow_depth") if r.name.startswith("SMAP_L4")]
+        assert sorted(snow) == ["SMAP_L4_LowRes", "SMAP_L4_MidRes", "SMAP_L4_V8_0p1_HigRes", "SMAP_L4_V8_0p25_MidRes"]
+        assert composite in {r.name for r in registry.references_for_variable("Baseflow")}
+    template = _reference_candidates_by_variable(local.list_references())
+    assert composite not in {r.name for r in template["snow_depth"]}
+    assert composite in {r.name for r in template["baseflow"]}
+
+
+def test_smap_explicit_composite_snow_keeps_original_release(tmp_path):
+    from openbench.config.loader import load_zenodo_catalog
+    from openbench.config.resolver import resolve_all_references
+    from tests.test_zenodo_provenance import _project
+
+    composite = "SMAP_L4_0p25_MidRes"
+    cfg = _project(tmp_path, composite, ["Snow_Depth"], [2016, 2016])
+    (ref,) = resolve_all_references(cfg, RegistryManager(user_dir=tmp_path))
+    assert ref.resolved_name == composite
+    assert ref.var_map.prefix_fallback == ["_zenodo_snow_depth_"]
+    catalog = load_zenodo_catalog()
+    assert catalog[composite].variables["Snow_Depth"]["concept_doi"] == "10.5281/zenodo.25001790"
+    assert catalog["SMAP_L4_MidRes"].variables["Snow_Depth"]["concept_doi"] == "10.5281/zenodo.24987978"
+
+
+def test_smap_composite_available_if_standalone_removed(tmp_path):
+    overlay = tmp_path / "references" / "reference_catalog.yaml"
+    overlay.parent.mkdir()
+    overlay.write_text("SMAP_L4_MidRes:\n  _deleted: true\n")
+    refs = RegistryManager(user_dir=tmp_path).references_for_variable("Snow_Depth")
+    assert "SMAP_L4_0p25_MidRes" in {r.name for r in refs}

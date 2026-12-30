@@ -53,6 +53,23 @@ def list_datasets(variable, fmt):
     return _ref_commands.list_datasets(variable, fmt, reference_to_dict_fn=_reference_to_dict)
 
 
+@data.command()
+@click.argument("name", required=False)
+@click.option("--all", "all_grids", is_flag=True, help="Audit every registered grid. May read terabytes.")
+@click.option("--variable", help="Restrict to one OpenBench variable.")
+@click.option("--year", type=click.IntRange(1, 9999), help="Filter files and dated samples by calendar year.")
+@click.option(
+    "--zeros-only", is_flag=True, help="Check only for fully populated all-zero grids and skip other value statistics."
+)
+@click.option("--fixed-mask", is_flag=True, help="Compare valid cell positions across time for each variable.")
+@click.option("-o", "--output", type=click.Path(path_type=Path, dir_okay=False), help="Write a new JSON Lines report.")
+def audit(name, all_grids, variable, year, output, zeros_only=False, fixed_mask=False):
+    """Read local grid data values and report quality issues. Use NAME or --all."""
+    from openbench.cli._ref_audit import run_audit
+
+    run_audit(name, all_grids, variable, year, output, zeros_only, fixed_mask)
+
+
 @data.command(hidden=True)
 @click.argument("names", nargs=-1, required=True)
 def download(names):

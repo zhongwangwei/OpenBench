@@ -1,7 +1,6 @@
 import os
 
 import cartopy.crs as ccrs
-import cartopy.feature as cfeature
 import matplotlib
 import matplotlib.pyplot as plt
 import numpy as np
@@ -13,7 +12,7 @@ from openbench.visualization._figure_io import save_figure
 from openbench.util.converttype import Convert_Type
 
 from .Fig_toolbox import get_index
-from ._geo_axes import add_rivers, configure_geo_axis
+from ._geo_axes import add_map_features, configure_geo_axis
 
 from openbench.util._nc_paths import open_nc_dataset
 
@@ -68,11 +67,7 @@ def make_Correlation(file, method_name, main_nml, option):
     else:
         cs = ax.imshow(data, cmap=cmap, vmin=mticks[0], vmax=mticks[-1], extent=extent, origin=origin)
 
-    coastline = cfeature.NaturalEarthFeature("physical", "coastline", "50m", edgecolor="0.6", facecolor="none")
-    ax.add_feature(cfeature.LAND, facecolor="0.9")
-    ax.add_feature(coastline, linewidth=0.6)
-    ax.add_feature(cfeature.LAKES, alpha=1, facecolor="white", edgecolor="white")
-    add_rivers(ax, option)
+    add_map_features(ax, option, coastline="50m")
     configure_geo_axis(
         ax,
         option,

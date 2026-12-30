@@ -519,12 +519,12 @@ def parallel_coordinate_plot(
     ----------
     - `data`: 2-d numpy array for metrics
     - `metric_names`: list, names of metrics for individual vertical axes (axis=1)
-    - `model_names`: list, name of models for markers/lines (axis=0)
+    - `model_names`: sequence of model names for markers/lines (axis=0)
     - `models_to_highlight`: list, default=None, List of models to highlight as lines or marker
     - `models_to_highlight_by_line`: bool, default=True, highlight as lines. If False, as marker
     - `models_to_highlight_colors`: list, default=None, List of colors for models to highlight as lines
     - `models_to_highlight_labels`: list, default=None, List of string labels for models to highlight as lines
-    - `models_to_highlight_markers`: list, matplotlib markers for models to highlight if as marker
+    - `models_to_highlight_markers`: markers cycled over highlighted models, defaulting to the plot markers
     - `models_to_highlight_markers_size`: float, size of matplotlib markers for models to highlight if as marker
     - `fig`: `matplotlib.figure` instance to which the parallel coordinate plot is plotted.
              If not provided, use current axes or create a new one.  Optional.
@@ -582,8 +582,7 @@ def parallel_coordinate_plot(
     2024-03 parameter added for violin plot label
     2024-04 parameters added for arrow and option added for ymax/ymin setting
     """
-    models_to_highlight = list(models_to_highlight or [])
-    models_to_highlight_markers = list(models_to_highlight_markers or ["s", "o", "^", "*"])
+    models_to_highlight = [] if models_to_highlight is None else list(models_to_highlight)
     option = dict(option or {})
     params = {
         "legend.fontsize": "large",
@@ -595,6 +594,13 @@ def parallel_coordinate_plot(
     pylab.rcParams.update(params)
 
     _quick_qc(data, model_names, metric_names, model_names2=model_names2)
+    if comparing_models is not None:
+        if not isinstance(comparing_models, (tuple, list)) or len(comparing_models) != 2:
+            raise ValueError("comparing_models must be a tuple or list of exactly two model names")
+        model_names = list(model_names)
+        for name in comparing_models:
+            if not isinstance(name, str) or name not in model_names:
+                raise ValueError(f"Unknown model in comparing_models: {name!r}")
 
     zs, zs_middle, N, ymins, ymaxs, df_stacked, df2_stacked = _data_transform(
         data,
@@ -710,6 +716,8 @@ def parallel_coordinate_plot(
         marker_types = ["o", "s", "*", "^", "X", "D", "p"]
         markers = list(flatten([[marker] * len(colors) for marker in marker_types]))
 
+    highlight_markers = [] if models_to_highlight_markers is None else list(models_to_highlight_markers)
+    highlight_markers = highlight_markers or markers
     colors *= len(marker_types)
     mh_index = 0
     for j, model in enumerate(model_names):
@@ -739,8 +747,8 @@ def parallel_coordinate_plot(
                 ax.plot(
                     range(N),
                     zs[j, :],
-                    # models_to_highlight_markers[mh_index],
-                    markers[mh_index],
+                    marker=highlight_markers[mh_index % len(highlight_markers)],
+                    linestyle="none",
                     c=color,
                     label=label,
                     markersize=models_to_highlight_markers_size,
@@ -768,56 +776,55 @@ def parallel_coordinate_plot(
         ax.plot(range(N), zs_middle, "-", c="k", label=vertical_center_line_label, lw=1)
 
     if comparing_models is not None:
-        if isinstance(comparing_models, tuple) or (isinstance(comparing_models, list) and len(comparing_models) == 2):
-            x = range(N)
-            m1 = model_names.index(comparing_models[0])
-            m2 = model_names.index(comparing_models[1])
-            y1 = zs[m1, :]
-            y2 = zs[m2, :]
+        x = range(N)
+        m1 = model_names.index(comparing_models[0])
+        m2 = model_names.index(comparing_models[1])
+        y1 = zs[m1, :]
+        y2 = zs[m2, :]
 
-            if fill_between_lines:
-                ax.fill_between(
-                    x,
-                    y1,
-                    y2,
-                    where=(y2 > y1),
-                    facecolor=fill_between_lines_colors[0],
-                    interpolate=False,
-                    alpha=0.5,
-                )
-                ax.fill_between(
-                    x,
-                    y1,
-                    y2,
-                    where=(y2 < y1),
-                    facecolor=fill_between_lines_colors[1],
-                    interpolate=False,
-                    alpha=0.5,
-                )
+        if fill_between_lines:
+            ax.fill_between(
+                x,
+                y1,
+                y2,
+                where=(y2 > y1),
+                facecolor=fill_between_lines_colors[0],
+                interpolate=False,
+                alpha=0.5,
+            )
+            ax.fill_between(
+                x,
+                y1,
+                y2,
+                where=(y2 < y1),
+                facecolor=fill_between_lines_colors[1],
+                interpolate=False,
+                alpha=0.5,
+            )
 
-            if arrow_between_lines:
-                for xi, yi1, yi2 in zip(x, y1, y2):
-                    if yi2 > yi1:
-                        arrow_color = arrow_between_lines_colors[0]
-                    elif yi2 < yi1:
-                        arrow_color = arrow_between_lines_colors[1]
-                    else:
-                        arrow_color = None
-                    arrow_length = yi2 - yi1
-                    ax.arrow(
-                        xi,
-                        yi1,
-                        0,
-                        arrow_length,
-                        color=arrow_color,
-                        length_includes_head=True,
-                        alpha=arrow_alpha,
-                        width=arrow_width,
-                        linewidth=arrow_linewidth,
-                        head_width=arrow_head_width,
-                        head_length=arrow_head_length,
-                        zorder=999,
-                    )
+        if arrow_between_lines:
+            for xi, yi1, yi2 in zip(x, y1, y2):
+                if yi2 > yi1:
+                    arrow_color = arrow_between_lines_colors[0]
+                elif yi2 < yi1:
+                    arrow_color = arrow_between_lines_colors[1]
+                else:
+                    arrow_color = None
+                arrow_length = yi2 - yi1
+                ax.arrow(
+                    xi,
+                    yi1,
+                    0,
+                    arrow_length,
+                    color=arrow_color,
+                    length_includes_head=True,
+                    alpha=arrow_alpha,
+                    width=arrow_width,
+                    linewidth=arrow_linewidth,
+                    head_width=arrow_head_width,
+                    head_length=arrow_head_length,
+                    zorder=999,
+                )
 
     if option.get("situation") == 2:
         if "x_rotation" in option:

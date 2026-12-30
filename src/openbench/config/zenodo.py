@@ -27,6 +27,7 @@ from openbench.config.schema import (
     ZenodoConcepts,
     ZenodoFile,
     ZenodoVersion,
+    evaluation_years,
 )
 from openbench.data.coordinates import NC_SUFFIXES
 from openbench.data.file_lookup import (
@@ -39,6 +40,7 @@ from openbench.data.file_lookup import (
     year_matches,
 )
 from openbench.data.registry.schema import reference_grid_res, reference_years
+from openbench.data.registry.station_names import station_distribution_filename
 from openbench.util._nc_paths import open_nc_header
 from openbench.util.exceptions import DataProcessingError
 from openbench.util.names import get_mapping_value_case_insensitive
@@ -112,17 +114,41 @@ def _local_annual_inputs(directory, var_map, years, cache_prefix, grouping, inve
     return native
 
 
+def _whole_files(ref_ds, mapping, directory):
+    if ref_ds.data_type == "stn":
+        filename = station_distribution_filename(ref_ds, mapping)
+        if not filename:
+            return
+        if getattr(ref_ds, "station_matching", None):
+            from openbench.data.station_matcher import resolve_station_dataset
+
+            if path := resolve_station_dataset(directory, filename):
+                yield path
+        elif (path := Path(directory) / filename).is_file():
+            yield path
+        return
+    for prefix in prefix_candidates(mapping.prefix or "", mapping.prefix_fallback):
+        for path in single_file_paths(directory, prefix, mapping.suffix or ""):
+            if Path(path).is_file():
+                yield Path(path)
+
+
 def supports_catalog_download(ref_ds, var_map, options: ZenodoConceptOptions | None) -> bool:
-    """Whether this grid layout can use a bundled Zenodo entry, independent of local files."""
+    """Whether this reference layout can use a bundled Zenodo entry, independent of local files."""
     if (
         not options
-        or ref_ds.data_type != "grid"
-        or ("grid_res" in options and reference_grid_res(ref_ds, var_map) != options["grid_res"])
         or var_map is None
+        or ("grid_res" in options and reference_grid_res(ref_ds, var_map) != options["grid_res"])
         or getattr(var_map, "compute", None)
     ):
         return False
     grouping = str(getattr(ref_ds, "data_groupby", "")).strip().lower()
+    if ref_ds.data_type != "grid":
+        return (
+            grouping == "single"
+            and not options.get("annual_cache")
+            and bool(station_distribution_filename(ref_ds, var_map))
+        )
     if options.get("annual_cache"):
         return grouping in {"year", "month", "day"} and _annual_cache_prefix(var_map, options) is not None
     return grouping in {"single", "year"}
@@ -139,13 +165,7 @@ def missing_catalog_inputs(ref_ds, var_map, root, directory, options, years, *, 
         return []
     grouping = str(ref_ds.data_groupby).strip().lower()
     if grouping == "single":
-        prefix, suffix = var_map.prefix or "", var_map.suffix or ""
-        present = any(
-            Path(path).is_file()
-            for candidate in prefix_candidates(prefix, var_map.prefix_fallback)
-            for path in single_file_paths(directory, candidate, suffix)
-        )
-        return [] if present else [None]
+        return [] if any(_whole_files(ref_ds, var_map, directory)) else [None]
     cache_prefix = _annual_cache_prefix(var_map, options)
     matches = _local_annual_inputs(
         directory, var_map, years, cache_prefix, grouping, inventory, last_month=options.get("last_month")
@@ -159,12 +179,13 @@ def _catalog_probe_years(cfg, ref, registry, ref_ds, var_map) -> list[int]:
     override = _source_override(cfg, ref.source_name) or _source_override(cfg, ref.resolved_name)
     if not has_reference_year_override(override, ref.var_name):
         # A publication can extend catalog defaults, but never explicit project limits.
-        start, end = cfg.project.years
+        start, end = evaluation_years(cfg.project)
         known = reference_years(ref_ds, var_map)
-        if known and end >= known[0] and cfg.project.time_alignment != "strict":
-            # Earlier project spin-up years do not imply missing observations.
-            start = max(start, known[0])
-        var_map = replace(var_map, years=[start, end])
+        if known and len(known) >= 2:
+            if end >= known[0]:
+                # Keep valid timezone neighbours and ignore earlier spin-up years.
+                start, end = known[0], max(end, known[1])
+            var_map = replace(var_map, years=[start, end])
     return required_reference_years(cfg, registry, ref.var_name, ref_ds, var_map)
 
 
@@ -184,7 +205,7 @@ def _needs_catalog_download(cfg, ref, registry, options) -> bool:
     return bool(missing_catalog_inputs(ref_ds, var_map, root, directory, options, years))
 
 
-def _local_catalog_version(cfg, ref, registry, options) -> dict | None:
+def _local_catalog_version(cfg, ref, registry, options, *, installed_years=None) -> dict | None:
     """Use a receipt only when its installed file is part of this evaluation."""
     ref_ds, mapping, root, directory = effective_reference_layout(cfg, ref)
     if (
@@ -200,21 +221,20 @@ def _local_catalog_version(cfg, ref, registry, options) -> dict | None:
         return None
     grouping = str(ref_ds.data_groupby).strip().lower()
     if grouping == "single":
-        for prefix in prefix_candidates(mapping.prefix or "", mapping.prefix_fallback):
-            for path in single_file_paths(directory, prefix, mapping.suffix or ""):
-                if Path(path).name in receipts:
-                    entry = receipts[Path(path).name]
-                    if not entry:
-                        raise DataProcessingError(f"Managed file {path} has no binding for {ref.var_name}")
-                    if entry.get("_legacy_file"):
-                        # Old receipts only remember the last binding. Restore its
-                        # sibling from a completed run only for the exact same object.
-                        prior = saved_references(cfg, resume=False).get(ref.resolved_name, {})
-                        candidate = get_mapping_value_case_insensitive(prior, ref.var_name)
-                        if isinstance(candidate, dict) and _same_whole_file(candidate, entry):
-                            return candidate
-                        logger.warning("Legacy Zenodo receipt for %s has no per-variable coverage.", path)
-                    return entry
+        for path in _whole_files(ref_ds, mapping, directory):
+            if path.name in receipts:
+                entry = receipts[path.name]
+                if not entry:
+                    raise DataProcessingError(f"Managed file {path} has no binding for {ref.var_name}")
+                if entry.get("_legacy_file"):
+                    # Old receipts only remember the last binding. Restore its
+                    # sibling from a completed run only for the exact same object.
+                    prior = saved_references(cfg, resume=False).get(ref.resolved_name, {})
+                    candidate = get_mapping_value_case_insensitive(prior, ref.var_name)
+                    if isinstance(candidate, dict) and _same_whole_file(candidate, entry):
+                        return candidate
+                    logger.warning("Legacy Zenodo receipt for %s has no per-variable coverage.", path)
+                return entry
         return None
 
     years = _catalog_probe_years(cfg, ref, registry, ref_ds, mapping)
@@ -234,6 +254,8 @@ def _local_catalog_version(cfg, ref, registry, options) -> dict | None:
     }
     if not selected:
         return None
+    if installed_years is not None:
+        installed_years.update(selected)
     return _covering_annual_version(selected, f"{ref.resolved_name}/{ref.var_name}")
 
 
@@ -277,8 +299,10 @@ def _covering_annual_version(selected: dict[int, dict], label: str) -> dict:
     )
 
 
-def prepare_zenodo(cfg: OpenBenchConfig, *, resolved=None, resume=False, output_only=False) -> OpenBenchConfig:
-    """Resolve selected Concept DOIs once and keep the caller's configuration reusable."""
+def prepare_zenodo(
+    cfg: OpenBenchConfig, *, resolved=None, resume=False, output_only=False, update_checks=None
+) -> OpenBenchConfig:
+    """Resolve Concept DOIs once. Optional update checks never change the selected versions."""
     reference = getattr(cfg, "reference", None)
     entries = getattr(reference, "zenodo", None) or {}
     if (
@@ -320,10 +344,13 @@ def prepare_zenodo(cfg: OpenBenchConfig, *, resolved=None, resume=False, output_
         previous = get_mapping_value_case_insensitive(saved.get(saved_key, {}), variable)
         if previous is None and (output_only or ref is None):
             continue
+        installed_years: set[int] | None = (
+            set() if update_checks is not None and entry.fallback and not resume and not output_only else None
+        )
         if previous is None and entry.fallback:
             registry = registry or get_registry()
             if not _needs_catalog_download(cfg, ref, registry, options):
-                previous = _local_catalog_version(cfg, ref, registry, options)
+                previous = _local_catalog_version(cfg, ref, registry, options, installed_years=installed_years)
                 if previous is None:
                     if not resume and "concept_doi" in options:
                         _check_native_extension(cfg, ref, options, manifest_dataset, fetched)
@@ -357,14 +384,33 @@ def prepare_zenodo(cfg: OpenBenchConfig, *, resolved=None, resume=False, output_
             local = _local_catalog_version(cfg, ref, registry, options)
             if local is None:
                 continue
+            if installed_years is not None:
+                update_checks[dataset, variable] = "Zenodo update check unavailable while offline."
+                installed_years = None
             version = _binding_version(dataset, variable, manifest_dataset, options, local, fetched, True)
         if previous and entry.fallback and not resume and not output_only and version.file is not None:
             if version.coverage:
                 # A sibling with a later end can explain a shorter variable span.
                 published_end = max([version.coverage[1], *(span[1] for span in version.shared_coverage.values())])
-                if cfg.project.years[1] > published_end or cfg.project.years[1] < version.coverage[0]:
+                if not version.coverage[0] <= evaluation_years(cfg.project)[1] <= published_end:
                     _check_whole_extension(cfg, ref, version.coverage, version.concept_doi, manifest_dataset, fetched)
         versions.setdefault(dataset, {})[variable] = version
+        if installed_years is not None:
+            # Missing files select the latest publication for planning. Existing
+            # files can still have receipts from an older one.
+            try:
+                if previous is None:
+                    local = _local_catalog_version(cfg, ref, registry, options, installed_years=installed_years)
+                    if local is None:
+                        continue
+                    installed = _binding_version(dataset, variable, manifest_dataset, options, local, fetched, True)
+                    latest = version
+                else:
+                    installed = version
+                    latest = _binding_version(dataset, variable, manifest_dataset, options, None, fetched, True)
+                update_checks[dataset, variable] = (installed, latest, installed_years)
+            except (DataProcessingError, OSError, HTTPException) as exc:
+                update_checks[dataset, variable] = f"Zenodo update check unavailable: {exc}"
     return replace(cfg, reference=replace(cfg.reference, _zenodo_versions=versions))
 
 
@@ -394,12 +440,13 @@ def _check_native_extension(cfg, ref, options, publication, fetched) -> None:
     """Check only a whole file whose requested window exceeds the known catalog range."""
     ref_ds, mapping, root, directory = effective_reference_layout(cfg, ref)
     known = reference_years(ref_ds, mapping)
+    end = evaluation_years(cfg.project)[1]
     if (
         str(ref_ds.data_groupby).lower() != "single"
         or not root
         or not directory
         or not known
-        or known[0] <= cfg.project.years[1] <= known[-1]
+        or known[0] <= end <= known[-1]
         or not _catalog_grid_matches(ref.ref_ds, ref_ds, mapping, options)
         or not supports_catalog_download(ref_ds, mapping, options)
     ):
@@ -408,16 +455,15 @@ def _check_native_extension(cfg, ref, options, publication, fetched) -> None:
 
     from openbench.data.time_coverage import time_years
 
-    for prefix in prefix_candidates(mapping.prefix or "", mapping.prefix_fallback):
-        for path in single_file_paths(directory, prefix, mapping.suffix or ""):
-            try:
-                with open_nc_header(Dataset, path) as nc:
-                    bounds = time_years(nc, deep=False)
-            except (OSError, RuntimeError):
-                return  # Preflight reports unreadable headers.
-            if bounds and not bounds[0] <= cfg.project.years[1] <= bounds[1]:
-                _check_whole_extension(cfg, ref, bounds, options["concept_doi"], publication, fetched)
-            return
+    for path in _whole_files(ref_ds, mapping, directory):
+        try:
+            with open_nc_header(Dataset, path) as nc:
+                bounds = time_years(nc, deep=False)
+        except (OSError, RuntimeError):
+            return  # Preflight reports unreadable headers.
+        if bounds and not bounds[0] <= end <= bounds[1]:
+            _check_whole_extension(cfg, ref, bounds, options["concept_doi"], publication, fetched)
+        return
 
 
 def _check_whole_extension(cfg, ref, coverage, concept_doi, publication, fetched) -> None:
@@ -426,7 +472,7 @@ def _check_whole_extension(cfg, ref, coverage, concept_doi, publication, fetched
     if has_reference_year_override(override, ref.var_name):
         return
     first, last = coverage
-    start, end = cfg.project.years
+    start, end = evaluation_years(cfg.project)
     label = f"{ref.resolved_name}/{ref.var_name}"
     usable = cfg.project.time_alignment != "strict" and start <= last and end >= first
     try:
@@ -700,7 +746,7 @@ def reference_download_plan(
     cache_prefix = _annual_cache_prefix(var_map, options) if annual and var_map is not None else None
     grouped_archive = grouping in {"month", "day"} and cache_prefix is not None
     if (
-        ref_ds.data_type != "grid"
+        (ref_ds.data_type != "grid" and (annual or not station_distribution_filename(ref_ds, var_map)))
         or (grouping != expected_grouping and not grouped_archive)
         or var_map is None
         or var_map.compute
@@ -708,7 +754,7 @@ def reference_download_plan(
         if annual or online:
             kind = "annual files" if annual else "whole-period files"
             return [], [
-                f"Zenodo {kind} for {name} require a gridded reference with data_groupby {expected_grouping.title()}"
+                f"Zenodo {kind} for {name} require a supported reference with data_groupby {expected_grouping.title()}"
             ]
         return [], []
     if (
@@ -760,7 +806,10 @@ def reference_download_plan(
     prefixes = prefix_candidates(prefix, var_map.prefix_fallback)
     suffix = var_map.suffix or ""
     if isinstance(manifest, ZenodoFile):
-        expected = {f"{prefix}{suffix}{ext}" for prefix in prefixes for ext in NC_SUFFIXES}
+        station_file = station_distribution_filename(ref_ds, var_map)
+        expected = (
+            {station_file} if station_file else {f"{prefix}{suffix}{ext}" for prefix in prefixes for ext in NC_SUFFIXES}
+        )
         if manifest.filename not in expected:
             if online:
                 return [], [f"Zenodo filename {manifest.filename!r} for {name} does not match its reference layout"]
@@ -770,19 +819,14 @@ def reference_download_plan(
             if version.coverage is None:
                 return [], [f"Zenodo file for {name}/{resolved_ref.var_name} has no coverage"]
             start, end = version.coverage
-            project_start, project_end = cfg.project.years
+            project_start, project_end = evaluation_years(cfg.project)
             if project_end < start or project_start > end or (years and (years[0] < start or years[-1] > end)):
                 return [], [f"Zenodo file for {name}/{resolved_ref.var_name} covers only {start}–{end}"]
         if not years:
             return [], []
         period = version.coverage if version is not None else None
         expected_years = _Coverage(period[0] if period else None, period[1] if period else None, tuple(years))
-        files = [
-            Path(path)
-            for prefix in prefixes
-            for path in single_file_paths(directory, prefix, suffix)
-            if Path(path).is_file()
-        ]
+        files = list(_whole_files(ref_ds, var_map, directory))
         if files:
             first, *others = files
             if not fallback or managed(files):

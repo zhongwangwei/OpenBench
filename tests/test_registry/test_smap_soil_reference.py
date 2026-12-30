@@ -98,8 +98,8 @@ def test_resolution_selection_and_legacy_snow(tmp_path):
     combined = registry.get_reference("SMAP_L4_0p25_MidRes")
     assert combined.variables["Snow_Depth"].varunit == "m"
     assert combined.variables["Baseflow"].varunit == "kg m-2 s-1"
-    assert "Baseflow and snow depth are globally missing on 2016-06-13" in combined.description
-    assert "The separate SMAP_L4_MidRes snow-depth series includes that day" in combined.description
+    assert "All 45 fields are missing on 2016-06-13" in combined.description
+    assert "The separate SMAP_L4_MidRes snow-depth series retains unverified values" in combined.description
     profile = scanner.get_reference_profile("SMAP_L4")
     assert profile["data_groupby"] == "Single"
     assert profile["variables"] == {"Snow_Depth": {"varname": "snow_depth", "varunit": "m"}}

@@ -945,7 +945,8 @@ def test_r13_p3_only_drawing_rank_extra_dim_does_not_crash(tmp_path, caplog):
     )
     ref_nml, sim_nml = _write_case_nc(tmp_path, "Temperature", "Ref", "Ens", ref, sim)
     h = _ForecastHarness(threshold=0.5)
-    h.scenarios_Rank_Histogram_comparison(str(tmp_path), sim_nml, ref_nml, ["Temperature"], {}, {}, {})
+    with pytest.raises(RuntimeError, match="Rank_Histogram"):
+        h.scenarios_Rank_Histogram_comparison(str(tmp_path), sim_nml, ref_nml, ["Temperature"], {}, {}, {})
     assert not (tmp_path / "comparisons" / "Rank_Histogram").exists()
 
     drawer = _make_drawer(tmp_path, threshold=0.5)

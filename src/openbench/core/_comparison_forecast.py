@@ -3,22 +3,263 @@
 from __future__ import annotations
 
 import gc
-import glob
+import importlib
 import logging
 import os
+import re
 import sys
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
 import xarray as xr
 
 from openbench.core._comparison_helpers import _write_csv_atomic
+from openbench.core._metric_blocks import finite_ensemble_mean
+from openbench.data.coordinates import (
+    COORDINATE_MAP,
+    coordinate_roundoff,
+    physical_spatial_coord,
+    snap_spatial_coords,
+    spatial_axis,
+)
+from openbench.data.time_utils import _UNIT_MAP
 from openbench.util._nc_paths import open_nc_dataset
 from openbench.util.converttype import Convert_Type
 from openbench.util.names import select_data_array
 
 _ENS_DIMS = ("member", "number", "ensemble", "ens")
 _FSS_WINDOWS = (1, 3, 5, 7, 9, 13, 17, 25, 33, 49, 65)
+_FIG_EXTS = frozenset({"png", "jpg", "jpeg", "pdf", "svg", "eps", "tif", "tiff"})
+_FIG_EXT_PATTERN = "|".join(sorted(_FIG_EXTS))
+_SINGLE_FIG_COMPARISONS = frozenset({"Performance_Diagram", "Threshold_Skill", "Rank_Histogram"})
+_MULTI_THR_FIG_COMPARISONS = frozenset({"FSS_Scale", "Reliability_Diagram", "ROC_Curve"})
+
+
+_LEAD_DIMS = frozenset({"step", "lead", "lead_time", "forecast_period", "prediction_timedelta"})
+_TIME_LIKE_DIMS = _LEAD_DIMS | {"init_time", "forecast_reference_time"}
+
+
+def _is_datetime_coord(coord: xr.DataArray) -> bool:
+    if np.issubdtype(coord.dtype, np.datetime64):
+        return True
+    if coord.dtype == object and coord.size:
+        first = coord.values.ravel()[0]
+        return hasattr(first, "year") and hasattr(first, "month")
+    return False
+
+
+def _is_init_time_coord(name: str, coord: xr.DataArray) -> bool:
+    std_name = str(coord.attrs.get("standard_name", "")).strip().lower()
+    return std_name == "forecast_reference_time" or name in {"init_time", "forecast_reference_time"}
+
+
+def _is_valid_time_coord(name: str, coord: xr.DataArray) -> bool:
+    std_name = str(coord.attrs.get("standard_name", "")).strip().lower()
+    return name == "valid_time" or std_name == "time"
+
+
+def _valid_from_init(da: xr.DataArray, init: xr.DataArray) -> xr.DataArray | None:
+    """Derive valid labels only for an unambiguous, decoded initialization and lead."""
+    steps = [
+        c for name, c in da.coords.items() if name in _LEAD_DIMS or c.attrs.get("standard_name") == "forecast_period"
+    ]
+    if not steps:
+        return None
+    if len(steps) != 1 or not _is_datetime_coord(init):
+        raise ValueError("Cannot determine valid time from forecast reference time")
+    step = steps[0]
+    if len(set(init.dims) | set(step.dims)) > 1:
+        raise ValueError("Uncollapsed multi-dimensional forecast time")
+    # open_nc_dataset leaves numeric durations encoded to protect physical fields.
+    unit = None
+    if step.dtype.kind != "m":
+        raw_unit = str(step.attrs.get("units") or "").strip()
+        if not raw_unit:
+            raise ValueError("Cannot determine forecast time without lead units")
+        unit = _UNIT_MAP.get(raw_unit.lower(), raw_unit)
+    offsets = pd.to_timedelta(np.atleast_1d(step.values), unit=unit)
+    if offsets.isna().any():
+        raise ValueError("Missing forecast time offset")
+    values = offsets.to_pytimedelta() if init.dtype.kind == "O" else offsets.to_numpy()
+    valid = init.values + values.reshape(step.shape)
+    return da.assign_coords(valid_time=(init.dims or step.dims, valid))
+
+
+def _normalize_forecast_time(da: xr.DataArray) -> xr.DataArray:
+    dim = next((d for d in da.dims if COORDINATE_MAP.get(d, d) == "time"), None)
+    times = []
+    inits = []
+    for name, c in da.coords.items():
+        if _is_init_time_coord(name, c):
+            inits.append(c)
+        elif COORDINATE_MAP.get(name, name) == "time" or _is_valid_time_coord(name, c):
+            if c.ndim > 1:
+                raise ValueError(f"Uncollapsed multi-dimensional time coordinate {name!r}: dims={c.dims}")
+            if c.ndim and (c.dims[0] in _ENS_DIMS or COORDINATE_MAP.get(c.dims[0], c.dims[0]) in ("lat", "lon")):
+                continue
+            times.append(c)
+
+    dates = [c for c in times if _is_datetime_coord(c)]
+    if dates or inits:
+        # Even a coordinate named valid_time can be a positional index.
+        times = dates
+    if len(inits) > 1:
+        raise ValueError("Ambiguous forecast reference time")
+    derived = _valid_from_init(da, inits[0]) if inits else None
+    if times:
+
+        def priority(c):
+            # A scalar CF time still outranks a positional dimension index.
+            return (c.name == "valid_time", _is_valid_time_coord(c.name, c), _is_datetime_coord(c), c.ndim)
+
+        coord = max(times, key=priority)
+        if any(
+            c is not coord and priority(c) == priority(coord) and not c.variable.equals(coord.variable) for c in times
+        ):
+            raise ValueError("Ambiguous valid time coordinates")
+        if derived is not None:
+            expected = derived["valid_time"]
+            if not np.array_equal(np.atleast_1d(coord.values), np.atleast_1d(expected.values)):
+                raise ValueError("Inconsistent valid time and forecast initialization plus lead")
+    elif inits:
+        if derived is None:
+            raise ValueError("Cannot determine valid time from forecast reference time")
+        da = derived
+        coord = da["valid_time"]
+    else:
+        return da.rename({dim: "time"}) if dim is not None and dim != "time" else da
+
+    if not coord.ndim:
+        # Scalar labels must participate in the inner join rather than broadcast.
+        axes = [d for d in da.dims if d == dim or d in _TIME_LIKE_DIMS]
+        if any(da.sizes[d] != 1 for d in axes):
+            raise ValueError("A scalar valid time cannot label multiple time steps")
+        if axes:
+            da = da.squeeze(dim=axes, drop=True)
+        return da.drop_vars([coord.name, "time"], errors="ignore").expand_dims(time=coord.values.reshape(1))
+    src = coord.dims[0]
+    if dim is not None and dim != src:
+        raise ValueError(f"Incompatible time dimensions {dim!r} and {src!r}")
+    if coord.name != src:
+        da = da.assign_coords({src: coord.variable}).drop_vars(coord.name)
+    if src != "time":
+        da = da.drop_vars("time", errors="ignore").rename({src: "time"})
+    return da
+
+
+def _normalize_forecast_coords(da: xr.DataArray) -> xr.DataArray:
+    """Use physical axis labels in preference to positional x/y or index coordinates."""
+    da = _normalize_forecast_time(da)
+    for canonical in ("lat", "lon"):
+        dim = next((d for d in da.dims if COORDINATE_MAP.get(d, d) == canonical), None)
+        coord = physical_spatial_coord(da, canonical)
+        if coord is not None and coord.name not in da.dims:
+            aux = coord.name
+            if coord.ndim == 2 and dim in coord.dims and coord.size:
+                # A rectilinear mesh is sometimes stored as two repeated 2-D fields.
+                values = coord.transpose(dim, ...).values
+                if np.array_equal(values, np.broadcast_to(values[:, :1], values.shape), equal_nan=True):
+                    coord = xr.DataArray(values[:, 0], dims=dim, attrs=coord.attrs)
+            if coord.ndim != 1:
+                # Keep genuine curvilinear axes intact for pairwise validation below.
+                continue
+            src = coord.dims[0]
+            shared_axes = {
+                spatial_axis(c)
+                for name, c in da.coords.items()
+                if name != src and c.dims == (src,) and spatial_axis(c) in ("lat", "lon")
+            }
+            if len(shared_axes) > 1:
+                continue
+            if src in _ENS_DIMS or src == "time" or (dim is not None and src != dim):
+                raise ValueError(f"Incompatible spatial coordinate {aux!r} on {src!r}")
+            # Remove both checked aliases and superseded positional coordinates.
+            aliases = [name for name, c in da.coords.items() if name not in da.dims and spatial_axis(c) == canonical]
+            da = da.drop_vars(aliases).assign_coords({src: coord.variable})
+            dim = src
+        if dim is not None and dim != canonical:
+            da = da.rename({dim: canonical})
+    return da
+
+
+def _align_forecast_pair(
+    s: xr.DataArray,
+    o: xr.DataArray,
+    *,
+    ref_label: str = "reference",
+    sim_label: str = "simulation",
+) -> tuple[xr.DataArray, xr.DataArray]:
+    """Normalize coordinates, snap ULP-equivalent float grid labels, and inner-align."""
+    if _ens_dim(o) is not None:
+        raise ValueError(f"Reference {ref_label} must not have an ensemble dimension")
+    s = _normalize_forecast_coords(s)
+    o = _normalize_forecast_coords(o)
+
+    if (
+        ("time" in s.dims) != ("time" in o.dims)
+        or ("time" in s.coords) != ("time" in o.coords)
+        or ("time" in s.coords and _is_datetime_coord(s["time"]) != _is_datetime_coord(o["time"]))
+    ):
+        raise ValueError(f"Incompatible time coordinates between {ref_label} and {sim_label}")
+
+    for d in _TIME_LIKE_DIMS:
+        if (d in s.dims) != (d in o.dims):
+            raise ValueError(
+                f"Incompatible forecast time/step dimensions between {ref_label} and {sim_label}: {o.dims}, {s.dims}"
+            )
+
+    for d in ("lat", "lon"):
+        if (d in s.dims) != (d in o.dims):
+            raise ValueError(f"Incompatible spatial dimensions between {ref_label} and {sim_label}: {o.dims}, {s.dims}")
+        if d in s.dims:
+            s_phys = physical_spatial_coord(s, d)
+            o_phys = physical_spatial_coord(o, d)
+            s_1d = s_phys is not None and s_phys.ndim == 1 and s_phys.dims == (d,)
+            o_1d = o_phys is not None and o_phys.ndim == 1 and o_phys.dims == (d,)
+            if s_1d != o_1d:
+                raise ValueError(
+                    f"Incompatible spatial dimensions between {ref_label} and {sim_label}: {o.dims}, {s.dims}"
+                )
+
+    s, o = snap_spatial_coords(s, o)
+
+    s, o = xr.align(s, o, join="inner", copy=False)
+    shared_dims = [d for d in o.dims if d in s.dims]
+    if not shared_dims or s.size == 0 or o.size == 0:
+        raise ValueError(
+            f"No overlapping coordinates between {ref_label} and {sim_label} "
+            f"(aligned sizes: ref={dict(o.sizes)}, sim={dict(s.sizes)})"
+        )
+    for axis in ("lat", "lon"):
+        left = physical_spatial_coord(s, axis)
+        right = physical_spatial_coord(o, axis)
+        if left is None and right is None:
+            continue
+        if left is None or right is None:
+            raise ValueError(f"Incompatible spatial coordinates for {axis} between {ref_label} and {sim_label}")
+        if left.name == right.name == axis and left.dims == right.dims == (axis,):
+            continue
+        if set(left.dims) != set(right.dims):
+            raise ValueError(f"Incompatible spatial coordinates for {axis} between {ref_label} and {sim_label}")
+        a, b = left.values, right.transpose(*left.dims).values
+        a_f = a.astype(np.float64)
+        b_f = b.astype(np.float64)
+        tol = coordinate_roundoff(a) + coordinate_roundoff(b)
+        both_nan = np.isnan(a_f) & np.isnan(b_f)
+        if not np.all(both_nan | (np.abs(a_f - b_f) <= tol)):
+            raise ValueError(f"Different spatial coordinates for {axis} between {ref_label} and {sim_label}")
+    ens = _ens_dim(s)
+    if ens is not None:
+        s = _squeeze_singleton_extra_dims(s, o, ens)
+        o = _squeeze_singleton_extra_dims(o, s, ens)
+    return s, o
+
+
+def _squeeze_singleton_extra_dims(s: xr.DataArray, o: xr.DataArray, ens: str) -> xr.DataArray:
+    """Drop unshared length-1 dimensions (e.g. singleton height) before ensemble transpose."""
+    drop_dims = [d for d in s.dims if d not in o.dims and d != ens and int(s.sizes[d]) == 1]
+    return s.squeeze(dim=drop_dims, drop=True) if drop_dims else s
 
 
 def _as_list(value):
@@ -77,33 +318,44 @@ def _load_pair(
     sim_source: str,
     ref_nml: dict,
     sim_nml: dict,
-) -> tuple[xr.DataArray, xr.DataArray]:
-    ref_varname = ref_nml[item][f"{ref_source}_varname"]
+    *,
+    require_ensemble: bool = False,
+) -> tuple[xr.DataArray, xr.DataArray] | None:
     sim_varname = sim_nml[item][f"{sim_source}_varname"]
+    sim_path = os.path.join(casedir, "data", f"{item}_sim_{sim_source}_{sim_varname}.nc")
+    with open_nc_dataset(xr.open_dataset, sim_path) as ds_sim:
+        sim = select_data_array(ds_sim, sim_varname, item)
+        if require_ensemble and _ens_dim(sim) is None:
+            return None
+        s = Convert_Type.convert_nc(sim, preserve_coords=True).load()
+
+    ref_varname = ref_nml[item][f"{ref_source}_varname"]
     if hasattr(handler, "_ref_data_path"):
         ref_path = handler._ref_data_path(casedir, item, ref_source, ref_varname, sim_source)
     else:
         ref_path = os.path.join(casedir, "data", f"{item}_ref_{ref_source}_{ref_varname}.nc")
-    sim_path = os.path.join(casedir, "data", f"{item}_sim_{sim_source}_{sim_varname}.nc")
-
     with open_nc_dataset(xr.open_dataset, ref_path) as ds_ref:
-        o = Convert_Type.convert_nc(select_data_array(ds_ref.load(), ref_varname, item))
-    with open_nc_dataset(xr.open_dataset, sim_path) as ds_sim:
-        s = Convert_Type.convert_nc(select_data_array(ds_sim.load(), sim_varname, item))
+        o = Convert_Type.convert_nc(select_data_array(ds_ref, ref_varname, item), preserve_coords=True).load()
 
-    s, o = xr.align(s, o, join="inner")
+    s, o = _align_forecast_pair(s, o, ref_label=ref_path, sim_label=sim_path)
+    # Check before any renderer can replace or remove previous outputs. A
+    # partial ensemble is valid here even if a rank histogram later skips it.
+    if not (np.isfinite(s) & np.isfinite(o)).any():
+        raise ValueError(f"no paired finite samples between {ref_path} and {sim_path}")
     ens = _ens_dim(s)
     if ens is not None and set(o.dims).issubset(s.dims):
         extra = [d for d in s.dims if d not in o.dims and d != ens]
         s = s.transpose(*o.dims, *extra, ens)
     elif tuple(s.dims) != tuple(o.dims) and set(s.dims) == set(o.dims):
         s = s.transpose(*o.dims)
-    return s.astype("float64"), o.astype("float64")
+    return s, o
 
 
 def _deterministic(s: xr.DataArray) -> xr.DataArray:
     ens = _ens_dim(s)
-    return s.mean(dim=ens, skipna=True) if ens is not None else s
+    if ens is None:
+        return s
+    return finite_ensemble_mean(s, ens)
 
 
 def _ratio(num: float, den: float) -> float:
@@ -266,39 +518,84 @@ def _prob_and_obs(s: xr.DataArray, o: xr.DataArray, ens: str, thr: float) -> tup
 
 def _comparison_callable(name: str):
     comparison = sys.modules.get("openbench.core.comparison")
-    if comparison is not None and hasattr(comparison, name):
+    if comparison is None:
+        comparison = importlib.import_module("openbench.core.comparison")
+    if hasattr(comparison, name):
         return getattr(comparison, name)
     raise AttributeError(f"openbench.core.comparison.{name} is not available")
 
 
-def _remove_matching_files(dir_path: str, pattern: str) -> None:
-    if not os.path.isdir(dir_path):
-        return
-    for match in glob.glob(os.path.join(dir_path, pattern)):
-        if os.path.isfile(match):
-            try:
-                os.remove(match)
-            except OSError as exc:
-                logging.warning("Could not remove stale forecast output %s: %s", match, exc)
+def _owned_forecast_artifacts(name: str, dir_path: str, item: str, ref_source: str) -> tuple[list[Path], list[Path]]:
+    """Return literal owned ``(csv_paths, figure_paths)`` without globbing metacharacters."""
+    root = Path(dir_path)
+    if not root.is_dir():
+        return [], []
+    stem = f"{name}_{item}_{ref_source}"
+    csv_name = f"{stem}.csv"
+    stem_lower = stem.lower()
+    match_exact_fig = name not in _MULTI_THR_FIG_COMPARISONS
+    match_thr_fig = name not in _SINGLE_FIG_COMPARISONS
+    thr_fig_re = re.compile(
+        rf"^{re.escape(stem)}_thr(?:neg|m)?\d+(?:p\d+)?(?:e(?:neg|m|\+|-)?\d+)?(?:_\d+)?\.(?:{_FIG_EXT_PATTERN})$",
+        re.IGNORECASE,
+    )
+    csvs: list[Path] = []
+    figs: list[Path] = []
+    for entry in root.iterdir():
+        if not entry.is_file():
+            continue
+        fname = entry.name
+        if fname == csv_name:
+            csvs.append(entry)
+            continue
+        if match_exact_fig:
+            fl = fname.lower()
+            if "." in fl:
+                base, ext = fl.rsplit(".", 1)
+                if base == stem_lower and ext in _FIG_EXTS:
+                    figs.append(entry)
+                    continue
+        if match_thr_fig and thr_fig_re.match(fname):
+            figs.append(entry)
+    return csvs, figs
 
 
-def _cleanup_stale_outputs(name: str, dir_path: str, item: str, ref_source: str) -> None:
-    stem = f"{glob.escape(name)}_{glob.escape(item)}_{glob.escape(ref_source)}"
-    _remove_matching_files(dir_path, f"{stem}.*")
-    _remove_matching_files(dir_path, f"{stem}_thr*.*")
+def _unlink_paths(paths: list[Path]) -> None:
+    for path in paths:
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            continue
 
 
-def _emit(name: str, dir_path: str, item: str, ref_source: str, rows: list[dict], option) -> None:
+def _emit(
+    name: str,
+    dir_path: str,
+    item: str,
+    ref_source: str,
+    rows: list[dict],
+    option,
+    *,
+    protected_paths: set[Path] | None = None,
+) -> list[Path]:
+    protected = protected_paths or set()
+    csvs, existing_figs = _owned_forecast_artifacts(name, dir_path, item, ref_source)
     if not rows:
-        _cleanup_stale_outputs(name, dir_path, item, ref_source)
-        return
+        _unlink_paths([p for p in (csvs + existing_figs) if p.resolve() not in protected])
+        return []
     os.makedirs(dir_path, exist_ok=True)
-    stem = f"{glob.escape(name)}_{glob.escape(item)}_{glob.escape(ref_source)}"
-    _remove_matching_files(dir_path, f"{stem}_thr*.*")
     df = pd.DataFrame(rows)
     csv_path = os.path.join(dir_path, f"{name}_{item}_{ref_source}.csv")
     _write_csv_atomic(df, csv_path, index=False)
-    _comparison_callable(f"make_scenarios_comparison_{name}")(csv_path, item, ref_source, option)
+    written = _comparison_callable(f"make_scenarios_comparison_{name}")(csv_path, item, ref_source, option)
+    if isinstance(written, (str, os.PathLike)):
+        written_paths = [written]
+    else:
+        written_paths = list(written or [])
+    keep = {Path(p).resolve() for p in written_paths} | protected
+    stale_figs = [p for p in existing_figs if p.resolve() not in keep]
+    _unlink_paths(stale_figs)
+    return [Path(csv_path), *(Path(p) for p in written_paths)]
 
 
 class ForecastVerificationComparisonMixin:
@@ -312,16 +609,25 @@ class ForecastVerificationComparisonMixin:
 
             for item in evaluation_items:
                 sims = _sim_sources(sim_nml, item)
+                protected_paths: set[Path] = set()
                 for ref in _ref_sources(ref_nml, item):
                     rows: list[dict] = []
-                    io_errors: list[str] = []
+                    load_errors: list[str] = []
                     for sim in sims:
                         if _is_station_pair(item, ref, sim, ref_nml, sim_nml):
                             logging.info("Skipping %s for station pair %s/%s/%s", name, item, ref, sim)
                             continue
                         try:
                             s, o = _load_pair(self, casedir, item, ref, sim, ref_nml, sim_nml)
+                        except (FileNotFoundError, OSError, KeyError, ValueError) as exc:
+                            load_errors.append(f"{item}/{ref}/{sim}: {exc}")
+                            continue
+                        try:
                             s_det = _deterministic(s)
+                            if not (np.isfinite(s_det) & np.isfinite(o)).any():
+                                raise ValueError(
+                                    f"no paired finite samples after ensemble aggregation for {item}/{ref}/{sim}"
+                                )
                             for thr in thrs:
                                 row = {
                                     "Model": sim,
@@ -330,15 +636,12 @@ class ForecastVerificationComparisonMixin:
                                 }
                                 row.update(_contingency(s_det, o, thr))
                                 rows.append(row)
-                        except (FileNotFoundError, OSError) as exc:
-                            io_errors.append(f"{item}/{ref}/{sim}: {exc}")
                         except (KeyError, ValueError) as exc:
-                            logging.warning("%s skipped %s/%s/%s: %s", name, item, ref, sim, exc)
-                    if io_errors:
-                        raise FileNotFoundError(
-                            f"{name} missing or unreadable preprocessed inputs: " + "; ".join(io_errors)
-                        )
-                    _emit(name, dir_path, item, ref, rows, option)
+                            load_errors.append(f"{item}/{ref}/{sim}: {exc}")
+                    if load_errors:
+                        raise RuntimeError(f"{name} failed to load preprocessed inputs: " + "; ".join(load_errors))
+                    emitted = _emit(name, dir_path, item, ref, rows, option, protected_paths=protected_paths)
+                    protected_paths.update(p.resolve() for p in emitted)
         finally:
             gc.collect()
 
@@ -352,26 +655,33 @@ class ForecastVerificationComparisonMixin:
 
             for item in evaluation_items:
                 sims = _sim_sources(sim_nml, item)
+                protected_paths: set[Path] = set()
                 for ref in _ref_sources(ref_nml, item):
                     loaded: list[tuple[str, xr.DataArray, xr.DataArray]] = []
-                    io_errors: list[str] = []
+                    load_errors: list[str] = []
                     for sim in sims:
                         if _is_station_pair(item, ref, sim, ref_nml, sim_nml):
                             logging.info("Skipping %s for station pair %s/%s/%s", name, item, ref, sim)
                             continue
                         try:
                             s, o = _load_pair(self, casedir, item, ref, sim, ref_nml, sim_nml)
-                            loaded.append((sim, _deterministic(s), o))
-                        except (FileNotFoundError, OSError) as exc:
-                            io_errors.append(f"{item}/{ref}/{sim}: {exc}")
+                        except (FileNotFoundError, OSError, KeyError, ValueError) as exc:
+                            load_errors.append(f"{item}/{ref}/{sim}: {exc}")
+                            continue
+                        try:
+                            s_det = _deterministic(s)
+                            if not (np.isfinite(s_det) & np.isfinite(o)).any():
+                                raise ValueError(
+                                    f"no paired finite samples after ensemble aggregation for {item}/{ref}/{sim}"
+                                )
+                            loaded.append((sim, s_det, o))
                         except (KeyError, ValueError) as exc:
-                            logging.warning("%s skipped %s/%s/%s: %s", name, item, ref, sim, exc)
-                    if io_errors:
-                        raise FileNotFoundError(
-                            f"{name} missing or unreadable preprocessed inputs: " + "; ".join(io_errors)
-                        )
+                            load_errors.append(f"{item}/{ref}/{sim}: {exc}")
+                    if load_errors:
+                        raise RuntimeError(f"{name} failed to load preprocessed inputs: " + "; ".join(load_errors))
                     if not loaded:
-                        _emit(name, dir_path, item, ref, [], option)
+                        emitted = _emit(name, dir_path, item, ref, [], option, protected_paths=protected_paths)
+                        protected_paths.update(p.resolve() for p in emitted)
                         continue
 
                     thrs = list(base_thrs)
@@ -393,7 +703,8 @@ class ForecastVerificationComparisonMixin:
                             }
                             row.update(_contingency(s_det, o, thr))
                             rows.append(row)
-                    _emit(name, dir_path, item, ref, rows, option)
+                    emitted = _emit(name, dir_path, item, ref, rows, option, protected_paths=protected_paths)
+                    protected_paths.update(p.resolve() for p in emitted)
         finally:
             gc.collect()
 
@@ -406,19 +717,30 @@ class ForecastVerificationComparisonMixin:
 
             for item in evaluation_items:
                 sims = _sim_sources(sim_nml, item)
+                protected_paths: set[Path] = set()
                 for ref in _ref_sources(ref_nml, item):
                     rows: list[dict] = []
-                    io_errors: list[str] = []
+                    load_errors: list[str] = []
                     for sim in sims:
                         if _is_station_pair(item, ref, sim, ref_nml, sim_nml):
                             logging.info("Skipping %s for station pair %s/%s/%s", name, item, ref, sim)
                             continue
                         try:
                             s, o = _load_pair(self, casedir, item, ref, sim, ref_nml, sim_nml)
+                        except (FileNotFoundError, OSError, KeyError, ValueError) as exc:
+                            load_errors.append(f"{item}/{ref}/{sim}: {exc}")
+                            continue
+                        try:
                             if "lat" not in s.dims or "lon" not in s.dims:
-                                logging.info("Skipping %s for %s/%s/%s: missing lat/lon dims", name, item, ref, sim)
+                                load_errors.append(
+                                    f"{item}/{ref}/{sim}: {name} requires 1-D lat and lon dimensions, got dims={s.dims}"
+                                )
                                 continue
                             s_det = _deterministic(s)
+                            if not (np.isfinite(s_det) & np.isfinite(o)).any():
+                                raise ValueError(
+                                    f"no paired finite samples after ensemble aggregation for {item}/{ref}/{sim}"
+                                )
                             max_win = min(int(s_det.sizes["lat"]), int(s_det.sizes["lon"]))
                             default_wins = [
                                 w for w in _FSS_WINDOWS if w == 1 or (w > 1 and w % 2 == 1 and w <= max_win)
@@ -454,15 +776,12 @@ class ForecastVerificationComparisonMixin:
                                             "FSS_Useful": fss_useful,
                                         }
                                     )
-                        except (FileNotFoundError, OSError) as exc:
-                            io_errors.append(f"{item}/{ref}/{sim}: {exc}")
                         except (KeyError, ValueError) as exc:
-                            logging.warning("%s skipped %s/%s/%s: %s", name, item, ref, sim, exc)
-                    if io_errors:
-                        raise FileNotFoundError(
-                            f"{name} missing or unreadable preprocessed inputs: " + "; ".join(io_errors)
-                        )
-                    _emit(name, dir_path, item, ref, rows, option)
+                            load_errors.append(f"{item}/{ref}/{sim}: {exc}")
+                    if load_errors:
+                        raise RuntimeError(f"{name} failed to load preprocessed inputs: " + "; ".join(load_errors))
+                    emitted = _emit(name, dir_path, item, ref, rows, option, protected_paths=protected_paths)
+                    protected_paths.update(p.resolve() for p in emitted)
         finally:
             gc.collect()
 
@@ -477,19 +796,25 @@ class ForecastVerificationComparisonMixin:
 
             for item in evaluation_items:
                 sims = _sim_sources(sim_nml, item)
+                protected_paths: set[Path] = set()
                 for ref in _ref_sources(ref_nml, item):
                     rows: list[dict] = []
-                    io_errors: list[str] = []
+                    load_errors: list[str] = []
                     for sim in sims:
                         if _is_station_pair(item, ref, sim, ref_nml, sim_nml):
                             logging.info("Skipping %s for station pair %s/%s/%s", name, item, ref, sim)
                             continue
                         try:
-                            s, o = _load_pair(self, casedir, item, ref, sim, ref_nml, sim_nml)
-                            ens = _ens_dim(s)
-                            if ens is None:
+                            pair = _load_pair(self, casedir, item, ref, sim, ref_nml, sim_nml, require_ensemble=True)
+                        except (FileNotFoundError, OSError, KeyError, ValueError) as exc:
+                            load_errors.append(f"{item}/{ref}/{sim}: {exc}")
+                            continue
+                        try:
+                            if pair is None:
                                 logging.warning("Skipping %s for deterministic sim %s/%s/%s", name, item, ref, sim)
                                 continue
+                            s, o = pair
+                            ens = _ens_dim(s)
                             for thr in thrs:
                                 tag = _threshold_tag_bare(thr)
                                 probs, obs, m = _prob_and_obs(s, o, ens, thr)
@@ -518,15 +843,12 @@ class ForecastVerificationComparisonMixin:
                                             "Climatology": clim,
                                         }
                                     )
-                        except (FileNotFoundError, OSError) as exc:
-                            io_errors.append(f"{item}/{ref}/{sim}: {exc}")
                         except (KeyError, ValueError) as exc:
-                            logging.warning("%s skipped %s/%s/%s: %s", name, item, ref, sim, exc)
-                    if io_errors:
-                        raise FileNotFoundError(
-                            f"{name} missing or unreadable preprocessed inputs: " + "; ".join(io_errors)
-                        )
-                    _emit(name, dir_path, item, ref, rows, option)
+                            load_errors.append(f"{item}/{ref}/{sim}: {exc}")
+                    if load_errors:
+                        raise RuntimeError(f"{name} failed to load preprocessed inputs: " + "; ".join(load_errors))
+                    emitted = _emit(name, dir_path, item, ref, rows, option, protected_paths=protected_paths)
+                    protected_paths.update(p.resolve() for p in emitted)
         finally:
             gc.collect()
 
@@ -537,19 +859,25 @@ class ForecastVerificationComparisonMixin:
 
             for item in evaluation_items:
                 sims = _sim_sources(sim_nml, item)
+                protected_paths: set[Path] = set()
                 for ref in _ref_sources(ref_nml, item):
                     rows: list[dict] = []
-                    io_errors: list[str] = []
+                    load_errors: list[str] = []
                     for sim in sims:
                         if _is_station_pair(item, ref, sim, ref_nml, sim_nml):
                             logging.info("Skipping %s for station pair %s/%s/%s", name, item, ref, sim)
                             continue
                         try:
-                            s, o = _load_pair(self, casedir, item, ref, sim, ref_nml, sim_nml)
-                            ens = _ens_dim(s)
-                            if ens is None:
+                            pair = _load_pair(self, casedir, item, ref, sim, ref_nml, sim_nml, require_ensemble=True)
+                        except (FileNotFoundError, OSError, KeyError, ValueError) as exc:
+                            load_errors.append(f"{item}/{ref}/{sim}: {exc}")
+                            continue
+                        try:
+                            if pair is None:
                                 logging.warning("Skipping %s for deterministic sim %s/%s/%s", name, item, ref, sim)
                                 continue
+                            s, o = pair
+                            ens = _ens_dim(s)
                             m = int(s.sizes[ens])
                             ens_vals = s.transpose(*o.dims, ens).values.reshape(-1, m)
                             obs_vals = o.values.ravel()
@@ -593,15 +921,12 @@ class ForecastVerificationComparisonMixin:
                                         "Members": m,
                                     }
                                 )
-                        except (FileNotFoundError, OSError) as exc:
-                            io_errors.append(f"{item}/{ref}/{sim}: {exc}")
                         except (KeyError, ValueError) as exc:
-                            logging.warning("%s skipped %s/%s/%s: %s", name, item, ref, sim, exc)
-                    if io_errors:
-                        raise FileNotFoundError(
-                            f"{name} missing or unreadable preprocessed inputs: " + "; ".join(io_errors)
-                        )
-                    _emit(name, dir_path, item, ref, rows, option)
+                            load_errors.append(f"{item}/{ref}/{sim}: {exc}")
+                    if load_errors:
+                        raise RuntimeError(f"{name} failed to load preprocessed inputs: " + "; ".join(load_errors))
+                    emitted = _emit(name, dir_path, item, ref, rows, option, protected_paths=protected_paths)
+                    protected_paths.update(p.resolve() for p in emitted)
         finally:
             gc.collect()
 
@@ -614,26 +939,32 @@ class ForecastVerificationComparisonMixin:
 
             for item in evaluation_items:
                 sims = _sim_sources(sim_nml, item)
+                protected_paths: set[Path] = set()
                 for ref in _ref_sources(ref_nml, item):
                     rows: list[dict] = []
-                    io_errors: list[str] = []
+                    load_errors: list[str] = []
                     for sim in sims:
                         if _is_station_pair(item, ref, sim, ref_nml, sim_nml):
                             logging.info("Skipping %s for station pair %s/%s/%s", name, item, ref, sim)
                             continue
                         try:
-                            s, o = _load_pair(self, casedir, item, ref, sim, ref_nml, sim_nml)
-                            ens = _ens_dim(s)
-                            if ens is None:
+                            pair = _load_pair(self, casedir, item, ref, sim, ref_nml, sim_nml, require_ensemble=True)
+                        except (FileNotFoundError, OSError, KeyError, ValueError) as exc:
+                            load_errors.append(f"{item}/{ref}/{sim}: {exc}")
+                            continue
+                        try:
+                            if pair is None:
                                 logging.warning("Skipping %s for deterministic sim %s/%s/%s", name, item, ref, sim)
                                 continue
+                            s, o = pair
+                            ens = _ens_dim(s)
                             for thr in thrs:
                                 tag = _threshold_tag_bare(thr)
                                 probs, obs, m = _prob_and_obs(s, o, ens, thr)
                                 oy = obs >= 0.5
                                 n_pos = int(oy.sum())
                                 n_neg = int((~oy).sum())
-                                if obs.size == 0 or n_pos == 0 or n_neg == 0:
+                                if n_pos == 0 or n_neg == 0:
                                     logging.warning(
                                         "ROC_Curve skipped %s/%s/%s at thr=%g: degenerate observations "
                                         "(pos=%d, neg=%d)",
@@ -686,14 +1017,11 @@ class ForecastVerificationComparisonMixin:
                                             "AUC": auc,
                                         }
                                     )
-                        except (FileNotFoundError, OSError) as exc:
-                            io_errors.append(f"{item}/{ref}/{sim}: {exc}")
                         except (KeyError, ValueError) as exc:
-                            logging.warning("%s skipped %s/%s/%s: %s", name, item, ref, sim, exc)
-                    if io_errors:
-                        raise FileNotFoundError(
-                            f"{name} missing or unreadable preprocessed inputs: " + "; ".join(io_errors)
-                        )
-                    _emit(name, dir_path, item, ref, rows, option)
+                            load_errors.append(f"{item}/{ref}/{sim}: {exc}")
+                    if load_errors:
+                        raise RuntimeError(f"{name} failed to load preprocessed inputs: " + "; ".join(load_errors))
+                    emitted = _emit(name, dir_path, item, ref, rows, option, protected_paths=protected_paths)
+                    protected_paths.update(p.resolve() for p in emitted)
         finally:
             gc.collect()

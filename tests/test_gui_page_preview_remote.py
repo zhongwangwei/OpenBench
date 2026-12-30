@@ -3,13 +3,17 @@ import os
 import pytest
 import yaml
 
-from openbench.gui.config_manager import ConfigManager
-from openbench.gui.pages.page_preview import (
+from tests.conftest import require_qt_widgets
+
+require_qt_widgets()
+
+from openbench.gui.config_manager import ConfigManager  # noqa: E402
+from openbench.gui.pages.page_preview import (  # noqa: E402
     PagePreview,
     RemoteNamelistSyncError,
     _materialize_local_station_sources,
 )
-from tests.gui_fakes import FakeControllerBase
+from tests.gui_fakes import FakeControllerBase  # noqa: E402
 
 
 class FakeSSH:

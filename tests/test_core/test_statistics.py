@@ -4,6 +4,7 @@ import warnings
 
 import numpy as np
 import pandas as pd
+import pytest
 import xarray as xr
 
 from openbench.core.statistics import statistics_calculate
@@ -25,6 +26,32 @@ def test_stat_resample_returns_reduced_dataarray():
     assert isinstance(result, xr.DataArray)
     assert result.sizes["time"] == 2
     np.testing.assert_allclose(result.values, [2.0, 6.0])
+
+
+@pytest.mark.parametrize("as_array", [False, True])
+def test_stat_sum_distinguishes_missing_from_zero(as_array):
+    data = xr.DataArray([[np.nan, 0, 2], [np.nan, 0, np.nan]], dims=("time", "cell"), name="rain")
+    result = statistics_calculate({}).stat_sum(data if as_array else data.to_dataset())
+    np.testing.assert_allclose(result if as_array else result.rain, [np.nan, 0, 2])
+
+
+def test_statistics_fallback_uses_exact_target_centres(tmp_path, monkeypatch):
+    general = dict(min_lon=0, max_lon=1.4, min_lat=0, max_lat=1.4, compare_grid_res=0.5, compare_tim_res="Day")
+    processor = StatisticsProcessing({"general": general}, {"general": {}}, tmp_path)
+    data = xr.DataArray(
+        np.arange(18.0).reshape(2, 3, 3),
+        dims=("time", "lat", "lon"),
+        coords={"time": pd.date_range("2001", periods=2), "lat": [0.25, 0.75, 1.25], "lon": [0.25, 0.75, 1.25]},
+        name="rain",
+    )
+
+    def unavailable(*args):
+        raise ImportError("optional backend unavailable")
+
+    monkeypatch.setattr(processor, "remap_xesmf", unavailable)
+    monkeypatch.setattr(processor, "remap_cdo", unavailable)
+    (result,) = processor.remap_data([data])
+    xr.testing.assert_allclose(result, data)
 
 
 def test_stat_rolling_returns_window_mean_dataarray():
@@ -107,6 +134,18 @@ def test_false_discovery_rate_welch_p_values_match_scipy_sample_variance():
     expected = scipy_stats.ttest_ind(data1.values, data2.values, equal_var=False).pvalue
 
     assert abs(float(result["p_values"].isel(combination=0)) - expected) < 1e-12
+
+
+def test_unsupported_statistics_method_fails_before_clearing_output(tmp_path):
+    processor = StatisticsProcessing({"general": {"compare_grid_res": 0.5}}, {"general": {}}, str(tmp_path))
+    previous = tmp_path / "Basic" / "previous.nc"
+    previous.parent.mkdir()
+    previous.write_bytes(b"previous")
+    with pytest.raises(ValueError, match="Basic"):
+        processor.scenarios_Basic_analysis("Basic", {}, {})
+    assert previous.read_bytes() == b"previous"
+    with pytest.raises(ValueError, match="MissingMethod"):
+        processor.run_analysis("Runoff", ["Runoff"], "MissingMethod")
 
 
 def test_false_discovery_rate_dispatcher_runs_registered_method(tmp_path, monkeypatch):
@@ -246,3 +285,90 @@ def test_statistics_processing_freq_map_uses_non_deprecated_pandas_aliases():
     assert StatisticsProcessing.freq_map["h"] == "h"
     assert StatisticsProcessing.freq_map["year"] == "YE"
     assert StatisticsProcessing.freq_map["y"] == "YE"
+
+
+@pytest.mark.parametrize("offset", [1e-15, 0.05])
+def test_statistics_cdo_only_snaps_roundoff_near_zero(tmp_path, monkeypatch, offset):
+    import subprocess
+
+    general = dict(min_lon=-0.5, max_lon=1.5, min_lat=-0.5, max_lat=1.5, compare_grid_res=1)
+    proc = StatisticsProcessing({"general": general}, {"general": {}}, tmp_path)
+    target = proc.create_target_grid()
+    data = (target.lat + target.lon).rename("rain")
+
+    def cdo(command, **kwargs):
+        result = data.assign_coords(lon=[offset, 1.0])
+        result.lon.attrs["units"] = "degrees_east"
+        result.to_netcdf(command[-1])
+
+    monkeypatch.setattr(subprocess, "run", cdo)
+    if offset == 0.05:
+        with pytest.raises(ValueError, match="lon"):
+            proc.remap_cdo(data, target)
+    else:
+        result = proc.remap_cdo(data, target)
+        np.testing.assert_array_equal(result.lon, target.lon)
+        assert result.lon.attrs["units"] == "degrees_east"
+
+
+@pytest.mark.parametrize("as_array", [False, True])
+def test_statistics_cdo_preserves_fields_and_falls_back_only_on_failure(tmp_path, monkeypatch, caplog, as_array):
+    import os
+    import subprocess
+    import sys
+
+    monkeypatch.setitem(sys.modules, "xesmf", None)
+    general = dict(min_lon=0, max_lon=2, min_lat=0, max_lat=2, compare_grid_res=1, compare_tim_res="Day")
+    processor = StatisticsProcessing({"general": general}, {"general": {}}, str(tmp_path))
+    grid = processor.create_target_grid()
+    data = grid.assign_coords(time=pd.date_range("2000-01-01", periods=2))
+    data["rain"] = (("time", "lat", "lon"), np.arange(8.0).reshape(2, 2, 2))
+    data["rain"].attrs["units"] = "hours"
+    if as_array:
+        data = data.rain
+        data.lat.attrs["standard_name"] = "grid_latitude"
+        data.lon.attrs["units"] = "degree_east"
+        monkeypatch.setenv("REMAP_AREA_MIN", "0.5")
+    else:
+        data["temp"] = data.rain + 10
+        monkeypatch.delenv("REMAP_AREA_MIN", raising=False)
+
+    original = data.copy(deep=True)
+    thresholds = []
+
+    def cdo(cmd, *, check, env=None, capture_output=False, text=False):
+        assert cmd[0] == "cdo" and check
+        thresholds.append((env or os.environ).get("REMAP_AREA_MIN"))
+        with xr.open_dataset(cmd[-2], decode_timedelta=False) as source:
+            assert source.lat.attrs["standard_name"] == ("grid_latitude" if as_array else "latitude")
+            assert source.lat.attrs["units"] == "degrees_north"
+            assert source.lon.attrs["standard_name"] == "longitude"
+            assert source.lon.attrs["units"] == ("degree_east" if as_array else "degrees_east")
+            assert capture_output and text
+            result = source.load() + 10
+            result.rain.attrs["units"] = "hours"
+            result["time_bnds"] = (("time", "bnds"), np.array([[0, 1], [1, 2]]))
+            result.time.attrs["bounds"] = "time_bnds"
+            result.to_netcdf(cmd[-1])
+
+    monkeypatch.setattr(subprocess, "run", cdo)
+    (remapped,) = processor.remap_data([data])
+    xr.testing.assert_identical(data, original)
+    xr.testing.assert_allclose(remapped, data + 10)
+    assert (remapped if as_array else remapped.rain).dtype == np.float32
+    assert thresholds == ["0.5" if as_array else "0.999999"]
+    assert os.getenv("REMAP_AREA_MIN") == ("0.5" if as_array else None)
+
+    def unavailable(cmd, **kwargs):
+        if as_array:
+            raise subprocess.CalledProcessError(
+                1, cmd, stderr="unrelated message\ncdo remapcon: No remappable grid found!\n"
+            )
+        raise FileNotFoundError("cdo")
+
+    monkeypatch.setattr(subprocess, "run", unavailable)
+    (fallback,) = processor.remap_data([data])
+    xr.testing.assert_allclose(fallback, data)
+    if as_array:
+        assert "remap_cdo failed: cdo remapcon: No remappable grid found!" in caplog.text
+        assert "unrelated message" not in caplog.text

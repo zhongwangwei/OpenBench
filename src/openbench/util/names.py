@@ -17,6 +17,7 @@ from collections.abc import Iterable, Mapping
 from typing import TypeVar
 import unicodedata
 
+K = TypeVar("K")
 T = TypeVar("T")
 
 WATER_SURFACE_ELEVATION = "Water_Surface_Elevation"
@@ -91,7 +92,7 @@ def canonical_variable_name(name: str) -> str:
     }.get(normalize_name(name), name)
 
 
-def find_name_case_insensitive(requested: object, candidates: Iterable[object]) -> object | None:
+def find_name_case_insensitive(requested: object, candidates: Iterable[K]) -> K | None:
     """Find *requested* in *candidates* using exact-first, unique casefold fallback.
 
     Returns the canonical candidate object when found, ``None`` when missing,
@@ -129,7 +130,7 @@ def resolve_name_case_insensitive(
     return match
 
 
-def get_mapping_key_case_insensitive(mapping: Mapping[object, T], requested: object) -> object | None:
+def get_mapping_key_case_insensitive(mapping: Mapping[K, T], requested: object) -> K | None:
     """Return the canonical key in *mapping* matching *requested*.
 
     Exact keys win.  A missing key returns ``None``; an ambiguous
@@ -139,7 +140,7 @@ def get_mapping_key_case_insensitive(mapping: Mapping[object, T], requested: obj
     return find_name_case_insensitive(requested, mapping.keys())
 
 
-def get_mapping_value_case_insensitive(mapping: Mapping[object, T], requested: object) -> T | None:
+def get_mapping_value_case_insensitive(mapping: Mapping[K, T], requested: object) -> T | None:
     """Return a mapping value using exact-first case-insensitive key lookup."""
 
     key = get_mapping_key_case_insensitive(mapping, requested)

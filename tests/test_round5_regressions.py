@@ -650,6 +650,20 @@ def test_r5_p3_forecast_sub_dir_file_glob_accum_day_and_only_drawing_skip(tmp_pa
         mock_plot.assert_not_called()
 
 
+def test_explicit_new_year_midnight_is_an_exclusive_boundary_in_utc():
+    from openbench.config.schema import evaluation_years
+    from openbench.data.mpas import _year_bounds
+
+    project = ProjectConfig("case", ".", [2000, 2001], date_range=["2000-06-01", "2001-01-01T08:00:00+08:00"])
+    assert evaluation_years(project) == [2000, 2000]
+    assert _year_bounds({}, 2000, project, "Day") == (datetime(2000, 6, 1), datetime(2001, 1, 1))
+    for end in ("2001-01-01", "2001-01-01 00:00:01", "2001-01-01T00:00:00-01:00"):
+        project.date_range = ["2000-06-01", end]
+        assert evaluation_years(project) == [2000, 2001]
+    project.date_range = ["2001-01-01 00:00:00"] * 2
+    assert evaluation_years(project) == [2001, 2001]
+
+
 def test_r5_p2_10_mpas_date_range_narrows_required_years(tmp_path, monkeypatch):
     from openbench.data import mpas
 

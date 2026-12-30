@@ -115,7 +115,8 @@ def test_duration_station_monthly_mean_ignores_numeric_missing(tmp_path, yearly,
 
 
 @pytest.mark.parametrize("yearly", [False, True])
-def test_interleaved_station_batches_read_each_spatial_tile_once(tmp_path, monkeypatch, yearly):
+@pytest.mark.parametrize("capacity", [2, 3])
+def test_interleaved_station_batches_read_each_spatial_tile_once(tmp_path, monkeypatch, yearly, capacity):
     from xarray.backends.netCDF4_ import NetCDF4ArrayWrapper
 
     path = tmp_path / "grid.nc"
@@ -127,8 +128,8 @@ def test_interleaved_station_batches_read_each_spatial_tile_once(tmp_path, monke
     proc = core.GridProcessingCoreMixin()
     proc.num_cores = 1
     proc.get_output_filename = lambda _: str(path)
-    # Each batch fits two points. Adjacent input rows always use different tiles.
-    proc.system_resources = {"available_memory_gb": 16 * 2 * (8 + 8 + 8) / 1024**3}
+    # Two points per tile. Filling a three-point batch would split the second tile.
+    proc.system_resources = {"available_memory_gb": 16 * capacity * (8 + 8 + 8) / 1024**3}
     stations = pd.DataFrame({"ref_lat": [3, 1, 2, 0], "ref_lon": [0, 6, 1, 7]}, index=["a", "b", "c", "d"])
     proc.station_list = stations.copy()
     reads, seen = [], {}

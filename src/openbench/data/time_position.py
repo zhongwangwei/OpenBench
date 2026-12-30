@@ -5,6 +5,69 @@ from __future__ import annotations
 TIME_POSITIONS = ("auto", "start", "center", "end", "instant")
 
 
+def timezone_shift(tim_res, position, source_zone, project_zone):
+    """Use the same native-to-project offset for file planning and sample selection."""
+    if (source_zone or 0) == (project_zone or 0):
+        return 0.0
+    from openbench.data.time_utils import _parse_time_res
+
+    # Calendar averages cannot be redivided into another time zone's days.
+    cadence = _parse_time_res(tim_res)
+    if not cadence or (cadence[1] != "h" and not (cadence == (1, "D") and position == "instant")):
+        return 0.0
+    return float(project_zone or 0) - float(source_zone or 0)
+
+
+def project_time_shift(handler, datasource, tim_res, data=None):
+    """Fixed UTC offset of the project minus that of the native clock, in hours."""
+    source = getattr(handler, f"{datasource}_source", datasource)
+    zone = getattr(handler, f"{datasource}_timezone", getattr(handler, f"{source}_timezone", 0))
+    position = get_time_position(handler, datasource, data, tim_res)
+    return timezone_shift(tim_res, position, zone, getattr(handler, "compare_tzone", 0))
+
+
+def source_years(first, last, date_range, shift):
+    """Determine which native calendar years can supply the project window."""
+    from datetime import timedelta
+
+    from openbench.data._processing_transforms import effective_date_bounds
+
+    start, end = effective_date_bounds(first, last, date_range)
+    if start is None or end is None:
+        return range(0)
+    offset = timedelta(hours=shift)
+    return range((start - offset).year, (end - offset).year + 1)
+
+
+def to_project_time(handler, ds, datasource, tim_res):
+    """Translate positioned native samples before clipping or grouping them."""
+    from datetime import timedelta
+
+    hours = project_time_shift(handler, datasource, tim_res, data=ds)
+    if not hours:
+        return ds
+    return ds.assign_coords(time=ds.indexes["time"] + timedelta(hours=hours))
+
+
+def hourly_midpoints(times, step, position, data=None):
+    """Convert positioned interval starts to native midpoints before changing clocks."""
+    from datetime import timedelta
+
+    if data is not None and "_ob_interval_midpoint" in data.coords:
+        return data["_ob_interval_midpoint"].to_index()
+    if not step or step[1] != "h" or not 0 < step[0] <= 24 or position in {"instant", "center"} or not len(times):
+        return times
+    if position == "auto" and not _boundary(times[0], *step):
+        return times
+    if position == "end":
+        # position_labels keeps inclusive last ticks in their original interval.
+        inclusive = times.minute == 59
+        if inclusive.any():
+            starts = times.ceil("h") - timedelta(hours=step[0])
+            times = type(times)(times.where(~inclusive, starts))
+    return times + timedelta(hours=step[0] / 2)
+
+
 def variable_position(position, *, model=None, native_name="", tim_res=None, cell_methods=""):
     """Resolve variable-specific clocks before considering shared time bounds."""
     import re
@@ -137,13 +200,58 @@ def infer_time_position(times, tim_res, *, source_files=None, years=None):
     return "auto"
 
 
+def _catalog_labels(times, step, model, native_name, item, source_files, inferred):
+    """Resolve model corrections after checking the clock implied by the file period."""
+    from openbench.data._processing_time_adjustments import resolve_variable_time_offset, shift_calendar_time
+    from openbench.data._processing_utils import parse_time_offset
+    from openbench.data.registry.manager import get_registry
+
+    profile = model if hasattr(model, "time_offset") else get_registry().get_model(model)
+    if not profile or not getattr(profile, "time_offset", None):
+        return None
+    n, unit = step
+    resolution = {"h": "Hour", "D": "Day", "ME": "Month", "YE": "Year", "W": "Week"}[unit]
+    group = profile.time_offset.get(resolution)
+    if inferred not in {"auto", "start"} and not isinstance(group, dict):
+        return None
+    offset, rule = resolve_variable_time_offset(profile, resolution, native_name, item, source_files)
+    generic = isinstance(group, dict) and group.get("default") == offset
+    # A complete CoLM-CaMa file grouped by end label looks start-labelled:
+    # its January midnight closes December of the preceding year.
+    filed_by_end = inferred == "start" and rule == "_hist_cama_"
+    if inferred != "auto" and not filed_by_end and (rule != "variable" or generic):
+        return None
+    if offset.strip() in ("0", "+0", "-0"):
+        return times
+    key, amount = next(iter(parse_time_offset(offset).kwds.items()))
+    if amount == -1 and key.rstrip("s") == resolution.lower():
+        # A generic rule must not hide a gap at the start of a partial file.
+        generic = generic or (rule == "default" and getattr(profile, "name", "") == "CaMa")
+        if generic and not _starts_after_file_period(times[0], source_files):
+            return times
+        if generic or rule == "_hist_cama_":
+            amount = -n
+    return [shift_calendar_time(t, key.rstrip("s"), amount) for t in times]
+
+
 def position_labels(
-    times, tim_res, *, position="auto", source_files=None, years=None, model=None, item="", native_name=""
+    times,
+    tim_res,
+    *,
+    position="auto",
+    source_files=None,
+    years=None,
+    model=None,
+    item="",
+    native_name="",
+    cell_methods="",
 ):
     """Map exclusive right edges back one native step, retaining inclusive last ticks."""
     from openbench.data.time_utils import _parse_time_res
 
-    position = variable_position(position, model=model, native_name=native_name, tim_res=tim_res)
+    position = variable_position(
+        position, model=model, native_name=native_name, tim_res=tim_res, cell_methods=cell_methods
+    )
     if position not in TIME_POSITIONS:
         raise ValueError(f"Invalid time_position {position!r}. Choose from {TIME_POSITIONS}")
     if not len(times) or position in ("start", "center", "instant"):
@@ -156,34 +264,22 @@ def position_labels(
     n, unit = parsed
     if position == "auto":
         position = infer_time_position(times, tim_res, source_files=source_files, years=years)
-    if position == "auto" and model:
-        from openbench.data._processing_time_adjustments import resolve_variable_time_offset, shift_calendar_time
-        from openbench.data._processing_utils import parse_time_offset
-        from openbench.data.registry.manager import get_registry
-
-        profile = model if hasattr(model, "time_offset") else get_registry().get_model(model)
-        if profile and getattr(profile, "time_offset", None):
-            resolution = {"h": "Hour", "D": "Day", "ME": "Month", "YE": "Year", "W": "Week"}[unit]
-            offset, rule = resolve_variable_time_offset(profile, resolution, native_name, item, source_files)
-            if offset.strip() not in ("0", "+0", "-0"):
-                key, amount = next(iter(parse_time_offset(offset).kwds.items()))
-                # A generic one-step offset must not hide the first gap in a partial file.
-                group = profile.time_offset.get(resolution)
-                generic = isinstance(group, dict) and group.get("default") == offset
-                if rule == "default" and getattr(profile, "name", "") == "CaMa":
-                    generic = True
-                if generic and amount == -1 and key.rstrip("s") == resolution.lower():
-                    if not _starts_after_file_period(times[0], source_files):
-                        return times
-                    amount = -n
-                return [shift_calendar_time(t, key.rstrip("s"), amount) for t in times]
+        if model:
+            labels = _catalog_labels(times, parsed, model, native_name, item, source_files, position)
+            if labels is not None:
+                return labels
     if position != "end":
         return times
     import pandas as pd
 
+    if unit == "h":
+        # Right edges need not be anchored at midnight or divide a day evenly.
+        if isinstance(times, pd.DatetimeIndex):
+            return times.where(times.minute == 59, times - pd.Timedelta(hours=n))
+        return [t if t.minute == 59 else _step(t, -n, unit) for t in times]
     if isinstance(times, pd.DatetimeIndex):
         mask = (times.minute == 0) & (times.second == 0) & (times.microsecond == 0) & (times.nanosecond == 0)
-        mask &= times.hour % n == 0 if unit == "h" else times.hour == 0
+        mask &= times.hour == 0
         if unit == "ME":
             mask &= (times.day == 1) & ((times.month - 1) % n == 0)
         elif unit == "YE":
@@ -268,8 +364,30 @@ def interval_starts(ds, *, cell_methods: str = ""):
     return bounds[0] if bounds is not None else None
 
 
+def with_hourly_midpoints(data, bounds, tim_res):
+    """Keep the CF sampling clock separately from raw labels used to difference totals."""
+    from openbench.data.time_utils import _parse_time_res
+
+    step = _parse_time_res(tim_res)
+    if step and step[1] == "h" and 0 < step[0] <= 24:
+        import numpy as np
+
+        starts, ends = map(np.asarray, bounds)
+        return data.assign_coords(_ob_interval_midpoint=("time", starts + (ends - starts) / 2))
+    return data
+
+
 def apply_time_position(
-    ds, *, position="auto", tim_res, source_files=None, model=None, item="", native_name="", years=None
+    ds,
+    *,
+    position="auto",
+    tim_res,
+    source_files=None,
+    model=None,
+    item="",
+    native_name="",
+    years=None,
+    keep_midpoints=False,
 ):
     if "time" not in ds.indexes:
         return ds
@@ -279,8 +397,12 @@ def apply_time_position(
     position = variable_position(
         position, model=model, native_name=native_name, tim_res=tim_res, cell_methods=cell_methods
     )
-    starts = interval_starts(ds, cell_methods=cell_methods) if position == "auto" else None
-    if starts is None:
+    bounds = read_time_bounds(ds, cell_methods=cell_methods) if position == "auto" else None
+    if bounds is not None:
+        starts = bounds[0]
+        if keep_midpoints:
+            ds = with_hourly_midpoints(ds, bounds, tim_res)
+    else:
         starts = position_labels(
             times,
             tim_res,
@@ -290,5 +412,6 @@ def apply_time_position(
             item=item,
             native_name=native_name,
             years=years,
+            cell_methods=cell_methods,
         )
     return ds if starts is times else ds.assign_coords(time=starts)

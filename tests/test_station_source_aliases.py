@@ -160,7 +160,7 @@ def test_prefer_each_installed_station_product_independently(tmp_path):
 
     registry = manager.RegistryManager(user_dir=tmp_path)
     refs = registry.references_for_variable("Sensible_Heat")
-    sites = {"OpenBench_Sensible_Heat_Hourly_Urban_PLUMBER", "OpenBench_Sensible_Heat_Hourly_FLUX"}
+    sites = {"Urban-PLUMBER_Hourly", "OpenBench_Sensible_Heat_Hourly_FLUX"}
     choices = [r.name for r in preferred_station_sources(refs, lambda ref: ref.name in sites)]
     assert sites <= set(choices)
     assert {"UrbanFlux_Hourly", "OpenBench_FLUX_Hourly"}.isdisjoint(choices)

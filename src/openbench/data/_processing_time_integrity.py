@@ -142,7 +142,9 @@ def coalesce_duplicate_times(ds: xr.Dataset | xr.DataArray) -> xr.Dataset | xr.D
 class TimeIntegrityWorkflowMixin:
     """Split temporal processing helpers."""
 
-    def make_time_integrity(self, ds: xr.Dataset, syear: int, eyear: int, tim_res: str, datasource: str) -> xr.Dataset:
+    def make_time_integrity(
+        self, ds: xr.Dataset, syear: int, eyear: int, tim_res: str, datasource: str, *, preserve_hourly_phase=False
+    ) -> xr.Dataset:
         syear = self.validate_year(syear, default=1990)
         eyear = self.validate_year(eyear, default=2020)
         # Convert any cftime axis (noleap/360_day/julian) to datetime64 first
@@ -170,7 +172,13 @@ class TimeIntegrityWorkflowMixin:
                 range_start = pd.Timestamp(f"{syear}-01-01T00:00:00")
                 range_end = pd.Timestamp(f"{eyear}-12-31T23:59:59")
             unit_lower = time_unit.lower()
-            if unit_lower in ["d", "day", "1d", "1day"]:
+            # Month/year ends can be outside the window even when the period overlaps it.
+            monthly = unit_lower in {"m", "month", "mon", "me", "ms", "monthly"}
+            yearly = unit_lower in {"y", "year", "ye", "ys", "a", "yr", "yearly", "annual"}
+            if monthly or yearly:
+                periods = pd.period_range(range_start, range_end, freq="M" if monthly else "Y")[::num_value]
+                time_index = periods.to_timestamp()
+            elif unit_lower in ["d", "day", "1d", "1day"]:
                 time_index = pd.date_range(
                     start=range_start.normalize(),
                     end=range_end.normalize(),
@@ -188,11 +196,8 @@ class TimeIntegrityWorkflowMixin:
                     )
             else:
                 time_index = pd.date_range(start=range_start, end=range_end, freq=tim_res)
-            if time_unit.lower() in ["m", "month", "mon", "me"]:
-                # Normalize to monthly resolution without enforcing a specific day match.
-                # Set times to 15th for plotting/consistency, but do NOT reindex/fill missing months.
-                # Compare by month presence only.
-                mid_month = pd.to_datetime(pd.Series(time_index).dt.strftime("%Y-%m-15T00:00:00"))
+            if monthly:
+                mid_month = time_index + pd.Timedelta(days=14)
                 try:
                     ds["time"] = pd.to_datetime(ds["time"].dt.strftime("%Y-%m-15T00:00:00"))
                 except (ValueError, AttributeError, TypeError):
@@ -223,10 +228,7 @@ class TimeIntegrityWorkflowMixin:
                     except Exception:
                         logging.debug("Could not set calendar attribute for monthly data; proceeding.")
                         pass
-                # For monthly data: only check by Year-Month presence and avoid reindexing/filling.
-                expected_months = pd.period_range(
-                    start=range_start.strftime("%Y-%m"), end=range_end.strftime("%Y-%m"), freq="M"
-                )
+                expected_months = periods
                 # Build a PeriodIndex from the existing timestamps for robust monthly comparison
                 try:
                     present_months = pd.PeriodIndex(pd.to_datetime(ds["time"].values), freq="M")
@@ -313,6 +315,18 @@ class TimeIntegrityWorkflowMixin:
                     if labels.has_duplicates:
                         ds = coalesce_duplicate_times(ds)
                     expected = pd.date_range(start=anchor, end=range_end, freq=step_td)
+                elif preserve_hourly_phase and ds.sizes["time"]:
+                    # The project clock can put interval midpoints anywhere in a
+                    # comparison bin. Keep their real phase until window selection.
+                    labels = ds.indexes["time"]
+                    step_td = pd.Timedelta(hours=num_value)
+                    expected = time_index + (labels[0] - time_index[0]) % step_td
+                    if not labels.equals(expected):
+                        # A partial CF interval can have a different midpoint phase.
+                        observed = labels[(labels >= range_start) & (labels <= range_end)]
+                        if not observed.isin(expected).all():
+                            empty = ~time_index.isin(observed.floor(step_freq))
+                            expected = observed.union(expected[empty])
                 else:
                     # Inputs may label the start or midpoint of each interval.
                     midpoint = pd.Timedelta(hours=num_value / 2)
@@ -336,8 +350,7 @@ class TimeIntegrityWorkflowMixin:
                     ds = ds.reindex(time=expected)
                 ds.time.encoding["calendar"] = "proleptic_gregorian"
                 return ds
-            elif time_unit.lower() in ["y", "year", "1y", "1year", "ye", "1ye", "a", "1a"]:
-                time_index = pd.to_datetime(pd.Series(time_index).dt.strftime("%Y-01-01T00:00:00"))
+            elif yearly:
                 try:
                     ds["time"] = pd.to_datetime(ds["time"].dt.strftime("%Y-01-01T00:00:00"))
                 except (ValueError, AttributeError, TypeError):

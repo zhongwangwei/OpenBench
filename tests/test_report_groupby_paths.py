@@ -13,6 +13,48 @@ from openbench.util.filenames import (
 from openbench.util.report import ReportGenerator
 
 
+def test_report_renders_groupby_values_and_valid_counts(tmp_path):
+    for group in ("IGBP_groupby", "PFT_groupby", "CZ_groupby"):
+        directory = tmp_path / "comparisons" / group / "sim__ref"
+        directory.mkdir(parents=True)
+        (directory / "Runoff__sim__ref__metrics.csv").write_text(
+            "# statistic_type: metric\n# weight: area\n# aggregation: gridcell_metric -> classwise_clipped_median\n"
+            '# n_valid_by_statistic: {"bias":{"A&B":9,"Overall":10},"RMSE":{"A&B":7,"Overall":8}}\n'
+            "metric\tA&B\tB\tOverall\nbias\t-1.25\tN/A\t2.5\nRMSE\t4.75\tN/A\t3.5\n",
+            encoding="utf-8-sig",
+        )
+        (directory / "Runoff__sim__ref__scores.csv").write_text(
+            "# statistic_type: score\nscore\tA&B\tB\tOverall\nOverall_Score\t0.8\tN/A\t0.9\nn_valid\t16\t0\t16\n"
+        )
+
+    generator = ReportGenerator({"evaluation_items": ["Runoff"]}, str(tmp_path))
+    data = generator._collect_report_data()
+    stats = data["evaluation_items"]["Runoff"]["statistics"]
+    for group in ("IGBP_groupby", "PFT_groupby", "Climate_zone_groupby"):
+        tables = stats[group]["statistics"]
+        assert sorted(table["row_count"] for table in tables) == [1, 2]
+        for table in tables:
+            assert table["summary"]["groups"] == ["A&B", "B"]
+
+    html = Path(generator._generate_html_report(data, "groupby")).read_text(encoding="utf-8")
+    assert html.count("-1.250 (n=9)") == 3
+    assert html.count("4.750 (n=7)") == 3
+    assert html.count("0.900 (n=16)") == 3
+    assert html.count("N/A (n=0)") == 3
+    assert "A&amp;B" in html
+    assert "n_valid" not in html
+
+
+def test_report_accepts_legacy_groupby_csv_with_group_rows(tmp_path):
+    directory = tmp_path / "comparisons" / "CZ_groupby"
+    directory.mkdir(parents=True)
+    (directory / "Runoff__sim__ref__metrics.csv").write_text("Group,RMSE\nAf,1.5\nAg,2.0\n")
+    generator = ReportGenerator({"evaluation_items": ["Runoff"]}, str(tmp_path))
+    tables = generator._collect_groupby_statistics("Runoff")["Climate_zone_groupby"]["statistics"]
+    assert tables[0]["summary"]["groups"] == ["Af", "Ag"]
+    assert tables[0]["summary"]["RMSE"]["mean"] == 1.75
+
+
 def test_report_collects_safe_groupby_figures_and_statistics_recursively(tmp_path):
     case_dir = tmp_path / "case"
     group_dir = case_dir / "comparisons" / "CZ_groupby" / groupby_pair_dirname("Sim/A___B", "Ref:C*")
