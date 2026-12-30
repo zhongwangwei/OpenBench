@@ -886,6 +886,10 @@ OpenBench_Sediment_Monthly:
       concept_doi: 10.5281/zenodo.25785158
     Suspended_Sediment_Load:
       concept_doi: 10.5281/zenodo.25785158
+OpenBench_Snow_Water_Equivalent_Daily:
+  variables:
+    Snow_Water_Equivalent:
+      concept_doi: 10.5281/zenodo.25783283
 OpenBench_Streamflow_Lite_Daily:
   variables:
     Streamflow:

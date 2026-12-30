@@ -15,7 +15,19 @@
 
 ## 按需下载
 
-已有项目在 reference 下设置 zenodo: auto。OpenBench 优先读取本地文件，缺少时按所选来源下载合并 NetCDF 并校验，无需另配 CSV。可用来源包括三套 Urban-PLUMBER、两套 PLUMBER2、两个频率的 Streamflow Lite、三个频率的 Sediment、ResOpsUS、USGS_PR_Hourly 和 Transpiration_GLEAM_hybird。
+已有项目在 reference 下设置 zenodo: auto。OpenBench 优先读取本地文件，缺少时按所选来源下载合并 NetCDF 并校验，无需另配 CSV。可用来源包括三套 Urban-PLUMBER、两套 PLUMBER2、两个频率的 Streamflow Lite、三个频率的 Sediment、SnowWE、ResOpsUS、USGS_PR_Hourly 和 Transpiration_GLEAM_hybird。
+
+## SnowWE 逐日雪水当量
+
+```yaml
+reference:
+  zenodo: auto
+  Snow_Water_Equivalent: OpenBench_Snow_Water_Equivalent_Daily
+```
+
+在参考根目录的 Station/Water/Snow_Water_Equivalent/Daily 下，默认优先使用本地 OpenBench_Snow_Water_Equivalent_Daily_full.nc（19,298 站），其次使用同目录的 OpenBench_Snow_Water_Equivalent_Daily_dist.nc（17,541 站）。两者只列为一个来源，不合并站点。本地都缺少时，OpenBench 下载 [SnowWE 公开包](https://doi.org/10.5281/zenodo.25783283)，校验 ZIP 和内部 NetCDF 的 SHA-256，只安装公开版 NetCDF。手动安装时请将 ZIP 根目录的 _dist.nc 解压到上述目录。CSV 包含来源信息，无需填写站点清单。
+
+0.2.0 的日时间轴从 1928 年 1 月 1 日到 2025 年 7 月 31 日，正午标记当日，单位为毫米水当量。完整版首个有效值在 1928 年 3 月 19 日，公开版首个有效值在 1935 年 3 月 22 日。各站有效期不同。公开版含 11,062 条 NH-SWE 雪深推算序列，另有 4,349 条 NorSWE 和 2,130 条 CanSWE 序列。使用 measurement_type 区分推算值和不同类型的观测。引用时请保留包内 ATTRIBUTION.txt 指明的署名，逐站核对 source_license 和 source_license_url。
 
 ## ResOpsUS 水库日数据
 

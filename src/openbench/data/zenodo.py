@@ -9,6 +9,8 @@ import os
 import re
 import tempfile
 import time
+import zipfile
+import zlib
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from email.utils import parsedate_to_datetime
@@ -248,11 +250,19 @@ def _validate_download_source(source: ZenodoFile) -> None:
 
     # Check the complete transfer before contacting Zenodo, including directly
     # constructed part names that did not go through the manifest loader.
-    for item in (source, *source.parts):
+    objects = (source, *source.parts)
+    if source.archive:
+        archive = source.archive
+        if source.parts or archive.parts or archive.archive or archive.record_id != source.record_id:
+            raise DataProcessingError("Invalid Zenodo ZIP source")
+        objects += (archive,)
+    for item in objects:
         name = item.filename
         pattern = r"[A-Za-z0-9][A-Za-z0-9_.-]*"
         if item is source:
             pattern += r"\.(?i:nc4?)"
+        elif item is source.archive:
+            pattern += r"\.(?i:zip)"
         if not isinstance(name, str) or not re.fullmatch(pattern, name):
             raise DataProcessingError("Zenodo download requires a plain filename")
         try:
@@ -294,6 +304,27 @@ def _assemble_parts(source: ZenodoFile, staged: Path) -> None:
         raise DataProcessingError(f"Zenodo assembled file SHA-256 mismatch: {source.filename}")
 
 
+def _download_zip_member(source: ZenodoFile, staged: Path) -> None:
+    archive = staged.with_name("archive.zip")
+    _download_content(source.archive, archive, range_size=_RANGE_SIZE)
+    progress.info("Extracting %s", source.filename)
+    digest = hashlib.sha256()
+    try:
+        with zipfile.ZipFile(archive) as bundle:
+            # Only stream the declared root member to our own staging path.
+            matches = [info for info in bundle.infolist() if info.orig_filename == source.filename]
+            if len(matches) != 1 or matches[0].file_size != source.size:
+                raise DataProcessingError(f"Missing, duplicate or wrong-sized ZIP member: {source.filename}")
+            with bundle.open(matches[0]) as stream, staged.open("wb") as target:
+                while chunk := stream.read(_CHUNK_SIZE):
+                    target.write(chunk)
+                    digest.update(chunk)
+    except (zipfile.BadZipFile, RuntimeError, EOFError, zlib.error) as exc:
+        raise DataProcessingError(f"Cannot read Zenodo ZIP member {source.filename}", original_error=exc) from exc
+    if staged.stat().st_size != source.size or digest.hexdigest() != source.sha256.lower():
+        raise DataProcessingError(f"Zenodo ZIP member SHA-256 mismatch: {source.filename}")
+
+
 def download_missing_file(
     source: ZenodoFile, destination: Path, *, validate_staged: Callable[[Path], None] | None = None
 ) -> bool:
@@ -310,7 +341,9 @@ def download_missing_file(
         destination.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=destination.parent, prefix=".openbench-zenodo-") as staging_dir:
             staged = Path(staging_dir) / "download.part"
-            if source.parts:
+            if source.archive:
+                _download_zip_member(source, staged)
+            elif source.parts:
                 _assemble_parts(source, staged)
             else:
                 _download_content(source, staged, range_size=_RANGE_SIZE)

@@ -5,6 +5,9 @@
 ### Added
 - Enable automatic downloads for ResOpsUS daily inflow, outflow and
   storage. The three selections share one file and retain their own date ranges.
+- SnowWE 0.2.0 daily station data support local full and public distribution
+  files. On a new installation OpenBench verifies the Zenodo ZIP and the
+  selected NetCDF inside it before installing the public subset.
 
 ## [3.5.0] - 2026-12-30
 

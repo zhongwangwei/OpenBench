@@ -5835,7 +5835,7 @@ OpenBench_Urban_Latent_Heat_Flux_Daily:
       years: *id054
 OpenBench_Snow_Water_Equivalent_Daily:
   name: OpenBench_Snow_Water_Equivalent_Daily
-  description: SWE • Qualified SWE reference; direct measurements and snow-depth-derived estimates remain distinguished.
+  description: SnowWE 0.2.0 • Daily measured and snow-depth-derived SWE. The public edition includes a subset of stations.
   category: Water
   data_type: stn
   tim_res: Day
@@ -5843,8 +5843,8 @@ OpenBench_Snow_Water_Equivalent_Daily:
   timezone: 0
   root_dir: ${OPENBENCH_REF_ROOT}/Station/Water/Snow_Water_Equivalent/Daily
   years: &id055
-  - 1950
-  - 2022
+  - 1928
+  - 2025
   variables:
     Snow_Water_Equivalent:
       varname: Snow_Water_Equivalent

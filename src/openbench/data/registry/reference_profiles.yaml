@@ -3201,15 +3201,15 @@ OpenBench_Snow_Water_Equivalent_Daily:
     - Water/Snow_Water_Equivalent/OpenBench_SnowWE_Daily/OpenBench_SnowWE_Daily_redist.nc
     layout: station_direct
     root_sub_dir: Station/Water/Snow_Water_Equivalent/Daily
-    file_glob:
-    - OpenBench_Snow_Water_Equivalent_Daily_full.nc
-  description: SWE • Qualified SWE reference; direct measurements and snow-depth-derived estimates remain distinguished.
+    file_glob: OpenBench_Snow_Water_Equivalent_Daily_full.nc
+    exact_file: true
+  description: SnowWE 0.2.0 • Daily measured and snow-depth-derived SWE. The public edition includes a subset of stations.
   category: Water
   tim_res: Day
   data_groupby: single
   years: &id055
-  - 1950
-  - 2022
+  - 1928
+  - 2025
   variables:
     Snow_Water_Equivalent:
       varname: Snow_Water_Equivalent

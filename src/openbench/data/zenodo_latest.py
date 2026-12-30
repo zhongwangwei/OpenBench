@@ -206,7 +206,7 @@ def _validate_whole_period_entry(entry, record_id: int, label: str) -> tuple[Zen
 
     try:
         fields = {"filename", "size", "sha256", "coverage"}
-        if not isinstance(entry, dict) or not fields <= entry.keys() <= fields | {"parts"}:
+        if not isinstance(entry, dict) or not fields <= entry.keys() <= fields | {"parts", "archive"}:
             raise ConfigError(f"{label} requires filename, size, sha256 and coverage")
         file = _validate_zenodo_file(entry, record_id, label)
         coverage = entry["coverage"]
@@ -263,7 +263,7 @@ def resolve_zenodo_manifest(concept_doi: str) -> tuple[int, dict]:
                             raise DataProcessingError(
                                 f"{dataset_label} references a missing part or mismatched file size for {part.filename}"
                             )
-                elif sizes.get(file.filename) != file.size:
+                elif sizes.get((file.archive or file).filename) != (file.archive or file).size:
                     raise DataProcessingError(
                         f"{dataset_label} references a missing file or mismatched file size for {name}"
                     )

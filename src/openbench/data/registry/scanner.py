@@ -36,6 +36,8 @@ from openbench.data.registry.station_names import (
     canonical_station_name,
     canonical_station_overlays,
     is_station_product,
+    station_product_filenames,
+    station_product_path,
     station_products,
 )
 from openbench.config.schema import DEFAULT_NUM_CORES
@@ -1093,6 +1095,7 @@ def _scan_station_profile_layout(
     from openbench.data.station_matcher import RESERVOIR_STATION_MATCHED_ITEMS, resolve_station_dataset
 
     matching = profile.get("station_matching")
+    file_glob = scan.get("file_glob")
     required = str(matching.get("discharge_var", "")).casefold() if isinstance(matching, dict) else ""
     if matching and required in RESERVOIR_STATION_MATCHED_ITEMS and matching.get("dataset_file"):
         from openbench.data.file_lookup import variable_names
@@ -1106,10 +1109,12 @@ def _scan_station_profile_layout(
             return None, {dataset_root}
         files = [path]
     elif scan.get("exact_file"):
-        filename = scan["file_glob"]
-        files = [nc_dir / filename] if filename in _directory_contents(nc_dir)[1] else []
+        names = _directory_contents(nc_dir)[1]
+        candidates = station_product_filenames(file_glob[:-3]) if file_glob.endswith(".nc") else (file_glob,)
+        file_glob = next((name for name in candidates if name in names), None)
+        files = [nc_dir / file_glob] if file_glob else []
     else:
-        files = _matching_nc_files(nc_dir, scan.get("file_glob"))
+        files = _matching_nc_files(nc_dir, file_glob)
     if not files:
         return None, set()
 
@@ -1130,7 +1135,6 @@ def _scan_station_profile_layout(
                 if mapping.get("compute") or any(name.lower() in fields for name in names):
                     available[vn] = nc_sub_dir
             variables = available or variables
-    file_glob = scan.get("file_glob")
     file_globs = {vn: file_glob for vn in variables} if file_glob else {}
     scanned = ScannedDataset(
         name=_profile_dataset_name(profile_name, profile),
@@ -2263,7 +2267,7 @@ def validate_station_products(descriptor: dict, *, scanned=False):
         prefix = mapping.get("prefix", descriptor.get("prefix", ""))
         if not prefix or not is_station_product("", prefix):
             continue
-        path = root / (mapping.get("sub_dir") or "") / (prefix + (mapping.get("suffix") or "") + ".nc")
+        path = station_product_path(root / (mapping.get("sub_dir") or ""), prefix, mapping.get("suffix"))
         products.setdefault(path, {})[name] = mapping
     for path, mappings in products.items():
         from openbench.data.compute import compute_dependency_names
@@ -2832,6 +2836,10 @@ def _pattern_matches_scanned_file(existing_var: dict, nc_info: dict, *, single: 
     pattern = _filename_pattern(existing_var)
     prefixes = prefix_candidates(pattern["prefix"], existing_var.get("prefix_fallback"))
     if single and nc_info.get("sample_stem"):
+        if nc_info.get("merged_station"):
+            # A public subset found by scan must not pin a full-first profile to that subset.
+            if nc_info["sample_stem"] + ".nc" in station_product_filenames(pattern["prefix"], pattern["suffix"]):
+                return True
         return any(prefix + pattern["suffix"] == nc_info["sample_stem"] for prefix in prefixes)
     sample = _filename_pattern(nc_info)
     return sample["prefix"] in prefixes and sample["suffix"] == pattern["suffix"]

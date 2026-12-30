@@ -13,7 +13,13 @@ from openbench.config.zenodo import _catalog_grid_matches, missing_catalog_input
 from openbench.data.coordinates import NC_SUFFIXES, is_metadata_name
 from openbench.data.file_lookup import prefix_candidates, single_file_paths, year_file_paths, year_matches
 from openbench.data.registry.schema import reference_years
-from openbench.data.registry.station_names import group_products, is_station_product, station_distribution_filename
+from openbench.data.registry.station_names import (
+    STATION_FIRST_VALID_YEAR,
+    group_products,
+    is_station_product,
+    station_distribution_filename,
+    station_product_path,
+)
 from openbench.util.exceptions import DataProcessingError
 from openbench.util.names import canonical_variable_name, get_mapping_value_case_insensitive
 
@@ -73,7 +79,7 @@ def station_product_files(ref, mapping, root, directory):
         or not is_station_product(getattr(ref, "name", ""), mapping.prefix)
     ):
         return ()
-    nc = Path(directory) / f"{mapping.prefix}{mapping.suffix or ''}.nc"
+    nc = station_product_path(directory, mapping.prefix, mapping.suffix)
     fulllist = getattr(mapping, "fulllist", None) or getattr(ref, "fulllist", None)
     return (Path(_resolve_root_relative_path(fulllist, root)), nc) if fulllist else (nc,)
 
@@ -117,6 +123,7 @@ def station_product_status(path, ref, mapping, years, *, deep=False):
         except (ValueError, OverflowError):
             return "Unknown"
     first, last = sorted(date.year for date in dates)
+    first = max(first, STATION_FIRST_VALID_YEAR.get(Path(path).name, first))
     if span := reference_years(ref, mapping):
         first, last = max(first, span[0]), min(last, span[-1])
     if max(first, years[0]) > min(last, years[1]):
@@ -235,6 +242,8 @@ def reference_availability(ref_ds, var_map, years: tuple[int, int], options, cac
         if isinstance(pinned, ZenodoFile):
             supported = distribution == pinned.filename and str(ref_ds.data_groupby).lower() == "single"
         if supported and missing_catalog_inputs(ref_ds, var_map, root, directory, options or {}, requested):
+            if distribution in STATION_FIRST_VALID_YEAR and years[1] < STATION_FIRST_VALID_YEAR[distribution]:
+                return "No overlapping years"
             return "Zenodo"
         return "Unavailable"
     if getattr(var_map, "compute", None):

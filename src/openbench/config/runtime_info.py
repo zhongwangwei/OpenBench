@@ -17,7 +17,7 @@ import re
 from copy import deepcopy
 from typing import Any, Dict, Tuple
 
-from openbench.data.registry.station_names import is_station_product
+from openbench.data.registry.station_names import is_station_product, station_product_path
 from openbench.util.exceptions import ConfigurationError
 from openbench.util.filenames import filename_component
 from openbench.util.station_ids import merge_on_station_id, read_station_csv
@@ -443,7 +443,7 @@ class GeneralInfoReader:
                 from openbench.data.merged_station_index import merged_station_list
                 from openbench.data.time_position import get_time_position
 
-                path = os.path.join(self.ref_dir, f"{self.ref_prefix}{self.ref_suffix}.nc")
+                path = station_product_path(self.ref_dir, self.ref_prefix, self.ref_suffix)
                 self.ref_stn_list = merged_station_list(
                     path,
                     self.ref_varname or self.item,

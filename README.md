@@ -1759,7 +1759,7 @@ OpenBench warns if it cannot verify dates for static or non-CF inputs.
 
 For station data, automatic downloads include the two PLUMBER2 selections,
 the three [Urban-PLUMBER time scales](docs/manual/station-references.md),
-both Streamflow Lite frequencies, daily ResOpsUS reservoir operations,
+both Streamflow Lite frequencies, SnowWE daily, daily ResOpsUS reservoir operations,
 USGS_PR_Hourly and Transpiration_GLEAM_hybird.
 The latter provides historical SAPFLUXNET observations for Canopy_Transpiration.
 Check the [crown area, units and time conventions](docs/manual/station-references.md)
@@ -2457,6 +2457,7 @@ uses the same Concept DOI for 21 model and forcing combinations.
 | CLASS_LowRes | 2003–2009 | [24985347](https://doi.org/10.5281/zenodo.24985347) | [1.0.0](https://doi.org/10.5281/zenodo.24985348) |
 | FLUXNET_PLUMBER2 | 1992–2018 hourly, 170 towers | [25777280](https://doi.org/10.5281/zenodo.25777280) | [1.0.0](https://doi.org/10.5281/zenodo.25777281) |
 | PLUMBER2S | 1996–2017 hourly, 90 towers | [25777270](https://doi.org/10.5281/zenodo.25777270) | [1.0.0](https://doi.org/10.5281/zenodo.25777271) |
+| OpenBench_Snow_Water_Equivalent_Daily | March 1935–July 2025, 17,541 station series including modelled SWE | [25783283](https://doi.org/10.5281/zenodo.25783283) | [0.2.0](https://doi.org/10.5281/zenodo.25783284) |
 | GloFlux_LowRes | 2001–2023 (monthly, 0.25°) | [25004320](https://doi.org/10.5281/zenodo.25004320) | [1.0.0](https://doi.org/10.5281/zenodo.25004321) |
 | GloFlux_HigRes | 2001–2023 (monthly, native grid) | [25062161](https://doi.org/10.5281/zenodo.25062161) | [1.0.0](https://doi.org/10.5281/zenodo.25062162) |
 | ETMonitor_LowRes (Urban_Latent_Heat_Flux) | 2001–2019 (monthly) | [24990218](https://doi.org/10.5281/zenodo.24990218) | [1.0.0](https://doi.org/10.5281/zenodo.24990219) |

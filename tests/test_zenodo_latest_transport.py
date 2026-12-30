@@ -461,3 +461,27 @@ def test_ambiguous_json_year_keys_cannot_overwrite_an_earlier_file(zenodo_servic
     opener.open.side_effect = duplicate
     with pytest.raises(DataProcessingError, match="duplicate JSON key.*2026"):
         zenodo_latest.resolve_zenodo_manifest(CONCEPT_DOI)
+
+
+@pytest.mark.parametrize("fault", [None, "path", "size", "parts", "checksum"])
+def test_matches_whole_period_zip_object(zenodo_service, fault):
+    record, manifest, _ = zenodo_service
+    file = manifest.pop("years")["2026"]
+    manifest["files"] = {manifest.pop("variable"): file}
+    archive = {"filename": "bundle.zip", "size": 842, "sha256": "c" * 64}
+    file.update(coverage=[2026, 2026], archive=archive)
+    record["files"][1] = {"key": "bundle.zip", "size": 842}
+    if fault == "path":
+        archive["filename"] = "../bundle.zip"
+    elif fault == "size":
+        archive["size"] = 843
+    elif fault == "parts":
+        file["parts"] = []
+    elif fault == "checksum":
+        archive["sha256"] = "x" * 64
+    record["files"][0]["size"] = len(json.dumps(manifest).encode())
+    if fault:
+        with pytest.raises(DataProcessingError, match="archive|mismatched file size"):
+            zenodo_latest.resolve_zenodo_manifest(CONCEPT_DOI)
+    else:
+        assert zenodo_latest.resolve_zenodo_manifest(CONCEPT_DOI) == (RECORD_ID, manifest)

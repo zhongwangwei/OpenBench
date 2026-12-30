@@ -40,7 +40,7 @@ from openbench.data.file_lookup import (
     year_matches,
 )
 from openbench.data.registry.schema import reference_grid_res, reference_years
-from openbench.data.registry.station_names import station_distribution_filename
+from openbench.data.registry.station_names import station_distribution_filename, station_product_path
 from openbench.util._nc_paths import open_nc_header
 from openbench.util.exceptions import DataProcessingError
 from openbench.util.names import get_mapping_value_case_insensitive
@@ -124,7 +124,7 @@ def _whole_files(ref_ds, mapping, directory):
 
             if path := resolve_station_dataset(directory, filename):
                 yield path
-        elif (path := Path(directory) / filename).is_file():
+        elif (path := station_product_path(directory, mapping.prefix, mapping.suffix)).is_file():
             yield path
         return
     for prefix in prefix_candidates(mapping.prefix or "", mapping.prefix_fallback):
@@ -267,7 +267,7 @@ def _same_whole_file(candidate: dict, installed: dict) -> bool:
     return (
         isinstance(source, dict)
         and isinstance(local, dict)
-        and all(source.get(k) == local.get(k) for k in ("filename", "size", "sha256", "parts"))
+        and all(source.get(k) == local.get(k) for k in ("filename", "size", "sha256", "parts", "archive"))
     )
 
 
@@ -641,6 +641,8 @@ def _file_metadata(file: ZenodoFile) -> dict:
     entry = {"filename": file.filename, "size": file.size, "sha256": file.sha256}
     if file.parts:
         entry["parts"] = [{"size": part.size, "sha256": part.sha256} for part in file.parts]
+    if file.archive:
+        entry["archive"] = _file_metadata(file.archive)
     return entry
 
 
@@ -975,10 +977,11 @@ def download_configured_references(cfg: OpenBenchConfig) -> None:
     if versions and transfers:
         save_pending(cfg, versions, automatic)
     if len(downloads) > 1:
-        total = sum(source.size for source in downloads.values())
+        total = sum((source.archive or source).size for source in downloads.values())
         progress.info("Preparing to download %d files (%s bytes)", len(downloads), f"{total:,}")
     for index, (destination, (source, claims)) in enumerate(transfers.items(), 1):
-        progress.info("[%d/%d] Downloading %s (%s bytes)", index, len(transfers), source.filename, f"{source.size:,}")
+        payload = source.archive or source
+        progress.info("[%d/%d] Downloading %s (%s bytes)", index, len(transfers), payload.filename, f"{payload.size:,}")
         validate = partial(_check_published_years, claims=claims, destination=destination)
         created = download_missing_file(source, destination, validate_staged=validate)
         if not created:

@@ -160,6 +160,7 @@ class ZenodoFile:
     size: int
     sha256: str
     parts: tuple[ZenodoFile, ...] = ()
+    archive: ZenodoFile | None = None
 
 
 class ZenodoConceptOptions(TypedDict, total=False):

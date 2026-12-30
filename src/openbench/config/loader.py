@@ -1293,6 +1293,16 @@ def _validate_zenodo_file(entry: dict[str, Any], record_id: int, path: str) -> Z
     if not isinstance(filename, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*\.(?i:nc4?)", filename):
         raise ConfigError(f"{path}.filename must be a plain NetCDF filename")
     _validate_path_safe_source_name(filename, f"{path}.filename")
+    if "archive" in entry:
+        archive = entry["archive"]
+        if "parts" in entry or not isinstance(archive, dict) or set(archive) != _ZENODO_FILE_FIELDS:
+            raise ConfigError(f"{path}.archive requires filename, size and sha256 without parts")
+        name = archive["filename"]
+        if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*\.(?i:zip)", name):
+            raise ConfigError(f"{path}.archive.filename must be a plain ZIP filename")
+        _validate_path_safe_source_name(name, f"{path}.archive.filename")
+        payload = ZenodoFile(record_id, name, *_validate_zenodo_fingerprint(archive, f"{path}.archive"))
+        return ZenodoFile(record_id, filename, size, sha256, archive=payload)
     if "parts" not in entry:
         return ZenodoFile(record_id, filename, size, sha256)
 

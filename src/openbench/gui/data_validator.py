@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 from typing import List, Optional, Dict, Any
 
 from openbench.data.coordinates import NC_SUFFIXES, is_metadata_path, is_native_nc_name, is_nc_name, nc_stem
-from openbench.data.registry.station_names import is_station_product
+from openbench.data.registry.station_names import is_station_product, station_product_filenames
 from openbench.gui.remote_python import quote_remote_path
 from openbench.gui.widgets._ssh_worker import execute_responsive
 from openbench.gui.path_utils import to_absolute_path, get_openbench_root
@@ -865,7 +865,9 @@ class DataValidator:
         )
         station_product = data_type == "stn" and is_station_product(source_name, prefix)
         sample_paths = (
-            [path_gen._build_path(f"{prefix}{suffix}.nc")] if station_product else path_gen.get_sample_paths()
+            [path_gen._build_path(name) for name in station_product_filenames(prefix, suffix)]
+            if station_product
+            else path_gen.get_sample_paths()
         )
 
         first_existing_path = None
@@ -886,6 +888,9 @@ class DataValidator:
                 file_checks.append(check)
                 if check.passed and first_existing_path is None:
                     first_existing_path = path
+                    if station_product:
+                        file_checks = [check]
+                        break
             # Single suffixes are alternatives, not separate required files.
             if first_existing_path is not None and str(data_groupby).lower() == "single":
                 file_checks = [check for check in file_checks if check.passed]

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from pathlib import PureWindowsPath
+from pathlib import Path, PureWindowsPath
 
 from openbench.util.names import canonical_variable_name, normalize_name
 
@@ -13,6 +13,9 @@ logger = logging.getLogger(__name__)
 
 # Frozen aliases for configurations saved before references were keyed by file.
 _PREFIX = "OBRefGen_"
+_SWE = "OpenBench_Snow_Water_Equivalent_Daily"
+# SnowWE 0.2.0 retains the full clock in its distribution, including seven empty years.
+STATION_FIRST_VALID_YEAR = {f"{_SWE}_dist.nc": 1935}
 _GROUPS = {
     "GEBA_inferred_heat_monthly": {
         var: f"OpenBench_{var}_Monthly_GEBA_Inferred" for var in ("Sensible_Heat", "Latent_Heat", "Ground_Heat")
@@ -97,7 +100,7 @@ _GROUPS = {
         "Surface_Wind_Speed": "OpenBench_Surface_Wind_Speed_Daily",
         "Urban_Latent_Heat_Flux": "OpenBench_Urban_Latent_Heat_Flux_Daily",
     },
-    "SWE_daily": {"Snow_Water_Equivalent": "OpenBench_Snow_Water_Equivalent_Daily"},
+    "SWE_daily": {"Snow_Water_Equivalent": _SWE},
     "C3S_2011_hourly": {
         "Sea_Level_Pressure": "OpenBench_Sea_Level_Pressure_Hourly",
         "Surface_Air_Temperature": "OpenBench_Surface_Air_Temperature_Hourly_C3S_2011",
@@ -212,6 +215,25 @@ _RESOPS_FIELDS = {
 }
 
 
+def station_product_filenames(prefix: str, suffix: str = "") -> tuple[str, ...]:
+    """Keep an explicitly selected distribution pinned to its own station set."""
+    filename = f"{prefix}{suffix or ''}.nc"
+    if prefix == f"{_SWE}_full" and not suffix:
+        return filename, f"{_SWE}_dist.nc"
+    return (filename,)
+
+
+def station_product_path(directory, prefix: str, suffix: str = "") -> Path:
+    """Resolve a merged product locally, retaining the expected path if absent."""
+    filenames = station_product_filenames(prefix, suffix)
+    primary = Path(directory) / filenames[0]
+    if len(filenames) > 1 and not primary.is_file():
+        fallback = Path(directory) / filenames[1]
+        if fallback.is_file():
+            return fallback
+    return primary
+
+
 def station_distribution_filename(ref_ds, mapping) -> str | None:
     """A downloadable station reference must read exactly one published file."""
     match = getattr(ref_ds, "station_matching", None)
@@ -222,6 +244,15 @@ def station_distribution_filename(ref_ds, mapping) -> str | None:
         filename = f"OpenBench_{name}_Hourly_full.nc"
     elif match is None and name in URBAN_PRODUCTS:
         filename = f"{name}.nc"
+    elif name == _SWE:
+        if (
+            match is not None
+            or getattr(mapping, "varname", None) != "Snow_Water_Equivalent"
+            or mapping.suffix
+            or mapping.prefix not in (f"{_SWE}_full", f"{_SWE}_dist")
+        ):
+            return None
+        filename = f"{mapping.prefix}.nc"
     elif name == "Transpiration_GLEAM_hybird":
         if match is not None or getattr(mapping, "varname", None) != "et":
             return None
@@ -262,12 +293,13 @@ def station_distribution_filename(ref_ds, mapping) -> str | None:
             else filename == f"{mapping.prefix}{mapping.suffix or ''}.nc"
         )
     ):
-        return filename
+        return f"{_SWE}_dist.nc" if name == _SWE else filename
     return None
 
 
-# Exact filenames for merged products distributed before the _full naming convention.
-_LEGACY_MERGED_STEMS = {
+# Exact names of merged products that do not end in _full.
+_MERGED_STEMS = {
+    f"{_SWE}_dist",
     *URBAN_PRODUCTS,
     "gleam_history_T_daily",
     "OpenBench_LAI_8day_Yuan2011",
@@ -287,7 +319,7 @@ _LEGACY_MERGED_STEMS = {
 def is_station_product(name: str, prefix: str | None = None) -> bool:
     """A standard merged reference, including products registered by the user."""
     return f"{name}_full.csv" in _LEGACY_CSV or bool(
-        prefix and (prefix in _LEGACY_MERGED_STEMS or (prefix.startswith("OpenBench_") and prefix.endswith("_full")))
+        prefix and (prefix in _MERGED_STEMS or (prefix.startswith("OpenBench_") and prefix.endswith("_full")))
     )
 
 
